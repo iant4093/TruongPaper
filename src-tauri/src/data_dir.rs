@@ -155,6 +155,24 @@ fn path_with_new_prefix(value: &str, old: &str, new: &str) -> String {
     format!("{new_normalized}{rest}")
 }
 
+/// Splits a settings key of the form `[<any prefix>:]<marker>:<dir>` into
+/// `(head, dir suffix)`, where `head` ends at the marker's colon. Matching
+/// is by the `:marker:` suffix wherever it appears (the canonical
+/// `marker:<dir>` form included), not by a lexical key prefix: a key
+/// written under a non-canonical prefix (a legacy namespace, a prefix
+/// variant) still renames/coverage-checks by its embedded dir, and the
+/// head is preserved verbatim when the dir is rewritten. A canonical
+/// start-of-key match wins over an in-dir occurrence of the marker text.
+fn marker_key_suffix<'a>(key: &'a str, marker: &str) -> Option<(&'a str, &'a str)> {
+    let canonical = format!("{marker}:");
+    if let Some(suffix) = key.strip_prefix(&canonical) {
+        return Some((&key[..key.len() - suffix.len()], suffix));
+    }
+    let needle = format!(":{marker}:");
+    let at = key.find(&needle)?;
+    Some(key.split_at(at + needle.len()))
+}
+
 /// Whether two regular files have identical bytes (bounded by the caller paths
 /// being the migration's database/sidecar files). Streamed in chunks instead of
 /// whole-file loads, and any open/read failure is *not identical*: the caller
@@ -657,9 +675,22 @@ fn move_contents(old_dir: &Path, new_dir: &Path, db_name: &str) -> std::io::Resu
                 // A database (or its backup) already in the new folder: never
                 // overwrite a different file. An identical copy is already moved,
                 // though — drop the old duplicate and continue instead of failing
-                // (and re-failing) every resume on it.
+                // (and re-failing) every resume on it. A failed removal is
+                // propagated (rollback + error) so the caller retries the move
+                // instead of silently claiming success over a duplicate that
+                // stays behind in the old folder forever.
                 if files_identical(&from, &to) {
-                    let _ = std::fs::remove_file(&from);
+                    match std::fs::remove_file(&from) {
+                        Ok(()) => {}
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(err) => {
+                            rollback(&done);
+                            return Err(std::io::Error::new(
+                                err.kind(),
+                                format!("{}: {err}", from.display()),
+                            ));
+                        }
+                    }
                     continue;
                 }
                 rollback(&done);
@@ -821,34 +852,38 @@ pub fn rewrite_moved_paths(
         // the deleted backup). When the new-root key already exists the
         // values merge (truthiness for markers, max for generations — see
         // below) and the stale old-root key is dropped.
-        for prefix in [
-            "pending_delete_live_row:",
-            "pending_delete_owner:",
-            "completed_delete_gen:",
+        for marker in [
+            "pending_delete_live_row",
+            "pending_delete_owner",
+            "completed_delete_gen",
         ] {
+            // Match by the `:marker:` suffix anywhere in the key (see
+            // `marker_key_suffix`), not a lexical canonical prefix: keys
+            // stored under a non-canonical prefix still rename by their
+            // embedded dir instead of being missed (and then misread as
+            // generation 0 / a missing marker under the new root).
             let keys: Vec<(String, String)> = {
-                let mut stmt = tx.prepare(
-                    "SELECT key, value_json FROM settings \
-                     WHERE substr(key, 1, length(?1)) = ?1",
-                )?;
-                let mapped = stmt.query_map(params![prefix], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })?;
+                let mut stmt = tx.prepare("SELECT key, value_json FROM settings")?;
+                let mapped =
+                    stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
                 let mut rows = Vec::new();
                 for row in mapped {
-                    rows.push(row?);
+                    let row = row?;
+                    if marker_key_suffix(&row.0, marker).is_some() {
+                        rows.push(row);
+                    }
                 }
                 rows
             };
             for (key, value_json) in keys {
-                let Some(suffix) = key.strip_prefix(prefix) else {
+                let Some((head, suffix)) = marker_key_suffix(&key, marker) else {
                     continue;
                 };
                 let new_suffix = path_with_new_prefix(suffix, &old, &new);
                 if new_suffix == suffix {
                     continue;
                 }
-                let new_key = format!("{prefix}{new_suffix}");
+                let new_key = format!("{head}{new_suffix}");
                 let existing: Option<String> = tx
                     .query_row(
                         "SELECT value_json FROM settings WHERE key = ?1",
@@ -869,7 +904,7 @@ pub fn rewrite_moved_paths(
                         // live-row marker beats a false/empty existing value
                         // (and vice versa the existing true stands); a
                         // non-empty owner token beats an empty one.
-                        let merged: Option<String> = if prefix == "pending_delete_live_row:" {
+                        let merged: Option<String> = if marker == "pending_delete_live_row" {
                             let old_true = serde_json::from_str::<serde_json::Value>(&value_json)
                                 .ok()
                                 .and_then(|v| v.as_bool())
@@ -882,7 +917,7 @@ pub fn rewrite_moved_paths(
                             (old_true || new_true)
                                 .then(|| serde_json::json!(old_true || new_true).to_string())
                                 .filter(|merged| merged != &existing_json)
-                        } else if prefix == "completed_delete_gen:" {
+                        } else if marker == "completed_delete_gen" {
                             // Generations merge by max (the seeding rule):
                             // a completed delete recorded under either
                             // root must survive the rename.
@@ -1025,17 +1060,18 @@ pub fn rewrite_moved_paths(
         // Marker keys embed the old root in the key: any key whose dir
         // suffix still rewrites counts as uncovered, so the marker is
         // kept and the (idempotent) rename is retried next launch.
-        for prefix in [
-            "pending_delete_live_row:",
-            "pending_delete_owner:",
-            "completed_delete_gen:",
+        // Matched by `:marker:` suffix like the rename above, so a
+        // non-canonical-prefix key cannot slip past coverage either.
+        for marker in [
+            "pending_delete_live_row",
+            "pending_delete_owner",
+            "completed_delete_gen",
         ] {
-            let mut stmt =
-                conn.prepare("SELECT key FROM settings WHERE substr(key, 1, length(?1)) = ?1")?;
-            let mapped = stmt.query_map(params![prefix], |r| r.get::<_, String>(0))?;
+            let mut stmt = conn.prepare("SELECT key FROM settings")?;
+            let mapped = stmt.query_map([], |r| r.get::<_, String>(0))?;
             for row in mapped {
                 let key = row?;
-                if let Some(suffix) = key.strip_prefix(prefix) {
+                if let Some((_, suffix)) = marker_key_suffix(&key, marker) {
                     if path_with_new_prefix(suffix, &old, &new) != suffix {
                         remaining += 1;
                     }

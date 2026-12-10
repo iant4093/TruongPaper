@@ -186,11 +186,18 @@ export const AllWallpapersView: React.FC<{
   // back to Cancel): that unmount drops focus to <body>. Recover to search,
   // like Dismiss does, when a tracked download transitions or disappears.
   const prevDownloadsRef = useRef<Record<string, SteamDownloadProgress>>({});
+  // Whether focus was last inside a DownloadCard (tracked on root focus
+  // capture below): the transition recovery may only reclaim focus lost
+  // from a download card, never steal it back from wherever the user went.
+  const downloadCardHadFocusRef = useRef(false);
   useEffect(() => {
     const prev = prevDownloadsRef.current;
     const changed = Object.keys(prev).some((id) => !downloadsById[id] || downloadsById[id].state !== prev[id].state);
     prevDownloadsRef.current = downloadsById;
-    if (changed && document.activeElement === document.body) searchRef.current?.focus();
+    if (changed && downloadCardHadFocusRef.current && document.activeElement === document.body) {
+      downloadCardHadFocusRef.current = false;
+      searchRef.current?.focus();
+    }
   }, [downloadsById]);
   // A finished or cancelled download forgets its "Cancelling…" mark.
   useEffect(() => {
@@ -387,7 +394,9 @@ export const AllWallpapersView: React.FC<{
   ), [activeSource, applying, canApply, cancelling, cancelDownload, details, dismissDownloadCard, favorite, apply, photoPreview, playlistPreviews, retryDownload, retryingDownloads]);
 
   return (
-    <div>
+    <div onFocusCapture={(event) => {
+      downloadCardHadFocusRef.current = !!(event.target as HTMLElement).closest?.('.wallpaper-card.is-downloading');
+    }}>
       <ViewHeader title="Library" subtitle="Your wallpapers, all in one place."
         actions={<LocalImport onStatus={(m) => { if (m && !/^Copying/.test(m)) toast.info(m); }} onError={(m) => toast.error(m)} onImported={() => { setQuery(''); setFilter('all'); }} />} />
       {photoStatus?.offline && (
@@ -412,13 +421,13 @@ export const AllWallpapersView: React.FC<{
           <Search size={14} aria-hidden="true" />
           <input ref={searchRef} aria-label="Search library" placeholder="Search title or type  (press /)" value={query}
             onChange={(e) => setQuery(e.target.value)}
-            onKeyDown={(e) => { if (e.key === 'Escape' && query) { e.stopPropagation(); setQuery(''); } }} />
+            onKeyDown={(e) => { if (e.key === 'Escape' && query && !e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229) { e.stopPropagation(); setQuery(''); } }} />
           {query && <button type="button" className="icon-button" aria-label="Clear search" onClick={() => { setQuery(''); searchRef.current?.focus(); }}><X size={13} /></button>}
         </label>
         <div className="library-sort"><Dropdown<LibrarySort> label="Sort library" value={sort} options={SORT_OPTIONS} onChange={setSort} /></div>
       </div>
       <div className="library-filters">
-        <SegmentedControl<LibraryFilter> label="Library filter" value={filter}
+        <SegmentedControl<LibraryFilter> label="Library filter" value={selectedFilter}
           options={[['all', 'All'], ['favorites', favoriteCount ? `Favorites (${favoriteCount})` : 'Favorites'],
             ...(playlists.length ? [['playlists', `Playlists (${playlists.length})`] as const] : []), ...filters]} onChange={setFilter} />
       </div>

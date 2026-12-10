@@ -247,31 +247,66 @@ describe('keyboard navigation in the grid', () => {
 
 describe('VirtualGrid windowing', () => {
   const sizes = { w: 1000, h: 600 };
+  // Per-element size/scroll stubs, keyed to the ACTUAL scroller and grid
+  // element identities (captured after render) — NOT prototype-wide
+  // constants every element would read. A prototype-wide stub would also
+  // pass if the grid measured some OTHER element (a tile, a card) and
+  // silently used these numbers; identity-keyed stubs keep every other
+  // element at jsdom's real values (asserted in the first test below).
   let scrollTop = 0;
   let realRect: () => DOMRect;
+  let scrollerEl: HTMLElement | null = null;
+  let gridEl: HTMLElement | null = null;
+  const rectFor = (top: number) => ({ top, bottom: top, left: 0, right: 0, width: 0, height: 0, x: 0, y: top, toJSON() {} }) as DOMRect;
   const defineSize = () => {
     scrollTop = 0;
-    // Without layout every rect is 0; make the grid move up as its scroller scrolls, like in a browser.
+    // Resolve the real harness elements by identity.
+    scrollerEl = screen.getByTestId('scroller');
+    gridEl = screen.getByRole('group', { name: 'Test grid' });
+    // Without layout every rect is 0; make the grid move up as ITS scroller
+    // scrolls, like in a browser. Only the grid and scroller elements get
+    // simulated rects; every other element keeps the real jsdom rect.
     realRect = HTMLElement.prototype.getBoundingClientRect;
     HTMLElement.prototype.getBoundingClientRect = function (this: HTMLElement) {
-      const top = this.getAttribute('role') === 'group' ? -scrollTop : 0;
-      return { top, bottom: top, left: 0, right: 0, width: 0, height: 0, x: 0, y: top, toJSON() {} } as DOMRect;
+      if (this === gridEl) return rectFor(-scrollTop);
+      if (this === scrollerEl) return rectFor(0);
+      return realRect.call(this);
     };
-    Object.defineProperty(HTMLElement.prototype, 'scrollTop', { configurable: true, get: () => scrollTop, set: (v: number) => { scrollTop = v; } });
-    Object.defineProperty(HTMLElement.prototype, 'clientWidth', { configurable: true, get: () => sizes.w });
-    Object.defineProperty(HTMLElement.prototype, 'clientHeight', { configurable: true, get: () => sizes.h });
+    // Own-property stubs on the scroller element itself…
+    Object.defineProperty(scrollerEl, 'scrollTop', { configurable: true, get: () => scrollTop, set: (v: number) => { scrollTop = v; } });
+    Object.defineProperty(scrollerEl, 'clientHeight', { configurable: true, get: () => sizes.h });
     // The scroller's content (200 rows) overflows its 600px viewport in a
     // real browser; jsdom reports scrollHeight 0, which the grid's
-    // scroll-parent walk now (correctly) reads as "cannot scroll". Stub it
-    // tall so the harness scroller is the scroll parent, as laid out.
-    Object.defineProperty(HTMLElement.prototype, 'scrollHeight', { configurable: true, get: () => 100000 });
+    // scroll-parent walk (correctly) reads as "cannot scroll". Stub the
+    // SCROLLER tall so it is the scroll parent, as laid out.
+    Object.defineProperty(scrollerEl, 'scrollHeight', { configurable: true, get: () => 100000 });
+    // …and the measured width on the grid element itself (measure() reads
+    // node.clientWidth on the grid node, scroller.clientHeight on the
+    // scroller — each stubbed only where the real layout would size it).
+    Object.defineProperty(gridEl, 'clientWidth', { configurable: true, get: () => sizes.w });
   };
   const restoreSize = () => {
     HTMLElement.prototype.getBoundingClientRect = realRect;
-    delete (HTMLElement.prototype as unknown as Record<string, unknown>).scrollTop;
-    delete (HTMLElement.prototype as unknown as Record<string, unknown>).clientWidth;
-    delete (HTMLElement.prototype as unknown as Record<string, unknown>).clientHeight;
-    delete (HTMLElement.prototype as unknown as Record<string, unknown>).scrollHeight;
+    if (scrollerEl) {
+      delete (scrollerEl as unknown as Record<string, unknown>).scrollTop;
+      delete (scrollerEl as unknown as Record<string, unknown>).clientHeight;
+      delete (scrollerEl as unknown as Record<string, unknown>).scrollHeight;
+    }
+    if (gridEl) delete (gridEl as unknown as Record<string, unknown>).clientWidth;
+    scrollerEl = null;
+    gridEl = null;
+  };
+  // After attaching the per-element stubs, re-run the grid's measure pass
+  // (its window-scroll listener drives the same scheduled measure a real
+  // scroll/resize would).
+  const remeasure = async () => {
+    await act(async () => { fireEvent.scroll(window); });
+    await act(async () => { fireEvent.scroll(screen.getByTestId('scroller')); });
+    // The scheduled measure runs on rAF: wait until the grid is actually
+    // windowed (its bottom padding only exists in the windowed layout),
+    // rather than asserting against the pre-measure first render.
+    const grid = screen.getByRole('group', { name: 'Test grid' });
+    await waitFor(() => expect(parseFloat(grid.style.paddingBottom)).toBeGreaterThan(1000));
   };
   const items = Array.from({ length: 200 }, (_, i) => ({ id: `item-${i}`, title: `Item ${i}` }));
   const Harness = () => (
@@ -285,15 +320,24 @@ describe('VirtualGrid windowing', () => {
   );
 
   it('renders only the rows near the viewport and follows the scroll position', async () => {
+    render(<Harness />);
     defineSize();
     try {
-      render(<Harness />);
+      await remeasure();
       await waitFor(() => expect(tileEls().length).toBeLessThan(40));
       const rendered = () => tileEls();
       expect(rendered().length).toBeGreaterThanOrEqual(8);
       expect(rendered()[0].getAttribute('aria-label')).toBe('Item 0');
       const grid = screen.getByRole('group', { name: 'Test grid' });
       expect(parseFloat(grid.style.paddingBottom)).toBeGreaterThan(1000);
+      // Per-element keying, pinned from the other side: a TILE (neither the
+      // scroller nor the grid) still reads jsdom's real zero sizes — a
+      // prototype-wide stub would report 1000/600/100000 here instead.
+      const aTile = rendered()[0];
+      expect(aTile.clientWidth).toBe(0);
+      expect(aTile.clientHeight).toBe(0);
+      expect(aTile.scrollHeight).toBe(0);
+      expect(aTile.scrollTop).toBe(0);
 
       const scroller = screen.getByTestId('scroller');
       scroller.scrollTop = 6000;
@@ -304,9 +348,10 @@ describe('VirtualGrid windowing', () => {
   });
 
   it('keyboard End scrolls to and focuses a tile that was not rendered', async () => {
+    render(<Harness />);
     defineSize();
     try {
-      render(<Harness />);
+      await remeasure();
       await waitFor(() => expect(tileEls().length).toBeLessThan(40));
       const first = tileEls().find((t) => t.getAttribute('aria-label') === 'Item 0')!;
       first.focus();
@@ -861,15 +906,27 @@ describe('shell', () => {
     // the drawer width and the unchanged-rect assertion below would fail.
     // The base width comes from jsdom's own viewport
     // (window.innerWidth/innerHeight), measured BEFORE the drawer opens.
+    // The simulated squeeze is keyed on the REAL layout mechanisms, parsed
+    // from theme.css below: the drawer squeezes the grid ONLY if it is in
+    // flow — i.e. .inspector-slot is NOT position:absolute (out of flow),
+    // or .workspace-body.with-inspector redefines grid-template-columns
+    // to carve out a drawer column. As shipped the slot is absolute and
+    // with-inspector changes no columns, so the width stands.
+    const themeCssForStub = readFileSync(join(process.cwd(), 'src/styles/theme.css'), 'utf8');
+    const slotIsAbsolute = /\.inspector-slot \{ position: absolute;/.test(themeCssForStub);
+    const withInspectorChangesColumns = /\.with-inspector[^{]*\{[^}]*grid-template-columns/.test(themeCssForStub);
+    expect(themeCssForStub).toMatch(/\.workspace-body \{ --drawer-width: 296px; position: relative; display: grid; grid-template-columns: minmax\(0, 1fr\);/);
     const realRect = HTMLElement.prototype.getBoundingClientRect;
     const baseWidth = window.innerWidth;
     const baseHeight = window.innerHeight;
     const DRAWER_WIDTH = 296; // .workspace-body --drawer-width
     HTMLElement.prototype.getBoundingClientRect = function (this: HTMLElement) {
       if (!this.classList?.contains('wallpaper-grid')) return realRect.call(this);
-      const scrim = document.querySelector('.inspector-scrim');
-      const scrimIsOverlay = !!scrim && scrim.parentElement?.classList.contains('workspace-body');
-      const width = scrim && !scrimIsOverlay ? Math.max(0, baseWidth - DRAWER_WIDTH) : baseWidth;
+      const slot = document.querySelector('.inspector-slot');
+      const body = slot?.parentElement;
+      const slotInFlow = !!slot && body?.classList.contains('workspace-body')
+        && (!slotIsAbsolute || (withInspectorChangesColumns && body.classList.contains('with-inspector')));
+      const width = slotInFlow ? Math.max(0, baseWidth - DRAWER_WIDTH) : baseWidth;
       return {
         x: 0, y: 0, left: 0, top: 0, right: width, bottom: baseHeight, width, height: baseHeight,
         toJSON() { return {}; },
@@ -891,6 +948,20 @@ describe('shell', () => {
       expect(scrim.closest('main')).toBeNull();
       const themeCss = readFileSync(join(process.cwd(), 'src/styles/theme.css'), 'utf8');
       expect(themeCss).toMatch(/\.inspector-scrim \{ position: absolute;/);
+      // The slot legs the rect stub keys on, pinned structurally + from
+      // the stylesheet: .inspector-slot is the absolute overlay sibling
+      // (direct child of .workspace-body, outside <main>), the body
+      // carries .with-inspector while open, and NO .with-inspector rule
+      // redefines grid-template-columns (the single minmax(0,1fr) column
+      // stands) — together: out of flow, no carved column, no squeeze.
+      const slot = document.querySelector('.inspector-slot')!;
+      expect(slot).toBeTruthy();
+      expect(slot.parentElement).toBe(scrim.parentElement);
+      expect(slot.parentElement?.classList.contains('workspace-body')).toBe(true);
+      expect(slot.closest('main')).toBeNull();
+      expect(slot.parentElement?.classList.contains('with-inspector')).toBe(true);
+      expect(themeCss).toMatch(/\.inspector-slot \{ position: absolute;/);
+      expect(themeCss).not.toMatch(/\.with-inspector[^{]*\{[^}]*grid-template-columns/);
       const gridAfter = document.querySelector<HTMLElement>('.wallpaper-grid')!;
       // Same element, rect UNCHANGED from the initial measured value: the
       // drawer overlays the grid rather than reflowing it.
@@ -976,6 +1047,28 @@ describe('Tray popover', () => {
     // at zero — the assertion that actually pins the re-read.
     expect(failingRetry).toHaveBeenCalledTimes(1);
     expect(refreshLiveStub).toHaveBeenCalledTimes(1);
+    // Landed leg: the SAME throwing retry, but this time the follow-up
+    // refreshLive lands a DISTINCT state (offline flips false — the retry
+    // actually recovered the connection before its invoke rejected). The
+    // tray's landed check must then SUPPRESS the error entirely: no alert
+    // slot at all. A stub that merely mirrors offline:true (above) cannot
+    // prove this leg; the flip is what the landed check reads.
+    const landedRefreshLive = vi.fn(async () => {
+      useAppStore.setState((s) => ({ photoStatus: s.photoStatus ? { ...s.photoStatus, offline: false } : s.photoStatus }));
+    });
+    const landedRetry = vi.fn(async () => { throw new Error('transient boom'); });
+    await act(async () => {
+      useAppStore.setState({
+        retryPhotoNow: landedRetry,
+        refreshLive: landedRefreshLive,
+        photoStatus: { ...useAppStore.getState().photoStatus!, offline: true },
+      });
+    });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Retry now' })); });
+    await vi.waitFor(() => expect(landedRefreshLive).toHaveBeenCalledTimes(1));
+    expect(landedRetry).toHaveBeenCalledTimes(1);
+    expect(useAppStore.getState().photoStatus!.offline).toBe(false);
+    expect(document.querySelector('.tray-wallpaper-error')).toBeNull();
     await act(async () => { useAppStore.setState({ refreshLive: originalRefreshLive }); });
   });
 });

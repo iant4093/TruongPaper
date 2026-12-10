@@ -355,7 +355,42 @@ pub fn pause_label(all_paused: bool) -> &'static str {
 /// Managed handle of the tray's pause item, so its label can follow the pause state.
 struct PauseItem(MenuItem<tauri::Wry>);
 
+/// Monotonic counter ordering pause-label refreshes: bumped by every
+/// refresh request (direct or queued), so a refresh whose compute span a
+/// newer request drops its `set_text` instead of overwriting the newer
+/// label with a stale one (two refreshes racing on different threads
+/// could otherwise land out of order).
+static PAUSE_LABEL_GEN: AtomicU64 = AtomicU64::new(0);
+
 fn refresh_pause_label(app: &AppHandle) {
+    // A direct refresh supersedes any queued one.
+    PAUSE_LABEL_GEN.fetch_add(1, Ordering::AcqRel);
+    refresh_pause_label_inner(app);
+}
+
+/// Queues a label refresh on the main thread instead of running it inline
+/// in the event listener. The pause-changed emitter holds the DB lock
+/// across its `emit` (`toggle_pause_now` / `apply_user_pause`), and Tauri
+/// listeners run on the emitting thread: refreshing inline made the
+/// listener re-lock the DB on that same thread — a self-deadlock. Queued
+/// on the main thread, the refresh only starts after the emit returns, so
+/// the DB lock is free (and even if it were not, the emitter thread never
+/// blocks in the listener: it releases the lock independently).
+fn queue_pause_label_refresh(app: &AppHandle) {
+    let gen = PAUSE_LABEL_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    let queued_app = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        // Coalesce: only the latest queued refresh runs; earlier ones were
+        // superseded by a newer pause/monitor change before the main
+        // thread got to them.
+        if PAUSE_LABEL_GEN.load(Ordering::Acquire) == gen {
+            refresh_pause_label_inner(&queued_app);
+        }
+    });
+}
+
+fn refresh_pause_label_inner(app: &AppHandle) {
+    let gen = PAUSE_LABEL_GEN.load(Ordering::Acquire);
     let (Some(item), Some(state)) = (
         app.try_state::<PauseItem>(),
         app.try_state::<crate::AppState>(),
@@ -370,7 +405,13 @@ fn refresh_pause_label(app: &AppHandle) {
     // generation-0 entries, read the persisted pause the seed would land
     // (mirroring `monitors_list`'s reporting); installed entries keep
     // their in-memory value, which is newer than the persisted snapshot.
-    let persisted = crate::controls::load_pause(&state.db.lock());
+    // This merged persisted+host snapshot is the same decision input the
+    // pause toggle decides from (all live displays paused), so the label
+    // cannot disagree with what the toggle will do.
+    let persisted = {
+        let conn = state.db.lock();
+        crate::controls::load_pause(&conn)
+    };
     let paused_of = |monitor_id: &str| match state.host.monitor(monitor_id) {
         Some(rt) if rt.generation != 0 => rt.user_paused,
         _ => persisted
@@ -384,6 +425,11 @@ fn refresh_pause_label(app: &AppHandle) {
     } else {
         monitors.iter().all(|m| paused_of(&m.id))
     };
+    // Drop stale refreshes: a newer request landed while this one was
+    // computing (its own queued/direct refresh will set the label).
+    if PAUSE_LABEL_GEN.load(Ordering::Acquire) != gen {
+        return;
+    }
     let _ = item.0.set_text(pause_label(all_paused));
 }
 
@@ -496,13 +542,16 @@ pub fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
 
     let handle = app.clone();
     app.listen(crate::models::EVENT_PLAYBACK_PAUSE_CHANGED, move |_| {
-        refresh_pause_label(&handle);
+        // Never refresh inline here: the emitter holds the DB lock across
+        // the emit, and this listener runs on its thread (see
+        // `queue_pause_label_refresh`).
+        queue_pause_label_refresh(&handle);
     });
     // The label depends on the set of live displays (all-paused is over that set), so a
     // hotplug must refresh it too, not just pause changes.
     let handle = app.clone();
     app.listen(crate::desktop_host::EVENT_MONITORS_CHANGED, move |_| {
-        refresh_pause_label(&handle);
+        queue_pause_label_refresh(&handle);
     });
     refresh_pause_label(app);
     Ok(())

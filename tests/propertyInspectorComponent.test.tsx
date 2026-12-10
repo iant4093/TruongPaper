@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 // tests/propertyInspectorComponent.test.tsx — dynamic project.json controls
+import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 
@@ -15,6 +16,8 @@ import {
   relativizeToInstallDir,
   weColorToHex,
 } from '../src/components/PropertyInspector';
+import { DetailsDrawer } from '../src/components/DetailsDrawer';
+import { useAppStore } from '../src/store/useAppStore';
 import type { ProjectJsonSchema, UniversalAdjustments } from '../src/types/ipc';
 
 const adjustments: UniversalAdjustments = {
@@ -131,7 +134,7 @@ describe('<PropertyInspector />', () => {
     expect((screen.getByRole('textbox', { name: 'Caption' }) as HTMLInputElement).value).toBe('');
   });
 
-  it('usershortcut: renders assign button, captures the next key combo, and disarms when the drawer closes', () => {
+  it('usershortcut: renders assign button, captures the next key combo, and disarms when the drawer closes', async () => {
     const shortcutProject: ProjectJsonSchema = {
       title: 'Shortcuts',
       type: 'scene',
@@ -155,10 +158,37 @@ describe('<PropertyInspector />', () => {
     fireEvent.click(toggleButton);
     expect(toggleButton.textContent).toContain('Press a key… (Esc to cancel)');
     expect(toggleButton.getAttribute('aria-pressed')).toBe('true');
-    // A bare modifier press alone does not assign (still capturing).
-    fireEvent.keyDown(document, { key: 'Control', ctrlKey: true });
+    // A bare modifier press alone does not assign (still capturing) — for
+    // EVERY modifier key, not just Control.
+    for (const mod of [
+      { key: 'Control', ctrlKey: true },
+      { key: 'Alt', altKey: true },
+      { key: 'Meta', metaKey: true },
+      { key: 'Shift', shiftKey: true },
+    ]) {
+      fireEvent.keyDown(document, mod);
+      expect(onPropertyChange, mod.key).not.toHaveBeenCalled();
+      expect(toggleButton.textContent, mod.key).toContain('Press a key…');
+    }
+    // An IME-composing keydown must not assign either: composition input
+    // (key 'k' while isComposing) is not a chosen shortcut yet.
+    fireEvent.keyDown(document, { key: 'k', ctrlKey: true, isComposing: true });
     expect(onPropertyChange).not.toHaveBeenCalled();
     expect(toggleButton.textContent).toContain('Press a key…');
+    // Space is a real assignable key, named 'space' (not a literal ' ').
+    fireEvent.keyDown(document, { key: ' ', ctrlKey: true });
+    expect(onPropertyChange).toHaveBeenCalledWith('toggle', 'ctrl+space');
+    expect(invokeMock).toHaveBeenCalledWith('monitor_update_property', {
+      wallpaperId: 'workshop:1', propKey: 'toggle', propValue: 'ctrl+space',
+    });
+    onPropertyChange.mockClear();
+    invokeMock.mockClear();
+    // Let the space write SETTLE: the shared WriteQueue runs one write at
+    // a time, so the next assignment's flush queues behind the still
+    // in-flight space write until its promise settles (microtask).
+    await act(async () => {});
+    fireEvent.click(toggleButton);
+    expect(toggleButton.getAttribute('aria-pressed')).toBe('true');
     fireEvent.keyDown(document, { key: 'K', ctrlKey: true, shiftKey: true });
     expect(onPropertyChange).toHaveBeenCalledWith('toggle', 'ctrl+shift+k');
     expect(invokeMock).toHaveBeenCalledWith('monitor_update_property', {
@@ -190,6 +220,67 @@ describe('<PropertyInspector />', () => {
     rerenderActive(true);
     fireEvent.keyDown(document, { key: 'y', ctrlKey: true });
     expect(onPropertyChange).not.toHaveBeenCalled();
+  });
+
+  it('usershortcut capture disarms through the REAL DetailsDrawer close button (App-style slot harness)', () => {
+    // The prop-toggle pin in the usershortcut test above drives `active`
+    // synthetically. This leg goes through the actual close path: a
+    // harness mirroring App's slot (inert-but-mounted while closed) whose
+    // onClose is wired to the drawer's OWN close button, so disarming must
+    // survive the real button → onClose → active=false transition.
+    const shortcutProject: ProjectJsonSchema = {
+      title: 'Shortcuts',
+      type: 'scene',
+      file: 'scene.json',
+      general: {
+        properties: {
+          toggle: { type: 'usershortcut', text: 'Toggle Effect', order: 0, value: 'ctrl+alt+t' },
+        },
+      },
+    };
+    const initial = useAppStore.getState();
+    useAppStore.setState({
+      wallpapers: [{
+        wallpaperId: 'workshop:1', title: 'Shortcuts', type: 'scene', bytes: 1,
+        installDir: '/walls/scene1', projectJson: shortcutProject,
+        userProperties: { toggle: 'ctrl+alt+t' }, adjustments, isFavorite: false, windowsOnly: false,
+      } as never],
+      selectedWallpaperId: 'workshop:1',
+      selectedMonitorId: 'DISPLAY-1',
+      monitors: [{ monitorId: 'DISPLAY-1', activeSource: { kind: 'workshop', wallpaperId: 'workshop:1' }, activeWallpaperId: 'workshop:1' }] as never,
+      selectedPlaylistId: null,
+    });
+    try {
+      const Harness = () => {
+        const [show, setShow] = React.useState(true);
+        const closeRef = React.useRef<HTMLButtonElement>(null);
+        return (
+          <div className="workspace-body">
+            <div className="inspector-slot" inert={!show} aria-hidden={!show}>
+              <DetailsDrawer active={show} closeRef={closeRef} onClose={() => setShow(false)} onNavigate={() => {}} />
+            </div>
+          </div>
+        );
+      };
+      render(<Harness />);
+      const toggleButton = screen.getByRole('button', { name: 'Assign shortcut for Toggle Effect' });
+      fireEvent.click(toggleButton);
+      expect(toggleButton.getAttribute('aria-pressed')).toBe('true');
+      expect(toggleButton.textContent).toContain('Press a key…');
+      // The REAL close button inside the drawer.
+      fireEvent.click(screen.getByRole('button', { name: 'Close wallpaper details' }));
+      // Still mounted (inert slot — hidden from role queries while closed,
+      // hence hidden:true), but disarmed at once…
+      expect(screen.getByRole('button', { name: 'Assign shortcut for Toggle Effect', hidden: true })).toBe(toggleButton);
+      expect(toggleButton.getAttribute('aria-pressed')).toBe('false');
+      expect(toggleButton.textContent).not.toContain('Press a key…');
+      // …and a later keypress anywhere assigns nothing (no live listener).
+      invokeMock.mockClear();
+      fireEvent.keyDown(document, { key: 'x', ctrlKey: true });
+      expect(invokeMock).not.toHaveBeenCalledWith('monitor_update_property', expect.objectContaining({ propKey: 'toggle' }));
+    } finally {
+      useAppStore.setState(initial, true);
+    }
   });
 
   it('degrades a combo with non-array options instead of throwing (string / object / number forms)', () => {
@@ -734,6 +825,12 @@ describe('evaluatePropertyCondition edge cases', () => {
     ['z.value && a.value == 1 || c.value', true], // (false && true) || true
     ['a.value == 2 && c.value || a.value == 1', true], // (false && true) || true
     ['a.value == 1 || a.value == 2 && z.value', true], // true || (false && false)
+    // False-valued nested mixes (the hiding cases): precedence AND
+    // grouping must both yield false, not a fail-open true.
+    ['z.value || a.value == 2 && c.value', false], // false || (false && true)
+    ['z.value && c.value || a.value == 2', false], // (false && true) || false
+    ['((z.value || a.value == 2) && (c.value || a.value == 2))', false], // (false || false) && (true || false)
+    ['(c.value && (z.value || a.value == 2))', false], // true && (false || false)
     // Negated groups and negated operands.
     ['!(a.value == 1 || z.value)', false],
     ['!(a.value == 2 || z.value)', true],
@@ -796,6 +893,19 @@ describe('evaluatePropertyCondition edge cases', () => {
       ["missing.value.includes('x')", false], // haystack '' for missing
       // A member result feeds comparisons like any other value.
       ["b.value.startsWith('xr') == c.value", true],
+      // .split() yields a real string[] value: .length counts PARTS and
+      // bracket indexing reads them (positive controls)…
+      ["b.value.split('a').length == 2", true],
+      ["b.value.split('a').length == 4", false],
+      ["b.value.split('a')[0] == 'xr'", true],
+      ["b.value.split('a')[1] == 'y'", true],
+      // …but a STRING-ONLY member on that split ARRAY has no meaning:
+      // parse fails and the whole condition FAILS OPEN (true) — including
+      // the 'zz' twins that would be false under any string coercion.
+      // This pins the fail-open, it does not bless it as evaluation.
+      ["b.value.split('a').startsWith('zz')", true],
+      ["b.value.split('a').trim() == 'zz'", true],
+      ["b.value.split('a').toLowerCase() == 'zz'", true],
     ];
     for (const [cond, expected] of cases) {
       expect(evaluatePropertyCondition(cond, vals), cond).toBe(expected);
@@ -1040,6 +1150,29 @@ describe('evaluatePropertyCondition edge cases', () => {
     // contrast to the valid-escape FALSE twins above.
     expect(evaluatePropertyCondition("h.value == '\\x4'", vals)).toBe(true);
     expect(evaluatePropertyCondition("h.value == '\\u41'", vals)).toBe(true);
+    // RAW line terminators (LF, CR, LS, PS) inside a string literal are a
+    // syntax error in JS: the tokenizer rejects them and the condition
+    // FAILS OPEN (true) — even for values that could never match. The
+    // ESCAPED twins (backslash-n/r) decode to the real characters and
+    // evaluate normally (true for the matching value, false otherwise).
+    for (const raw of ['\n', '\r', '\u2028', '\u2029']) {
+      expect(evaluatePropertyCondition(`h.value == 'x${raw}y'`, vals), JSON.stringify(raw)).toBe(true);
+    }
+    expect(evaluatePropertyCondition("h.value == 'x\\ny'", { h: 'x\ny' })).toBe(true);
+    expect(evaluatePropertyCondition("h.value == 'x\\ny'", vals)).toBe(false);
+    expect(evaluatePropertyCondition("h.value == 'x\\ry'", { h: 'x\ry' })).toBe(true);
+    expect(evaluatePropertyCondition("h.value == 'x\\ry'", vals)).toBe(false);
+  });
+
+  it('numeric literals: legacy octal (010 === 8), 8/9-containing are decimal', () => {
+    const oct = { a: 8, ten: 10, dec19: 19, dec8: 8 };
+    expect(evaluatePropertyCondition('a.value == 010', oct)).toBe(true); // legacy octal 010 = 8
+    expect(evaluatePropertyCondition('a.value == 10', oct)).toBe(false);
+    expect(evaluatePropertyCondition('ten.value == 010', oct)).toBe(false); // NOT decimal 10
+    expect(evaluatePropertyCondition('ten.value == 10', oct)).toBe(true);
+    expect(evaluatePropertyCondition('dec19.value == 019', oct)).toBe(true); // contains 9 → decimal 19
+    expect(evaluatePropertyCondition('dec8.value == 010', oct)).toBe(true);
+    expect(evaluatePropertyCondition('dec8.value == 08', oct)).toBe(true); // contains 8 → decimal 8
   });
 
   it("'+' concatenates missing/null as 'undefined'/'null' (JS String coercion), adds numerically otherwise", () => {

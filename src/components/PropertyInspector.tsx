@@ -203,6 +203,12 @@ function applyArithmetic(op: string, lhs: ConditionValue, rhs: ConditionValue): 
   const b = conditionNumber(rhs);
   switch (op) {
     case '+':
+      // JS `+` with an array operand stringifies it via join(','):
+      // array+array and array+string are joined-string concatenations.
+      if (Array.isArray(lhs) || Array.isArray(rhs)) {
+        const jsString = (v: ConditionValue): string => (Array.isArray(v) ? v.join(',') : String(v));
+        return jsString(lhs) + jsString(rhs);
+      }
       // JS `+` with a string operand concatenates with String() coercion,
       // including 'undefined'/'null' for missing/null operands — excluding
       // them here silently turned `'a' + missing` into NaN instead.
@@ -324,6 +330,8 @@ function tokenizeCondition(condition: string): ConditionToken[] | null {
             j += 1 + digits.length;
           }
           else if (esc === '\n') { j += 2; }
+          // Escaped LS/PS are line continuations too (dropped, like \<LF>).
+          else if (esc === '\u2028' || esc === '\u2029') { j += 2; }
           else if (esc === '\r') { j += condition[j + 2] === '\n' ? 3 : 2; }
           else if (esc === 'u') {
             if (condition[j + 2] === '{') {
@@ -369,6 +377,11 @@ function tokenizeCondition(condition: string): ConditionToken[] | null {
     // exponent form must end at a non-identifier character to count as a number.
     const num = /^(?:0[xX][0-9a-fA-F](?:_?[0-9a-fA-F])*|0[bB][01](?:_?[01])*|0[oO][0-7](?:_?[0-7])*|(?:\d(?:_?\d)*(?:\.(?:\d(?:_?\d)*)?)?|\.\d(?:_?\d)*)(?:[eE][+-]?\d(?:_?\d)*)?)(?![A-Za-z0-9_])/.exec(condition.slice(i));
     if (num) {
+      // A numeric separator in a leading-zero integer part is a JS syntax
+      // error (`0_7`): fail open for the whole condition instead of reading
+      // it as an octal (hex/binary/octal-prefixed forms are exempt).
+      const intPart = num[0].split(/[.eE]/)[0];
+      if (intPart.length > 1 && intPart[0] === '0' && intPart.includes('_') && !/^0[xXbBoO]/.test(intPart)) return null;
       const rawNumber = num[0].replace(/_/g, '');
       // JS legacy-octal semantics: a plain leading-zero integer of octal
       // digits is octal (010 === 8); one containing 8/9 (08, 019) or with
@@ -399,7 +412,7 @@ function tokenizeCondition(condition: string): ConditionToken[] | null {
       // property literally named true/null/NaN/… resolves as that property,
       // never as the JS literal. Literal classification below applies only
       // to a bare word with no `.value` suffix.
-      const consumedValueRef = /\.value(?![A-Za-z0-9_])/.test(word[0]);
+      const consumedValueRef = /\.\s*value(?![A-Za-z0-9_])/.test(word[0]);
       // JS literal words are values, not property references: without this,
       // `x.value == null` looked up a prop named "null" (missing → undefined)
       // and `x.value == Infinity`/`NaN` never matched a real value.
@@ -492,7 +505,8 @@ export function evaluatePropertyCondition(
           const arg = parseConditionalValue(depth + 1);
           if (arg === PARSE_FAILURE) return PARSE_FAILURE;
           args.push(arg);
-          if (peek()?.kind === 'comma') { pos += 1; continue; }
+          // Trailing comma allowed (`f(a,)` is JS).
+          if (peek()?.kind === 'comma') { pos += 1; if (peek()?.kind === 'rparen') { pos += 1; break; } continue; }
           if (peek()?.kind === 'rparen') { pos += 1; break; }
           return PARSE_FAILURE;
         }
@@ -1041,6 +1055,9 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
   useEffect(() => {
     if (!capturingShortcutKey || !active) return;
     const onKeyDown = (event: KeyboardEvent) => {
+      // IME-composing keydowns are not a chosen shortcut yet: ignore them
+      // (capture stays armed for the real key choice).
+      if (event.isComposing || event.keyCode === 229) return;
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();

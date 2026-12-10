@@ -211,6 +211,11 @@ fn home_dir_candidates() -> Vec<PathBuf> {
         // - USER's passwd entry exists but its UID differs from the env
         //   UID (including an unparseable passwd UID field).
         let mut passwd_uid_mismatch = uid_present && uid.is_none();
+        // First matching home, recorded but NOT returned yet: the whole file
+        // is scanned so mismatch evidence on ANY line (even after the match)
+        // wins over the match — a later line whose UID/name contradicts the
+        // env identity means the match is not this user's home.
+        let mut matched_home: Option<PathBuf> = None;
         match std::fs::read_to_string("/etc/passwd") {
             Ok(passwd) => {
                 for line in passwd.lines() {
@@ -246,9 +251,8 @@ fn home_dir_candidates() -> Vec<PathBuf> {
                         (None, Some(user)) if !uid_present => name == user.as_str(),
                         _ => false,
                     };
-                    if matches && home.starts_with('/') {
-                        out.push(PathBuf::from(home));
-                        return out;
+                    if matches && home.starts_with('/') && matched_home.is_none() {
+                        matched_home = Some(PathBuf::from(home));
                     }
                 }
             }
@@ -262,6 +266,10 @@ fn home_dir_candidates() -> Vec<PathBuf> {
             }
         }
         if passwd_uid_mismatch {
+            return out;
+        }
+        if let Some(home) = matched_home {
+            out.push(home);
             return out;
         }
         if let Some(user) = user {

@@ -1339,18 +1339,50 @@ fn read_backup_completed_generation(backup: &Path) -> Option<u64> {
         .ok()
 }
 
-fn write_backup_completed_generation(backup: &Path, target: &Path) {
-    let generation =
-        crate::commands::library::wallpaper_completed_delete_generation(&target.to_string_lossy());
-    if let Err(err) = std::fs::write(
+/// The completed-delete generation of `target` right now. Captured at swap
+/// start and written into the backup marker by [`install_staged`]: a delete
+/// completing after the capture bumps the generation beyond the marker, so
+/// recovery treats the backup as user-deleted. Capturing at marker-write
+/// time (after the target→backup rename) would instead record that delete's
+/// bump and make recovery restore the just-deleted folder.
+/// Whether a *later* delete completed is compared against this snapshot.
+fn capture_completed_generation(target: &Path) -> u64 {
+    crate::commands::library::wallpaper_completed_delete_generation(&target.to_string_lossy())
+}
+
+/// Writes the generation marker for `backup`. The error is propagated:
+/// callers abort the swap before renaming the staged copy in when the marker
+/// cannot be recorded — a markerless backup proves nothing about whether a
+/// later delete followed it, so recovery could resurrect a deleted folder
+/// (or discard the sole copy) on an unprovable guess.
+fn write_backup_completed_generation(backup: &Path, generation: u64) -> std::io::Result<()> {
+    std::fs::write(
         backup_generation_marker_path(backup),
         format!("{generation}\n"),
-    ) {
-        tracing::warn!(
-            "could not record the completed-delete generation for backup {}: {err}",
-            backup.display()
-        );
+    )
+}
+
+/// Renames `from` to `to` with retries (a locked destination can clear
+/// moments later), refusing to rename over an existing `to`.
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut last_err: Option<std::io::Error> = None;
+    for attempt in 0..3 {
+        if std::fs::symlink_metadata(to).is_ok() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("rename target {} already exists", to.display()),
+            ));
+        }
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(err) if attempt < 2 => {
+                last_err = Some(err);
+                std::thread::sleep(std::time::Duration::from_millis(50 * (attempt + 1)));
+            }
+            Err(err) => return Err(err),
+        }
     }
+    Err(last_err.expect("rename loop records an error before exhausting attempts"))
 }
 
 fn remove_backup_generation_marker(backup: &Path) {
@@ -1483,12 +1515,19 @@ fn install_staged(staged: &Path, target: &Path, backup: &Path) -> std::io::Resul
     }
     let had_old = target.exists();
     let backup_exists = std::fs::symlink_metadata(backup).is_ok();
+    // Generation snapshot at swap start, before any rename below and before
+    // the marker write: a delete completing after this capture bumps beyond
+    // the marker, so recovery treats the backup as user-deleted.
+    let generation_at_swap_start = capture_completed_generation(target);
 
     if backup_exists && !had_old {
         // Sole-copy state: the previous copy is already aside at `backup`.
         // Never delete it here; swap the staged copy in beside it.
         if read_backup_completed_generation(backup).is_none() {
-            write_backup_completed_generation(backup, target);
+            // Abort before the rename when the marker cannot be recorded:
+            // proceeding markerless would leave recovery unable to tell a
+            // later user delete from a crash (see the fn doc above).
+            write_backup_completed_generation(backup, generation_at_swap_start)?;
         }
         return match std::fs::rename(staged, target) {
             Ok(()) => {
@@ -1563,7 +1602,45 @@ fn install_staged(staged: &Path, target: &Path, backup: &Path) -> std::io::Resul
             }
             return Err(err);
         }
-        write_backup_completed_generation(backup, target);
+        // Record the swap-start generation in the backup marker. On a write
+        // failure abort the swap *before* the staged rename: put the previous
+        // copy back at `target` (and the preserved older backup back at
+        // `backup`) so no rename happens on an unprovable marker.
+        if let Err(err) = write_backup_completed_generation(backup, generation_at_swap_start) {
+            tracing::warn!(
+                "could not record the completed-delete generation for backup {}; \
+                 aborting the install swap for {}",
+                backup.display(),
+                target.display()
+            );
+            match rename_with_retry(backup, target) {
+                Ok(()) => {
+                    remove_backup_generation_marker(backup);
+                    if let Some(stale) = &stale_backup {
+                        if let Err(restore_err) = std::fs::rename(stale, backup) {
+                            tracing::warn!(
+                                "could not restore the preserved backup {} to {}: {restore_err}",
+                                stale.display(),
+                                backup.display()
+                            );
+                        } else {
+                            restore_stale_backup_marker(stale, backup);
+                        }
+                    }
+                }
+                Err(restore_err) => {
+                    // Previous copy stays aside at `backup` for the retry /
+                    // `recover_install_leftovers` (sole-copy state).
+                    tracing::warn!(
+                        "aborting the install swap for {} could not restore the previous \
+                         copy {} either ({restore_err}); preserving the backup for retry",
+                        target.display(),
+                        backup.display()
+                    );
+                }
+            }
+            return Err(err);
+        }
     }
     match std::fs::rename(staged, target) {
         Ok(()) => {
@@ -1678,7 +1755,10 @@ fn rollback_installed_target(target: &Path, backup: &Path) -> Result<(), String>
         ));
     }
     if had_backup {
-        match std::fs::rename(backup, target) {
+        // Retried like the removal above: a momentarily locked destination
+        // must not strand the previous copy aside while the caller believes
+        // the rollback failed outright.
+        match rename_with_retry(backup, target) {
             Ok(()) => {
                 remove_backup_generation_marker(backup);
                 cleanup_stale_backup_siblings(backup);
@@ -1698,6 +1778,54 @@ fn rollback_installed_target(target: &Path, backup: &Path) -> Result<(), String>
         }
     }
     Ok(())
+}
+
+/// Whether a previous copy is verifiably in place at `target` after a failed
+/// or cancelled install: present already, or restorable from the kept
+/// `backup` (the restore is attempted here). Used before putting released
+/// monitors back on the wallpaper, so they are never reapplied onto a
+/// missing folder. `false` also covers "nothing existed and nothing was
+/// restored" — callers decide via their own `existed` flag.
+async fn verify_or_restore_previous_copy(target: &Path, backup: &Path) -> bool {
+    let (verify_dir, verify_backup) = (target.to_path_buf(), backup.to_path_buf());
+    tokio::task::spawn_blocking(move || {
+        if std::fs::symlink_metadata(&verify_dir).is_ok() {
+            return true;
+        }
+        if std::fs::symlink_metadata(&verify_backup).is_ok() {
+            let _ = rollback_installed_target(&verify_dir, &verify_backup);
+            return std::fs::symlink_metadata(&verify_dir).is_ok();
+        }
+        false
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// Rolls an installed swap back and verifies the previous copy is the one at
+/// `target` again. `rollback_installed_target` errors are not just logged:
+/// on failure the new (cancelled/refused) folder may still be at `target`
+/// with the previous copy stranded at `backup`, and callers must not reapply
+/// monitors onto that wrong folder. One retry (the removal and rename-back
+/// inside already retry), then verification by state: restored iff the
+/// backup was consumed by the rename back (`target` present, `backup`
+/// gone), or the rollback completed with nothing to restore (first install:
+/// both gone, handled by the `Ok` arm).
+async fn rollback_and_verify(target: &Path, backup: &Path) -> bool {
+    let (rollback_dir, rollback_backup) = (target.to_path_buf(), backup.to_path_buf());
+    tokio::task::spawn_blocking(move || {
+        match rollback_installed_target(&rollback_dir, &rollback_backup) {
+            Ok(()) => true,
+            Err(err) => {
+                tracing::warn!("download rollback failed: {err}; retrying once before verifying");
+                let _ = rollback_installed_target(&rollback_dir, &rollback_backup);
+                std::fs::symlink_metadata(&rollback_backup).is_err()
+                    && std::fs::symlink_metadata(&rollback_dir).is_ok()
+            }
+        }
+    })
+    .await
+    .unwrap_or(false)
 }
 
 /// Scans `<app_data>/wallpapers/workshop` + local Steam `431960` folders (blocking work
@@ -2107,8 +2235,29 @@ pub async fn steam_download_workshop_item(
             Ok(installed) => installed,
             Err(join_err) => {
                 cancel_watcher.abort();
-                crate::commands::library::reapply_wallpaper(&app, &state, &wallpaper_id, &showing)
+                // Same verify/restore as the install-failure path below: the
+                // panicked install may have stranded the previous copy at
+                // the backup with the target missing — restore/verify it
+                // before putting the released monitors back, and leave them
+                // on photos when nothing could be restored.
+                let present =
+                    verify_or_restore_previous_copy(&out_dir, &backup_dir).await;
+                if present || !existed {
+                    crate::commands::library::reapply_wallpaper(
+                        &app,
+                        &state,
+                        &wallpaper_id,
+                        &showing,
+                    )
                     .await;
+                } else {
+                    tracing::warn!(
+                        "download for {workshop_id} failed to install (join error) and \
+                         its previous copy could not be verified/restored; leaving \
+                         the released monitors on photos instead of reapplying onto \
+                         a missing folder"
+                    );
+                }
                 return Err(join_err.to_string());
             }
         };
@@ -2125,13 +2274,18 @@ pub async fn steam_download_workshop_item(
             cancel_watcher.abort();
             let mut should_reapply = true;
             if rollback_if_cancelled(&installed) {
-                let (rollback_dir, rollback_backup) = (out_dir.clone(), backup_dir.clone());
-                let _ = tokio::task::spawn_blocking(move || {
-                    if let Err(err) = rollback_installed_target(&rollback_dir, &rollback_backup) {
-                        tracing::warn!("download rollback failed: {err}");
-                    }
-                })
-                .await;
+                // Propagate the rollback outcome into the reapply decision:
+                // a failed rollback leaves the new (cancelled) folder at the
+                // target — monitors go back only once the previous copy is
+                // verified restored there.
+                should_reapply = rollback_and_verify(&out_dir, &backup_dir).await;
+                if !should_reapply {
+                    tracing::warn!(
+                        "download for {workshop_id} was cancelled and rolling back its \
+                         swap could not be verified; leaving the released monitors \
+                         on photos instead of reapplying onto the wrong folder"
+                    );
+                }
             } else if matches!(installed, Ok(false)) && existed {
                 // Cancel-aborted retry: `Ok(false)` claims no swap happened,
                 // but an earlier `install_staged` attempt may have moved the
@@ -2140,19 +2294,8 @@ pub async fn steam_download_workshop_item(
                 // restore). Verify before reporting the folder untouched:
                 // restore from the kept backup when the target is gone, and
                 // reapply the released monitors only if a copy is back.
-                let (verify_dir, verify_backup) = (out_dir.clone(), backup_dir.clone());
-                let restored = tokio::task::spawn_blocking(move || {
-                    if std::fs::symlink_metadata(&verify_dir).is_ok() {
-                        return true;
-                    }
-                    if std::fs::symlink_metadata(&verify_backup).is_ok() {
-                        let _ = rollback_installed_target(&verify_dir, &verify_backup);
-                        return std::fs::symlink_metadata(&verify_dir).is_ok();
-                    }
-                    false
-                })
-                .await
-                .unwrap_or(false);
+                let restored =
+                    verify_or_restore_previous_copy(&out_dir, &backup_dir).await;
                 should_reapply = restored;
                 if !restored {
                     tracing::warn!(
@@ -2244,6 +2387,11 @@ pub async fn steam_download_workshop_item(
             // the restored folder again) *before* reapplying, so monitors
             // are not restored onto the folder being removed.
             cancel_watcher.abort();
+            // Verified-restore state for the reapply gate below: only a
+            // rollback that verifiably put the previous copy back (target
+            // present, backup consumed) or cleanly removed everything
+            // (first install) may put monitors back on this wallpaper.
+            let mut rollback_verified = true;
             if rollback_if_cancelled(&installed) {
                 let (rollback_dir, rollback_backup) = (out_dir.clone(), backup_dir.clone());
                 let (target_left, backup_left) = tokio::task::spawn_blocking(move || {
@@ -2257,6 +2405,8 @@ pub async fn steam_download_workshop_item(
                 })
                 .await
                 .unwrap_or((true, true));
+                rollback_verified =
+                    (target_left && !backup_left) || (!target_left && !backup_left);
                 if !target_left && !backup_left {
                     // The commit already upserted this item's row and cleared
                     // its pending-delete tombstone; with both folders gone
@@ -2285,8 +2435,21 @@ pub async fn steam_download_workshop_item(
                     }
                 }
             }
-            crate::commands::library::reapply_wallpaper(&app, &state, &wallpaper_id, &showing)
+            if rollback_verified {
+                crate::commands::library::reapply_wallpaper(
+                    &app,
+                    &state,
+                    &wallpaper_id,
+                    &showing,
+                )
                 .await;
+            } else {
+                tracing::warn!(
+                    "cancelled download for {workshop_id} could not be verified rolled \
+                     back; leaving the released monitors on photos instead of \
+                     reapplying onto the wrong folder"
+                );
+            }
             return Err(DOWNLOAD_CANCELLED.to_string());
         }
         // Reapply only now that the commit outcome is known — never before
@@ -2304,19 +2467,8 @@ pub async fn steam_download_workshop_item(
             // the released monitors back on it. When nothing could be
             // restored and a copy existed before, leave the monitors on
             // photos rather than reapplying onto a missing folder.
-            let (verify_dir, verify_backup) = (out_dir.clone(), backup_dir.clone());
-            let present = tokio::task::spawn_blocking(move || {
-                if std::fs::symlink_metadata(&verify_dir).is_ok() {
-                    return true;
-                }
-                if std::fs::symlink_metadata(&verify_backup).is_ok() {
-                    let _ = rollback_installed_target(&verify_dir, &verify_backup);
-                    return std::fs::symlink_metadata(&verify_dir).is_ok();
-                }
-                false
-            })
-            .await
-            .unwrap_or(false);
+            let present =
+                verify_or_restore_previous_copy(&out_dir, &backup_dir).await;
             if present || !existed {
                 crate::commands::library::reapply_wallpaper(&app, &state, &wallpaper_id, &showing)
                     .await;
@@ -2336,18 +2488,29 @@ pub async fn steam_download_workshop_item(
                 // previous copy from the backup kept by `install_staged`
                 // instead of stranding the uncommitted new folder, and only
                 // then reapply (onto the restored previous copy).
+                // Reapply only once the rollback is verified: a failed
+                // rollback leaves the uncommitted new folder at the target,
+                // and reapplying would show exactly that copy.
+                let mut rollback_verified = true;
                 if was_swapped {
-                    let (rollback_dir, rollback_backup) =
-                        (out_dir.clone(), backup_dir.clone());
-                    let _ = tokio::task::spawn_blocking(move || {
-                        if let Err(err) = rollback_installed_target(&rollback_dir, &rollback_backup) {
-                            tracing::warn!("download rollback failed: {err}");
-                        }
-                    })
-                    .await;
+                    rollback_verified =
+                        rollback_and_verify(&out_dir, &backup_dir).await;
                 }
-                crate::commands::library::reapply_wallpaper(&app, &state, &wallpaper_id, &showing)
+                if rollback_verified {
+                    crate::commands::library::reapply_wallpaper(
+                        &app,
+                        &state,
+                        &wallpaper_id,
+                        &showing,
+                    )
                     .await;
+                } else {
+                    tracing::warn!(
+                        "download for {workshop_id} failed after its swap and the \
+                         rollback could not be verified; leaving the released \
+                         monitors on photos instead of reapplying onto the wrong folder"
+                    );
+                }
                 return Err(err);
             }
         };
@@ -2355,15 +2518,23 @@ pub async fn steam_download_workshop_item(
             // Not committed (e.g. hidden by a tombstone): restore the
             // previous copy where there was one, else remove the new folder,
             // then put the released monitors back on the restored copy.
-            let (rollback_dir, rollback_backup) = (out_dir.clone(), backup_dir.clone());
-            let _ = tokio::task::spawn_blocking(move || {
-                if let Err(err) = rollback_installed_target(&rollback_dir, &rollback_backup) {
-                    tracing::warn!("download rollback failed: {err}");
-                }
-            })
-            .await;
-            crate::commands::library::reapply_wallpaper(&app, &state, &wallpaper_id, &showing)
+            // Reapply only once the rollback is verified (see above): a
+            // failed rollback leaves the uncommitted new folder at the target.
+            if rollback_and_verify(&out_dir, &backup_dir).await {
+                crate::commands::library::reapply_wallpaper(
+                    &app,
+                    &state,
+                    &wallpaper_id,
+                    &showing,
+                )
                 .await;
+            } else {
+                tracing::warn!(
+                    "download for {workshop_id} was not committed and its rollback \
+                     could not be verified; leaving the released monitors on \
+                     photos instead of reapplying onto the wrong folder"
+                );
+            }
             return Err("Download finished but the item has no readable project.json".to_string());
         }
         // Committed: the backup `install_staged` kept is finally deletable.

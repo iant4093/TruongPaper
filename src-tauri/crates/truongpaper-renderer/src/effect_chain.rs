@@ -226,6 +226,10 @@ pub enum EffectStep {
     Copy {
         source: RenderTargetId,
         target: RenderTargetId,
+        /// Index of the effect this copy belongs to, so the renderer's
+        /// failed-effect rewrite can clear it with the rest of that
+        /// effect's steps instead of copying stale buffers.
+        effect_index: usize,
     },
     Composite {
         source: RenderTargetId,
@@ -828,6 +832,7 @@ impl EffectChainPlan {
                     plan.steps.push(EffectStep::Copy {
                         source,
                         target: target.clone(),
+                        effect_index,
                     });
                     if swaps {
                         current = target.clone();

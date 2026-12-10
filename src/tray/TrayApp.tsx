@@ -45,6 +45,9 @@ export const TrayApp: React.FC = () => {
   const itemTuple = (m: MonitorInfo | undefined, ps: PhotoStatus | null | undefined): string =>
     m ? `${sourceKey(m.activeSource)}|${m.activeWallpaperId ?? ''}|${ps?.currentPhotoByMonitor?.[m.monitorId]?.id ?? ''}` : '';
   const [pausingMonitorIds, setPausingMonitorIds] = useState<ReadonlySet<string>>(new Set());
+  // Photo-favorite write in flight, keyed by photo id: a second click while
+  // the write runs must not race a duplicate toggle.
+  const [favoritePendingId, setFavoritePendingId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   // Focus-refresh sequence: a refresh started on focus may only clear/set the
   // action error while it is still the latest word — a newer action (or a
@@ -71,23 +74,29 @@ export const TrayApp: React.FC = () => {
     });
   };
 
+  const [initAttempt, setInitAttempt] = useState(0);
+  const initFailedRef = useRef(false);
   useEffect(() => {
     let cancelled = false;
     let cleanup: (() => void) | undefined;
     const seq = ++refreshSeqRef.current;
     void initAppListeners({ light: true })
       .then((fn) => {
+        initFailedRef.current = false;
         if (cancelled) fn();
         else cleanup = fn;
       })
       .catch((error) => {
+        // Remember the failure: the focus handler below re-attempts init on
+        // the next focus instead of leaving listeners dead until remount.
+        initFailedRef.current = true;
         if (!cancelled && seq === refreshSeqRef.current) setActionError(`Could not load TruongPaper status: ${String(error)}`);
       });
     return () => {
       cancelled = true;
       cleanup?.();
     };
-  }, [initAppListeners]);
+  }, [initAppListeners, initAttempt]);
 
   // The popover keeps its own store, so reload edits made in Studio each time it opens.
   useEffect(() => {
@@ -96,6 +105,11 @@ export const TrayApp: React.FC = () => {
     void getCurrentWebviewWindow()
       .onFocusChanged(({ payload: focused }) => {
         if (focused) {
+          // A failed listener init retries on focus (once per failure).
+          if (initFailedRef.current) {
+            initFailedRef.current = false;
+            setInitAttempt((n) => n + 1);
+          }
           // Only what changes while the popover is closed; library and settings arrive by event.
           // Seq-guarded: a stale refresh must not clear a newer action's error
           // (or overwrite it with its own) when it finally settles.
@@ -403,10 +417,16 @@ export const TrayApp: React.FC = () => {
                 type="button"
                 className="button"
                 style={{ flex: 1 }}
+                disabled={favoritePendingId === currentPhoto.id}
+                aria-busy={favoritePendingId === currentPhoto.id}
                 onClick={() => {
+                  if (favoritePendingId !== null) return;
                   const photoId = currentPhoto.id;
                   const target = !currentPhoto.isFavorite;
-                  run(() => setPhotoFavorite(photoId, target), (state) => {
+                  setFavoritePendingId(photoId);
+                  run(() => setPhotoFavorite(photoId, target).finally(() => {
+                    setFavoritePendingId((pending) => (pending === photoId ? null : pending));
+                  }), (state) => {
                     const ps = state.photoStatus;
                     if (!ps) return false;
                     const inFavorites = ps.favoritePhotos?.some((p) => p.id === photoId);
@@ -421,8 +441,8 @@ export const TrayApp: React.FC = () => {
                 type="button"
                 className="button"
                 style={{ flex: 1 }}
-                disabled={switching}
-                aria-busy={switching}
+                disabled={switching || retryingLoad}
+                aria-busy={switching || retryingLoad}
                 onClick={() => void hidePhoto()}
               >
                 Hide

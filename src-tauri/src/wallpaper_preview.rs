@@ -534,15 +534,28 @@ fn is_jpeg(bytes: &[u8]) -> bool {
                 return false;
             }
             _ => {
-                if matches!(marker, 0xC0 | 0xC2) {
-                    saw_sof = true;
-                }
                 if at + 1 >= bytes.len() {
                     return false;
                 }
                 let len = u16::from_be_bytes([bytes[at], bytes[at + 1]]) as usize;
                 if len < 2 || at + len > bytes.len() {
                     return false;
+                }
+                if matches!(marker, 0xC0 | 0xC2) {
+                    // SOF fields must actually be present: the segment
+                    // length covers the 2 length bytes plus precision (1)
+                    // + height (2) + width (2) + component count (1), and
+                    // both dimensions are non-zero. A bare `FFC0 0002`
+                    // bookend segment claimed a frame it never described.
+                    if len < 8 {
+                        return false;
+                    }
+                    let height = u16::from_be_bytes([bytes[at + 3], bytes[at + 4]]);
+                    let width = u16::from_be_bytes([bytes[at + 5], bytes[at + 6]]);
+                    if width == 0 || height == 0 {
+                        return false;
+                    }
+                    saw_sof = true;
                 }
                 pos = at + len;
             }

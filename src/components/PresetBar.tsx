@@ -6,6 +6,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Save } from 'lucide-react';
 import { errorMessage, useAppStore } from '../store/useAppStore';
 import { toast } from '../store/feedback';
+import { isAnyPlaylistsBusy, usePlaylistsBusy } from './playlistsBusy';
 
 export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) => {
   const presets = useAppStore((s) => s.presetsByWallpaper[wallpaperId]) ?? [];
@@ -35,7 +36,12 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
   const saveBtnRef = useRef<HTMLButtonElement>(null);
   const focusedControlRef = useRef<'name' | 'save' | 'preset' | null>(null);
   const presetWrapRef = useRef<HTMLDivElement>(null);
-  const controlsDisabled = saving || applyPending > 0;
+  // A playlist import restore holds the shared busy registry while it writes
+  // presets between the imported rewrite and its snapshot: a drawer save/
+  // apply started meanwhile would land between them, so consult the registry.
+  const playlistsBusy = usePlaylistsBusy();
+  const sharedBusy = playlistsBusy.savingDraft || playlistsBusy.importingPlaylists || playlistsBusy.deletingPlaylist;
+  const controlsDisabled = saving || applyPending > 0 || sharedBusy;
   const disablingRenderRef = useRef(false);
   disablingRenderRef.current = controlsDisabled;
   const wasControlsDisabledRef = useRef(false);
@@ -64,13 +70,14 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
   const onSave = async (e: React.FormEvent) => {
     e.preventDefault();
     const submittedName = nameRef.current.trim();
-    if (!submittedName || saving) return;
+    if (!submittedName || saving || isAnyPlaylistsBusy()) return;
     const selectedAtStart = selectedRef.current;
     setSaving(true);
     try {
       // A save snapshots the live wallpaper: chain it behind any pending apply
       // so it captures the applied state, not a mid-apply race.
       await applyChainRef.current;
+      if (isAnyPlaylistsBusy()) { setMsg('Saving, importing or deleting is in progress — try again in a moment.'); setMsgError(true); return; }
       const preset = await savePreset(wallpaperId, submittedName);
       // Apply the completion only to fields the user has not touched during the flight.
       if (nameRef.current.trim() === submittedName) setName('');
@@ -90,6 +97,7 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
   // to settle instead of firing concurrently (the store drains its own queue, but the
   // component must not race its own selection/rollback bookkeeping either).
   const onApply = (presetId: string) => {
+    if (isAnyPlaylistsBusy()) return;
     setSelected(presetId);
     // Bump on every choice — including "Choose a preset" (clear) — so a late failure
     // from the previous apply cannot roll the selection back over the newer choice.
@@ -99,6 +107,13 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
     const task = applyChainRef.current
       .then(async () => {
         if (seq !== applySeq.current) return;
+        // A restore may have started while this apply queued behind another:
+        // bail and roll the selection back so the same preset can be picked
+        // again once the registry frees.
+        if (isAnyPlaylistsBusy()) {
+          if (selectedRef.current === presetId) setSelected(appliedIdRef.current);
+          return;
+        }
         await applyPreset(wallpaperId, presetId);
         appliedIdRef.current = presetId;
       })
@@ -130,7 +145,7 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
             focusedControlRef.current = null;
           }
         }}>
-        <Dropdown label="Preset" value={selected} disabled={saving}
+        <Dropdown label="Preset" value={selected} disabled={saving || sharedBusy}
           options={[['', 'Choose a preset'], ...presets.map((preset) => [preset.presetId, `Preset: ${preset.name}`] as const)]}
           onChange={onApply}
         />
@@ -140,7 +155,7 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
           type="text"
           ref={nameInputRef}
           value={name}
-          disabled={saving || applyPending > 0}
+          disabled={controlsDisabled}
           onFocus={() => { focusedControlRef.current = 'name'; }}
           onBlur={controlBlur}
           onChange={(e) => setName([...e.target.value].slice(0, 128).join(''))}
@@ -148,7 +163,7 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
           aria-label="Preset name"
           className="button"
         />
-        <button type="submit" ref={saveBtnRef} className="button" aria-label="Save preset" disabled={!name.trim() || saving || applyPending > 0}
+        <button type="submit" ref={saveBtnRef} className="button" aria-label="Save preset" disabled={!name.trim() || controlsDisabled}
           onFocus={() => { focusedControlRef.current = 'save'; }}
           onBlur={controlBlur}>
           <Save size={12} />

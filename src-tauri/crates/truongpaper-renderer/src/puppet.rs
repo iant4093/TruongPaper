@@ -747,6 +747,16 @@ fn header_score_inner(
                 .and_then(|b| b.try_into().ok())
                 .map(i32::from_le_bytes);
             let peer_raw = header_score_inner(bytes, peer, true, false);
+            // No absorption bonus: `unk == 0` (+40 branch), a printable
+            // last `unk` byte (-20 branch), or a small-control last byte
+            // 0x01..=0x1f (no bonus branch — a genuine field byte such as
+            // the low byte of a flags word in `unk[3]`). The predecessor
+            // phantom signature is exactly the remaining case
+            // (`unk != 0` with `unk[3] == 0`, the +15 branch), which stays
+            // non-exempt below.
+            let no_absorb_bonus = unk == 0
+                || (0x01..=0x1f).contains(&unk_bytes[3])
+                || (0x20..=0x7e).contains(&unk_bytes[3]);
             // Distance-2 successor shift (this candidate's own +2 shift
             // parse): peer id is the candidate id shifted by two bytes and
             // the peer's last `unk` bytes swallowed the candidate name's
@@ -760,7 +770,7 @@ fn header_score_inner(
                     .is_some_and(|&b| bytes.get(peer + 6) == Some(&b))
                 && eff.get(1).is_some_and(|&b| bytes.get(peer + 7) == Some(&b))
                 && peer_raw.is_some_and(|r| r <= cand_raw)
-                && (unk == 0 || (0x20..=0x7e).contains(&unk_bytes[3]));
+                && no_absorb_bonus;
             let successor_shift_exempt = dist == 1
                 && !first_empty
                 && id >= 256
@@ -769,21 +779,39 @@ fn header_score_inner(
                     .first()
                     .is_some_and(|&b| bytes.get(peer + 7) == Some(&b))
                 && peer_raw.is_some_and(|r| r <= cand_raw)
-                && (unk == 0 || (0x20..=0x7e).contains(&unk_bytes[3]));
-            // Empty-first candidates: their +1 successor parse (same name/
-            // mode/trailer offsets, id>>8) is the parse they lose to in the
-            // documented ambiguous cases (id256/genuine vs phantom) — but
-            // only while that successor id is itself credible. When the
-            // successor id is wildly out of range (id>>8 > 10000), the
-            // successor is this candidate's own shift residue, not an
-            // independent verbatim header, and must not penalise it.
-            let empty_first_wild_exempt = dist == 1
-                && first_empty
-                && id >= 256
-                && (id >> 8) > 10_000
-                && peer_id == Some(id >> 8)
-                && peer_raw.is_some_and(|r| r <= cand_raw);
-            if successor_shift_exempt || successor_shift_exempt2 || empty_first_wild_exempt {
+                && no_absorb_bonus;
+            // Wild successor shift (any candidate shape): the +1 peer's id
+            // is by construction this candidate's id shifted by one byte
+            // with `unk[0]` in the top byte (`(id >> 8) | unk0 << 24`).
+            // When that successor id is outside the credible range
+            // (<= 0 or > 10000 — including `unk0 << 24` sign/wild cases
+            // from a candidate id < 256, and the id-3M zero-`unk` case
+            // whose successor outscores this candidate raw), the peer
+            // cannot be an independent verbatim header: it is this
+            // candidate's own shift residue and must not penalise it,
+            // whatever the raw-score comparison says. While the successor
+            // id IS credible, the documented byte-identical ambiguity
+            // (empty-first genuine vs t-1 phantom of a non-empty header)
+            // keeps the old resolution: the credible successor penalises.
+            let succ_id_1 = (((id as u32) >> 8) | ((unk_bytes[0] as u32) << 24)) as i32;
+            let succ_credible = (1..=10_000).contains(&succ_id_1);
+            // The +2 shift of an empty-first candidate can land on a
+            // credible id by coincidence (id 3M -> +2 id 45) even when the
+            // +1 successor is wild: when the +1 successor is non-credible
+            // residue, the +2 parse is the same candidate's shift chain,
+            // not an independent header (its raw score must still not
+            // outscore this candidate, mirroring the dist-2 exemption).
+            let succ_id_2 = (((id as u32) >> 16)
+                | ((unk_bytes[0] as u32) << 16)
+                | ((unk_bytes[1] as u32) << 24)) as i32;
+            let successor_wild_exempt = (dist == 1 && peer_id == Some(succ_id_1) && !succ_credible)
+                || (dist == 2
+                    && first_empty
+                    && !succ_credible
+                    && peer_id == Some(succ_id_2)
+                    && peer_raw.is_some_and(|r| r <= cand_raw)
+                    && no_absorb_bonus);
+            if successor_shift_exempt || successor_shift_exempt2 || successor_wild_exempt {
                 continue;
             }
             // Distance-2 exact penalty requires successor credibility
@@ -1745,6 +1773,32 @@ mod resync_tests {
         bytes.extend(header_custom(3, [0, 0, 0, b'x'], b"\x00wave"));
         assert_eq!(find_next_header(&bytes, 0), Some(at));
         assert!(exact_header(&bytes, at));
+    }
+
+    #[test]
+    fn round14_wild_successor_and_small_control_unk3_exemptions() {
+        // Empty-first, id < 256, unk0 wild: the +1 successor id is
+        // `unk0 << 24` (0x40000000), wildly out of range — the successor
+        // is this candidate's shift residue and must not penalise it
+        // (score stays the unpenalised 30+20+15+15 = 80).
+        let bytes = header_custom(3, [0x40, 0, 0, 0], b"\x00wave");
+        assert_eq!(header_score(&bytes, 0, true), Some(80));
+        // Empty-first, id 3M, zero unk: successor id 11718 is wild and
+        // outscores this candidate raw (120 > 80) — still exempt
+        // (30+20+40-10 = 80, no -70 peer penalty).
+        let bytes = header_custom(3_000_000, [0, 0, 0, 0], b"\x00wave");
+        assert_eq!(header_score(&bytes, 0, true), Some(80));
+        // Non-empty verbatim header with a small-control last unk byte
+        // (0x01: no absorption bonus): its +1 successor shift (id 1)
+        // must not penalise it (30+50+15 = 95, no -70).
+        let bytes = header_custom(256, [0, 0, 0, 1], b"wave");
+        assert_eq!(header_score(&bytes, 0, true), Some(95));
+        // Documented ambiguity preserved: empty-first with a CREDIBLE
+        // successor (id 256 -> successor id 1) still takes the peer
+        // penalty and resolves to the successor parse.
+        let bytes = header_custom(256, [0, 0, 0, 0], b"\x00wave");
+        assert_eq!(header_score(&bytes, 0, true), Some(35));
+        assert_eq!(find_next_header(&bytes, 0), Some(1));
     }
 
     #[test]

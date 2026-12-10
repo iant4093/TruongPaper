@@ -464,20 +464,23 @@ impl ParticleSystemInstance {
                 continue;
             }
             let half = half_f64.clamp(f32::MIN as f64, f32::MAX as f64) as f32;
-            // `pt(i) + normal * half` can still overflow f32 for a huge particle at a
-            // huge position (the saturated half-size multiplied by the unit normal):
-            // drop the point if either corner is non-finite rather than poisoning
-            // the vertex buffer (an index gap would follow, so skip both corners).
-            let corner_a = pt(i) + normal * half;
-            let corner_b = pt(i) - normal * half;
+            // Corners saturate in f64 (`sat_add`): a huge particle at a
+            // huge position overflowed f32 to infinity and the point was
+            // dropped, where the true corner saturates to the f32 bound.
+            // Non-finite inputs still yield NaN corners via `sat_add`,
+            // and those points drop rather than poisoning the vertex
+            // buffer (an index gap would follow, so skip both corners).
+            let offset = normal * half;
+            let corner_a = sat_add(pt(i), offset);
+            let corner_b = sat_add(pt(i), -offset);
             if !corner_a.is_finite() || !corner_b.is_finite() {
                 continue;
             }
             let v = i as f32 / (n - 1) as f32;
             let norm_age = ((p.age / p.lifetime.max(0.0001) as f64).clamp(0.0, 1.0)) as f32;
-            for (side, u) in [(1.0f32, 0.0f32), (-1.0, 1.0)] {
+            for (corner, u) in [(corner_a, 0.0f32), (corner_b, 1.0)] {
                 geo.vertices.push(SpriteParticleVertex {
-                    position: (pt(i) + normal * half * side).to_array(),
+                    position: corner.to_array(),
                     texcoord_rot_size: [u, v, 0.0, 0.0],
                     color: [p.color.x, p.color.y, p.color.z, p.alpha],
                     velocity_life: [p.velocity.x, p.velocity.y, p.velocity.z, norm_age],
@@ -974,6 +977,48 @@ mod tests {
         let file = sys.groups[0].file.clone().unwrap();
         let child = &sys.groups[0].instances[0].inst;
         assert!(Arc::ptr_eq(&child.spec, &file));
+    }
+
+    #[test]
+    fn round14_rope_corners_saturate_instead_of_dropping_the_point() {
+        // Two huge particles diagonal from each other with huge sizes:
+        // the f32 corner sum overflowed to infinity and dropped the
+        // point; saturated f64 corners stay finite (at the f32 bound).
+        let spec = parse(
+            r#"{"maxcount":10,"flags":1,"material":"m/trail.json","renderer":[{"name":"rope"}],
+                "emitter":[{"name":"sphererandom","rate":0,"distancemin":0,"distancemax":0}]}"#,
+        );
+        let mut sys = ParticleSystemInstance::new_unwarmed(std::sync::Arc::new(spec));
+        let particle = |position: Vec3, id: u64| SingleParticle {
+            position,
+            initial_position: position,
+            velocity: Vec3::ZERO,
+            rotation: Vec3::ZERO,
+            angular_velocity: Vec3::ZERO,
+            color: Vec3::ONE,
+            initial_color: Vec3::ONE,
+            alpha: 1.0,
+            initial_alpha: 1.0,
+            size: 3e38,
+            initial_size: 3e38,
+            age: 0.0,
+            lifetime: 1.0,
+            noise_seed: 0.0,
+            alive: true,
+            id,
+        };
+        sys.particles.push(particle(Vec3::new(3e38, 0.0, 0.0), 1));
+        sys.particles.push(particle(Vec3::new(0.0, 3e38, 0.0), 2));
+        let mut geo = SetGeometry::default();
+        sys.push_rope(&mut geo);
+        assert_eq!(geo.vertices.len(), 4, "both rope points survive");
+        assert!(
+            geo.vertices
+                .iter()
+                .all(|v| v.position.iter().all(|c| c.is_finite())),
+            "{:?}",
+            geo.vertices
+        );
     }
 }
 

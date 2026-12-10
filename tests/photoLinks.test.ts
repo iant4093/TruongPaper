@@ -87,7 +87,7 @@ describe('photo album helpers', () => {
       plugins: { shell: { open: string } };
     };
     const shellOpen = new RegExp(conf.plugins.shell.open);
-    const slugs = ['cape-horn-11-7', 'a', "it's", 'a!b', 'a(b)', '*star*', 'a~b_1.2', 'a b', '100%'];
+    const slugs = ['cape-horn-11-7', 'a', "it's", 'a!b', 'a(b)', '*star*', 'a~b_1.2', 'a b', '100%', '.', '..'];
     for (const albumSlug of slugs) {
       const url = safeAlbumUrl({ albumSlug, albumUrl: 'not a url' });
       expect(shellOpen.test(url), `${albumSlug} -> ${url}`).toBe(true);
@@ -133,6 +133,15 @@ describe('photo album helpers', () => {
     expect(shellOpen.test(emptyFallback), `empty fallback -> ${emptyFallback}`).toBe(true);
     const emptyAsIs = safeAlbumUrl({ albumSlug: '', albumUrl: 'https://iantruongphotography.com/album/' });
     expect(shellOpen.test(emptyAsIs), `empty as-is -> ${emptyAsIs}`).toBe(true);
+    // Dot-segment slugs: '.'/'..' survive encodeURIComponent unchanged, so
+    // the fallback emits them verbatim as the final segment — the conf
+    // charset must accept the dots (a charset without '.' would silently
+    // break "visit album" for these slugs).
+    for (const albumSlug of ['.', '..']) {
+      const url = safeAlbumUrl({ albumSlug, albumUrl: 'not a url' });
+      expect(url, albumSlug).toBe(`https://iantruongphotography.com/album/${albumSlug}`);
+      expect(shellOpen.test(url), `${albumSlug} -> ${url}`).toBe(true);
+    }
     // Lone trailing '?'/'#': whatever safeAlbumUrl emits for those stored
     // forms must match the shell-open regex (a returned delimiter form
     // would make "visit album" silently fail at the shell plugin).

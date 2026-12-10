@@ -54,7 +54,7 @@ export const PlaylistEditor: React.FC<{
   // lifted by the Playlists host so it survives leaving the tab; the drawer host keeps
   // the local ref below.
   const stashRef = useRef<PlaylistModeStash | null>(null);
-  const itemsSignature = (items: PlaylistItem[]) => items.map((i) => (i.kind === 'workshop' ? `w:${i.wallpaperId}` : 'p')).join('|');
+  const itemsSignature = (items: PlaylistItem[]) => JSON.stringify(items.map((i) => (i.kind === 'workshop' ? i.wallpaperId : null)));
   // Signature of the items internal edits (toggle / mode switch / photos-per-round)
   // are about to push through onChange: those already commit the stash, so a
   // matching change on the next render is not an external replacement.
@@ -128,6 +128,16 @@ export const PlaylistEditor: React.FC<{
   const isSyntheticForcedDraw = draft.mode === 'photos_only'
     && draft.items.length === 1 && draft.items[0].kind === 'photo_api_draw'
     && stash.photos.length === 0;
+  // The 1000 cap applies to the draft VIEW only: the stash keeps the full
+  // lists. When the draft on screen is a capped prefix of a stash list, the
+  // stash's full list wins — committing from the capped draft prefix would
+  // destroy the items past the cap. Shared by switchMode/toggle/photos-per-round.
+  const fullList = (draftList: PlaylistItem[], stashList: PlaylistItem[]): PlaylistItem[] =>
+    draftList.length === 0 ? stashList
+      : stashList.length > draftList.length
+        && draftList.every((item, idx) => JSON.stringify(item) === JSON.stringify(stashList[idx]))
+        ? stashList
+        : draftList;
   const commitStash = (workshop: PlaylistItem[], photos: PlaylistItem[], photosExplicit?: boolean) => {
     const next: PlaylistModeStash = { playlistId: draft.playlistId, workshop, photos, photosExplicit: photosExplicit ?? photos.length > 0 };
     stashRef.current = next;
@@ -152,10 +162,17 @@ export const PlaylistEditor: React.FC<{
     const items: PlaylistItem[] = chosen.has(wallpaperId)
       ? draft.items.filter((i) => !(i.kind === 'workshop' && i.wallpaperId === wallpaperId))
       : [...draft.items, { kind: 'workshop', wallpaperId }];
+    // Commit from STASH-AWARE full lists (never the capped draft prefix):
+    // toggle on the full workshop list so items past the cap survive.
+    const nextWorkshop = chosen.has(wallpaperId)
+      ? fullList(draft.items.filter((i) => i.kind === 'workshop'), stash.workshop).filter((i) => !(i.kind === 'workshop' && i.wallpaperId === wallpaperId))
+      : [...fullList(draft.items.filter((i) => i.kind === 'workshop'), stash.workshop), { kind: 'workshop' as const, wallpaperId }];
+    const draftPhotos = draft.items.filter((i) => i.kind === 'photo_api_draw');
+    const effectivePhotos = draftPhotos.length > 0 ? fullList(draftPhotos, stash.photos) : stash.photos;
     commitStash(
-      items.filter((i) => i.kind === 'workshop'),
-      draft.items.some((i) => i.kind === 'photo_api_draw') ? draft.items.filter((i) => i.kind === 'photo_api_draw') : stash.photos,
-      draft.items.some((i) => i.kind === 'photo_api_draw') || stash.photosExplicit === true,
+      nextWorkshop,
+      effectivePhotos,
+      effectivePhotos.length > 0 || stash.photosExplicit === true,
     );
     noteInternalItems(items);
     onChange({ ...draft, items });
@@ -170,17 +187,6 @@ export const PlaylistEditor: React.FC<{
     const currentPhotos = leavingSyntheticDraw
       ? []
       : draft.items.filter((i) => i.kind === 'photo_api_draw');
-    // The 1000 cap below applies to the draft VIEW only: the stash keeps
-    // the full lists. When the draft on screen is a capped prefix of a
-    // stash list, the stash's full list wins — otherwise switching away
-    // from a capped draft would commit the truncated list over the full
-    // stash and destroy the items past the cap.
-    const fullList = (draftList: PlaylistItem[], stashList: PlaylistItem[]): PlaylistItem[] =>
-      draftList.length === 0 ? stashList
-        : stashList.length > draftList.length
-          && draftList.every((item, idx) => JSON.stringify(item) === JSON.stringify(stashList[idx]))
-          ? stashList
-          : draftList;
     const workshop = fullList(currentWorkshop, stash.workshop);
     const photos = fullList(currentPhotos, stash.photos);
     // An explicit stash (incl. an explicit 0 photos-per-round) wins over the
@@ -254,7 +260,7 @@ export const PlaylistEditor: React.FC<{
                 const photos = Array.from({ length: n }, () => ({ kind: 'photo_api_draw' as const }));
                 // Keep the stash current: a later mode switch must restore these picks.
                 // Even 0 is explicit: mark it so a later mixed switch keeps 0 draws.
-                commitStash(workshop.length > 0 ? workshop : stash.workshop, photos, true);
+                commitStash(fullList(workshop, stash.workshop), photos, true);
                 noteInternalItems([...photos, ...workshop]);
                 onChange({ ...draft, items: [...photos, ...workshop] });
               }} />

@@ -34,18 +34,33 @@ impl SpriteSheet {
             return None;
         }
         let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
+        let bounds = Vec2::new(texture_width as f32, texture_height as f32);
         let frames: Vec<SpriteFrame> = frames
             .iter()
-            .map(|f| SpriteFrame {
-                origin: Vec2::new(finite(f.x), finite(f.y)),
-                u_axis: Vec2::new(finite(f.width), finite(f.width_y)),
-                v_axis: Vec2::new(finite(f.height_x), finite(f.height)),
-                // Cap each frametime so a hostile table cannot overflow the total.
-                duration: if f.frametime.is_finite() {
-                    f.frametime.clamp(0.0, 86_400.0)
-                } else {
-                    0.0
-                },
+            .map(|f| {
+                // Intersect the frame rect (origin, +v, +v+u corners,
+                // measured from the RAW origin so texel alignment is
+                // preserved) with the texture: a hostile/lying table
+                // sampled outside the texture through the frame UV mapping.
+                let origin_raw = Vec2::new(finite(f.x), finite(f.y));
+                let origin = origin_raw.clamp(Vec2::ZERO, bounds);
+                let v_axis_raw = Vec2::new(finite(f.height_x), finite(f.height));
+                let v_end = (origin_raw + v_axis_raw).clamp(Vec2::ZERO, bounds);
+                let v_axis = v_end - origin;
+                let u_axis_raw = Vec2::new(finite(f.width), finite(f.width_y));
+                let u_end = (origin_raw + v_axis_raw + u_axis_raw).clamp(Vec2::ZERO, bounds);
+                let u_axis = u_end - v_end;
+                SpriteFrame {
+                    origin,
+                    u_axis,
+                    v_axis,
+                    // Cap each frametime so a hostile table cannot overflow the total.
+                    duration: if f.frametime.is_finite() {
+                        f.frametime.clamp(0.0, 86_400.0)
+                    } else {
+                        0.0
+                    },
+                }
             })
             .collect();
         // Saturating total in f64, clamped to the finite f32 range: many large finite
@@ -432,6 +447,28 @@ mod tests {
         let (rot, tr) = s.uniforms(1.5);
         assert_eq!(rot, Vec4::new(0.5, 0.0, 0.0, 0.25));
         assert_eq!(tr, Vec2::new(0.5, 0.0));
+    }
+
+    #[test]
+    fn round14_frame_rects_clamp_to_texture() {
+        // Frame 1 starts inside but extends past the right/bottom edges;
+        // frame 2 starts off-texture. Both clamp into the 16x16 texture.
+        let s = SpriteSheet::new(
+            &[
+                frame(8.0, 8.0, 32.0, 32.0, 1.0),
+                frame(-4.0, 0.0, 8.0, 8.0, 1.0),
+                frame(0.0, 0.0, 4.0, 4.0, 1.0),
+            ],
+            16,
+            16,
+        )
+        .unwrap();
+        let (rot, tr) = s.frame_uniforms(0);
+        assert_eq!(tr, Vec2::new(0.5, 0.5));
+        assert_eq!(rot, Vec4::new(0.5, 0.0, 0.0, 0.5), "8px clamped axes");
+        let (rot, tr) = s.frame_uniforms(1);
+        assert_eq!(tr, Vec2::ZERO);
+        assert_eq!(rot.x, 4.0 / 16.0, "left part clipped to the texture");
     }
 
     #[test]

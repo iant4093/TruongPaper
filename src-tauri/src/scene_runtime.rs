@@ -1218,6 +1218,13 @@ impl SceneRuntime {
         self.exchange_seq = self.exchange_seq.wrapping_add(1);
         self.reapply_all = true;
         self.reenable_disabled_slots();
+        // Re-enabling re-runs the resurrected slots' init, whose
+        // `thisLayer` writes must be pulled into the graph/`synced`
+        // *before* the property apply + push below: pushing the
+        // pre-pull graph state first overwrote those init writes with
+        // the stale synced copies and lost them for good. (Best-effort:
+        // a trapping init write must not abort the property change.)
+        self.pull_layers_best_effort("property-change re-enable");
         self.graph.apply_user_properties(&changed_json)?;
         // The graph re-resolution above rewrites bound layer values from the scene's
         // bindings; fields a script accumulated through `thisLayer` must keep the script's
@@ -1266,6 +1273,86 @@ impl SceneRuntime {
         push_result?;
         pull_result?;
         Ok(())
+    }
+
+    /// Visibility/volume signature of every sound layer (object index,
+    /// effective visibility, layer-volume bits), mirroring the inputs
+    /// [`Self::sound_plans`] plans from. Script `thisLayer` writes during
+    /// `step` move layers in/out of audibility without bumping the render
+    /// epochs, so the host's sound flush compares this signature instead
+    /// of keying off the epochs alone.
+    pub fn sound_layer_signature(&self) -> Vec<(usize, bool, u32)> {
+        let mut signature = Vec::new();
+        for (index, obj) in self.graph.scene.objects.iter().enumerate() {
+            if obj.sound.is_none() {
+                continue;
+            }
+            let layer_index = self
+                .graph
+                .layers
+                .iter()
+                .position(|l| l.object_index == index);
+            let (visible, volume) = match layer_index {
+                Some(li) => {
+                    let volume = match &self.graph.layers[li].kind {
+                        SceneLayerKind::Sound { volume, .. } => *volume,
+                        _ => 0.0,
+                    };
+                    (self.graph.effective_visible(li), volume)
+                }
+                None => (
+                    truongpaper_we_formats::scene_schema::resolve_bound_bool(
+                        &obj.visible,
+                        &self.graph.user_props,
+                    ),
+                    obj.volume.as_ref().map_or(1.0, |bound| {
+                        truongpaper_we_formats::scene_schema::resolve_bound_value(
+                            bound,
+                            &self.graph.user_props,
+                        )
+                    }),
+                ),
+            };
+            signature.push((index, visible, volume.to_bits()));
+        }
+        signature
+    }
+
+    /// User-property keys bound to a sound layer's visibility or volume:
+    /// a property change outside this set cannot change the sound plans
+    /// (script writes pulled by the apply are caught by
+    /// [`Self::sound_layer_signature`] instead), so the host only flags
+    /// its sound flush dirty for these keys.
+    pub fn sound_bound_property_keys(&self) -> HashSet<String> {
+        use truongpaper_we_formats::scene_schema::{UserBoundValue, UserConditionSpec};
+        fn bound_key<T>(bound: &UserBoundValue<T>) -> Option<String> {
+            match bound {
+                UserBoundValue::Bound {
+                    user:
+                        Some(
+                            UserConditionSpec::PropertyName(key)
+                            | UserConditionSpec::Conditional { name: key, .. },
+                        ),
+                    ..
+                } => Some(key.clone()),
+                _ => None,
+            }
+        }
+        let mut keys = HashSet::new();
+        for obj in &self.graph.scene.objects {
+            if obj.sound.is_none() {
+                continue;
+            }
+            if let Some(key) = bound_key(&obj.visible) {
+                keys.insert(key);
+            }
+            if let Some(volume) = &obj.volume {
+                if let Some(key) = bound_key(volume) {
+                    keys.insert(key);
+                }
+            }
+        }
+        keys
     }
 
     /// Sound layers ready for `SceneSoundPlayer::play_plans`. Delegates file/mode handling to
@@ -1605,24 +1692,23 @@ impl SceneRuntime {
         // after every identity owner, is still only reached by the crate's
         // collect/sync loops (the exact fix lives in the engine's owner
         // resolution, outside this module).
-        let mut struck = false;
         for (_, key) in &self.script_layers {
             // Disabled-owner layers are skipped everywhere (collect
             // semantics): reading them only re-traps on a tombstoned
-            // owner's `thisLayer`, wasting the recovery budget. The
-            // `layer_states()` fallback below still runs when nothing
-            // struck (the engine collect skips disabled owners itself).
+            // owner's `thisLayer`, wasting the recovery budget.
             if !self.layer_has_enabled_owner(key) {
                 continue;
             }
             if self.engine.layer_state(key).is_err() {
-                struck = true;
                 break;
             }
         }
-        if !struck {
-            let _ = self.engine.layer_states();
-        }
+        // No unattributed fallback read: once every enabled-owner layer
+        // reads clean, a whole-set `layer_states()` trap can only be
+        // attributed by the engine to its last-running slot — striking
+        // that slot for an ownerless layer's trap disables an innocent
+        // script. Unattributed strikes are ignored here until the engine
+        // surfaces them as such (the crates-side ownerless-`__sync` fix).
         self.drop_disabled_slots(DisableContext::LayerExchange);
     }
 
@@ -1632,7 +1718,11 @@ impl SceneRuntime {
     /// disabled owners are skipped everywhere, and reading one would
     /// stop the salvage at its trap) up to the first trap and apply
     /// those writes now, so script writes from this frame are not
-    /// dropped just because a later layer traps.
+    /// dropped just because a later layer traps. The trapping read
+    /// strikes its attributed owner inside the engine, exactly once:
+    /// marking the exchange struck here suppresses the callers'
+    /// `strike_layer_exchange` re-read, which would otherwise strike
+    /// the same trap a second time and halve the frames-to-disable.
     fn partial_pull_layers(&mut self) {
         let mut partial: Vec<LayerState> = Vec::new();
         for (_, key) in &self.script_layers {
@@ -1646,7 +1736,10 @@ impl SceneRuntime {
                     }
                 }
                 Ok(None) => {}
-                Err(_) => break,
+                Err(_) => {
+                    self.exchange_struck_seq = self.exchange_seq;
+                    break;
+                }
             }
         }
         if !partial.is_empty() {
@@ -1695,6 +1788,16 @@ impl SceneRuntime {
                 continue;
             }
             let previous = self.synced.get(&s.name).cloned();
+            // Only write text back (and only mark script-owned text) when
+            // the layer this state resolved to (`find_layer`) is itself a
+            // text layer. A picture layer's `thisLayer.text` is script
+            // scratch state, not graph text: marking it script-owned (or
+            // applying it via `find_text_layer` below) handed it to a
+            // same-named text layer, overwriting e.g. a clock that shares
+            // its name with a picture.
+            let layer_is_text = self.graph.find_layer(&s.name).is_some_and(|li| {
+                matches!(self.graph.layers[li].kind, SceneLayerKind::Text { .. })
+            });
             let mut changed_props: Vec<ScriptProperty> = Vec::new();
             if let Some(prev) = &previous {
                 let mut mark = |field: &'static str, prop: ScriptProperty, changed: bool| {
@@ -1714,7 +1817,11 @@ impl SceneRuntime {
                     ScriptProperty::Visible,
                     s.visible != prev.visible,
                 );
-                mark("text", ScriptProperty::Text, s.text != prev.text);
+                mark(
+                    "text",
+                    ScriptProperty::Text,
+                    layer_is_text && s.text != prev.text,
+                );
             }
             if self.graph.apply_layer_state(
                 &s.name,
@@ -1728,16 +1835,6 @@ impl SceneRuntime {
             ) {
                 applied += 1;
             }
-            // Only write text back when the layer this state resolved to
-            // (`find_layer`) is itself a text layer. A picture layer's
-            // `thisLayer.text` is script scratch state, not graph text:
-            // applying it (even when the scratch changed) handed it to a
-            // same-named text layer (`apply_layer_text` resolves by name
-            // via `find_text_layer`), overwriting e.g. a clock that
-            // shares its name with a picture.
-            let layer_is_text = self.graph.find_layer(&s.name).is_some_and(|li| {
-                matches!(self.graph.layers[li].kind, SceneLayerKind::Text { .. })
-            });
             if layer_is_text {
                 self.graph.apply_layer_text(&s.name, &s.text);
             }

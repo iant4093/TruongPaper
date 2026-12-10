@@ -548,6 +548,12 @@ fn draw_line(
     };
     let mut prev = None;
     for c in text.chars() {
+        // Budget exhausted: stop before any further fallback lookup or
+        // outline parse for this line (remaining glyphs would be
+        // rejected by `charge_bounds` after paying the parse).
+        if *budget == 0 {
+            return;
+        }
         // Per-glyph CJK fallback: the serif/sans caption fonts have no CJK faces, so
         // draw those glyphs from a system font that does (as `text::rasterize` does).
         if let Some(fb) = crate::text::fallback_font_for(font, c) {

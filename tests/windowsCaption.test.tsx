@@ -419,6 +419,20 @@ describe('WindowsCaptionButtons', () => {
     expect(resizeUnlisten).toHaveBeenCalledTimes(1);
   });
 
+  it('traffic-light variant unsubscribes immediately when the resize subscription resolves after unmount', async () => {
+    // The Windows variant's late-resolve pin above covers the sibling
+    // component only: WindowControls must tear down a subscription that
+    // lands AFTER unmount at once (its .then sees the dead alive flag),
+    // instead of leaking a live resize handler on the dead component.
+    const lateUnlisten = vi.fn();
+    let lateResolve!: (fn: () => void) => void;
+    win.onResized.mockImplementationOnce((() => new Promise<() => void>((resolve) => { lateResolve = resolve; })) as never);
+    const { unmount } = render(<WindowControls />);
+    unmount();
+    await act(async () => { lateResolve(lateUnlisten); });
+    expect(lateUnlisten).toHaveBeenCalledTimes(1);
+  });
+
   it('the mac/linux traffic-light variant closes through the same reopenable gate', async () => {
     // Platform stub: App picks WindowsCaptionButtons only on Windows
     // (isWindowsPlatform reads navigator.platform); elsewhere the traffic

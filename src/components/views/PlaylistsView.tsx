@@ -243,6 +243,33 @@ export const PlaylistsView: React.FC<{
   const deletingPlaylist = playlistsBusy.deletingPlaylist;
   const setDeletingPlaylist = (value: boolean) => setPlaylistsBusy({ deletingPlaylist: value });
   const anyPlaylistsBusy = (): boolean => isAnyPlaylistsBusy();
+  // Editor/Save settle refocus (mirror SourceDetails): saving/importing/
+  // deleting disables the editor and Save, dropping a focused control's
+  // focus to <body>; on settle hand it back to the control that had it, or
+  // to the editor's name field.
+  const draftCardRef = useRef<HTMLDivElement>(null);
+  const draftSaveBtnRef = useRef<HTMLButtonElement>(null);
+  const draftSaveHadFocusRef = useRef(false);
+  const draftPanelHadFocusRef = useRef(false);
+  const draftBusyRenderRef = useRef(false);
+  draftBusyRenderRef.current = savingDraft || importingPlaylists || deletingPlaylist;
+  const prevEditorBusyRef = useRef(savingDraft || importingPlaylists || deletingPlaylist);
+  React.useEffect(() => {
+    const busy = savingDraft || importingPlaylists || deletingPlaylist;
+    const was = prevEditorBusyRef.current;
+    prevEditorBusyRef.current = busy;
+    if (!was || busy) return;
+    const hadSave = draftSaveHadFocusRef.current;
+    const hadPanel = draftPanelHadFocusRef.current;
+    draftSaveHadFocusRef.current = false;
+    draftPanelHadFocusRef.current = false;
+    if ((!hadSave && !hadPanel) || document.activeElement !== document.body) return;
+    if (hadSave) {
+      const btn = draftSaveBtnRef.current;
+      if (btn && !btn.disabled) { btn.focus(); return; }
+    }
+    draftCardRef.current?.querySelector<HTMLElement>('input[aria-label="Playlist name"]:not(:disabled)')?.focus();
+  }, [savingDraft, importingPlaylists, deletingPlaylist]);
   // Latest-value mirrors for async completions (save/import/remove) that must not
   // act on the draft captured when they started.
   const draftRef = useRef(draft);
@@ -611,9 +638,20 @@ export const PlaylistsView: React.FC<{
       // one synchronous stretch (no await between them).
       for (;;) {
         await drainWritesQuiescent();
+        // Quiescence includes debounce timers: a write scheduled during the
+        // rewrite may debounce, land AND settle before the hasPending check
+        // below (its entry leaving the pending maps while it overwrote the
+        // imported value), so pending-only checks break too early. Snapshot
+        // the write-generation counter before the rewrite and exit only when
+        // a full drain+rewrite cycle saw zero pending AND no write was
+        // scheduled for this wallpaper during the rewrite.
+        const generationBeforeRewrite = wallpaperWrites.scheduleGeneration();
         await writeProps(importedProps);
         await invoke('monitor_update_adjustments', { wallpaperId: preset.wallpaperId, adjustments: filledAdjustments });
-        if (!wallpaperWrites.hasPending(`prop:${preset.wallpaperId}:`)
+        const scheduledDuringRewrite = wallpaperWrites.keysScheduledSince(`prop:${preset.wallpaperId}:`, generationBeforeRewrite).length > 0
+          || wallpaperWrites.keysScheduledSince(adjustmentWriteKey(preset.wallpaperId), generationBeforeRewrite).length > 0;
+        if (!scheduledDuringRewrite
+          && !wallpaperWrites.hasPending(`prop:${preset.wallpaperId}:`)
           && !wallpaperWrites.hasPending(adjustmentWriteKey(preset.wallpaperId))) break;
       }
       // Duplicate-name recheck immediately before savePreset, after all the
@@ -889,13 +927,25 @@ export const PlaylistsView: React.FC<{
       </div>
 
       {draft && (
-        <div className="card" style={{ padding: 16, marginTop: 12 }}>
+        <div ref={draftCardRef} className="card" style={{ padding: 16, marginTop: 12 }}
+          onFocusCapture={() => { draftPanelHadFocusRef.current = true; }}
+          onBlurCapture={(event) => {
+            if (draftBusyRenderRef.current) return;
+            const next = event.relatedTarget as Node | null;
+            if (!(next instanceof Node && draftCardRef.current?.contains(next))) draftPanelHadFocusRef.current = false;
+          }}>
           <PlaylistEditor value={draft} onChange={setDraft} disabled={savingDraft || importingPlaylists || deletingPlaylist} stash={draftStash} onStashChange={setDraftStash} />
           <div style={{ display: 'flex', gap: 8, marginTop: 14 }}>
             <button
               type="button"
+              ref={draftSaveBtnRef}
               className="button button-primary"
               disabled={!playlistIsValid(draft) || savingDraft || importingPlaylists || deletingPlaylist}
+              onFocus={() => { draftSaveHadFocusRef.current = true; }}
+              onBlur={(event) => {
+                if (draftBusyRenderRef.current) return;
+                if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) draftSaveHadFocusRef.current = false;
+              }}
               onClick={() => void saveDraft()}
             >
               <Save size={14} /> {savingDraft ? 'Saving…' : 'Save playlist'}

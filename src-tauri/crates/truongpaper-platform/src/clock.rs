@@ -179,12 +179,23 @@ pub fn region_defaults_to_12_hour(region: &str) -> bool {
 /// subtags up to the next key (or another singleton ending `-u-`), and
 /// attributes before the first key are skipped. Only the part before any
 /// `@` variant is scanned (the `@key=value` forms are parsed separately).
+/// The `x` private-use singleton ends all registered extensions: a `u`
+/// after it (`en-x-u-hc-h23`) is private-use text, not the Unicode
+/// extension, and must never match.
 fn unicode_extension_value(locale: &str, key: &str) -> Option<String> {
     let base = locale.split('@').next().unwrap_or_default();
     let subtags: Vec<&str> = base.split('-').collect();
-    let u_at = subtags
-        .iter()
-        .position(|s| s.len() == 1 && s.eq_ignore_ascii_case("u"))?;
+    let mut u_at = None;
+    for (idx, s) in subtags.iter().enumerate() {
+        if s.len() == 1 && s.eq_ignore_ascii_case("x") {
+            break; // private-use sequence: no Unicode extension beyond this
+        }
+        if s.len() == 1 && s.eq_ignore_ascii_case("u") {
+            u_at = Some(idx);
+            break;
+        }
+    }
+    let u_at = u_at?;
     let mut i = u_at + 1;
     while i < subtags.len() {
         let token = subtags[i];
@@ -346,8 +357,17 @@ fn likely_region(language: &str, script: Option<&str>) -> Option<&'static str> {
         ),
         // Chinese varieties maximizing to mainland China (CLDR 49
         // likelySubtags: `wuu-Hans-CN`, `gan-Hans-CN`, `hsn-Hans-CN`,
-        // `hak-Hans-CN`, `nan-Hans-CN`, `cdo-Hans-CN`, `lzh-Hant-CN`).
-        "wuu" | "gan" | "hsn" | "hak" | "nan" | "lzh" | "cdo" => Some("CN"),
+        // `cdo-Hans-CN`, `lzh-Hant-CN`).
+        "wuu" | "gan" | "hsn" | "lzh" | "cdo" => Some("CN"),
+        // Hakka/Min Nan are script-guarded (CLDR 49): Hant script
+        // maximizes to TW (12-hour); Hans (and any other/no script) to CN.
+        "hak" | "nan" => Some(
+            if matches!(script, Some(s) if s.eq_ignore_ascii_case("Hant")) {
+                "TW"
+            } else {
+                "CN"
+            },
+        ),
         // Cantonese maximizes to HK (12-hour), except Hans script, which
         // maximizes to CN (`yue-Hant-HK` / `yue-Hans-CN` in CLDR 49).
         "yue" => Some(
@@ -452,10 +472,11 @@ fn likely_region(language: &str, script: Option<&str>) -> Option<&'static str> {
         "kl" => Some("GL"),
         "na" => Some("NR"),
         "ty" => Some("PF"),
-        // CLDR 49 likely subtags (all maximize to 24-hour regions):
-        // `ae-Avst-IR`, `cu-Cyrl-RU`, `eo-Latn-001`, `gn-Latn-PY`,
-        // `ia-Latn-001`, `ie-Latn-EE`, `io-Latn-001`, `la-Latn-VA`,
-        // `pi-Latn-GB`, `sg-Latn-CF`, `vo-Latn-001`.
+        // CLDR 49 likely subtags (all maximize to 24-hour regions except
+        // script-guarded `pi-Deva-IN` below): `ae-Avst-IR`, `cu-Cyrl-RU`,
+        // `eo-Latn-001`, `gn-Latn-PY`, `ia-Latn-001`, `ie-Latn-EE`,
+        // `io-Latn-001`, `la-Latn-VA`, `pi-Latn-GB`, `sg-Latn-CF`,
+        // `vo-Latn-001`.
         "ae" => Some("IR"),
         "cu" => Some("RU"),
         "eo" => Some("001"),
@@ -464,7 +485,15 @@ fn likely_region(language: &str, script: Option<&str>) -> Option<&'static str> {
         "ie" => Some("EE"),
         "io" => Some("001"),
         "la" => Some("VA"),
-        "pi" => Some("GB"),
+        // Pali: Devanagari script maximizes to IN (12-hour); Latn (and
+        // bare/other) maximizes to GB (24-hour).
+        "pi" => Some(
+            if matches!(script, Some(s) if s.eq_ignore_ascii_case("Deva")) {
+                "IN"
+            } else {
+                "GB"
+            },
+        ),
         "sg" => Some("CF"),
         "vo" => Some("001"),
         _ => None,
@@ -503,13 +532,20 @@ pub fn locale_defaults_to_12_hour(locale: &str) -> bool {
         .unwrap_or_default()
         .to_ascii_lowercase();
     // Legacy ISO language codes canonicalize before any lookup (`in` is
-    // Indonesian `id`, not a region; `iw`/`ji`/`jw`/`mo` likewise).
+    // Indonesian `id`, not a region; `iw`/`ji`/`jw`/`mo` likewise, as are
+    // the Serbo-Croatian aliases `scc`->`sr`, `scr`->`hr` and
+    // `sh`->`sr_Latn` — the last keeps language `sr` with an implied
+    // `Latn` script, applied below when no script subtag is present).
+    let sh_implies_latn = language == "sh";
     let language = match language.as_str() {
         "in" => "id".to_string(),
         "iw" => "he".to_string(),
         "ji" => "yi".to_string(),
         "jw" => "jv".to_string(),
         "mo" => "ro".to_string(),
+        "scc" => "sr".to_string(),
+        "scr" => "hr".to_string(),
+        "sh" => "sr".to_string(),
         _ => language,
     };
     // Only pre-extension subtags name script/region: after the first
@@ -527,7 +563,8 @@ pub fn locale_defaults_to_12_hour(locale: &str) -> bool {
     let script_from_subtag = rest
         .iter()
         .copied()
-        .find(|sub| sub.len() == 4 && sub.bytes().all(|b| b.is_ascii_alphabetic()));
+        .find(|sub| sub.len() == 4 && sub.bytes().all(|b| b.is_ascii_alphabetic()))
+        .or(if sh_implies_latn { Some("Latn") } else { None });
     let region = region_override(locale)
         .or_else(|| region_from_subtag.map(|r| r.to_ascii_uppercase()))
         .or_else(|| likely_region(&language, script_from_subtag).map(str::to_string))
@@ -682,6 +719,12 @@ mod tests {
         // `c12`/`c24` name the 12-/24-hour skeleton families.
         assert!(locale_defaults_to_12_hour("en_US@hc=c12"));
         assert!(!locale_defaults_to_12_hour("en_US@hc=c24"));
+        // A `u` after the private-use `x` singleton is not the Unicode
+        // extension: it must not override the region default.
+        assert_eq!(unicode_extension_value("en-US-x-u-hc-h23", "hc"), None);
+        assert_eq!(unicode_extension_value("en-x-u-rg-uszzzz", "rg"), None);
+        assert!(locale_defaults_to_12_hour("en-US-x-u-hc-h23"));
+        assert!(!locale_defaults_to_12_hour("en-GB-x-u-hc-h12"));
         // BCP47 `-u-hc-`/`-u-rg-` extensions in hyphenated locales.
         assert!(!locale_defaults_to_12_hour("en-US-u-hc-h23"));
         assert!(locale_defaults_to_12_hour("en-US-u-hc-h12"));
@@ -772,6 +815,22 @@ mod tests {
         for lang in ["in", "iw", "ji", "jw", "mo"] {
             assert!(!locale_defaults_to_12_hour(lang), "{lang}");
         }
+        // Serbo-Croatian aliases canonicalize (scc->sr_RS, scr->hr_HR,
+        // sh->sr_Latn_RS): all 24-hour, not the unknown-language US fallback.
+        for lang in ["scc", "scr", "sh", "sh_Latn"] {
+            assert!(!locale_defaults_to_12_hour(lang), "{lang}");
+        }
+        // Hakka/Min Nan script guards: Hant -> TW (`h`); Hans/other -> CN.
+        assert!(locale_defaults_to_12_hour("hak_Hant"));
+        assert!(locale_defaults_to_12_hour("nan_Hant"));
+        assert!(!locale_defaults_to_12_hour("hak_Hans"));
+        assert!(!locale_defaults_to_12_hour("nan_Hans"));
+        assert!(!locale_defaults_to_12_hour("hak"));
+        assert!(!locale_defaults_to_12_hour("nan"));
+        // Pali script guard: Deva -> IN (`h`); Latn/bare default GB (`H`).
+        assert!(locale_defaults_to_12_hour("pi_Deva"));
+        assert!(!locale_defaults_to_12_hour("pi_Latn"));
+        assert!(!locale_defaults_to_12_hour("pi"));
         assert!(locale_defaults_to_12_hour("en")); // en -> US fallback
         assert!(locale_defaults_to_12_hour("xx")); // unknown -> US fallback
         assert!(locale_defaults_to_12_hour("")); // empty -> US fallback

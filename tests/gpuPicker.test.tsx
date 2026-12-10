@@ -46,7 +46,13 @@ describe('GpuPicker', () => {
     expect(options[1].className).toContain('is-highlighted');
     expect(options[0].className).not.toContain('is-highlighted');
     expect(combo.getAttribute('aria-activedescendant')).toBe(options[1].id);
-    await act(async () => { fireEvent.click(screen.getByRole('option', { name: 'AMD Radeon(TM) Graphics (integrated)' })); });
+    // Activate via the option's label-span DESCENDANT (a real press lands
+    // there, not on the <li>): the bubbled click must choose the option.
+    const amdOption = screen.getByRole('option', { name: 'AMD Radeon(TM) Graphics (integrated)' });
+    const amdSpan = amdOption.querySelector('span')!;
+    expect(amdSpan).toBeTruthy();
+    expect(amdSpan).not.toBe(amdOption);
+    await act(async () => { fireEvent.click(amdSpan); });
     expect(onChange).toHaveBeenCalledWith('adapter:AMD Radeon(TM) Graphics');
   });
 
@@ -599,6 +605,20 @@ describe('GpuPicker', () => {
     await act(async () => { await new Promise<void>((resolve) => { requestAnimationFrame(() => resolve()); }); });
     expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
     expect(combo.getAttribute('aria-expanded')).toBe('true');
+    // PARTIALLY offscreen horizontally at the RIGHT edge (left inside the
+    // viewport, right past it): still reachable — must NOT close.
+    combo.getBoundingClientRect = () => rect(10, window.innerWidth - 10);
+    await act(async () => { window.dispatchEvent(new Event('scroll')); });
+    await act(async () => { await new Promise<void>((resolve) => { requestAnimationFrame(() => resolve()); }); });
+    expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
+    expect(combo.getAttribute('aria-expanded')).toBe('true');
+    // PARTIALLY offscreen at the LEFT edge (left past 0, right still
+    // inside): likewise must NOT close.
+    combo.getBoundingClientRect = () => rect(10, -60);
+    await act(async () => { window.dispatchEvent(new Event('scroll')); });
+    await act(async () => { await new Promise<void>((resolve) => { requestAnimationFrame(() => resolve()); }); });
+    expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
+    expect(combo.getAttribute('aria-expanded')).toBe('true');
     // Fully offscreen HORIZONTALLY (left past the viewport's right edge):
     // detached sideways closes it exactly like the vertical case.
     combo.getBoundingClientRect = () => rect(10, window.innerWidth + 50);
@@ -680,6 +700,18 @@ describe('GpuPicker', () => {
     combo.getBoundingClientRect = () => rect(150, 250);
     await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
     expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
+    // PARTIALLY left of clipLeft (left 150 < 200, right 270 > 200): part of
+    // the trigger is still inside the container clip — must NOT close.
+    combo.getBoundingClientRect = () => rect(150, 150);
+    await scrollContainer();
+    expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
+    expect(combo.getAttribute('aria-expanded')).toBe('true');
+    // PARTIALLY right of clipRight (left 550 < 600, right 670 > 600): also
+    // still inside — must NOT close.
+    combo.getBoundingClientRect = () => rect(150, 550);
+    await scrollContainer();
+    expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
+    expect(combo.getAttribute('aria-expanded')).toBe('true');
     combo.getBoundingClientRect = () => rect(150, 50);
     await scrollContainer();
     await vi.waitFor(() => expect(screen.queryByRole('listbox')).toBeNull());
@@ -689,6 +721,11 @@ describe('GpuPicker', () => {
     combo.getBoundingClientRect = () => rect(150, 250);
     await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
     expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
+    // Partial-right again on this reopen (left 550 < 600): stays open…
+    combo.getBoundingClientRect = () => rect(150, 550);
+    await scrollContainer();
+    expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
+    expect(combo.getAttribute('aria-expanded')).toBe('true');
     combo.getBoundingClientRect = () => rect(150, 650);
     await scrollContainer();
     await vi.waitFor(() => expect(screen.queryByRole('listbox')).toBeNull());
@@ -778,7 +815,22 @@ describe('GpuPicker', () => {
     expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
     // Inside pointerdown (on a menu option): the contains() guard keeps the
     // menu open for the ensuing click — dismissal is for truly-outside acts.
-    await act(async () => { fireEvent.pointerDown(screen.getAllByRole('option')[0]); });
+    // A real press lands on the option's label-span descendant, so drive
+    // BOTH the pointerdown and the activating click there.
+    const firstOptionSpan = screen.getAllByRole('option')[0].querySelector('span')!;
+    expect(firstOptionSpan).toBeTruthy();
+    expect(firstOptionSpan).not.toBe(screen.getAllByRole('option')[0]);
+    await act(async () => { fireEvent.pointerDown(firstOptionSpan); });
+    expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
+    await act(async () => { fireEvent.click(firstOptionSpan); });
+    // Activated (choose ran: menu closed, focus back on the trigger);
+    // onChange stays silent only because 'a' is already the value.
+    expect(onChange).not.toHaveBeenCalled();
+    expect(screen.queryByRole('listbox')).toBeNull();
+    expect(document.activeElement).toBe(combo);
+    onChange.mockClear();
+    // Reopen for the outside-pointerdown phase below.
+    await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
     expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
     // Outside pointerdown: plain dismiss, no change emitted.
     await act(async () => { fireEvent.pointerDown(outside); });
@@ -877,8 +929,23 @@ describe('GpuPicker', () => {
     expect(screen.getByRole('listbox', { name: 'Graphics card' })).toBeTruthy();
     const highlighted = screen.getAllByRole('option').findIndex((o) => o.className.includes('is-highlighted'));
     expect(highlighted).toBe(1);
+    // Type-ahead is KEYBOARD-driven: the listbox carries the keyboard-active
+    // flag (the stationary-pointer guard's suppression signal) after the
+    // jump — a type-ahead that forgot to set it would leave hover painting
+    // free to steal the jumped-to option.
+    expect(screen.getByRole('listbox', { name: 'Graphics card' }).getAttribute('data-keyboard-active')).toBe('true');
     await act(async () => { fireEvent.keyDown(combo, { key: 'Enter' }); });
     expect(onChange).toHaveBeenCalledWith('auto');
+    // Mouse-open CLEARS the flag: close, reopen by clicking the trigger,
+    // and the listbox must carry no data-keyboard-active (mouse-seeded
+    // highlight = the selected option, AMD at index 0).
+    await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
+    expect(screen.getByRole('listbox', { name: 'Graphics card' }).getAttribute('data-keyboard-active')).toBe('true');
+    await act(async () => { fireEvent.keyDown(combo, { key: 'Escape' }); });
+    expect(screen.queryByRole('listbox')).toBeNull();
+    await act(async () => { fireEvent.click(combo); });
+    expect(screen.getByRole('listbox', { name: 'Graphics card' }).getAttribute('data-keyboard-active')).toBeNull();
+    expect(screen.getAllByRole('option').findIndex((o) => o.className.includes('is-highlighted'))).toBe(0);
   });
 
   it('clamps the active option when the option list shrinks under it', async () => {

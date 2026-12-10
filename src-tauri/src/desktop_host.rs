@@ -717,13 +717,19 @@ pub fn live_monitors_cached(app: &AppHandle) -> Vec<crate::commands::monitor::Li
         }
         // A newer-started query already landed: return ITS list, never the
         // older list this call just queried — unless an invalidation since
-        // that store bumped the generation (its stamp is now stale), in
-        // which case re-query under the new generation.
-        if cache.as_ref().expect("newer cache entry").2
-            != LIVE_CACHE_GENERATION.load(Ordering::Acquire)
+        // that store bumped the generation (its stamp is now stale) or the
+        // entry's TTL has since elapsed (its query start may be arbitrarily
+        // old by the time this call returns), in which case re-query under
+        // the new generation / fresh TTL window. Generation and TTL are
+        // rechecked here, at return time, not just at store time above.
         {
-            drop(cache);
-            continue 'outer;
+            let (at, _, stamp) = cache.as_ref().expect("newer cache entry");
+            if *stamp != LIVE_CACHE_GENERATION.load(Ordering::Acquire)
+                || at.elapsed() >= LIVE_MONITORS_TTL
+            {
+                drop(cache);
+                continue 'outer;
+            }
         }
         return cache.as_ref().expect("newer cache entry").1.clone();
     }
@@ -1600,6 +1606,10 @@ mod platform {
     /// How often the surface windows are checked against their display's rectangle.
     const POSITION_CHECK_EVERY: Duration = Duration::from_secs(1);
 
+    /// A watcher thread alive at least this long counts as stable: only its
+    /// death resets the respawn backoff (see `watcher_started_at`).
+    const WATCHER_STABLE_RUN: Duration = Duration::from_secs(30);
+
     /// Whether `hwnd` is a live window owned by this process. `IsWindow` alone is not
     /// enough before destroying or reparenting a handle: a destroyed surface window's
     /// handle can be recycled by an unrelated window (another app's, or a later window
@@ -1645,6 +1655,11 @@ mod platform {
         /// When the next watcher respawn is due; the backoff doubles up to 30 s.
         watcher_retry_at: Option<Instant>,
         watcher_backoff: Duration,
+        /// When the currently running watcher was spawned: the backoff only
+        /// resets after a watcher that stayed alive for
+        /// [`WATCHER_STABLE_RUN`] dies — an early death keeps growing the
+        /// backoff toward the 30 s cap instead of respawn-looping at 1 s.
+        watcher_started_at: Option<Instant>,
         /// `TaskbarCreated` arrived: every window must be attached to the new desktop.
         explorer_restarted: bool,
         last_position_check: Instant,
@@ -1684,12 +1699,14 @@ mod platform {
                         (None, None, Some(Instant::now() + Duration::from_secs(1)))
                     }
                 };
+            let watcher_started_at = watcher_owner.as_ref().map(|_| Instant::now());
             Self {
                 hwnds: Vec::new(),
                 events,
                 watcher_owner,
                 watcher_retry_at,
                 watcher_backoff: Duration::from_secs(1),
+                watcher_started_at,
                 explorer_restarted: false,
                 last_position_check: Instant::now(),
                 lost_found: false,
@@ -1948,7 +1965,12 @@ mod platform {
                             }
                         } else {
                             // A kept display with no retained window was not
-                            // re-attached by this recreation.
+                            // re-attached by this recreation. Like the other
+                            // kept-window failures above, surface it as a lost
+                            // surface (full rebuild) instead of trusting the
+                            // missing window again next pass.
+                            self.lost_found = true;
+                            self.explorer_restarted = true;
                             reattach_clean = false;
                         }
                         continue;
@@ -2089,6 +2111,19 @@ mod platform {
             if watcher_dead {
                 self.events = None;
                 self.watcher_owner = None;
+                // Reset the backoff only after a stable run: a watcher that
+                // died young keeps growing it (to the 30 s cap), so a
+                // crash-looping watcher respawns ever more slowly instead
+                // of spinning at the 1 s floor.
+                let stable_run = self
+                    .watcher_started_at
+                    .is_some_and(|at| at.elapsed() >= WATCHER_STABLE_RUN);
+                self.watcher_started_at = None;
+                if stable_run {
+                    self.watcher_backoff = Duration::from_secs(1);
+                } else {
+                    self.watcher_backoff = (self.watcher_backoff * 2).min(Duration::from_secs(30));
+                }
                 self.watcher_retry_at = Some(Instant::now() + self.watcher_backoff);
             }
             if self.events.is_none() && self.watcher_retry_at.is_some_and(|at| Instant::now() >= at)
@@ -2100,7 +2135,9 @@ mod platform {
                         self.watcher_owner = Some(owner);
                         self.events = Some(rx);
                         self.watcher_retry_at = None;
-                        self.watcher_backoff = Duration::from_secs(1);
+                        self.watcher_started_at = Some(Instant::now());
+                        // No backoff reset here: it resets only once this
+                        // incarnation proves stable (see `watcher_dead`).
                     }
                     Err(error) => {
                         self.watcher_backoff =
@@ -2203,9 +2240,16 @@ mod platform {
                     // The repair re-attaches with WS_VISIBLE: a window hidden on purpose
                     // (system wallpaper showing through) must stay hidden, or it would
                     // repaint its stale surface over Explorer's desktop until the loop's
-                    // next visibility pass.
+                    // next visibility pass. A re-hide that does not take (the window is
+                    // still visible afterwards) is a repair failure, not a success to
+                    // trust: flag it so the loop rebuilds instead.
                     if *hidden {
                         let _ = ShowWindow(*hwnd, SW_HIDE);
+                        // SAFETY: read-only query of our own window.
+                        let still_visible = unsafe { IsWindowVisible(*hwnd).as_bool() };
+                        if still_visible {
+                            repair_failed = true;
+                        }
                     }
                 }
                 // Verify the final state against the expected rect/parent/
@@ -2233,15 +2277,31 @@ mod platform {
                             && !raised_order_ok(d.shell_dll_defview, *hwnd, d.worker_w)
                     });
                     // Raised-layered (24H2) windows must also still carry
-                    // WS_EX_LAYERED (alpha 255, set by the attach before
+                    // WS_EX_LAYERED with alpha 255 (set by the attach before
                     // parenting): parent/order/rect alone accepted a window
-                    // whose layered style was stripped, leaving it drawn
-                    // wrong-or-not-at-all with no rebuild ever firing.
+                    // whose layered style was stripped — or whose alpha was
+                    // lowered — leaving it drawn wrong-or-not-at-all with no
+                    // rebuild ever firing.
                     let layered_bad = self.desktop.as_ref().is_some_and(|d| {
-                        d.is_raised_layered_desktop
-                            && GetWindowLongPtrW(*hwnd, GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0 == 0
+                        if !d.is_raised_layered_desktop {
+                            return false;
+                        }
+                        if GetWindowLongPtrW(*hwnd, GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0 == 0 {
+                            return true;
+                        }
+                        let mut alpha: u8 = 0;
+                        GetLayeredWindowAttributes(*hwnd, None, Some(&mut alpha), None).is_err()
+                            || alpha != 255
                     });
-                    rect_bad || parent_bad || order_bad || layered_bad
+                    // Visibility must match the recorded hidden state: a
+                    // window shown although it should stay hidden (or hidden
+                    // although it should show) drifted from the render loop's
+                    // last visibility decision — a mismatch like any other.
+                    let visible_bad = {
+                        let vis = GetWindowLongPtrW(*hwnd, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0;
+                        vis == *hidden
+                    };
+                    rect_bad || parent_bad || order_bad || layered_bad || visible_bad
                 };
                 if mismatch {
                     repair_failed = true;
@@ -3017,6 +3077,11 @@ struct SceneState {
     /// the last plan check. Such changes bump neither GPU epoch, so the flush
     /// below cannot key off the epochs alone.
     sound_dirty: bool,
+    /// Sound-layer visibility/volume signature at the last plan build
+    /// (`SceneRuntime::sound_layer_signature`): script visibility writes
+    /// during `render_scene`'s step move it without any epoch or
+    /// property event, so the flush gate compares it directly.
+    sound_vis_snapshot: Vec<(usize, bool, u32)>,
     videos: Vec<EmbeddedVideo>,
     video_settings: Option<VideoPlaybackSettings>,
     /// Details panel playback speed: scales scene time (animations, particles, scripts).
@@ -3135,13 +3200,29 @@ impl SceneState {
     fn apply_properties(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, json: &str) {
         if let Err(err) = self.runtime.apply_user_properties(json) {
             tracing::warn!("scene {}: property update: {err}", self.desc.scene_file);
+            // A failed apply may still have partially landed sound-bound
+            // state before the trap (graph re-resolution and handler
+            // writes precede the surfacing error): flag + flush so the
+            // plans replan from whatever state actually landed instead
+            // of leaving the pre-apply plans playing.
+            self.sound_dirty = true;
+            self.flush_pending_reload(device, queue);
             return;
         }
-        // Sound-layer visibility/volume bound to the changed properties (or to
-        // script writes the apply pulled) produces plans the GPU epochs do not
-        // announce: flag it so the flush replans sounds even when no GPU reload
-        // is due.
-        self.sound_dirty = true;
+        // Only sound-bound keys (a sound layer's visibility/volume binding)
+        // dirty the sound flush: other property changes cannot move the
+        // plans (script writes the apply pulled are caught by the flush
+        // gate's visibility-signature comparison instead).
+        self.sound_dirty =
+            match serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(json) {
+                Ok(changed) => {
+                    let bound = self.runtime.sound_bound_property_keys();
+                    changed.keys().any(|key| bound.contains(key))
+                }
+                // Unparseable here (the runtime already accepted it): stay
+                // conservative and replan.
+                Err(_) => true,
+            };
         self.flush_pending_reload(device, queue);
     }
 
@@ -3151,7 +3232,11 @@ impl SceneState {
         let epoch = self.runtime.graph().render_epoch();
         let effect_epoch = self.runtime.effect_render_epoch();
         let gpu_changed = epoch != self.loaded_epoch || effect_epoch != self.loaded_effect_epoch;
-        if !gpu_changed && !self.sound_dirty {
+        // Script visibility writes during `render_scene`'s step bump no
+        // epoch and set no flag: compare the sound-layer visibility
+        // signature against the last plan build so they replan too.
+        let vis_changed = self.runtime.sound_layer_signature() != self.sound_vis_snapshot;
+        if !gpu_changed && !self.sound_dirty && !vis_changed {
             self.reload_pending = false;
             return false;
         }
@@ -3206,6 +3291,10 @@ impl SceneState {
                 }
             }
         }
+        // The signature the plans (or the next owner gain's first build)
+        // now reflect: record it so the gate above stays quiet until a
+        // script write moves visibility/volume again.
+        self.sound_vis_snapshot = self.runtime.sound_layer_signature();
         false
     }
 
@@ -3273,6 +3362,11 @@ impl SceneState {
             return;
         }
         self.sound_owner = owner;
+        // Resuming a kept player with its kept plans (below) must not go
+        // down the first-volume path, which would replan/restarts every
+        // layer from its first sample on every ownership flap. Loss keeps
+        // the volume too, so the regain compares against the same level.
+        let mut keep_volume = !owner;
         if owner {
             if self.sounds.is_none() && !self.sound_unavailable {
                 match truongpaper_audio::SceneSoundPlayer::new() {
@@ -3283,10 +3377,23 @@ impl SceneState {
                         self.sound_unavailable_at = Some(Instant::now());
                     }
                 }
+            } else if self.sounds.is_some() && !self.sound_plans.is_empty() {
+                // Resume the kept player/plans: pause first (a paused scene
+                // must not blip), then replay the stored plans as they
+                // were when ownership was lost.
+                if let Some(sounds) = &mut self.sounds {
+                    sounds.set_paused(self.paused);
+                    let plans = self.sound_plans.clone();
+                    sounds.play_plans(plans);
+                }
+                keep_volume = true;
             }
-        } else if let Some(mut sounds) = self.sounds.take() {
+        } else if let Some(sounds) = &mut self.sounds {
+            // Ownership loss silences playback but keeps the player and
+            // its plans: construction can fail or stall, and a resume
+            // (the same scene regaining ownership next pass) should
+            // replay what was playing instead of rebuilding from scratch.
             sounds.stop_all();
-            self.sound_plans.clear();
         }
         if !owner {
             // Ownership loss clears the construction-failure latch: the next
@@ -3296,7 +3403,9 @@ impl SceneState {
             self.sound_unavailable = false;
             self.sound_unavailable_at = None;
         }
-        self.sound_volume = None;
+        if !keep_volume {
+            self.sound_volume = None;
+        }
         self.video_settings = None;
     }
 
@@ -3321,6 +3430,7 @@ impl SceneState {
                     let plans = self.runtime.sound_plans(&self.vfs, volume, &mut self.rng);
                     self.sound_plans = plans.clone();
                     sounds.play_plans(plans);
+                    self.sound_vis_snapshot = self.runtime.sound_layer_signature();
                 } else {
                     sounds.set_master_volume(volume);
                 }
@@ -3532,11 +3642,17 @@ impl MonitorRenderer {
     }
 
     /// Scene diagnostics to emit now: once after load and once after the first seconds of frames,
-    /// each only when non-empty and changed. `running_elsewhere` counts, per
-    /// wallpaper id, the monitors still running a scene of it: a pending
-    /// clear for a wallpaper that is still running on another monitor is
-    /// suppressed (the unconditional empty list would wipe that monitor's
-    /// live notes for the same wallpaper).
+    /// each only when non-empty and changed. The UI keys diagnostics by
+    /// wallpaper alone, so an *empty* emission (a clear, or a stage-0 load
+    /// with no messages) for a wallpaper another monitor still runs would
+    /// wipe that monitor's live list from the UI with no re-emit coming
+    /// (its stage is unchanged). Empty emissions are therefore suppressed
+    /// while the wallpaper runs elsewhere; the suppressed clear is still
+    /// consumed (below) at this monitor's next emission point so it
+    /// cannot wedge the idle-skip gate. Non-empty payloads always emit —
+    /// they replace the shared key with fresher messages. A clear is also
+    /// suppressed when this monitor's own replacement scene carries the
+    /// same wallpaper (its payload below is authoritative).
     ///
     /// A pending clear is emitted *together with* the replacement scene's
     /// first diagnostics (clear first), never ahead of them: returning the
@@ -3550,28 +3666,26 @@ impl MonitorRenderer {
         running_elsewhere: &HashMap<String, usize>,
     ) -> Vec<WallpaperDiagnosticsPayload> {
         // Peek first, consume only when actually emitting: taking it up front
-        // lost the clear when suppression applied (the wallpaper still
-        // running elsewhere), so no later pass ever emitted it. The count
-        // excludes this monitor itself: its own live scene of the same
-        // wallpaper must not suppress its own pending clear forever.
+        // lost the clear when suppression applied, so no later pass ever
+        // emitted it.
         let clear_id = self.diag_clear.clone().filter(|wallpaper_id| {
             !wallpaper_id.as_ref().is_some_and(|id| {
-                let own = matches!(&self.content, Content::Scene(scene) if scene.wallpaper_id.as_ref() == Some(id));
-                let others = running_elsewhere.get(id).copied().unwrap_or(0).saturating_sub(own as usize);
-                others > 0
+                let own_runs = matches!(&self.content, Content::Scene(scene) if scene.wallpaper_id.as_ref() == Some(id));
+                let elsewhere = running_elsewhere
+                    .get(id)
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_sub(if own_runs { 1 } else { 0 });
+                own_runs || elsewhere > 0
             })
         });
-        // A suppressed clear (the wallpaper still runs on another monitor,
-        // whose own list is authoritative) must not stay pending forever:
-        // it would wedge the idle-skip gate (`diag_clear.is_some()` keeps
-        // every pass awake) for as long as the other display shows that
-        // wallpaper. Consume it — silently, without emitting the empty
-        // list that would wipe the other monitor's live notes — at the
-        // next emission point below (this monitor's replacement scene
-        // payload, its no-scene clear, or its settle), by which time this
-        // monitor's own UI list is superseded anyway. When the wallpaper
-        // has stopped running anywhere the filter above passes and the
-        // clear emits (and is consumed) normally.
+        // A suppressed clear (this monitor's own replacement scene carries
+        // the key's list) must not stay pending forever: it would wedge
+        // the idle-skip gate (`diag_clear.is_some()` keeps every pass
+        // awake). Consume it — silently — at the next emission point below
+        // (this monitor's replacement scene payload, its no-scene clear,
+        // or its settle), by which time this monitor's own payload has
+        // superseded the cleared list.
         let clear_suppressed = self.diag_clear.is_some() && clear_id.is_none();
         // Settle reached this call (stage 0 emits immediately; stage 1
         // settles by engine elapsed *or* wall-clock since stage 1 began —
@@ -3586,13 +3700,29 @@ impl MonitorRenderer {
                         scene.diag.stage_started = Some(Instant::now());
                         settle_reached = true;
                         // Every new load replaces the UI's list (an empty list
-                        // clears the previous scene's messages).
+                        // clears the previous scene's messages) — unless the
+                        // payload is empty AND another monitor still runs this
+                        // wallpaper: the UI keys by wallpaper alone, so the
+                        // empty replace would wipe that monitor's live list
+                        // with no re-emit coming. Stage/last_sent still
+                        // advance so later diffs stay correct.
                         scene.diag.last_sent = current.clone();
-                        Some(WallpaperDiagnosticsPayload {
-                            monitor_id: self.monitor_id.clone(),
-                            wallpaper_id: scene.wallpaper_id.clone(),
-                            messages: current,
-                        })
+                        let elsewhere = scene.wallpaper_id.as_ref().map_or(0, |id| {
+                            running_elsewhere
+                                .get(id)
+                                .copied()
+                                .unwrap_or(0)
+                                .saturating_sub(1)
+                        });
+                        if current.is_empty() && elsewhere > 0 {
+                            None
+                        } else {
+                            Some(WallpaperDiagnosticsPayload {
+                                monitor_id: self.monitor_id.clone(),
+                                wallpaper_id: scene.wallpaper_id.clone(),
+                                messages: current,
+                            })
+                        }
                     }
                     1 if scene.runtime.elapsed() >= DIAGNOSTICS_SETTLE_SECS
                         || scene.diag.stage_started.is_some_and(|at| {
@@ -4498,6 +4628,7 @@ fn finish_scene_gpu(
         sound_volume: None,
         sound_plans: Vec::new(),
         sound_dirty: false,
+        sound_vis_snapshot: Vec::new(),
         videos,
         video_settings: None,
         speed: 1.0,
@@ -5034,6 +5165,12 @@ fn run_renderer(
                 // never reach `take_diagnostics` again, so without queueing
                 // them here their scene's UI list stays stale forever.
                 let mut removed_diag_clears: Vec<(String, Option<String>)> = Vec::new();
+                // Monitors whose queued clears are not emitted yet: their
+                // panic-snapshot entries stay until the clears below
+                // actually emit (pruning here dropped the pending clear
+                // from the panic path before emission, so a panic between
+                // the prune and the emit lost it for good).
+                let mut removed_with_clears: Vec<String> = Vec::new();
                 for m in monitors.drain(..) {
                     if keep.contains(&m.monitor_id) {
                         kept.push(m);
@@ -5045,6 +5182,7 @@ fn run_renderer(
                         // whose own diagnostics are showing — dropping it
                         // must queue clears for both, not just the first an
                         // else-if chain sees.
+                        let queued_before = removed_diag_clears.len();
                         if let Some(wallpaper_id) = m.diag_clear.clone() {
                             removed_diag_clears.push((m.monitor_id.clone(), wallpaper_id));
                         }
@@ -5052,7 +5190,11 @@ fn run_renderer(
                             removed_diag_clears
                                 .push((m.monitor_id.clone(), scene.wallpaper_id.clone()));
                         }
-                        prune_renderer_diag_snapshot(&m.monitor_id);
+                        if removed_diag_clears.len() > queued_before {
+                            removed_with_clears.push(m.monitor_id.clone());
+                        } else {
+                            prune_renderer_diag_snapshot(&m.monitor_id);
+                        }
                     }
                 }
                 // Only displays that still had a renderer keep their window.
@@ -5088,13 +5230,18 @@ fn run_renderer(
                 // Carried content whose surface recreation failed is dropped
                 // with its Carry: queue its diagnostics clear the same way.
                 for (monitor_id, carry) in carried {
+                    let queued_before = removed_diag_clears.len();
                     if let Some(wallpaper_id) = carry.diag_clear.clone() {
                         removed_diag_clears.push((monitor_id.clone(), wallpaper_id));
                     }
                     if let Content::Scene(scene) = &carry.content {
                         removed_diag_clears.push((monitor_id.clone(), scene.wallpaper_id.clone()));
                     }
-                    prune_renderer_diag_snapshot(&monitor_id);
+                    if removed_diag_clears.len() > queued_before {
+                        removed_with_clears.push(monitor_id.clone());
+                    } else {
+                        prune_renderer_diag_snapshot(&monitor_id);
+                    }
                 }
                 // Emit the rebuild-drain clears, suppressed for a wallpaper
                 // still running on a surviving monitor (its own list is
@@ -5107,6 +5254,8 @@ fn run_renderer(
                             _ => None,
                         })
                         .collect();
+                    let mut emitted_monitors: std::collections::HashSet<String> =
+                        std::collections::HashSet::new();
                     for (monitor_id, wallpaper_id) in removed_diag_clears {
                         let still_running =
                             wallpaper_id.as_ref().is_some_and(|id| running.contains(id));
@@ -5115,11 +5264,22 @@ fn run_renderer(
                                 app,
                                 EVENT_WALLPAPER_DIAGNOSTICS,
                                 WallpaperDiagnosticsPayload {
-                                    monitor_id,
+                                    monitor_id: monitor_id.clone(),
                                     wallpaper_id,
                                     messages: Vec::new(),
                                 },
                             );
+                            emitted_monitors.insert(monitor_id);
+                        }
+                    }
+                    // Only now — the clears actually emitted — may the
+                    // panic-snapshot entries go. Suppressed monitors keep
+                    // theirs: the panic path is then the remaining emitter
+                    // for their still-pending clear (and a surviving
+                    // monitor's own snapshot supersedes it by key).
+                    for monitor_id in &removed_with_clears {
+                        if emitted_monitors.contains(monitor_id) {
+                            prune_renderer_diag_snapshot(monitor_id);
                         }
                     }
                 }
@@ -5432,6 +5592,13 @@ fn run_renderer(
         }
         for (index, m) in monitors.iter_mut().enumerate() {
             let rt = rt_of(&m.monitor_id);
+            // Attribute this monitor's scene *before* `fail_scene`'s GPU
+            // poll below: a panic in that poll must blame this scene in
+            // the crash-loop guard and find its panic-snapshot entry,
+            // not the previous monitor's (the post-fail `mark_current`
+            // further down still refreshes the snapshot to the failed
+            // state afterwards).
+            m.mark_current();
             if let Content::Scene(scene) = &m.content {
                 if newly_blocked.contains(&scene_key(&scene.desc)) {
                     m.fail_scene(&gpu.device, rt, SCENE_BLOCKED_MESSAGE.into());
@@ -5487,14 +5654,17 @@ fn run_renderer(
                 }
             }
         }
-        // Flush loop, under the recomputed owners: sync paused/owner/volume
-        // from this pass's runtime *before* the property flush, so a sound
-        // replan triggered by the properties starts with fresh state
-        // (previously it used last frame's sync, and `frame()` only caught
-        // up after the flush had already snapshotted the stale volume).
-        // Hidden monitors skip `frame()` and its sync too, so they are
-        // skipped here as well; ownership loss was already applied in the
-        // pre-passes above regardless. `frame()` re-syncs idempotently later.
+        // Flush loop, under the recomputed owners: paused/owner sync from
+        // this pass's runtime first (so a property-triggered sound replan
+        // starts/stops for the right owner), then the property events,
+        // then adjustments — mirroring `sync_content`'s load order, where
+        // properties land before adjustments first-build/retune sounds:
+        // applying adjustments first built/retuned the plans from the
+        // pre-property visibility/volume, then the flush replanned and
+        // restarted every layer. Hidden monitors skip `frame()` and its
+        // sync too, so they are skipped here as well; ownership loss was
+        // already applied in the pre-passes above regardless. `frame()`
+        // re-syncs idempotently later.
         for (index, m) in monitors.iter_mut().enumerate() {
             // Attribute any fault this monitor's property flush/reload
             // attributes to the crash-loop guard to *this* monitor's scene:
@@ -5506,10 +5676,6 @@ fn run_renderer(
                 if !shows_system_wallpaper(rt) {
                     scene.set_paused(!playing(&m.monitor_id));
                     scene.set_sound_owner(owners[index]);
-                    scene.apply_adjustments(
-                        &rt.map(MonitorRuntime::effective_adjustments)
-                            .unwrap_or_default(),
-                    );
                 }
                 for RenderEvent::SceneProperties {
                     wallpaper_id,
@@ -5519,6 +5685,12 @@ fn run_renderer(
                     if scene.wallpaper_id.as_deref() == Some(wallpaper_id.as_str()) {
                         scene.apply_properties(&gpu.device, &gpu.queue, changed_json);
                     }
+                }
+                if !shows_system_wallpaper(rt) {
+                    scene.apply_adjustments(
+                        &rt.map(MonitorRuntime::effective_adjustments)
+                            .unwrap_or_default(),
+                    );
                 }
                 // A debounced property reload still waiting: keep ticking until it ran.
                 animating |= scene.flush_pending_reload(&gpu.device, &gpu.queue);
@@ -5701,18 +5873,23 @@ fn run_renderer(
             if let Content::Scene(scene) = &m.content {
                 clears.push((m.monitor_id.clone(), scene.wallpaper_id.clone()));
             }
-            prune_renderer_diag_snapshot(&m.monitor_id);
         }
-        for (monitor_id, wallpaper_id) in clears {
+        for (monitor_id, wallpaper_id) in &clears {
             emit_json(
                 app,
                 EVENT_WALLPAPER_DIAGNOSTICS,
                 WallpaperDiagnosticsPayload {
-                    monitor_id,
-                    wallpaper_id,
+                    monitor_id: monitor_id.clone(),
+                    wallpaper_id: wallpaper_id.clone(),
                     messages: Vec::new(),
                 },
             );
+        }
+        // Prune the panic-snapshot entries only after their clears were
+        // actually emitted above (a prune-first order lost the pending
+        // clear from the panic path if anything panicked in between).
+        for (monitor_id, _) in &clears {
+            prune_renderer_diag_snapshot(monitor_id);
         }
     }
     monitors.clear();

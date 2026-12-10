@@ -324,6 +324,81 @@ describe('context menu', () => {
     }
   });
 
+  it('a click on a menuitem DESCENDANT (label span / icon) activates the item and restores focus to the opener', async () => {
+    const openSettings = vi.fn();
+    const opener = document.createElement('button');
+    opener.textContent = 'opener';
+    document.body.appendChild(opener);
+    opener.focus();
+    render(<ContextMenu onOpenSettings={openSettings} />);
+    try {
+      await act(async () => { fireEvent.contextMenu(opener); });
+      const settingsItem = screen.getByRole('menuitem', { name: 'Settings' });
+      // A real press lands on the label span (or the svg icon inside it),
+      // never the <li> itself: the bubbled click must run the item.
+      const span = settingsItem.querySelector('.context-menu-label')!;
+      expect(span).toBeTruthy();
+      expect(span).not.toBe(settingsItem);
+      await act(async () => { fireEvent.click(span); });
+      expect(openSettings).toHaveBeenCalledTimes(1);
+      expect(screen.queryByRole('menu')).toBeNull();
+      expect(document.activeElement).toBe(opener);
+      // The icon descendant likewise: reopen and click the svg inside the span.
+      await act(async () => { fireEvent.contextMenu(opener); });
+      const icon = screen.getByRole('menuitem', { name: 'Settings' }).querySelector('svg')!;
+      expect(icon).toBeTruthy();
+      await act(async () => { fireEvent.click(icon); });
+      expect(openSettings).toHaveBeenCalledTimes(2);
+      expect(screen.queryByRole('menu')).toBeNull();
+      expect(document.activeElement).toBe(opener);
+    } finally {
+      opener.remove();
+    }
+  });
+
+  it('right-click dispatched on the opener INNER span or ICON restores focus to the opener button (closest [tabindex]/control walk)', async () => {
+    const opener = document.createElement('button');
+    const span = document.createElement('span');
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    svg.appendChild(path);
+    span.appendChild(svg);
+    span.appendChild(document.createTextNode('opener'));
+    opener.appendChild(span);
+    const other = document.createElement('button');
+    other.textContent = 'other';
+    document.body.append(opener, other);
+    render(<ContextMenu onOpenSettings={vi.fn()} />);
+    try {
+      // Dispatch targets are the DESCENDANTS, not the button: opener
+      // resolution must walk composedPath/closest() up to the button, or
+      // Escape would try to restore focus to the (unfocusable) span/svg
+      // and land on <body>.
+      for (const target of [span, svg, path] as const) {
+        other.focus();
+        await act(async () => { fireEvent.contextMenu(target); });
+        expect(screen.getByRole('menu'), target.nodeName).toBeTruthy();
+        await act(async () => { fireEvent.keyDown(document.activeElement!, { key: 'Escape' }); });
+        expect(screen.queryByRole('menu'), target.nodeName).toBeNull();
+        expect(document.activeElement, target.nodeName).toBe(opener);
+      }
+      // The inOwnMenu twin at descendant depth: right-clicking the open
+      // menu's item label span keeps the ORIGINAL opener (the span's
+      // nearest [tabindex] ancestor is the menu <ul>, guarded), so Escape
+      // still restores to the button, not into the unmounting menu.
+      await act(async () => { fireEvent.contextMenu(opener); });
+      const itemSpan = screen.getByRole('menuitem', { name: 'Settings' }).querySelector('.context-menu-label')!;
+      expect(itemSpan).toBeTruthy();
+      await act(async () => { fireEvent.contextMenu(itemSpan); });
+      expect(screen.getByRole('menu')).toBeTruthy();
+      await act(async () => { fireEvent.keyDown(screen.getByRole('menu'), { key: 'Escape' }); });
+      expect(document.activeElement).toBe(opener);
+    } finally {
+      opener.remove();
+      other.remove();
+    }
+  });
+
   it('closes with Escape', async () => {
     render(<ContextMenu onOpenSettings={() => {}} />);
     await act(async () => { fireEvent.contextMenu(document.body); });

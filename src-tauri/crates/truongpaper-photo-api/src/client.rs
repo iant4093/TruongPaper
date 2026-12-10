@@ -723,6 +723,13 @@ fn parse_json_string_prefix(text: &str, start: usize, target: &str) -> String {
     out
 }
 
+/// JSON whitespace is exactly space/tab/LF/CR (RFC 8259 §2) — NOT the wider
+/// `is_ascii_whitespace` set (which also accepts FF), so a form feed between
+/// tokens is garbage, not a separator, in the fallback scan below.
+fn is_json_whitespace(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r')
+}
+
 /// Fallback scan for bodies serde_json could not parse (truncated/oversized):
 /// depth-aware search for a top-level `"error": "not_found"` pair, exact value.
 fn route_not_found_in_truncated(text: &str) -> bool {
@@ -747,7 +754,7 @@ fn route_not_found_in_truncated(text: &str) -> bool {
     while i < text.len() {
         if stack.is_empty()
             && !seen_root_opener
-            && !bytes[i].is_ascii_whitespace()
+            && !is_json_whitespace(bytes[i])
             && bytes[i] != b'{'
             && bytes[i] != b'['
         {
@@ -762,12 +769,12 @@ fn route_not_found_in_truncated(text: &str) -> bool {
                 };
                 if expect_root_key && stack == [b'{'] && decoded == "error" {
                     let mut j = next;
-                    while j < text.len() && bytes[j].is_ascii_whitespace() {
+                    while j < text.len() && is_json_whitespace(bytes[j]) {
                         j += 1;
                     }
                     if bytes.get(j) == Some(&b':') {
                         j += 1;
-                        while j < text.len() && bytes[j].is_ascii_whitespace() {
+                        while j < text.len() && is_json_whitespace(bytes[j]) {
                             j += 1;
                         }
                         if bytes.get(j) == Some(&b'"') {
@@ -864,7 +871,7 @@ fn route_not_found_in_truncated(text: &str) -> bool {
                 // `,` and the next string means that string is NOT a root
                 // key position, so a planted `"error"` after garbage must
                 // not be read as the root's error key.
-                if !bytes[i].is_ascii_whitespace() {
+                if !is_json_whitespace(bytes[i]) {
                     expect_root_key = false;
                 }
                 i += 1;

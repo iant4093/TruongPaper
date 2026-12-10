@@ -99,14 +99,17 @@ pub fn validate_volume(volume: f32) -> Result<f32, String> {
 }
 
 /// Moves per-display data stored under an old monitor id to its new id, for each
-/// `(old, new)` pair: the display's wallpaper, playlist position, pause and volume. Data already
-/// stored under the new id wins. Used once at startup on Windows, where ids moved from GDI
-/// names (`\\.\DISPLAY5`) to stable monitor ids.
+/// `(old, new)` pair: the display's wallpaper, playlist position, pause, volume and the
+/// persisted Studio selection ([`SETTING_SELECTED_MONITOR_ID`], a single value naming the old
+/// id). Data already stored under the new id wins (for the single-valued selection, a value
+/// already naming the new id is left alone). Used once at startup on Windows, where ids moved
+/// from GDI names (`\\.\DISPLAY5`) to stable monitor ids.
 pub fn migrate_monitor_ids(conn: &Connection, renames: &[(String, String)]) -> CoreResult<usize> {
     let mut moved = 0;
     let mut pause = load_pause(conn);
     let mut volumes = load_monitor_volumes(conn);
-    let (mut pause_changed, mut volumes_changed) = (false, false);
+    let mut selected = get_setting::<String>(conn, SETTING_SELECTED_MONITOR_ID)?;
+    let (mut pause_changed, mut volumes_changed, mut selected_changed) = (false, false, false);
     for (old, new) in renames.iter().filter(|(old, new)| old != new) {
         for table in ["monitor_assignments", "playlist_positions"] {
             moved += conn.execute(
@@ -125,6 +128,10 @@ pub fn migrate_monitor_ids(conn: &Connection, renames: &[(String, String)]) -> C
             volumes.entry(new.clone()).or_insert(v);
             volumes_changed = true;
         }
+        if selected.as_deref() == Some(old.as_str()) {
+            selected = Some(new.clone());
+            selected_changed = true;
+        }
     }
     if pause_changed {
         set_setting(conn, SETTING_USER_PAUSE, &pause)?;
@@ -132,22 +139,33 @@ pub fn migrate_monitor_ids(conn: &Connection, renames: &[(String, String)]) -> C
     if volumes_changed {
         set_setting(conn, SETTING_MONITOR_VOLUMES, &volumes)?;
     }
-    Ok(moved + usize::from(pause_changed) + usize::from(volumes_changed))
+    if selected_changed {
+        set_setting(conn, SETTING_SELECTED_MONITOR_ID, &selected)?;
+    }
+    Ok(moved
+        + usize::from(pause_changed)
+        + usize::from(volumes_changed)
+        + usize::from(selected_changed))
 }
 
 /// Whether any legacy-id data is still waiting to move (a row that
-/// [`migrate_monitor_ids`] would move, or a pause/volume entry under the old id).
+/// [`migrate_monitor_ids`] would move, a pause/volume entry under the old id, or the
+/// persisted selection naming the old id).
 /// `false` after a completed move, so a retry whose only leftover is the unsaved
 /// `monitor_ids_migrated` flag skips the move entirely instead of re-running it
 /// against whatever display now holds a legacy GDI name.
 pub fn monitor_id_migration_pending(conn: &Connection, renames: &[(String, String)]) -> bool {
     let pause = load_pause(conn);
     let volumes = load_monitor_volumes(conn);
+    let selected = get_setting::<String>(conn, SETTING_SELECTED_MONITOR_ID)
+        .ok()
+        .flatten();
     renames
         .iter()
         .filter(|(old, new)| old != new)
         .any(|(old, new)| {
-            pause.monitors.contains_key(old)
+            selected.as_deref() == Some(old.as_str())
+                || pause.monitors.contains_key(old)
                 || volumes.contains_key(old)
                 || ["monitor_assignments", "playlist_positions"]
                     .iter()
@@ -249,19 +267,20 @@ pub fn selected_monitor() -> Option<String> {
 /// last applied one (same-millisecond tokens minted independently by two
 /// windows — see [`SelectedMonitorState`]); equal + same monitor drops as
 /// a duplicate. Events without a token apply unconditionally.
-fn apply_selected_monitor(monitor_id: Option<String>, seq: Option<u64>) {
+fn apply_selected_monitor(monitor_id: Option<String>, seq: Option<u64>) -> bool {
     let mut state = SELECTED_MONITOR.lock();
     let monitor_id = monitor_id.filter(|id| !id.trim().is_empty());
     if let Some(seq) = seq {
         if seq < state.seq {
-            return;
+            return false;
         }
         if seq == state.seq && state.monitor_id == monitor_id {
-            return;
+            return false;
         }
         state.seq = seq;
     }
     state.monitor_id = monitor_id;
+    true
 }
 
 /// Parses an `ui://selected-monitor` payload.
@@ -289,10 +308,18 @@ fn parse_selected_payload_with_seq(payload: &str) -> (Option<String>, Option<u64
 }
 
 /// Parses and applies one `ui://selected-monitor` payload (see
-/// [`apply_selected_monitor`] for the seq-token rule).
-fn apply_selected_payload(payload: &str) {
+/// [`apply_selected_monitor`] for the seq-token rule). Returns whether a
+/// selection was applied (and so should be persisted by the listener).
+/// Invalid payloads — unparseable, or a missing/empty/blank `monitorId` —
+/// are ignored entirely: no clear of the current selection, no `seq`
+/// record (a garbage token must not block a later legitimate equal-seq
+/// event), and no persist.
+fn apply_selected_payload(payload: &str) -> bool {
     let (monitor_id, seq) = parse_selected_payload_with_seq(payload);
-    apply_selected_monitor(monitor_id, seq);
+    let Some(monitor_id) = monitor_id.filter(|id| !id.trim().is_empty()) else {
+        return false;
+    };
+    apply_selected_monitor(Some(monitor_id), seq)
 }
 
 /// Persists the current backend selection under
@@ -311,9 +338,13 @@ fn persist_selected_monitor(conn: &Connection) -> CoreResult<()> {
 pub fn listen_selected_monitor(app: &AppHandle) {
     let app_handle = app.clone();
     app.listen(EVENT_SELECTED_MONITOR, move |event| {
-        apply_selected_payload(event.payload());
-        if let Some(state) = app_handle.try_state::<AppState>() {
-            let _ = persist_selected_monitor(&state.db.lock());
+        // Persist only an applied selection: invalid payloads (and stale
+        // drops) leave both the in-memory selection and the persisted
+        // copy untouched.
+        if apply_selected_payload(event.payload()) {
+            if let Some(state) = app_handle.try_state::<AppState>() {
+                let _ = persist_selected_monitor(&state.db.lock());
+            }
         }
     });
 }
@@ -621,6 +652,49 @@ pub async fn playback_next(app: AppHandle, monitor_id: String) -> Result<(), Str
     next_on_monitor(&app, &monitor_id).await
 }
 
+/// Effective user-pause state of one display, merging host state with the
+/// persisted per-monitor exceptions: an installed runtime (generation != 0,
+/// i.e. a wallpaper actually landed, so its in-memory value is newer than
+/// the persisted snapshot) wins; an absent or generation-0 entry (created
+/// unseeded, e.g. by a monitors-changed refresh racing the pause seeding)
+/// reads the persisted exception the seed would land, falling back to the
+/// persisted global. This is the single source both the toggle decision
+/// ([`toggle_pause_now`]) and the tray pause label (`tray::refresh_pause_label`)
+/// must use, so the label never promises "Resume" for a state the toggle
+/// would read as "pause again" (and vice versa).
+pub fn effective_user_paused(
+    host: &WallpaperHost,
+    persisted: &PauseState,
+    monitor_id: &str,
+) -> bool {
+    match host.monitor(monitor_id) {
+        Some(rt) if rt.generation != 0 => rt.user_paused,
+        _ => persisted
+            .monitors
+            .get(monitor_id)
+            .copied()
+            .unwrap_or(persisted.global),
+    }
+}
+
+/// Whether every connected display counts as paused under
+/// [`effective_user_paused`] — the condition the tray label shows "Resume"
+/// for and [`toggle_pause_now`] resumes on. With no connected display it
+/// falls back to the host's global flag (the `""` entry), as before.
+pub fn all_displays_paused(
+    host: &WallpaperHost,
+    persisted: &PauseState,
+    monitor_ids: &[String],
+) -> bool {
+    if monitor_ids.is_empty() {
+        host.user_paused("")
+    } else {
+        monitor_ids
+            .iter()
+            .all(|id| effective_user_paused(host, persisted, id))
+    }
+}
+
 /// Pause every display, or resume them all when every display is already paused. This is
 /// deliberately "all displays", whatever display Studio has selected.
 pub fn toggle_pause(app: &AppHandle) {
@@ -647,12 +721,14 @@ pub fn toggle_pause_now(app: &AppHandle) -> Result<(), String> {
     // the old host state), setter and emit under the same lock so emit
     // order is persist order (see `apply_user_pause`).
     let conn = state.db.lock();
-    let pause = if monitors.is_empty() {
-        // No live display: still flip the global flag.
-        !state.host.user_paused("")
-    } else {
-        monitors.iter().any(|m| !state.host.user_paused(&m.id))
-    };
+    // Decide from the same merged source the tray label uses
+    // (`all_displays_paused`): host state alone reads unseeded
+    // generation-0 entries at their defaults, so a click on a tray item
+    // reading "Resume All Displays" could pause again instead of
+    // resuming. Persisted exceptions are read under this same DB lock.
+    let persisted = load_pause(&conn);
+    let monitor_ids: Vec<String> = monitors.iter().map(|m| m.id.clone()).collect();
+    let pause = !all_displays_paused(&state.host, &persisted, &monitor_ids);
     persist_pause(&conn, None, pause).map_err(|err| err.to_string())?;
     state.host.set_user_paused(None, pause);
     let _ = app.emit(
@@ -1338,6 +1414,29 @@ mod tests {
             Some("M-SEED"),
             "startup seeding restores the persisted backend selection"
         );
+        // Invalid payloads are ignored entirely: no clear, and their seq
+        // tokens are not recorded (a later legitimate lower-but-fresher
+        // token still applies). State here: M-SEED @ seq 20.
+        for garbage in [
+            "garbage",
+            r#"{"seq":99}"#,
+            r#"{"monitorId":"","seq":100}"#,
+            r#"{"monitorId":"  ","seq":101}"#,
+            r#"{"monitorId":123,"seq":102}"#,
+            r#"{"monitorId":null,"seq":103}"#,
+        ] {
+            assert!(!apply_selected_payload(garbage), "{garbage} must not apply");
+            assert_eq!(
+                selected_monitor().as_deref(),
+                Some("M-SEED"),
+                "{garbage} must not clear the selection"
+            );
+        }
+        assert!(
+            apply_selected_payload(r#"{"monitorId":"M-AFTER-GARBAGE","seq":21}"#),
+            "a legitimate seq after garbage tokens still applies (none were recorded)"
+        );
+        assert_eq!(selected_monitor().as_deref(), Some("M-AFTER-GARBAGE"));
         {
             let mut state = SELECTED_MONITOR.lock();
             state.monitor_id = None;
@@ -1371,6 +1470,7 @@ mod tests {
         .unwrap();
         persist_pause(&conn, Some(&old), true).unwrap();
         persist_monitor_volume(&conn, &old, 0.25).unwrap();
+        set_setting(&conn, SETTING_SELECTED_MONITOR_ID, &Some(old.clone())).unwrap();
 
         let renames = vec![
             (old.clone(), new.clone()),
@@ -1401,6 +1501,11 @@ mod tests {
         assert_eq!(load_pause(&conn).monitors.get(&new), Some(&true));
         assert!(!load_pause(&conn).monitors.contains_key(&old));
         assert_eq!(load_monitor_volumes(&conn).get(&new), Some(&0.25));
+        assert_eq!(
+            get_setting::<String>(&conn, SETTING_SELECTED_MONITOR_ID).unwrap(),
+            Some(new.clone()),
+            "the persisted Studio selection moves to the stable id"
+        );
         // Running again changes nothing.
         assert_eq!(migrate_monitor_ids(&conn, &renames[..1]).unwrap(), 0);
     }
@@ -1426,6 +1531,56 @@ mod tests {
         // A pause entry under the old id alone is still pending work.
         persist_pause(&conn, Some(&old), true).unwrap();
         assert!(monitor_id_migration_pending(&conn, &renames));
+
+        // The persisted selection naming the old id alone is pending too,
+        // and moving it clears the pending state.
+        let conn = test_db();
+        set_setting(&conn, SETTING_SELECTED_MONITOR_ID, &Some(old.clone())).unwrap();
+        assert!(monitor_id_migration_pending(&conn, &renames));
+        migrate_monitor_ids(&conn, &renames).unwrap();
+        assert!(!monitor_id_migration_pending(&conn, &renames));
+        assert_eq!(
+            get_setting::<String>(&conn, SETTING_SELECTED_MONITOR_ID).unwrap(),
+            Some(new.clone())
+        );
+    }
+
+    #[test]
+    fn toggle_decision_merges_persisted_exceptions_with_host_state() {
+        let host = WallpaperHost::new();
+        // Persisted: global unpaused, A is a paused exception.
+        let mut persisted = PauseState::default();
+        persisted.monitors.insert("A".to_string(), true);
+        // Unseeded generation-0 host entry for A (unpaused default) must
+        // not override the persisted exception.
+        host.set_user_paused(Some("A"), false);
+        assert_eq!(host.monitor("A").unwrap().generation, 0);
+        assert!(
+            effective_user_paused(&host, &persisted, "A"),
+            "generation-0 entry reads the persisted exception"
+        );
+        assert!(!all_displays_paused(
+            &host,
+            &persisted,
+            &["A".to_string(), "B".to_string()]
+        ));
+        // B has no exception and the global is unpaused: not all paused.
+        persisted.monitors.insert("B".to_string(), true);
+        assert!(all_displays_paused(
+            &host,
+            &persisted,
+            &["A".to_string(), "B".to_string()]
+        ));
+        // Once A's runtime is installed, its in-memory state wins over the
+        // persisted exception.
+        host.set_photo("A", std::path::PathBuf::from("/tmp/x.jpg"), None);
+        host.set_user_paused(Some("A"), false);
+        assert!(!effective_user_paused(&host, &persisted, "A"));
+        assert!(!all_displays_paused(
+            &host,
+            &persisted,
+            &["A".to_string(), "B".to_string()]
+        ));
     }
 
     #[test]

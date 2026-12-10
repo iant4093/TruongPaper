@@ -654,10 +654,11 @@ mod tests {
         // Leading folded backslash (small-form) trims like a slash.
         assert!(is_reserved_video_host_path("\u{FE68}__video_host__.html"));
         // The shared fold_case gained math/squared folds in the crates
-        // round-12 fix (delegation suffices for those), but still misses
-        // negative-circled capitals — the local supplement covers them.
+        // round-12 fix and negative-circled capitals in round 14
+        // (delegation suffices for those now); the local supplement
+        // covers any remaining forms.
         assert_eq!(truongpaper_we_formats::fold_case("\u{1D42F}"), "v");
-        assert_ne!(truongpaper_we_formats::fold_case("\u{1F165}"), "v");
+        assert_eq!(truongpaper_we_formats::fold_case("\u{1F165}"), "v");
     }
 
     #[test]

@@ -4,7 +4,7 @@
 //! file; [`rasterize`] draws white glyph coverage into the alpha channel (the layer color,
 //! brightness and alpha are applied by the GPU when the bitmap is composited).
 
-use ab_glyph::{point, Font, FontRef, FontVec, PxScale, ScaleFont};
+use ab_glyph::{point, Font, FontRef, FontVec, OutlineCurve, OutlinedGlyph, PxScale, ScaleFont};
 use std::collections::HashMap;
 use std::rc::Rc;
 use truongpaper_we_formats::WeVirtualFileSystem;
@@ -519,7 +519,7 @@ pub fn rasterize(
     // of zero-advance combining marks over one spot) must not rasterize
     // unboundedly just because each individual glyph is small.
     let mut raster_budget: u64 = MAX_TOTAL_RASTER_PIXELS;
-    let mut outline_cache: OutlineCache = HashMap::new();
+    let mut outline_cache = OutlineCache::default();
     for line in layout_text(&metrics, text, (width as f32, height as f32), style) {
         let mut x = line.x;
         let mut prev: Option<ab_glyph::GlyphId> = None;
@@ -540,7 +540,9 @@ pub fn rasterize(
                 if raster_budget == 0 {
                     continue;
                 }
-                if let Some(outlined) = cached_outline_glyph(fb, glyph, &mut outline_cache) {
+                if let Some(outlined) =
+                    cached_outline_glyph(fb, glyph, &mut outline_cache, &mut raster_budget)
+                {
                     blit(&mut bitmap, &outlined, &mut raster_budget);
                 }
                 continue;
@@ -561,7 +563,9 @@ pub fn rasterize(
             if raster_budget == 0 {
                 continue;
             }
-            let Some(outlined) = cached_outline_glyph(font, glyph, &mut outline_cache) else {
+            let Some(outlined) =
+                cached_outline_glyph(font, glyph, &mut outline_cache, &mut raster_budget)
+            else {
                 continue;
             };
             blit(&mut bitmap, &outlined, &mut raster_budget);
@@ -580,7 +584,26 @@ pub const MAX_TOTAL_RASTER_PIXELS: u64 = 64_000_000;
 /// scale, pen position). Position is part of the key because the parsed
 /// outline is translated by it (subpixel coverage differs).
 type OutlineCacheKey = (usize, u32, u32, u32, u32, u32);
-type OutlineCache = HashMap<OutlineCacheKey, Rc<ab_glyph::OutlinedGlyph>>;
+
+/// Per-`rasterize` outline cache with retained-curve byte accounting:
+/// the entry cap alone let thousands of composite-expanded glyphs
+/// retain unbounded curve memory for the call's duration.
+#[derive(Default)]
+struct OutlineCache {
+    map: HashMap<OutlineCacheKey, Rc<OutlinedGlyph>>,
+    bytes: usize,
+}
+
+/// Curve segments one glyph outline may expand to (composite components
+/// included) before it is skipped: legitimate CJK-class glyphs stay far
+/// below this; a crafted composite table expands past it immediately.
+const MAX_OUTLINE_CURVES: usize = 16_384;
+/// Retained outline-curve bytes one `rasterize` call may cache.
+const MAX_OUTLINE_CACHE_BYTES: usize = 64 * 1024 * 1024;
+/// Flat parse-attempt charge drained from the raster budget on every
+/// cache-miss `outline()` call (on top of the per-point curve cost), so
+/// rejected/fully-outside glyphs cannot parse unboundedly for free.
+const OUTLINE_PARSE_BASE_COST: u64 = 64;
 
 /// `font.outline_glyph(glyph)` memoised per glyph+size+position within
 /// one `rasterize` call: `outline_glyph` re-parses the glyph curves on
@@ -588,13 +611,19 @@ type OutlineCache = HashMap<OutlineCacheKey, Rc<ab_glyph::OutlinedGlyph>>;
 /// spot — the pathological case the raster budget bounds) and other
 /// same-position repeats paid a full parse each time even when the
 /// raster itself was about to be skipped as budget-exhausted or
-/// fully outside the bitmap. The cache is capped; past the cap glyphs
-/// parse as before.
+/// fully outside the bitmap. The cache is capped by retained curve
+/// bytes; past the cap glyphs parse as before. Every cache-miss parse
+/// drains `budget` by an estimate of its cost (base + curve points),
+/// including attempts whose glyph `blit` then rejects (fully outside,
+/// or over the remaining pixel budget) — those used to parse for free
+/// on every advancing repeat. Composite-expanded outlines over
+/// [`MAX_OUTLINE_CURVES`] segments are skipped outright.
 fn cached_outline_glyph<F: Font>(
     font: &F,
     glyph: ab_glyph::Glyph,
     cache: &mut OutlineCache,
-) -> Option<Rc<ab_glyph::OutlinedGlyph>> {
+    budget: &mut u64,
+) -> Option<Rc<OutlinedGlyph>> {
     let key: OutlineCacheKey = (
         font as *const F as usize,
         glyph.id.0 as u32,
@@ -603,13 +632,42 @@ fn cached_outline_glyph<F: Font>(
         glyph.position.x.to_bits(),
         glyph.position.y.to_bits(),
     );
-    if let Some(outlined) = cache.get(&key) {
+    if let Some(outlined) = cache.map.get(&key) {
         return Some(outlined.clone());
     }
-    let outlined = font.outline_glyph(glyph)?;
+    if *budget == 0 {
+        return None;
+    }
+    let Some(outline) = font.outline(glyph.id) else {
+        *budget = budget.saturating_sub(OUTLINE_PARSE_BASE_COST);
+        return None;
+    };
+    let curve_points: usize = outline
+        .curves
+        .iter()
+        .map(|curve| match curve {
+            OutlineCurve::Line(..) => 2usize,
+            OutlineCurve::Quad(..) => 3,
+            OutlineCurve::Cubic(..) => 4,
+        })
+        .sum();
+    *budget = budget.saturating_sub(OUTLINE_PARSE_BASE_COST.saturating_add(curve_points as u64));
+    if outline.curves.len() > MAX_OUTLINE_CURVES {
+        return None;
+    }
+    let entry_bytes = 128usize.saturating_add(
+        outline
+            .curves
+            .len()
+            .saturating_mul(std::mem::size_of::<OutlineCurve>()),
+    );
+    let scale_factor = font.as_scaled(glyph.scale).scale_factor();
+    let outlined = OutlinedGlyph::new(glyph, outline, scale_factor);
     let rc = Rc::new(outlined);
-    if cache.len() < 8192 {
-        cache.insert(key, rc.clone());
+    if cache.map.len() < 8192 && cache.bytes.saturating_add(entry_bytes) <= MAX_OUTLINE_CACHE_BYTES
+    {
+        cache.bytes = cache.bytes.saturating_add(entry_bytes);
+        cache.map.insert(key, rc.clone());
     }
     Some(rc)
 }
@@ -757,29 +815,64 @@ pub struct TextKey {
     pub height: u32,
 }
 
-/// Remembers the last rasterization so unchanged text is never drawn twice.
-#[derive(Debug, Default)]
+/// Total retained bitmap bytes one [`TextCache`] may hold across all
+/// its entries (one maximum-size bitmap: 4096x4096 RGBA). The old
+/// single-entry cache retained one max-size bitmap per text layer with
+/// no aggregate bound beyond the per-layer 4096^2 cap.
+pub const MAX_TEXT_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Remembers recent rasterizations so unchanged text is never drawn
+/// twice, bounded by [`MAX_TEXT_CACHE_BYTES`] of retained bitmap bytes
+/// with least-recently-used eviction.
 pub struct TextCache {
-    key: Option<TextKey>,
-    bitmap: Option<TextBitmap>,
+    /// Retained bitmaps in LRU order (most-recently-used last).
+    entries: Vec<(TextKey, TextBitmap)>,
+    last_key: Option<TextKey>,
+    total_bytes: usize,
+    cap_bytes: usize,
     renders: u32,
 }
 
+impl Default for TextCache {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            last_key: None,
+            total_bytes: 0,
+            cap_bytes: MAX_TEXT_CACHE_BYTES,
+            renders: 0,
+        }
+    }
+}
+
 impl TextCache {
-    /// Runs `render` only when `key` differs from the previous call. Returns `true` when the
-    /// bitmap was (re)built.
+    /// Runs `render` only when `key` is neither the previously ensured
+    /// key nor a retained cache entry. Returns `true` when the ensured
+    /// bitmap differs from the previous call's (rebuilt, or switched
+    /// back to a retained entry — the caller re-uploads either way).
     pub fn ensure(&mut self, key: TextKey, render: impl FnOnce(&TextKey) -> TextBitmap) -> bool {
-        if self.key.as_ref() == Some(&key) {
+        if self.last_key.as_ref() == Some(&key) {
             return false;
         }
-        self.bitmap = Some(render(&key));
-        self.key = Some(key);
+        self.last_key = Some(key.clone());
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == &key) {
+            let entry = self.entries.remove(pos);
+            self.entries.push(entry);
+            return true;
+        }
+        let bitmap = render(&key);
         self.renders += 1;
+        self.total_bytes = self.total_bytes.saturating_add(bitmap.rgba.len());
+        self.entries.push((key, bitmap));
+        while self.total_bytes > self.cap_bytes && self.entries.len() > 1 {
+            let (_, evicted) = self.entries.remove(0);
+            self.total_bytes = self.total_bytes.saturating_sub(evicted.rgba.len());
+        }
         true
     }
 
     pub fn bitmap(&self) -> Option<&TextBitmap> {
-        self.bitmap.as_ref()
+        self.entries.last().map(|(_, bitmap)| bitmap)
     }
 
     /// How many times the bitmap has been rebuilt.
@@ -1080,6 +1173,61 @@ mod tests {
         assert_eq!(cache.render_count(), 3);
         assert!(cache.bitmap().is_some());
         assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn round14_text_cache_switchback_and_byte_cap_eviction() {
+        let key = |text: &str, w: u32, h: u32| TextKey {
+            text: text.to_string(),
+            style: TextStyle::default(),
+            width: w,
+            height: h,
+        };
+        let mut cache = TextCache::default();
+        assert!(cache.ensure(key("a", 4, 4), |k| TextBitmap::blank(k.width, k.height)));
+        assert!(cache.ensure(key("b", 8, 8), |k| TextBitmap::blank(k.width, k.height)));
+        assert_eq!(cache.render_count(), 2);
+        // Switching back to a retained entry signals the switch (true)
+        // without re-rendering, and bitmap() is that entry again.
+        assert!(cache.ensure(key("a", 4, 4), |k| TextBitmap::blank(k.width, k.height)));
+        assert_eq!(cache.render_count(), 2);
+        assert_eq!(cache.bitmap().map(|b| b.width), Some(4));
+        // Byte cap evicts least-recently-used entries.
+        let mut small = TextCache {
+            cap_bytes: 100,
+            ..TextCache::default()
+        };
+        assert!(small.ensure(key("a", 4, 4), |k| TextBitmap::blank(k.width, k.height)));
+        assert!(small.ensure(key("b", 4, 4), |k| TextBitmap::blank(k.width, k.height)));
+        // 64B + 64B > 100B cap: "a" was evicted, so it re-renders.
+        assert!(small.ensure(key("a", 4, 4), |k| TextBitmap::blank(k.width, k.height)));
+        assert_eq!(small.render_count(), 3);
+    }
+
+    #[test]
+    fn round14_outline_parse_charges_budget_once_per_miss() {
+        let vfs = WeVirtualFileSystem::mount(
+            std::env::temp_dir(),
+            std::env::temp_dir().join("truongpaper-test-core"),
+        );
+        let Ok(font) = load_font(&vfs, None) else {
+            return;
+        };
+        let scale = PxScale::from(20.0);
+        let glyph = font
+            .as_scaled(scale)
+            .glyph_id('A')
+            .with_scale_and_position(scale, point(0.0, 0.0));
+        let mut cache = OutlineCache::default();
+        let mut budget: u64 = 1_000_000;
+        let first = cached_outline_glyph(&font, glyph.clone(), &mut cache, &mut budget);
+        assert!(first.is_some());
+        let after_first = budget;
+        assert!(after_first < 1_000_000, "parse must drain the budget");
+        // Cache hit: no further parse charge.
+        let second = cached_outline_glyph(&font, glyph, &mut cache, &mut budget);
+        assert!(second.is_some());
+        assert_eq!(budget, after_first);
     }
 
     #[test]

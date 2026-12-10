@@ -153,6 +153,37 @@ fn compat_fold(c: char) -> Option<char> {
         // Parenthesized latin small letters (⒜-⒵).
         0x249C..=0x24B5 => char::from_u32(cp - 0x249C + 'a' as u32)?,
         0x24EA | 0x24FF => '0',
+        // Double-circled digits 1-9 and the dingbat circled / negative
+        // circled / circled-sans digit runs 1-9 (their tens are multi-char,
+        // in `compat_fold_str`): styles with no NFKC decomposition still
+        // fold to the digit by position.
+        0x24F5..=0x24FD => char::from_digit(cp - 0x24F5 + 1, 10)?,
+        0x2776..=0x277E => char::from_digit(cp - 0x2776 + 1, 10)?,
+        0x2780..=0x2788 => char::from_digit(cp - 0x2780 + 1, 10)?,
+        0x278A..=0x2792 => char::from_digit(cp - 0x278A + 1, 10)?,
+        // Fractions and over-slashes fold to '/': a folded segment then
+        // carries a hidden separator (`a½b` is `a/b` to folding layers
+        // and is rejected as such by the sanitizer). Includes the
+        // fraction/division slashes themselves and the square units
+        // whose expansion contains an over-slash (m∕s, rad∕s, C∕kg, …).
+        0x00BC..=0x00BE
+        | 0x2150..=0x215F
+        | 0x2044
+        | 0x2215
+        | 0x2189
+        | 0x33A7
+        | 0x33A8
+        | 0x33AE
+        | 0x33AF
+        | 0x33C6
+        | 0x33DE
+        | 0x33DF => '/',
+        // Script capital P / estimated symbol: NFKC single letters.
+        0x2118 => 'p',
+        0x212E => 'e',
+        // Negative-circled (🅐-🅩) and negative-squared (🅰-🆉) capitals.
+        0x1F150..=0x1F169 => char::from_u32(cp - 0x1F150 + 'a' as u32)?,
+        0x1F170..=0x1F189 => char::from_u32(cp - 0x1F170 + 'a' as u32)?,
         // Mathematical alphanumerics (letters per style above; digits
         // U+1D7CE–U+1D7FF repeat 0-9 every ten).
         0x1D400..=0x1D6A3 => math_alnum_fold(cp)?,
@@ -335,6 +366,14 @@ fn compat_fold_str(c: char) -> Option<String> {
     if (0x32B1..=0x32BF).contains(&cp) {
         return Some((cp - 0x32B1 + 36).to_string());
     }
+    // Negative-circled eleven..twenty and the double-circled / dingbat
+    // circled tens (multi-digit, so string form only).
+    if (0x24EB..=0x24F4).contains(&cp) {
+        return Some((cp - 0x24EB + 11).to_string());
+    }
+    if matches!(cp, 0x24FE | 0x277F | 0x2789 | 0x2793) {
+        return Some("10".to_string());
+    }
     let multi: &str = match c {
         '\u{2025}' | '\u{FE30}' => "..",
         '\u{2026}' | '\u{FE19}' => "...",
@@ -359,6 +398,25 @@ fn compat_fold_str(c: char) -> Option<String> {
         // Letterlike multi-char: numero sign and trade mark.
         '\u{2116}' => "No",
         '\u{2122}' => "TM",
+        // Account/care-of slash forms (a/c, a/s, c/o, c/u): the folded
+        // segment carries a hidden '/' separator.
+        '\u{2100}' => "a/c",
+        '\u{2101}' => "a/s",
+        '\u{2105}' => "c/o",
+        '\u{2106}' => "c/u",
+        // Double-colon-equal folds to the colon pair: a folded segment
+        // carrying it is an ADS-style colon segment.
+        '\u{2A74}' => "::",
+        // ASCII multi-letter units.
+        '\u{20A8}' => "Rs",
+        '\u{2120}' => "SM",
+        '\u{2121}' => "TEL",
+        '\u{213B}' => "FAX",
+        '\u{3250}' => "PTE",
+        '\u{32CC}' => "Hg",
+        '\u{32CD}' => "erg",
+        '\u{32CE}' => "eV",
+        '\u{32CF}' => "LTD",
         // Enclosed two/three-letter signs (supplement): circled CD/WZ,
         // squared HV/MV/SD/SS/PPV/WC, raised MC/MD/MR, square DJ.
         '\u{1F12D}' => "CD",

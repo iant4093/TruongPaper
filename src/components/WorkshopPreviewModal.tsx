@@ -216,20 +216,20 @@ try {
  * bump (preview change or unmount) invalidates every token minted under
  * the previous episode.
  */
-type AttemptKind = 'apply' | 'cancel' | 'probe';
+type AttemptKind = 'apply' | 'cancel' | 'probe' | 'start';
 let previewEpisode = 0;
 const attemptRegistry = new Map<string, Record<AttemptKind, number>>();
 const attemptsFor = (workshopId: string): Record<AttemptKind, number> => {
   const key = `${workshopId}#${previewEpisode}`;
   let entry = attemptRegistry.get(key);
-  if (!entry) { entry = { apply: 0, cancel: 0, probe: 0 }; attemptRegistry.set(key, entry); }
+  if (!entry) { entry = { apply: 0, cancel: 0, probe: 0, start: 0 }; attemptRegistry.set(key, entry); }
   return entry;
 };
 // Tokens are globally monotonic per kind (never reset with the episode):
 // a token minted in a previous episode must never equal the first token
 // minted in the next, or a late settle from the old episode would pass
 // the new episode's currency check.
-const globalAttemptCounters: Record<AttemptKind, number> = { apply: 0, cancel: 0, probe: 0 };
+const globalAttemptCounters: Record<AttemptKind, number> = { apply: 0, cancel: 0, probe: 0, start: 0 };
 const nextAttemptToken = (workshopId: string, kind: AttemptKind): number => {
   const entry = attemptsFor(workshopId);
   globalAttemptCounters[kind] += 1;
@@ -271,6 +271,7 @@ export const WorkshopPreviewModal: React.FC = () => {
   const downloadError = preview ? downloadErrorsById.get(preview.workshopId) ?? null : null;
   const applyingById = useApplyingById();
   const applying = preview ? applyingById.has(preview.workshopId) : false;
+  const cancelHadFocusRef = useRef(false);
   const prevEpisodeIdRef = useRef<string | undefined>(preview?.workshopId);
   const previewIdRef = useRef<string | undefined>(preview?.workshopId);
   previewIdRef.current = preview?.workshopId;
@@ -435,16 +436,33 @@ export const WorkshopPreviewModal: React.FC = () => {
       // rejection settle even when this episode is no longer current
       // (close + reopen of the same item must not strand it); only the
       // toast/refocus stay episode-guarded.
-      .then((found) => { if (!found) setCancellingEntry(cancellingFor, false); if (!stillCurrent()) return; if (!found) { toast.info('That download is not running yet. Try again in a moment.'); refocusAfterModalSettle(hadFocus); } })
+      .then((found) => {
+        if (!found) setCancellingEntry(cancellingFor, false);
+        if (!stillCurrent()) return;
+        if (!found) { toast.info('That download is not running yet. Try again in a moment.'); refocusAfterModalSettle(hadFocus); }
+        // Found: Cancelling… keeps the button disabled (dropping its focus
+        // to <body>) until the download finishes — hand focus to the
+        // successor control (primary/Close) now instead of stranding it.
+        else refocusAfterModalSettle(hadFocus);
+      })
       .catch((e) => { setCancellingEntry(cancellingFor, false); if (!stillCurrent()) return; toast.error(e, 'Could not cancel the download'); refocusAfterModalSettle(hadFocus); });
   };
   const startDownload = async (source: WorkshopDownloadSource, sourceEl?: HTMLElement) => {
     if (!preview || startingSnapshot.has(preview.workshopId)) return;
     const hadFocus = !!sourceEl && document.activeElement === sourceEl;
     const startedFor = preview.workshopId;
+    const startToken = nextAttemptToken(startedFor, 'start');
     const stillCurrent = () => useAppStore.getState().inspectedWorkshop?.workshopId === startedFor;
     setStartingEntry(startedFor, source);
     setDownloadErrorEntry(startedFor, null);
+    // Clear the stale store progress error too: a previous attempt's
+    // progress.error would otherwise outrank this attempt's fresh
+    // downloadError when the new attempt fails before any progress event.
+    useAppStore.setState((state) => {
+      const cur = state.downloadsById[startedFor];
+      if (!cur || cur.error === undefined) return state;
+      return { downloadsById: { ...state.downloadsById, [startedFor]: { ...cur, error: undefined } } };
+    });
     setCancellingEntry(startedFor, false);
     try { await download(preview.workshopId, source); }
     catch (err) {
@@ -460,9 +478,13 @@ export const WorkshopPreviewModal: React.FC = () => {
       // Deleting/clearing through the external stores rerenders whichever
       // instance is live now, even if this starter instance has since
       // unmounted. The Cancelling clear is keyed to this starter's id, so
-      // it cannot clear another preview's mark.
-      setStartingEntry(startedFor, null);
-      setCancellingEntry(startedFor, false);
+      // it cannot clear another preview's mark — and attempt-token guarded
+      // (like Apply): a superseded starter settling late must not clear a
+      // newer attempt's Starting/Cancelling marks.
+      if (attemptsFor(startedFor).start <= startToken) {
+        setStartingEntry(startedFor, null);
+        setCancellingEntry(startedFor, false);
+      }
       if (stillCurrent()) refocusAfterModalSettle(hadFocus);
     }
   };
@@ -490,6 +512,18 @@ export const WorkshopPreviewModal: React.FC = () => {
     });
   }
   const progress = preview ? downloadsById[preview.workshopId] : undefined;
+  // Downloading→finished: the focused Cancel button unmounts (or its
+  // Cancelling… disable already dropped focus), stranding focus on <body>.
+  // Hand it to the modal successor when the transition lands.
+  const prevProgressStateRef = useRef(progressState);
+  useEffect(() => {
+    const prev = prevProgressStateRef.current;
+    prevProgressStateRef.current = progressState;
+    if (prev === 'downloading' && progressState !== 'downloading' && cancelHadFocusRef.current && document.activeElement === document.body) {
+      cancelHadFocusRef.current = false;
+      refocusAfterModalSettle(true);
+    }
+  }, [progressState]);
   // A downloading/completed progress invalidates any stale download error;
   // a fresh progress error outranks the module downloadError.
   const error = progress?.state === 'downloading' || progress?.state === 'completed' ? null
@@ -562,7 +596,10 @@ export const WorkshopPreviewModal: React.FC = () => {
                     {startingForPreview === 'steam' ? 'Starting download…' : progress?.state === 'error' ? 'Retry with Steam' : 'Download with Steam'}
                   </button>
                   {startingForPreview && (
-                    <button type="button" className="button" disabled={cancelling} onClick={(event) => requestCancel(event.currentTarget)}>
+                    <button type="button" className="button" disabled={cancelling}
+                      onFocus={() => { cancelHadFocusRef.current = true; }}
+                      onBlur={(event) => { if (event.relatedTarget instanceof Node) cancelHadFocusRef.current = false; }}
+                      onClick={(event) => requestCancel(event.currentTarget)}>
                       {cancelling ? 'Cancelling…' : 'Cancel'}
                     </button>
                   )}
@@ -581,7 +618,10 @@ export const WorkshopPreviewModal: React.FC = () => {
                     {formatBytes(preview.fileSizeBytes)})
                   </div>
                   <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 6 }}>
-                    <button type="button" className="button" disabled={cancelling} onClick={(event) => requestCancel(event.currentTarget)}>{cancelling ? 'Cancelling…' : 'Cancel download'}</button>
+                    <button type="button" className="button" disabled={cancelling}
+                      onFocus={() => { cancelHadFocusRef.current = true; }}
+                      onBlur={(event) => { if (event.relatedTarget instanceof Node) cancelHadFocusRef.current = false; }}
+                      onClick={(event) => requestCancel(event.currentTarget)}>{cancelling ? 'Cancelling…' : 'Cancel download'}</button>
                   </div>
                   <div style={{ height: 6, borderRadius: 999, background: 'rgba(255,255,255,0.12)' }}>
                     <div

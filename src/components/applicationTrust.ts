@@ -33,14 +33,14 @@ function fingerprintMatches(captured: string, other: string): boolean {
   return captured.trim() === other.trim();
 }
 
-/**
- * True when the wallpaper may run: either it is not an Application, it is already trusted,
- * or the user just confirmed the trust prompt (recorded via IPC). False when declined.
- */
-export async function ensureApplicationTrusted(
+/** In-flight trust checks by wallpaper id: concurrent callers for the same wallpaper
+ *  share one promise (one prompt), instead of racing duplicate prompts / trust
+ *  writes. Entries are dropped as soon as the shared promise settles. */
+const inFlightTrustByWallpaper = new Map<string, Promise<boolean>>();
+
+async function ensureApplicationTrustedOnce(
   wallpaper: Pick<WallpaperItem, 'wallpaperId' | 'title' | 'type'>,
 ): Promise<boolean> {
-  if (wallpaper.type !== 'application') return true;
   if (await isApplicationTrusted(wallpaper.wallpaperId)) return true;
   // Capture the fingerprint at prompt time: consent binds to exactly these bytes, and
   // `application_set_trusted` verifies atomically backend-side that they have not changed.
@@ -81,4 +81,26 @@ export async function ensureApplicationTrusted(
   const current = await currentFingerprint(wallpaper.wallpaperId);
   if (current && !fingerprintMatches(expectedFingerprint, current)) return false;
   return isApplicationTrusted(wallpaper.wallpaperId);
+}
+
+/**
+ * True when the wallpaper may run: either it is not an Application, it is already trusted,
+ * or the user just confirmed the trust prompt (recorded via IPC). False when declined.
+ * Concurrent calls for the same wallpaper share the in-flight check/prompt.
+ */
+export function ensureApplicationTrusted(
+  wallpaper: Pick<WallpaperItem, 'wallpaperId' | 'title' | 'type'>,
+): Promise<boolean> {
+  if (wallpaper.type !== 'application') return Promise.resolve(true);
+  const existing = inFlightTrustByWallpaper.get(wallpaper.wallpaperId);
+  if (existing) return existing;
+  const run = ensureApplicationTrustedOnce(wallpaper);
+  inFlightTrustByWallpaper.set(wallpaper.wallpaperId, run);
+  const clear = () => {
+    if (inFlightTrustByWallpaper.get(wallpaper.wallpaperId) === run) {
+      inFlightTrustByWallpaper.delete(wallpaper.wallpaperId);
+    }
+  };
+  void run.then(clear, clear);
+  return run;
 }

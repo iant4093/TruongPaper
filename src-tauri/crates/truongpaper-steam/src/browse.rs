@@ -548,13 +548,19 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         // (svg/math roots plus their foreign descendants, e.g. `g`,
         // `circle`, `foreignObject`): the top is the current foreign node,
         // which decides integration-point status. Shared by both scanners.
-        // Entries are (tag name, integration kind): 0 = plain foreign
-        // element, 1 = HTML integration point, 2 = MathML text
-        // integration point — decided at insertion from the element's
-        // namespace (the enclosing svg/math root), never by tag name
-        // alone (a MathML `title` or an SVG `mi` is NOT an integration
-        // point; `annotation-xml` only with an HTML encoding).
-        let mut foreign_elem_stack: Vec<(String, u8)> = Vec::new();
+        // Entries are (tag name, integration kind, ACTUAL namespace):
+        // 0 = plain foreign element, 1 = HTML integration point,
+        // 2 = MathML text integration point — decided at insertion from
+        // the element's ACTUAL namespace, never by tag name alone (a
+        // MathML `title` or an SVG `mi` is NOT an integration point;
+        // `annotation-xml` only with an HTML encoding). The actual
+        // namespace is the enclosing element's namespace for foreign
+        // insertions (an `svg` start tag inside MathML content creates a
+        // MathML element, so a `desc` below it is a MathML desc), and
+        // the tag's own namespace for roots inserted from HTML content
+        // (top-level, at/below an HTML node), where HTML processing
+        // creates a genuine svg/math element.
+        let mut foreign_elem_stack: Vec<(String, u8, String)> = Vec::new();
         // HTML elements opened inside foreign content (at an integration
         // point, below one, or as a breakout element — specials AND
         // non-specials, per the spec open-element stack): while one is the
@@ -572,18 +578,300 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         let mut foreign_html_depths: Vec<usize> = Vec::new();
         // Integration-point kind for a foreign element inserted under
         // namespace `ns` ("svg"/"math"): SVG foreignObject/desc/title
-        // are HTML integration points (1); MathML mi/mo/mn/ms/mtext and
-        // encoding-qualified annotation-xml are text integration
-        // points (2); everything else (incl. mglyph/malignmark and
+        // are HTML integration points (1); MathML mi/mo/mn/ms/mtext are
+        // text integration points (2); MathML annotation-xml with an
+        // HTML (or XHTML) encoding is an HTML integration point (1) —
+        // below it mglyph/malignmark ARE processed as HTML (the
+        // text-integration exemption does not apply there); everything
+        // else (incl. mglyph/malignmark at a text integration point and
         // cross-namespace name lookalikes) is a plain foreign element.
         let integration_kind = |ns: &str, name: &str, encoding_html: bool| -> u8 {
             match (ns, name) {
                 ("svg", "foreignobject" | "desc" | "title") => 1,
                 ("math", "mi" | "mo" | "mn" | "ms" | "mtext") => 2,
-                ("math", "annotation-xml") if encoding_html => 2,
+                ("math", "annotation-xml") if encoding_html => 1,
                 _ => 0,
             }
         };
+        // --- Foreign HTML-content stack helpers (both scanners) ---
+        // The HTML elements open inside one foreign root form the top
+        // segment of `foreign_html_open` at that root's depth.
+        fn foreign_html_segment_start(_open: &[String], depths: &[usize], depth: usize) -> usize {
+            let mut start = depths.len();
+            while start > 0 && depths[start - 1] == depth {
+                start -= 1;
+            }
+            start
+        }
+        fn pop_implied_foreign_html_end_tags(
+            open: &mut Vec<String>,
+            depths: &mut Vec<usize>,
+            depth: usize,
+            exclude: Option<&str>,
+        ) {
+            const IMPLIED: [&str; 10] = [
+                "dd", "dt", "li", "optgroup", "option", "p", "rb", "rp", "rt", "rtc",
+            ];
+            loop {
+                let start = foreign_html_segment_start(open, depths, depth);
+                if open.len() <= start {
+                    return;
+                }
+                let top = open.last().expect("segment non-empty").as_str();
+                if IMPLIED.contains(&top) && Some(top) != exclude {
+                    open.pop();
+                    depths.pop();
+                } else {
+                    return;
+                }
+            }
+        }
+        fn foreign_html_close_in_segment(
+            open: &mut Vec<String>,
+            depths: &mut Vec<usize>,
+            depth: usize,
+            tag: &str,
+        ) -> bool {
+            pop_implied_foreign_html_end_tags(open, depths, depth, Some(tag));
+            let start = foreign_html_segment_start(open, depths, depth);
+            if let Some(pos) = open[start..].iter().rposition(|n| n == tag) {
+                open.truncate(start + pos);
+                depths.truncate(start + pos);
+                true
+            } else {
+                false
+            }
+        }
+        // Start-tag auto-close for HTML elements inserted inside foreign
+        // content (in-body rules): `p` closed by block starts, `li` by
+        // `li`, `dd`/`dt` by each other, a heading by a heading start,
+        // `button` by `button`, `a` by `a`, option/optgroup by form.
+        // Returns false when the token is ignored outright (a second
+        // `form` while one is open in the segment).
+        fn foreign_html_auto_close(
+            open: &mut Vec<String>,
+            depths: &mut Vec<usize>,
+            depth: usize,
+            eff: &str,
+        ) -> bool {
+            const P_CLOSERS: [&str; 35] = [
+                "address",
+                "article",
+                "aside",
+                "blockquote",
+                "center",
+                "details",
+                "dialog",
+                "dir",
+                "div",
+                "dl",
+                "fieldset",
+                "figcaption",
+                "figure",
+                "footer",
+                "form",
+                "header",
+                "hgroup",
+                "main",
+                "menu",
+                "nav",
+                "ol",
+                "p",
+                "pre",
+                "listing",
+                "section",
+                "summary",
+                "ul",
+                "table",
+                "hr",
+                "xmp",
+                "plaintext",
+                "iframe",
+                "h1",
+                "h2",
+                "h3",
+            ];
+            let start = foreign_html_segment_start(open, depths, depth);
+            let seg_has = |tag: &str| open[start..].iter().any(|n| n == tag);
+            if eff == "form" && seg_has("form") {
+                return false;
+            }
+            match eff {
+                "li" => {
+                    foreign_html_close_in_segment(open, depths, depth, "p");
+                    foreign_html_close_in_segment(open, depths, depth, "li");
+                }
+                "dd" | "dt" => {
+                    foreign_html_close_in_segment(open, depths, depth, "p");
+                    pop_implied_foreign_html_end_tags(open, depths, depth, Some(eff));
+                    let start = foreign_html_segment_start(open, depths, depth);
+                    if let Some(pos) = open[start..].iter().rposition(|n| n == "dd" || n == "dt") {
+                        open.truncate(start + pos);
+                        depths.truncate(start + pos);
+                    }
+                }
+                "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                    foreign_html_close_in_segment(open, depths, depth, "p");
+                    let start = foreign_html_segment_start(open, depths, depth);
+                    if open[start..].last().is_some_and(|n| {
+                        matches!(n.as_str(), "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
+                    }) {
+                        open.pop();
+                        depths.pop();
+                    }
+                }
+                "button" => {
+                    foreign_html_close_in_segment(open, depths, depth, "p");
+                    foreign_html_close_in_segment(open, depths, depth, "button");
+                }
+                "a" => {
+                    foreign_html_close_in_segment(open, depths, depth, "a");
+                }
+                "option" => {
+                    let start = foreign_html_segment_start(open, depths, depth);
+                    if open[start..].last().is_some_and(|n| n == "option") {
+                        open.pop();
+                        depths.pop();
+                    }
+                }
+                "optgroup" => {
+                    let start = foreign_html_segment_start(open, depths, depth);
+                    if open[start..].last().is_some_and(|n| n == "option") {
+                        open.pop();
+                        depths.pop();
+                    }
+                    let start = foreign_html_segment_start(open, depths, depth);
+                    if open[start..].last().is_some_and(|n| n == "optgroup") {
+                        open.pop();
+                        depths.pop();
+                    }
+                }
+                _ if P_CLOSERS.contains(&eff) => {
+                    foreign_html_close_in_segment(open, depths, depth, "p");
+                }
+                _ => {}
+            }
+            true
+        }
+        // End-tag handling for HTML elements inside foreign content:
+        // specific end tags generate implied end tags, then pop through
+        // their match in the segment (headings pop any heading); any
+        // other end tag walks the segment top-down and is IGNORED when a
+        // special element stands above the match. Returns true when an
+        // HTML element was popped by the match.
+        fn handle_foreign_html_end_tag(
+            open: &mut Vec<String>,
+            depths: &mut Vec<usize>,
+            depth: usize,
+            tag: &str,
+            special: &[&str],
+        ) -> bool {
+            const SPECIFIC: [&str; 29] = [
+                "address",
+                "article",
+                "aside",
+                "blockquote",
+                "button",
+                "center",
+                "details",
+                "dialog",
+                "dir",
+                "div",
+                "dl",
+                "fieldset",
+                "figcaption",
+                "figure",
+                "footer",
+                "header",
+                "hgroup",
+                "main",
+                "menu",
+                "nav",
+                "ol",
+                "section",
+                "summary",
+                "ul",
+                "form",
+                "table",
+                "p",
+                "li",
+                "dd",
+            ];
+            if tag == "br" {
+                return false;
+            }
+            let start = foreign_html_segment_start(open, depths, depth);
+            let is_heading = matches!(tag, "h1" | "h2" | "h3" | "h4" | "h5" | "h6");
+            if SPECIFIC.contains(&tag) || is_heading || tag == "dt" {
+                let exclude = if matches!(tag, "li" | "dd" | "dt" | "p" | "button") {
+                    Some(tag)
+                } else {
+                    None
+                };
+                pop_implied_foreign_html_end_tags(open, depths, depth, exclude);
+                let start = foreign_html_segment_start(open, depths, depth);
+                if is_heading {
+                    if let Some(pos) = open[start..].iter().rposition(|n| {
+                        matches!(n.as_str(), "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
+                    }) {
+                        open.truncate(start + pos);
+                        depths.truncate(start + pos);
+                        return true;
+                    }
+                    return false;
+                }
+                if let Some(pos) = open[start..].iter().rposition(|n| n == tag) {
+                    open.truncate(start + pos);
+                    depths.truncate(start + pos);
+                    return true;
+                }
+                return false;
+            }
+            let mut idx = open.len();
+            while idx > start {
+                idx -= 1;
+                if open[idx] == tag {
+                    open.truncate(idx);
+                    depths.truncate(idx);
+                    return true;
+                }
+                if special.contains(&open[idx].as_str()) {
+                    return false;
+                }
+            }
+            false
+        }
+        // Breakout pop: pop plain foreign ancestors (kind 0) until the
+        // current node is an integration point (kind != 0), an HTML
+        // element below it, or no foreign element is left — the spec's
+        // breakout rule stops at an HTML integration point, a MathML
+        // text integration point, or an HTML element. HTML opens of
+        // popped roots are truncated with them.
+        fn pop_foreign_ancestors_for_breakout(
+            foreign_stack: &mut Vec<String>,
+            foreign_elem_stack: &mut Vec<(String, u8, String)>,
+            foreign_html_open: &mut Vec<String>,
+            foreign_html_depths: &mut Vec<usize>,
+        ) {
+            while let Some((name, kind, _)) = foreign_elem_stack.last().cloned() {
+                if kind != 0 {
+                    break;
+                }
+                foreign_elem_stack.pop();
+                if name == "svg" || name == "math" {
+                    if foreign_stack.last().is_some_and(|n| n == &name) {
+                        foreign_stack.pop();
+                    } else if let Some(pos) = foreign_stack.iter().rposition(|n| n == &name) {
+                        foreign_stack.truncate(pos);
+                    }
+                }
+            }
+            let kept = foreign_stack.len();
+            while foreign_html_depths.last().is_some_and(|d| *d > kept) {
+                foreign_html_open.pop();
+                foreign_html_depths.pop();
+            }
+        }
         // Breakout start tags: in foreign content (current node not an
         // integration point) these are processed as HTML tokens, becoming
         // HTML elements below the integration point.
@@ -735,6 +1023,13 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         // scanner and never cleared — content after a frameset document's
         // frameset is still frameset-context content for script purposes.
         let mut frameset_context = false;
+        // The parser's frameset-ok flag: starts "ok", is set "not ok" by
+        // non-whitespace text and by most HTML start tags processed in
+        // body (head-content tags are exempt), and gates the frameset
+        // latch — a `<frameset>` token seen while not-ok is IGNORED
+        // (never latches, never inserted). Foreign-content tokens that
+        // are processed as foreign elements do not touch it.
+        let mut frameset_ok = true;
         let mut in_cdata = false;
         let mut in_tag = false;
         let mut tag_closing = false;
@@ -1104,8 +1399,34 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                         // foreign element (not HTML raw text)
                                         // and `<![CDATA[` is a real section.
                                         if !self_closing {
+                                            // Actual namespace: a root inserted
+                                            // from HTML content (top-level in
+                                            // the template, at/below an HTML
+                                            // node) is a genuine svg/math
+                                            // element; inserted under a plain
+                                            // foreign current node it takes
+                                            // that node's namespace instead.
+                                            let t_below = foreign_html_open
+                                                .iter()
+                                                .zip(foreign_html_depths.iter())
+                                                .any(|(_, d)| *d == foreign_stack.len());
+                                            let t_cur_kind = foreign_elem_stack
+                                                .last()
+                                                .map(|(_, k, _)| *k)
+                                                .unwrap_or(0);
+                                            let actual_ns = if !foreign_stack.is_empty()
+                                                && t_cur_kind == 0
+                                                && !t_below
+                                            {
+                                                foreign_elem_stack
+                                                    .last()
+                                                    .map(|(_, _, ns)| ns.clone())
+                                                    .unwrap_or_else(|| tname.clone())
+                                            } else {
+                                                tname.clone()
+                                            };
                                             foreign_stack.push(tname.clone());
-                                            foreign_elem_stack.push((tname.clone(), 0));
+                                            foreign_elem_stack.push((tname.clone(), 0, actual_ns));
                                         }
                                     } else if !foreign_stack.is_empty() {
                                         // Element inside foreign content in
@@ -1119,8 +1440,10 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                         // ignored there, voids never left
                                         // open), otherwise a foreign element
                                         // of the enclosing root's namespace.
-                                        let cur_kind =
-                                            foreign_elem_stack.last().map(|(_, k)| *k).unwrap_or(0);
+                                        let cur_kind = foreign_elem_stack
+                                            .last()
+                                            .map(|(_, k, _)| *k)
+                                            .unwrap_or(0);
                                         let below_html = foreign_html_open
                                             .iter()
                                             .zip(foreign_html_depths.iter())
@@ -1145,9 +1468,30 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                                     && (tname == "mglyph"
                                                         || tname == "malignmark")));
                                         if html_inserted {
+                                            // Breakout pop + start-tag
+                                            // auto-close (mirrors the main
+                                            // scanner): a breakout pops plain
+                                            // foreign ancestors to the
+                                            // integration/HTML node first.
+                                            if breakout && !below_html && !at_integration {
+                                                pop_foreign_ancestors_for_breakout(
+                                                    &mut foreign_stack,
+                                                    &mut foreign_elem_stack,
+                                                    &mut foreign_html_open,
+                                                    &mut foreign_html_depths,
+                                                );
+                                            }
+                                            let auto_ok = foreign_html_auto_close(
+                                                &mut foreign_html_open,
+                                                &mut foreign_html_depths,
+                                                foreign_stack.len(),
+                                                if tname == "image" { "img" } else { &tname },
+                                            );
                                             // Raw-text/template entry symmetric
                                             // with the non-foreign branch below.
-                                            if tname == "script" {
+                                            if !auto_ok {
+                                                // Ignored token (second `form`).
+                                            } else if tname == "script" {
                                                 template_nested = "script".to_string();
                                                 template_script_escape = 0;
                                             } else if tname == "template" {
@@ -1188,13 +1532,22 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                                                 || v == "application/xhtml+xml")
                                                     },
                                                 );
-                                            let ns_root = foreign_stack
+                                            let parent_ns = foreign_elem_stack
                                                 .last()
-                                                .map(|s| s.as_str())
-                                                .unwrap_or("");
+                                                .map(|(_, _, ns)| ns.clone())
+                                                .unwrap_or_else(|| {
+                                                    foreign_stack
+                                                        .last()
+                                                        .cloned()
+                                                        .unwrap_or_default()
+                                                });
                                             let kind =
-                                                integration_kind(ns_root, &tname, encoding_html);
-                                            foreign_elem_stack.push((tname.clone(), kind));
+                                                integration_kind(&parent_ns, &tname, encoding_html);
+                                            foreign_elem_stack.push((
+                                                tname.clone(),
+                                                kind,
+                                                parent_ns,
+                                            ));
                                         }
                                     } else if tname == "script" {
                                         template_nested = "script".to_string();
@@ -1240,7 +1593,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                                 foreign_stack.truncate(pos);
                                                 if let Some(pos) = foreign_elem_stack
                                                     .iter()
-                                                    .rposition(|(n, _)| n == &tname)
+                                                    .rposition(|(n, _, _)| n == &tname)
                                                 {
                                                     foreign_elem_stack.truncate(pos);
                                                 }
@@ -1252,41 +1605,59 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                     {
                                         template_depth -= 1;
                                     } else if !foreign_stack.is_empty() {
-                                        // In-body any-other end-tag rule
-                                        // (mirrors the main scanner): walk
-                                        // the current root's HTML stack from
-                                        // the top; a SPECIAL element above
-                                        // the match ignores the token, an
-                                        // unmatched end tag truncates nothing.
-                                        let mut matched: Option<usize> = None;
-                                        for idx in (0..foreign_html_open.len()).rev() {
-                                            if foreign_html_depths[idx] != foreign_stack.len() {
-                                                break;
-                                            }
-                                            if foreign_html_open[idx] == tname {
-                                                matched = Some(idx);
-                                                break;
-                                            }
-                                            if SPECIAL_HTML_TAGS
-                                                .contains(&foreign_html_open[idx].as_str())
-                                            {
-                                                break;
-                                            }
-                                        }
-                                        if let Some(pos) = matched {
-                                            foreign_html_open.truncate(pos);
-                                            foreign_html_depths.truncate(pos);
-                                        } else if tname != "br"
-                                            && tname != "p"
-                                            && !foreign_html_depths
-                                                .iter()
-                                                .any(|d| *d == foreign_stack.len())
+                                        // End-tag rules (mirrors the main
+                                        // scanner): `</br>`/`</p>` are
+                                        // end-tag breakouts from a plain
+                                        // foreign current node; specific end
+                                        // tags generate implied end tags and
+                                        // pop through their match; any-other
+                                        // end tags are ignored through a
+                                        // SPECIAL element above the match.
+                                        let below_now = foreign_html_depths
+                                            .iter()
+                                            .any(|d| *d == foreign_stack.len());
+                                        let cur_kind_now = foreign_elem_stack
+                                            .last()
+                                            .map(|(_, k, _)| *k)
+                                            .unwrap_or(0);
+                                        if (tname == "br" || tname == "p")
+                                            && !below_now
+                                            && cur_kind_now == 0
                                         {
-                                            if let Some(pos) = foreign_elem_stack
-                                                .iter()
-                                                .rposition(|(n, _)| n == &tname)
+                                            pop_foreign_ancestors_for_breakout(
+                                                &mut foreign_stack,
+                                                &mut foreign_elem_stack,
+                                                &mut foreign_html_open,
+                                                &mut foreign_html_depths,
+                                            );
+                                            if tname == "p" {
+                                                handle_foreign_html_end_tag(
+                                                    &mut foreign_html_open,
+                                                    &mut foreign_html_depths,
+                                                    foreign_stack.len(),
+                                                    &tname,
+                                                    &SPECIAL_HTML_TAGS,
+                                                );
+                                            }
+                                        } else {
+                                            let matched = handle_foreign_html_end_tag(
+                                                &mut foreign_html_open,
+                                                &mut foreign_html_depths,
+                                                foreign_stack.len(),
+                                                &tname,
+                                                &SPECIAL_HTML_TAGS,
+                                            );
+                                            if !matched
+                                                && tname != "br"
+                                                && tname != "p"
+                                                && !below_now
                                             {
-                                                foreign_elem_stack.truncate(pos);
+                                                if let Some(pos) = foreign_elem_stack
+                                                    .iter()
+                                                    .rposition(|(n, _, _)| n == &tname)
+                                                {
+                                                    foreign_elem_stack.truncate(pos);
+                                                }
                                             }
                                         }
                                     }
@@ -1422,12 +1793,19 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                     // HTML element the current node is that element);
                     // HTML elements of OUTER roots (depth < current) do
                     // not count — below-HTML resets per nested root.
-                    let cur_kind = foreign_elem_stack.last().map(|(_, k)| *k).unwrap_or(0);
+                    let cur_kind = foreign_elem_stack.last().map(|(_, k, _)| *k).unwrap_or(0);
                     let below_html = foreign_html_open
                         .iter()
                         .zip(foreign_html_depths.iter())
                         .any(|(_, d)| *d == foreign_stack.len());
                     let at_integration_point = !below_html && cur_kind != 0;
+                    // A `<frameset>` token processed as HTML while
+                    // frameset-ok is "not ok" is ignored outright: it must
+                    // neither latch frameset context nor be inserted below.
+                    let frameset_ignored = !tag_closing
+                        && tag_name == "frameset"
+                        && !frameset_ok
+                        && (!was_foreign || below_html || at_integration_point);
                     if tag_closing {
                         if tag_name == "svg" || tag_name == "math" {
                             // Only pop the matching foreign element when the
@@ -1443,45 +1821,60 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                         foreign_html_depths.truncate(hpos);
                                     }
                                     foreign_stack.truncate(pos);
-                                    if let Some(pos) =
-                                        foreign_elem_stack.iter().rposition(|(n, _)| n == &tag_name)
+                                    if let Some(pos) = foreign_elem_stack
+                                        .iter()
+                                        .rposition(|(n, _, _)| n == &tag_name)
                                     {
                                         foreign_elem_stack.truncate(pos);
                                     }
                                 }
                             }
                         } else if was_foreign {
-                            // In-body any-other end-tag rule: walk the
-                            // current root's HTML stack from the top —
-                            // through a SPECIAL element the token is
-                            // ignored, and an unmatched end tag truncates
-                            // nothing (no popping through specials).
-                            let mut matched: Option<usize> = None;
-                            for idx in (0..foreign_html_open.len()).rev() {
-                                if foreign_html_depths[idx] != foreign_stack.len() {
-                                    break;
+                            // `</br>`/`</p>` from a plain foreign current
+                            // node are end-tag BREAKOUTS: pop foreign
+                            // ancestors to the integration/HTML node, then
+                            // process in-body (a br is inserted void; a p
+                            // is closed if one is open there). All other
+                            // end tags use the HTML segment rules: specific
+                            // tags generate implied end tags and pop
+                            // through their match, any-other tags are
+                            // ignored through a SPECIAL element above the
+                            // match; an unmatched tag on a plain foreign
+                            // current node pops the foreign element stack.
+                            if (tag_name == "br" || tag_name == "p")
+                                && !below_html
+                                && !at_integration_point
+                            {
+                                pop_foreign_ancestors_for_breakout(
+                                    &mut foreign_stack,
+                                    &mut foreign_elem_stack,
+                                    &mut foreign_html_open,
+                                    &mut foreign_html_depths,
+                                );
+                                if tag_name == "p" {
+                                    handle_foreign_html_end_tag(
+                                        &mut foreign_html_open,
+                                        &mut foreign_html_depths,
+                                        foreign_stack.len(),
+                                        &tag_name,
+                                        &SPECIAL_HTML_TAGS,
+                                    );
                                 }
-                                if foreign_html_open[idx] == tag_name {
-                                    matched = Some(idx);
-                                    break;
-                                }
-                                if SPECIAL_HTML_TAGS.contains(&foreign_html_open[idx].as_str()) {
-                                    break;
-                                }
-                            }
-                            if let Some(pos) = matched {
-                                foreign_html_open.truncate(pos);
-                                foreign_html_depths.truncate(pos);
-                            } else if !below_html && tag_name != "br" && tag_name != "p" {
-                                // Foreign descendant end tag: pop the
-                                // foreign element stack at the match.
-                                // (`</br>`/`</p>` are end-tag BREAKOUTS,
-                                // processed in-body above and never pop a
-                                // foreign element.)
-                                if let Some(pos) =
-                                    foreign_elem_stack.iter().rposition(|(n, _)| n == &tag_name)
-                                {
-                                    foreign_elem_stack.truncate(pos);
+                            } else {
+                                let matched = handle_foreign_html_end_tag(
+                                    &mut foreign_html_open,
+                                    &mut foreign_html_depths,
+                                    foreign_stack.len(),
+                                    &tag_name,
+                                    &SPECIAL_HTML_TAGS,
+                                );
+                                if !matched && !below_html && tag_name != "br" && tag_name != "p" {
+                                    if let Some(pos) = foreign_elem_stack
+                                        .iter()
+                                        .rposition(|(n, _, _)| n == &tag_name)
+                                    {
+                                        foreign_elem_stack.truncate(pos);
+                                    }
                                 }
                             }
                         }
@@ -1492,8 +1885,23 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                         // (the rposition truncate above), never the outer.
                         // The nested root resets below-HTML for its subtree
                         // (outer HTML entries carry a smaller depth).
+                        // Actual namespace (see the template scanner): only
+                        // a root inserted from HTML content (not foreign,
+                        // or at/below an HTML node) is a genuine element of
+                        // its tag namespace; under a plain foreign current
+                        // node the new element takes that node's namespace
+                        // (an `svg` in MathML content is a MathML element,
+                        // so a `desc` below it is a MathML desc).
+                        let actual_ns = if was_foreign && !at_integration_point && !below_html {
+                            foreign_elem_stack
+                                .last()
+                                .map(|(_, _, ns)| ns.clone())
+                                .unwrap_or_else(|| tag_name.clone())
+                        } else {
+                            tag_name.clone()
+                        };
                         foreign_stack.push(tag_name.clone());
-                        foreign_elem_stack.push((tag_name.clone(), 0));
+                        foreign_elem_stack.push((tag_name.clone(), 0, actual_ns));
                     } else if tag_name == "svg" || tag_name == "math" {
                         // Self-closing svg/math pops IMMEDIATELY wherever
                         // it appears (incl. at/below an integration
@@ -1511,11 +1919,12 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                         let breakout = font_breakout || BREAKOUT_TAGS.contains(&tag_name.as_str());
                         // mglyph/malignmark never process as HTML at a
                         // MathML text integration point.
-                        let html_inserted = below_html
-                            || breakout
-                            || (at_integration_point
-                                && !(cur_kind == 2
-                                    && (tag_name == "mglyph" || tag_name == "malignmark")));
+                        let html_inserted = !frameset_ignored
+                            && (below_html
+                                || breakout
+                                || (at_integration_point
+                                    && !(cur_kind == 2
+                                        && (tag_name == "mglyph" || tag_name == "malignmark"))));
                         if html_inserted {
                             // An HTML element inside foreign content becomes
                             // the current node until its end tag. The
@@ -1533,13 +1942,32 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                             } else {
                                 &tag_name
                             };
-                            if !VOID_HTML_TAGS.contains(&eff_name)
+                            // Breakout pop (spec: pop foreign ancestors
+                            // until the current node is an integration
+                            // point or an HTML element), then start-tag
+                            // auto-close in the HTML segment.
+                            if breakout && !below_html && !at_integration_point {
+                                pop_foreign_ancestors_for_breakout(
+                                    &mut foreign_stack,
+                                    &mut foreign_elem_stack,
+                                    &mut foreign_html_open,
+                                    &mut foreign_html_depths,
+                                );
+                            }
+                            let auto_ok = foreign_html_auto_close(
+                                &mut foreign_html_open,
+                                &mut foreign_html_depths,
+                                foreign_stack.len(),
+                                eff_name,
+                            );
+                            if auto_ok
+                                && !VOID_HTML_TAGS.contains(&eff_name)
                                 && (!self_closing || solidus_ignored)
                             {
                                 foreign_html_open.push(eff_name.to_string());
                                 foreign_html_depths.push(foreign_stack.len());
                             }
-                        } else if !self_closing {
+                        } else if !self_closing && !frameset_ignored {
                             // A foreign element of the enclosing root's
                             // namespace: track it (with its integration
                             // kind) as the current foreign node.
@@ -1550,9 +1978,14 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                             && (v == "text/html" || v == "application/xhtml+xml")
                                     },
                                 );
-                            let ns_root = foreign_stack.last().map(|s| s.as_str()).unwrap_or("");
-                            let kind = integration_kind(ns_root, &tag_name, encoding_html);
-                            foreign_elem_stack.push((tag_name.clone(), kind));
+                            let parent_ns = foreign_elem_stack
+                                .last()
+                                .map(|(_, _, ns)| ns.clone())
+                                .unwrap_or_else(|| {
+                                    foreign_stack.last().cloned().unwrap_or_default()
+                                });
+                            let kind = integration_kind(&parent_ns, &tag_name, encoding_html);
+                            foreign_elem_stack.push((tag_name.clone(), kind, parent_ns));
                         }
                     }
                     // Current-node check: an HTML element opened inside
@@ -1567,16 +2000,57 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                             .iter()
                             .zip(foreign_html_depths.iter())
                             .any(|(_, d)| *d == foreign_stack.len())
-                        || foreign_elem_stack.last().is_some_and(|(_, k)| *k != 0);
-                    if !tag_closing && current_is_html && tag_name == "frameset" {
+                        || foreign_elem_stack.last().is_some_and(|(_, k, _)| *k != 0);
+                    // Frameset-ok bookkeeping: a start tag processed as
+                    // HTML (top-level, at/below an HTML node, or a breakout)
+                    // sets frameset-ok to "not ok" — except head-content
+                    // tags and the frameset token itself, which consults
+                    // the flag first. The latch fires only while ok.
+                    let breakout_now = was_foreign
+                        && !below_html
+                        && !at_integration_point
+                        && (tag_name == "font"
+                            && tag_attrs(&lower_bytes[cur_tag_start..i])
+                                .iter()
+                                .any(|(n, _)| matches!(n.as_str(), "color" | "face" | "size"))
+                            || BREAKOUT_TAGS.contains(&tag_name.as_str()));
+                    let processed_as_html = !tag_closing && (current_is_html || breakout_now);
+                    if processed_as_html && frameset_ok && tag_name == "frameset" {
                         // Bounded frameset-context latch (see the variable
                         // declaration): script tags from here on are ignored
                         // tokens, in frameset and in after-frameset alike.
                         frameset_context = true;
                     }
+                    if processed_as_html
+                        && !matches!(
+                            tag_name.as_str(),
+                            "html"
+                                | "head"
+                                | "body"
+                                | "frameset"
+                                | "base"
+                                | "link"
+                                | "meta"
+                                | "script"
+                                | "style"
+                                | "title"
+                                | "noscript"
+                                | "template"
+                        )
+                    {
+                        frameset_ok = false;
+                    }
                     if !tag_closing
                         && current_is_html
                         && !frameset_context
+                        // RCDATA for `title` only when the title element is
+                        // in the HTML namespace: a foreign (SVG/MathML)
+                        // title is parsed as foreign content, its contents
+                        // are elements/text — not RCDATA.
+                        && (tag_name != "title"
+                            || !was_foreign
+                            || below_html
+                            || at_integration_point)
                         && RAW_TEXT_TAGS.contains(&tag_name.as_str())
                     {
                         raw_end = format!("</{tag_name}").into_bytes();
@@ -1607,6 +2081,10 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             // the HTML namespace `<![CDATA[` (any case) is a bogus comment
             // ending at the first `>`, as are other `<!…`/`<?…` constructs.
             if !foreign_stack.is_empty()
+                && !foreign_html_open
+                    .iter()
+                    .zip(foreign_html_depths.iter())
+                    .any(|(_, d)| *d == foreign_stack.len())
                 && html
                     .as_bytes()
                     .get(i..)
@@ -1658,6 +2136,16 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 // open markup. Opening a tag here would swallow a following
                 // real tag as bogus attributes.
                 if !lower_bytes.get(j).is_some_and(|b| b.is_ascii_alphabetic()) {
+                    if !matches!(lower_bytes[i], b' ' | b'\t' | b'\n' | 0x0C | b'\r')
+                        && (foreign_stack.is_empty()
+                            || foreign_html_open
+                                .iter()
+                                .zip(foreign_html_depths.iter())
+                                .any(|(_, d)| *d == foreign_stack.len())
+                            || foreign_elem_stack.last().is_some_and(|(_, k, _)| *k != 0))
+                    {
+                        frameset_ok = false;
+                    }
                     i += 1;
                     continue;
                 }
@@ -1677,6 +2165,16 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 i = j;
                 continue;
             }
+            if !matches!(lower_bytes[i], b' ' | b'\t' | b'\n' | 0x0C | b'\r')
+                && (foreign_stack.is_empty()
+                    || foreign_html_open
+                        .iter()
+                        .zip(foreign_html_depths.iter())
+                        .any(|(_, d)| *d == foreign_stack.len())
+                    || foreign_elem_stack.last().is_some_and(|(_, k, _)| *k != 0))
+            {
+                frameset_ok = false;
+            }
             i += 1;
         }
         // The marker must sit inside the script start tag as the value of its
@@ -1692,16 +2190,26 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             TagAttrState::QuotedValue(q) => value_is_first_id && at > 0 && lower_bytes[at - 1] == q,
             _ => value_is_first_id,
         };
-        // A `<script>` inside foreign content (svg/math) is a foreign
-        // element, not an HTML script element: never a marker carrier.
+        // A `<script>` whose current node is a PLAIN foreign element
+        // (svg/math) is a foreign element, not an HTML script element:
+        // never a marker carrier. On an HTML current node — top-level,
+        // below an HTML element inside foreign content, or at an
+        // integration point, where the script token is processed as
+        // HTML — it IS an HTML script element and can carry the marker.
         // The same holds in frameset context (script tokens are ignored
         // there). On a hit, report the script tag's start as tracked by
         // this forward scan (comment/rawtext/template state included), so
         // callers never re-derive it with a state-free backward search.
+        let current_node_is_html = foreign_stack.is_empty()
+            || foreign_html_open
+                .iter()
+                .zip(foreign_html_depths.iter())
+                .any(|(_, d)| *d == foreign_stack.len())
+            || foreign_elem_stack.last().is_some_and(|(_, k, _)| *k != 0);
         if in_tag
             && tag_name == "script"
             && !tag_closing
-            && foreign_stack.is_empty()
+            && current_node_is_html
             && !frameset_context
             && quote_ok
         {
@@ -2195,21 +2703,60 @@ mod tests {
             // a `<script>` under `<svg>` in template contents is a foreign
             // element, not HTML script data.
             "<template><svg><script id=\"valve-ssr-data\">{}</script></svg></template>",
+            // Opposite-namespace insertion: the `svg` element inside MathML
+            // content is a MathML element, so the `desc` below it is a
+            // MathML desc (plain foreign), and the script under it is a
+            // foreign element, not a marker.
+            "<math><svg><desc><script id=\"valve-ssr-data\">{}</script></desc></svg></math>",
+            // MathML `title` is a plain foreign element (no RCDATA, no
+            // integration point): the script under it stays foreign.
+            "<math><title><script id=\"valve-ssr-data\">{}</script></title></math>",
+            // annotation-xml without an HTML encoding is not an HTML
+            // integration point.
+            "<math><annotation-xml encoding=\"text/plain\"><script id=\"valve-ssr-data\">{}</script></annotation-xml></math>",
             // Double-escaped script data inside a template: the inner
             // `</script>` only drops back to single-escaped.
             "<template><script><!--<script></script><script id=\"valve-ssr-data\">{}</script>--></script></template>",
-            // `</svg>` is ignored while a special HTML element (`div` here)
-            // is the current node inside the foreign content: the marker
-            // script that follows is still foreign.
-            "<svg><div></svg><script id=\"valve-ssr-data\">{}</script></div></svg>",
-            // Same rule for a NON-special breakout element (`span`): it is
-            // on the open-element stack below the integration point, so
-            // `</svg>` is ignored and the marker script stays foreign.
-            "<svg><span></svg><script id=\"valve-ssr-data\">{}</script></span></svg>",
+            // `</svg>` is ignored while an HTML element inserted AT an
+            // integration point (`div` inside `foreignObject` here) is the
+            // current node: the marker script below it is still inside
+            // that HTML element — but as an HTML script it WOULD be a real
+            // marker, so this shapes as a positive case below instead of a
+            // decoy. (Breakout elements like `div`/`span` directly under
+            // `<svg>` pop the foreign ancestors and become HTML content
+            // outright — likewise positive, asserted below.)
         ] {
             let page = parse_browse_page(&format!("{decoy}{real}"))
                 .unwrap_or_else(|e| panic!("decoy {decoy:?} accepted as marker: {e}"));
             assert_eq!(page.items.len(), 1, "decoy: {decoy}");
+            assert_eq!(page.items[0].preview.title, "Ocean");
+        }
+        // Positive foreign-content cases: a marker script on an HTML
+        // current node inside foreign content IS an HTML script element —
+        // below an HTML element inserted at an integration point
+        // (`div` in `foreignObject`), directly at an integration point,
+        // and inside a breakout element (`div`/`span` under `<svg>` pop
+        // the foreign ancestors and become HTML content).
+        for positive in [
+            format!("<svg><foreignObject><div>{real}</div></foreignObject></svg>"),
+            format!("<svg><foreignObject>{real}</foreignObject></svg>"),
+            format!("<svg><div>{real}</div></svg>"),
+            format!("<svg><span>{real}</span></svg>"),
+            // MathML text integration point (`mi`): script is HTML there.
+            format!("<math><mi>{real}</mi></math>"),
+            // MathML annotation-xml with HTML encoding is an HTML
+            // integration point (not a text integration point).
+            format!("<math><annotation-xml encoding=\"text/html\">{real}</annotation-xml></math>"),
+            // SVG `title` is an HTML integration point but NOT RCDATA: a
+            // script token inside it is processed as HTML.
+            format!("<svg><title>{real}</title></svg>"),
+            // Frameset-ok is "not ok" after the div, so the frameset token
+            // is ignored and the real marker inside it still counts.
+            format!("<div></div><frameset>{real}</frameset>"),
+        ] {
+            let page = parse_browse_page(&positive)
+                .unwrap_or_else(|e| panic!("positive case {positive:?} rejected: {e}"));
+            assert_eq!(page.items.len(), 1, "positive: {positive}");
             assert_eq!(page.items[0].preview.title, "Ocean");
         }
         // Frameset context: script tokens are ignored in frameset /

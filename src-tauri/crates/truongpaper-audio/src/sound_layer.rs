@@ -259,41 +259,128 @@ impl<B: Backend> SceneSoundPlayer<B> {
         self.play_plans(plans)
     }
 
-    /// Decodes and plays each plan, replacing anything currently playing. Returns the
-    /// number of sounds that started.
+    /// Plays `plans` diff-only against whatever is already playing, matched by
+    /// object name: a layer whose intended first candidate is unchanged (same
+    /// path and bytes) keeps playing at its current sample position — a
+    /// volume-only change just updates the gain (and the stored plan, which
+    /// `set_paused(false)`/advance read) without restarting it. A layer with a
+    /// changed sound is retuned (the new candidate starts, then the old handle
+    /// stops), layers absent from `plans` are stopped, and new layers start.
+    /// Returns the number of active layers afterwards.
     pub fn play_plans(&mut self, plans: Vec<SoundLayerPlan>) -> usize {
-        self.stop_all();
         if let Some(first) = plans.first() {
             self.master_volume = first.master_volume;
         }
-        let mut started = 0;
+        let mut old_layers: Vec<Option<ActiveLayer>> = std::mem::take(&mut self.layers)
+            .into_iter()
+            .map(Some)
+            .collect();
+        let mut result: Vec<ActiveLayer> = Vec::new();
         for plan in plans {
-            // Try candidates in play order until one decodes and plays. The plan is
-            // MOVED into the active layer (no deep clone of its candidate bytes).
-            let mut played = None;
-            for index in 0..plan.candidates.len() {
-                if let Some(handle) = self.play_candidate(&plan, index) {
-                    played = Some((handle, index));
-                    break;
+            let match_idx = old_layers.iter().position(|l| {
+                l.as_ref()
+                    .is_some_and(|layer| layer.plan.object_name == plan.object_name)
+            });
+            match match_idx {
+                Some(idx) => {
+                    let mut old = old_layers[idx].take().expect("matched layer present");
+                    // Unchanged iff the sound that would start now (the plan's
+                    // first candidate, which `play_candidate` tries first) is
+                    // the candidate this layer is on — compare by path + bytes
+                    // (re-planning re-reads files into fresh Arcs, so pointer
+                    // equality alone would restart every layer every time).
+                    // A layer in its inter-delay gap (Stopped with a pending
+                    // `next_at`) has no live candidate; keeping it is safe only
+                    // when its last candidate exists in the new list, and tick
+                    // then advances from its new index.
+                    let keep_index = {
+                        let cur = old.plan.candidates.get(old.index);
+                        let first = plan.candidates.first();
+                        match (cur, first) {
+                            (Some((cp, cb)), Some((fp, fb))) if cp == fp && cb == fb => {
+                                Some(0usize)
+                            }
+                            _ if old.next_at.is_some()
+                                && old.handle.state() == kira::sound::PlaybackState::Stopped =>
+                            {
+                                old.plan.candidates.get(old.index).and_then(|(cp, cb)| {
+                                    plan.candidates.iter().position(|(p, b)| p == cp && b == cb)
+                                })
+                            }
+                            _ => None,
+                        }
+                    };
+                    match keep_index {
+                        Some(new_index) => {
+                            old.index = new_index;
+                            old.plan = plan;
+                            if !self.paused
+                                && old.handle.state() != kira::sound::PlaybackState::Stopped
+                            {
+                                let volume =
+                                    effective_volume(old.plan.layer_volume, old.plan.master_volume);
+                                old.handle.set_volume(volume, Tween::default());
+                            }
+                            result.push(old);
+                        }
+                        None => {
+                            // Retune: start the new sound first, then stop the
+                            // old handle only once its replacement is playing
+                            // (a decode failure keeps no stale sound either way:
+                            // the old handle is stopped below).
+                            let mut played = None;
+                            for index in 0..plan.candidates.len() {
+                                if let Some(handle) = self.play_candidate(&plan, index) {
+                                    played = Some((handle, index));
+                                    break;
+                                }
+                            }
+                            old.handle.stop(Tween::default());
+                            match played {
+                                Some((handle, index)) => {
+                                    old.handle = handle;
+                                    old.index = index;
+                                    old.plan = plan;
+                                    old.next_at = None;
+                                    result.push(old);
+                                }
+                                None => tracing::warn!(
+                                    "Sound layer '{}': no candidate could be played",
+                                    plan.object_name
+                                ),
+                            }
+                        }
+                    }
                 }
-            }
-            match played {
-                Some((handle, index)) => {
-                    self.layers.push(ActiveLayer {
-                        handle,
-                        plan,
-                        index,
-                        next_at: None,
-                    });
-                    started += 1;
+                None => {
+                    let mut played = None;
+                    for index in 0..plan.candidates.len() {
+                        if let Some(handle) = self.play_candidate(&plan, index) {
+                            played = Some((handle, index));
+                            break;
+                        }
+                    }
+                    match played {
+                        Some((handle, index)) => result.push(ActiveLayer {
+                            handle,
+                            plan,
+                            index,
+                            next_at: None,
+                        }),
+                        None => tracing::warn!(
+                            "Sound layer '{}': no candidate could be played",
+                            plan.object_name
+                        ),
+                    }
                 }
-                None => tracing::warn!(
-                    "Sound layer '{}': no candidate could be played",
-                    plan.object_name
-                ),
             }
         }
-        started
+        for mut slot in old_layers.into_iter().flatten() {
+            slot.handle.stop(Tween::default());
+        }
+        let count = result.len();
+        self.layers = result;
+        count
     }
 
     fn play_candidate(&mut self, plan: &SoundLayerPlan, index: usize) -> Option<StaticSoundHandle> {
@@ -776,5 +863,33 @@ mod tests {
 
         player.stop_all();
         assert_eq!(player.active_sound_count(), 0);
+    }
+
+    #[test]
+    fn play_plans_diff_keeps_unchanged_and_retunes_changed_layers() {
+        let tmp = TempDir::new("diff");
+        let vfs = mount_sounds(&tmp);
+        let scene = parse_scene_json(SCENE).unwrap();
+        let manager = AudioManager::<MockBackend>::new(AudioManagerSettings::default()).unwrap();
+        let mut player = SceneSoundPlayer::from_manager(manager);
+        let mut rng = StdRng::seed_from_u64(5);
+        let plans = plan_scene_sounds(&vfs, &scene.objects, &UserPropertyMap::new(), 1.0, &mut rng);
+        assert_eq!(player.play_plans(plans.clone()), 2);
+        // Identical re-plan (fresh byte Arcs from a new VFS pass, same content):
+        // both layers keep playing without a restart; a volume-only change
+        // lands on the stored plan of the kept layer.
+        let mut replans =
+            plan_scene_sounds(&vfs, &scene.objects, &UserPropertyMap::new(), 1.0, &mut rng);
+        replans[0].layer_volume = 0.25;
+        replans[0].volume = effective_volume(0.25, 1.0);
+        assert_eq!(player.play_plans(replans), 2);
+        assert_eq!(player.active_sound_count(), 2);
+        assert_eq!(player.layers[0].plan.layer_volume, 0.25);
+        // Dropping a layer stops it; the remaining (unchanged) layer keeps going.
+        let kept = plans.into_iter().take(1).collect::<Vec<_>>();
+        assert_eq!(player.play_plans(kept), 1);
+        assert_eq!(player.layers.len(), 1);
+        assert_eq!(player.active_sound_count(), 1);
+        player.stop_all();
     }
 }

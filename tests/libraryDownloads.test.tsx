@@ -96,11 +96,28 @@ describe('Library downloads', () => {
       useAppStore.setState({ downloadsById: { '456': { workshopId: '456', title: 'Broken Peaks', progressPercent: 30, state: 'error', error: 'No space left' } } });
     });
     const failed = (await screen.findByText('Broken Peaks')).closest('article')!;
+    // UNFOCUSED-dismiss no-steal leg first: focus sits on a real control
+    // (the All filter) while Dismiss is clicked programmatically — the
+    // card unmounts, but focus RECOVERY must not steal focus to Search
+    // (it only reclaims focus actually lost to <body>).
+    const allFilter = screen.getByRole('button', { name: 'All' });
+    allFilter.focus();
+    expect(document.activeElement).toBe(allFilter);
+    await act(async () => { fireEvent.click(within(failed).getByRole('button', { name: 'Dismiss' })); });
+    expect(screen.queryByText('Broken Peaks')).toBeNull();
+    expect(useAppStore.getState().downloadsById['456']).toBeUndefined();
+    expect(document.activeElement).toBe(allFilter);
+    expect(document.activeElement).not.toBe(screen.getByRole('textbox', { name: 'Search library' }));
+    // Re-seed the same failure for the FOCUSED-dismiss leg below.
+    await act(async () => {
+      useAppStore.setState({ downloadsById: { '456': { workshopId: '456', title: 'Broken Peaks', progressPercent: 30, state: 'error', error: 'No space left' } } });
+    });
+    const failedAgain = (await screen.findByText('Broken Peaks')).closest('article')!;
     // Focus Dismiss first: dismissing unmounts the focused button, so focus
     // must be RECOVERED to the Search box (not dropped on <body>) — asserted
     // after the click below, with the pre-click focus pinned here so the
     // recovery cannot pass vacuously from focus never having been on Dismiss.
-    const dismissBtn = within(failed).getByRole('button', { name: 'Dismiss' }) as HTMLButtonElement;
+    const dismissBtn = within(failedAgain).getByRole('button', { name: 'Dismiss' }) as HTMLButtonElement;
     dismissBtn.focus();
     expect(document.activeElement).toBe(dismissBtn);
     await act(async () => { fireEvent.click(dismissBtn); });

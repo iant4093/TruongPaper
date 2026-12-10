@@ -361,7 +361,17 @@ export const PageJump: React.FC<{ page: number; totalPages: number; disabled?: b
       <input type="text" inputMode="numeric" aria-label="Workshop page number" value={draft} disabled={disabled}
         size={Math.max(2, String(totalPages).length)}
         onChange={(e) => setDraft(e.target.value.replace(/[^0-9]/g, '').slice(0, 5))}
-        onBlur={go}
+        onBlur={(e) => {
+          // Tab path: focus moving to the pager's Prev/Next buttons must not
+          // blur-commit — the commit's loading state would disable the very
+          // button being focused, dropping focus to <body>. Step buttons
+          // flush the typed draft themselves (paginationBasePage), so
+          // skipping the commit here still steps from the typed page.
+          const next = e.relatedTarget as Node | null;
+          const pager = e.currentTarget.closest('.workshop-pagination');
+          if (next && pager?.contains(next)) return;
+          go();
+        }}
         onFocus={(e) => e.target.select()} />
       of {totalPages.toLocaleString()}
     </label>

@@ -234,6 +234,12 @@
   // listeners whose marker property cannot be defined (those previously
   // accumulated a fresh pair of watchers on every assignment).
   const instrumentedListeners = new WeakSet();
+  // Active watcher count per listener (one watcher per method, so normally
+  // two). A stopping watcher must not delete the shared instrumented
+  // WeakSet entry/marker while its sibling watcher for the same listener
+  // is still active: the entry is cleared only when the last watcher for
+  // that listener stops (refcount reaches zero).
+  const listenerWatcherCounts = new WeakMap();
   // Per-listener method boxes (`own` below), kept across a watcher
   // stop/reassignment cycle: reusing the same box preserves whether the
   // method was an own assignment or a prototype method. Recapturing on
@@ -324,7 +330,12 @@
             if (freshPerAccess) continue;
           }
         }
-        fn.call(listener, payload);
+        // Record the attempt BEFORE invoking the callback: a callback that
+        // reentrantly reassigns the same listener/method triggers setter
+        // replay synchronously, and that inner replay must see this attempt
+        // (per-fn and fn-agnostic records, exact payload passed) instead of
+        // duplicate-applying. On throw the catch below keeps/adds the
+        // attempt records per the round-13 semantics there.
         recordDelivery(listener, name, effectiveFn, payload);
         // Also record the watcher-replay marker (shared dedupe): a getter
         // returning a fresh bound function per access defeats fn-identity
@@ -332,6 +343,7 @@
         // watcher would replay the same payload again on its next tick.
         // Recorded with the exact payload passed, like the per-fn record.
         recordWatcherReplay(listener, name, payload);
+        fn.call(listener, payload);
       } catch (err) {
         // Mark the attempt per-fn (like accessor replay) as well as
         // fn-agnostically (per method name): a stable throwing fn must not
@@ -341,13 +353,16 @@
         // records the merged buffered payload: watcher/setter replay checks
         // that identity, and retrying a throwing method with the buffered
         // payload would duplicate its partial init.
+        // Only a function that actually existed (and was called) earns a
+        // watcher record: a getter that threw before yielding any fn must
+        // not mark this payload as attempted for the method.
         if (typeof fn === 'function') {
           const recordFn = typeof effectiveFn === 'function' ? effectiveFn : fn;
           recordDelivery(listener, name, recordFn, payload);
           if (deliveredPayload !== payload) recordDelivery(listener, name, recordFn, deliveredPayload);
+          recordWatcherReplay(listener, name, payload);
+          if (deliveredPayload !== payload) recordWatcherReplay(listener, name, deliveredPayload);
         }
-        recordWatcherReplay(listener, name, payload);
-        if (deliveredPayload !== payload) recordWatcherReplay(listener, name, deliveredPayload);
         console.error('[TruongPaper WebBridge] ' + name + ' error:', err);
       }
     }
@@ -438,13 +453,18 @@
         // getter/setter pair) that stored a wrapped/bound version readable
         // via the getter, the getter result is the method a plain read of
         // the property would now return, so dispatch must use it rather
-        // than the raw boxed assignment. The prototype getter is looked up
-        // live (it may have been gained/replaced since instrumentation).
-        // A getter that yields no function (side-effect-only setter) or
-        // throws keeps the boxed value, preserving delivery.
+        // than the raw boxed assignment. The prototype getter is consulted
+        // only when a prototype setter existed AT ASSIGNMENT TIME (the
+        // `hadPrototypeSetterAtAssignment` flag recorded by our setter):
+        // without a setter then, the assignment never ran through a
+        // foreign setter, so a prototype getter gained/present later must
+        // not override the boxed value. The getter itself is looked up
+        // live. A getter that yields no function (side-effect-only
+        // setter) or throws keeps the boxed value, preserving delivery.
         if (own.hasOwn) {
           const effectiveGetter = own.sourceGetter ||
-            (own.sourceSetterFromPrototype ? findPrototypeGetter(listener, name) : undefined);
+            (own.sourceSetterFromPrototype && own.hadPrototypeSetterAtAssignment
+              ? findPrototypeGetter(listener, name) : undefined);
           if (effectiveGetter) {
             try {
               const fromGetter = unwrapFallbackWrapper(effectiveGetter.call(listener));
@@ -530,17 +550,43 @@
     } catch (err) {
       lastSeen = undefined;
     }
+    let stopped = false;
+    // Join this listener's watcher refcount (see `listenerWatcherCounts`).
+    try {
+      let rec = listenerWatcherCounts.get(listener);
+      if (!rec) {
+        rec = { count: 0 };
+        listenerWatcherCounts.set(listener, rec);
+      }
+      rec.count += 1;
+    } catch (err) { /* best-effort refcounting */ }
+    const releaseWatcher = (clearInstrumented) => {
+      try {
+        const rec = listenerWatcherCounts.get(listener);
+        if (!rec) return;
+        rec.count -= 1;
+        if (rec.count > 0) return; // sibling watcher still active: keep entry
+        listenerWatcherCounts.delete(listener);
+      } catch (err) { return; }
+      if (!clearInstrumented) return;
+      // Last watcher for this listener stopped: allow a later
+      // reassignment of this same listener to be instrumented (and
+      // watched) again — without clearing, the instrumented marker/
+      // WeakSet entry made re-instrumentation a no-op and no watcher
+      // ever restarted.
+      try { instrumentedListeners.delete(listener); } catch (err) { /* best-effort */ }
+      try { delete listener.__truongpaperPropsInstrumented; } catch (err) { /* best-effort */ }
+    };
     try {
       const timer = setInterval(() => {
         try {
+          if (stopped) return;
           if (propertyListener !== listener) {
-            clearInterval(timer);
-            // Allow a later reassignment of this same listener to be
-            // instrumented (and watched) again: without clearing, the
-            // instrumented marker/WeakSet entry made re-instrumentation a
-            // no-op and this watcher never restarted.
-            try { instrumentedListeners.delete(listener); } catch (err) { /* best-effort */ }
-            try { delete listener.__truongpaperPropsInstrumented; } catch (err) { /* best-effort */ }
+            stopped = true;
+            try { clearInterval(timer); } catch (err) { /* best-effort */ }
+            // Clears the shared instrumented entry only when no sibling
+            // watcher for this listener remains active (refcount).
+            releaseWatcher(true);
             return;
           }
           const current = resolveListenerMethod(listener, name, own);
@@ -564,9 +610,12 @@
           } catch (err) { freshPerAccess = false; }
           if (freshPerAccess && watcherReplayMatches(listener, name, payload)) return;
           try {
-            current.call(listener, payload);
+            // Record the attempt before invoking (see `deliverProperties`):
+            // a reentrant reassignment during the callback must not
+            // duplicate-apply via the inner accessor replay.
             recordDelivery(listener, name, current, payload);
             recordWatcherReplay(listener, name, payload);
+            current.call(listener, payload);
           } catch (err) {
             // Mark the attempt per-fn (like accessor replay) as well as
             // fn-agnostically (per method name + payload): a throwing
@@ -580,7 +629,14 @@
           }
         } catch (err) { /* the watcher must never break the page */ }
       }, 50);
-    } catch (err) { /* no timers in this environment: dispatch-time delivery still works */ }
+    } catch (err) {
+      // No timers in this environment: dispatch-time delivery still works.
+      // This watcher never started, so it must not hold a refcount share.
+      // It never became the active watcher, so it does not clear the
+      // instrumented entry either.
+      stopped = true;
+      releaseWatcher(false);
+    }
   };
   const instrumentPropertyListener = (listener) => {
     if (!listener || (typeof listener !== 'object' && typeof listener !== 'function')) return;
@@ -618,7 +674,7 @@
         own = boxes && boxes[name];
       } catch (err) { own = undefined; }
       if (!own) {
-        own = { hasOwn: false, value: undefined, getter: undefined, sourceGetter: undefined, sourceSetter: undefined, sourceSetterFromPrototype: false, setter: undefined, callingSourceSetter: false };
+        own = { hasOwn: false, value: undefined, getter: undefined, sourceGetter: undefined, sourceSetter: undefined, sourceSetterFromPrototype: false, hadPrototypeSetterAtAssignment: false, setter: undefined, callingSourceSetter: false };
         try {
           let boxes = listenerMethodOwn.get(listener);
           if (!boxes) {
@@ -654,6 +710,7 @@
           // never calls it), so there is no foreign setter to preserve.
           own.sourceSetter = undefined;
           own.sourceSetterFromPrototype = false;
+          own.hadPrototypeSetterAtAssignment = false;
         } else if (existing && existing.get && existing.get !== own.getter) {
           own.sourceGetter = existing.get;
           // Getter+setter foreign accessor: installing our accessor below
@@ -666,6 +723,7 @@
           // accessor, which shadows the prototype: never recapture a
           // prototype setter in its place.
           own.sourceSetterFromPrototype = false;
+          own.hadPrototypeSetterAtAssignment = false;
           own.hasOwn = false;
           own.value = undefined;
         } else if (existing && !existing.get && existing.set) {
@@ -678,6 +736,7 @@
           own.sourceGetter = undefined;
           own.sourceSetter = undefined;
           own.sourceSetterFromPrototype = false;
+          own.hadPrototypeSetterAtAssignment = false;
           preserveForeignSetter = true;
         } else if (!existing) {
           own.hasOwn = false;
@@ -693,6 +752,10 @@
           // path can recapture it if the prototype gains/replaces its
           // setter after instrumentation (see listenerSetter).
           own.sourceSetterFromPrototype = true;
+          // No assignment through our setter has happened for this box yet:
+          // a prototype getter may be consulted only once an assignment
+          // actually runs a prototype setter (see listenerSetter).
+          own.hadPrototypeSetterAtAssignment = false;
         }
       } catch (err) { /* unreadable descriptor: resolve dynamically below */ }
       const replay = (fn) => {
@@ -732,9 +795,26 @@
           // payload the wrapper already delivered to it.
           effectiveFn = effectiveListenerFn(listener, name, targetFn);
           if (deliveredMatches(listener, name, effectiveFn, payload)) return;
-          targetFn.call(listener, payload);
+          // Watcher/fresh-bound guard parity with the setter replay in
+          // `deliverProperties`: a getter returning a fresh bound fn per
+          // access defeats the per-fn check above, so consult the
+          // fn-agnostic watcher record too — suppressing only when a
+          // re-resolve proves this access is fresh-per-access (a stable
+          // replacement fn must still receive this payload).
+          if (watcherReplayMatches(listener, name, payload)) {
+            let freshPerAccess = false;
+            try {
+              const reresolved = resolveListenerMethod(listener, name, own);
+              freshPerAccess = typeof reresolved === 'function' && reresolved !== effectiveFn;
+            } catch (err) { freshPerAccess = false; }
+            if (freshPerAccess) return;
+          }
+          // Record the attempt before invoking (see `deliverProperties`):
+          // a reentrant reassignment of this method during the callback
+          // must not duplicate-apply via the inner replay.
           recordDelivery(listener, name, effectiveFn, payload);
           recordWatcherReplay(listener, name, payload);
+          targetFn.call(listener, payload);
         } catch (err) {
           // Record the attempt per-fn as well as fn-agnostically: a stable
           // throwing fn resolved by the watcher on its next tick must not be
@@ -778,6 +858,11 @@
           if (own.sourceSetterFromPrototype) {
             sourceSetter = findPrototypeSetter(listener, name);
             own.sourceSetter = sourceSetter;
+            // Captured-at-assignment flag for resolveListenerMethod: the
+            // prototype getter is consulted only when a prototype setter
+            // existed for THIS assignment (resolved live just now), not
+            // merely because one exists when the method is later read.
+            own.hadPrototypeSetterAtAssignment = typeof sourceSetter === 'function';
           }
           if (sourceSetter && sourceSetter !== listenerSetter && !own.callingSourceSetter) {
             own.callingSourceSetter = true;
@@ -852,8 +937,11 @@
             // this wrapper itself triggered a replay through an outer
             // setter, the outer replay then skips the same payload).
             try {
-              const result = target.apply(this, args);
+              // Record before invoking (see `deliverProperties`) so a
+              // reentrant reassignment during the target call cannot
+              // duplicate-apply via an inner replay.
               if (args.length) recordDelivery(listener, name, target, args[0]);
+              const result = target.apply(this, args);
               return result;
             } catch (err) {
               if (args.length) recordDelivery(listener, name, target, args[0]);
@@ -907,7 +995,11 @@
   // 3. Random file helper for directory properties. Always answers the callback (with
   // null on a miss) so pages awaiting it never hang.
   window.wallpaperRequestRandomFileForProperty = function (propertyName, callback) {
-    const list = window.__truongpaper_files_by_prop && window.__truongpaper_files_by_prop[propertyName];
+    // Own-property lookup only: inherited members (`constructor`,
+    // `hasOwnProperty`, ...) are not file lists and must miss (null below).
+    const filesByProp = window.__truongpaper_files_by_prop;
+    const list = filesByProp && Object.prototype.hasOwnProperty.call(filesByProp, propertyName)
+      ? filesByProp[propertyName] : undefined;
     if (list && list.length > 0 && typeof callback === 'function') {
       const pick = list[Math.floor(Math.random() * list.length)];
       callback(propertyName, pick);

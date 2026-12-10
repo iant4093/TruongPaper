@@ -514,12 +514,12 @@ fn classify(
     displayed: &[String],
 ) -> PhotoApiResult<CandidateStatus> {
     let conn = db.lock();
-    classify_candidate_photo_with_displayed(
-        &conn,
-        meta,
-        filter.required_orientation.as_deref(),
-        displayed,
-    )
+    // Canonical orientation string (`filter.orientation()` maps anything but
+    // exactly `"portrait"` to landscape): the core classifier compares
+    // against the stored `"landscape"`/`"portrait"` spellings, so the raw
+    // filter string (`PORTRAIT`, garbled values) would never match.
+    let required = filter.orientation().map(|o| o.as_str());
+    classify_candidate_photo_with_displayed(&conn, meta, required, displayed)
 }
 
 fn reset_history(
@@ -751,6 +751,11 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
     let mut api_rejections = 0_usize;
     let mut local_failures = 0_usize;
     let mut did_reset = false;
+    // Deferred retry-cap outcome (see the cap check in the scan loop): a
+    // candidate that would need a fresh fetch past the rejection/local
+    // caps is skipped (kept promotions later in the deck still run); the
+    // cap is reported only once the scan can make no more progress.
+    let mut pending_retry_cap = false;
     // Deferred terminal outcomes from fresh-download failures: a throttled /
     // offline / over-budget fresh candidate abandons only ITSELF (it joins
     // `skipped_ids` so the window scans beyond it) while kept promotions
@@ -792,9 +797,6 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
                 // history for them only reshuffles the same broken links.
                 count_eligible_in_deck(&conn, filter, &excluded)?
             };
-            if eligible == 0 {
-                return Ok(RefillOutcome::SmallPoolFullyQueued { unused_count: 0 });
-            }
             // Deferred outcomes must not bypass the history-reset path
             // below: with nothing unused, eligible photos excluded only by
             // history (and this refill's skip set), and auto-reset on, the
@@ -806,7 +808,7 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
                 // throttled / offline) is reported once the scan is
                 // exhausted — unless kept promotions already filled the
                 // queue to target in the meantime (handled above).
-                if pending_daily_limit || pending_network_outcome.is_some() {
+                if pending_daily_limit || pending_network_outcome.is_some() || pending_retry_cap {
                     if pending_daily_limit {
                         if did_reset {
                             return Ok(RefillOutcome::FilterExhaustedAndReset {
@@ -824,6 +826,33 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
                             _ => RefillOutcome::RateLimitedOrBackedOff,
                         });
                     }
+                    if pending_retry_cap {
+                        return Ok(if did_reset {
+                            RefillOutcome::FilterExhaustedAndReset {
+                                unused_count: unused,
+                            }
+                        } else {
+                            RefillOutcome::RetryCapReached {
+                                unused_count: unused,
+                            }
+                        });
+                    }
+                }
+                // The eligible==0 shortcut lands only here, AFTER the
+                // deferred-outcome and history-reset checks above: with a
+                // reset pending it must not short-circuit the reset (the
+                // reset is what makes photos eligible again), and a deferred
+                // throttled/offline/over-budget outcome outranks it.
+                if eligible == 0 {
+                    return Ok(if did_reset {
+                        RefillOutcome::FilterExhaustedAndReset {
+                            unused_count: unused,
+                        }
+                    } else {
+                        RefillOutcome::SmallPoolFullyQueued {
+                            unused_count: unused,
+                        }
+                    });
                 }
                 if unused > 0 {
                     return Ok(if did_reset {
@@ -885,10 +914,16 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
                 let has_free_copy =
                     candidate_has_free_copy(&photos_dir, &cand.entry.id, cand.entry.bytes).await;
                 if !has_free_copy {
-                    let unused = unused_count(db, filter)?;
-                    return Ok(RefillOutcome::RetryCapReached {
-                        unused_count: unused,
-                    });
+                    // Skip only THIS candidate: a later candidate may still
+                    // resolve from a free copy (checked above per candidate),
+                    // beyond the current window (it joins `skipped_ids`), or
+                    // already on disk. The cap outcome is deferred until the
+                    // scan exhausts (see `pending_retry_cap`).
+                    pending_retry_cap = true;
+                    skipped_ids.insert(cand.entry.id.clone());
+                    all_ready = false;
+                    progressed = true;
+                    continue;
                 }
             }
 
@@ -1003,6 +1038,40 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
 
         if all_ready {
             let unused = unused_count(db, filter)?;
+            // Deferred fresh-download outcomes outrank the generic small-pool
+            // verdict below: this batch was clean, but an earlier candidate
+            // was throttled/offline (or over budget / over the retry caps)
+            // and the queue is still below target.
+            if unused < QUEUE_TARGET_UNUSED {
+                if pending_daily_limit {
+                    return Ok(if did_reset {
+                        RefillOutcome::FilterExhaustedAndReset {
+                            unused_count: unused,
+                        }
+                    } else {
+                        RefillOutcome::DailyLimitReached {
+                            unused_count: unused,
+                        }
+                    });
+                }
+                if let Some(outcome) = pending_network_outcome.clone() {
+                    return Ok(match outcome {
+                        RefillOutcome::Offline => RefillOutcome::Offline,
+                        _ => RefillOutcome::RateLimitedOrBackedOff,
+                    });
+                }
+                if pending_retry_cap {
+                    return Ok(if did_reset {
+                        RefillOutcome::FilterExhaustedAndReset {
+                            unused_count: unused,
+                        }
+                    } else {
+                        RefillOutcome::RetryCapReached {
+                            unused_count: unused,
+                        }
+                    });
+                }
+            }
             return Ok(if did_reset {
                 RefillOutcome::FilterExhaustedAndReset {
                     unused_count: unused,
@@ -1061,6 +1130,13 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
     }
     Ok(if did_reset {
         RefillOutcome::FilterExhaustedAndReset {
+            unused_count: unused,
+        }
+    } else if unused >= QUEUE_TARGET_UNUSED {
+        // Rounds exhausted but the queue is actually at target (kept
+        // promotions landed after the last verdict): report the target,
+        // not the generic retry cap.
+        RefillOutcome::TargetReached {
             unused_count: unused,
         }
     } else {

@@ -174,10 +174,21 @@ it('disables every instance while an import is pending, then re-enables them', a
   invokeMock.mockImplementation(() => new Promise((resolve) => { releaseImport = resolve; }));
   render(<><LocalImport /><LocalImport label="Import a video or folder" /></>);
   const triggers = () => screen.getAllByRole('button', { name: /Import/ }) as HTMLButtonElement[];
-  // The busy trigger had focus when this instance started the import…
+  // Reach the trigger-focus restore branch HONESTLY: opening the menu by
+  // click AUTO-FOCUSES the first menuitem (the choosing effect), so merely
+  // focusing the trigger before opening would leave activeElement on the
+  // menuitem at pick() time and the hadTriggerFocusAtStart branch would
+  // never be taken. Instead open the menu, then move focus BACK to the
+  // trigger (the keyboard Shift+Tab return path: focusout's relatedTarget
+  // is inside the root, so the menu stays open) and activate the item
+  // programmatically — focus stays on the trigger, which is exactly the
+  // state pick() samples.
+  fireEvent.click(triggers()[0]);
+  expect(screen.getAllByRole('menuitem', { name: 'Video file' })[0]).toBeTruthy();
   triggers()[0].focus();
   expect(document.activeElement).toBe(triggers()[0]);
-  fireEvent.click(triggers()[0]);
+  // The menu survived the focus return (still open for activation)…
+  expect(screen.getAllByRole('menuitem', { name: 'Video file' })[0]).toBeTruthy();
   await act(async () => { fireEvent.click(screen.getAllByRole('menuitem', { name: 'Video file' })[0]); });
   // Busy is shared: both instances are inert and say so while the import hangs.
   await vi.waitFor(() => expect(triggers().every((b) => b.disabled)).toBe(true));

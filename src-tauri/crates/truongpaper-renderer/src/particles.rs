@@ -703,6 +703,11 @@ impl ParticleSystemInstance {
         // 2. Spawn new particles from emitters
         let max_count = self.max_count();
         let spec = self.spec.clone();
+        // Bounds-safe accumulators: `spec`/`emit_accumulators` are pub
+        // fields, so a spec swap (or external truncation) must not make
+        // the per-emitter indexing below panic — resize to the current
+        // emitter count (existing debt kept by index, new emitters 0).
+        self.emit_accumulators.resize(spec.emitter.len(), 0.0);
         for (e_idx, emitter) in spec.emitter.iter().enumerate() {
             let mut to_spawn = 0usize;
             // This emitter's own unspent instantaneous burst (per-emitter tracking: a
@@ -1577,21 +1582,11 @@ fn parse_vec3_json(val: Option<&Value>, default: Vec3) -> Vec3 {
 /// `as_f64` distances.
 fn parse_vec3_json_saturating(val: Option<&Value>, default: Vec3) -> Vec3 {
     match val {
-        Some(Value::String(s)) => {
-            let mut it = s.split_whitespace().filter_map(|p| p.parse::<f64>().ok());
-            match (it.next(), it.next(), it.next()) {
-                (Some(x), Some(y), Some(z)) => Vec3::new(
-                    clamp_f64_to_f32(x),
-                    clamp_f64_to_f32(y),
-                    clamp_f64_to_f32(z),
-                ),
-                (Some(x), Some(y), None) => {
-                    Vec3::new(clamp_f64_to_f32(x), clamp_f64_to_f32(y), 0.0)
-                }
-                (Some(x), None, None) => Vec3::splat(clamp_f64_to_f32(x)),
-                _ => default,
-            }
-        }
+        // Delegate to the string parser so literal `inf`/`nan` tokens
+        // drop (shifting later components) exactly as there, while
+        // numeric overflow tokens saturate — the inline copy kept
+        // literal-inf components as ±f32::MAX and NaN as 0 in-slot.
+        Some(Value::String(s)) => parse_vec3_str(s, default),
         Some(Value::Number(n) | Value::BigNumber(n, _)) => Vec3::splat(clamp_f64_to_f32(*n)),
         _ => default,
     }
@@ -2026,5 +2021,35 @@ mod round13_tests {
         }
         assert_eq!(sys.particles.len(), 1);
         assert_eq!(sys.particles[0].age, 16_777_218.0);
+    }
+
+    #[test]
+    fn round14_json_saturating_drops_literal_inf_nan_and_resize_recovers() {
+        // Literal inf/nan tokens drop exactly like the string parser
+        // (later components shift left); numeric overflow saturates.
+        let v = Value::parse(r#""inf 2 3""#).unwrap();
+        assert_eq!(
+            parse_vec3_json_saturating(Some(&v), Vec3::ZERO),
+            Vec3::new(2.0, 3.0, 0.0)
+        );
+        let v = Value::parse(r#""NaN 2 3""#).unwrap();
+        assert_eq!(
+            parse_vec3_json_saturating(Some(&v), Vec3::ZERO),
+            Vec3::new(2.0, 3.0, 0.0)
+        );
+        let v = Value::parse(r#""1e999 2 3""#).unwrap();
+        assert_eq!(
+            parse_vec3_json_saturating(Some(&v), Vec3::ZERO),
+            Vec3::new(f32::MAX, 2.0, 3.0)
+        );
+        // A truncated emit_accumulators vec (spec swap / external edit)
+        // resizes back to the emitter count instead of panicking.
+        let mut sys = system(
+            r#"{"maxcount":10,"emitter":[{"name":"boxrandom","rate":1000,"instantaneous":0}]}"#,
+        );
+        sys.emit_accumulators.clear();
+        sys.step(0.016, Vec3::ZERO);
+        assert_eq!(sys.emit_accumulators.len(), 1);
+        assert!(sys.emit_accumulators[0].is_finite());
     }
 }

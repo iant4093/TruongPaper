@@ -1290,7 +1290,7 @@ fn composition_samples_scene(plan: &EffectChainPlan) -> bool {
     for step in &plan.steps {
         match step {
             EffectStep::DrawBase { .. } => continue,
-            EffectStep::Copy { source, target } => {
+            EffectStep::Copy { source, target, .. } => {
                 if consumes_undefined_base(&defined, source) {
                     return true;
                 }
@@ -1344,7 +1344,7 @@ fn plan_uses_target(plan: &EffectChainPlan, id: &RenderTargetId) -> bool {
                     .values()
                     .any(|b| matches!(b, TextureBinding::Target(t) if t == id))
         }
-        EffectStep::Copy { source, target } => source == id || target == id,
+        EffectStep::Copy { source, target, .. } => source == id || target == id,
         EffectStep::Composite { source, .. } => source == id,
     }) || {
         // A pass that failed to compile falls back to a copy from the other ping-pong buffer.
@@ -2047,6 +2047,198 @@ fn tex_payload_is_mp4(payload: &[u8]) -> bool {
     payload.get(4..8) == Some(b"ftyp".as_slice())
 }
 
+fn mp4_word_at(buf: &[u8], at: usize) -> Option<u32> {
+    buf.get(at..at + 4)
+        .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+/// Box header at `pos` within `end` of `buf`: `(box_end, type, payload_start)`.
+fn mp4_read_box(buf: &[u8], pos: usize, end: usize) -> Option<(usize, [u8; 4], usize)> {
+    if pos + 8 > end {
+        return None;
+    }
+    let size32 = mp4_word_at(buf, pos)?;
+    let ty = [
+        buf.get(pos + 4)?,
+        buf.get(pos + 5)?,
+        buf.get(pos + 6)?,
+        buf.get(pos + 7)?,
+    ];
+    // buf indexing above is bounds-checked by the get()s (ty is [u8;4] of refs copied below).
+    let ty = [*ty[0], *ty[1], *ty[2], *ty[3]];
+    let (box_end, payload) = if size32 == 1 {
+        if pos + 16 > end {
+            return None;
+        }
+        let hi = mp4_word_at(buf, pos + 8)? as u64;
+        let lo = mp4_word_at(buf, pos + 12)? as u64;
+        let large = (hi << 32) | lo;
+        if large < 16 || large > (end - pos) as u64 {
+            return None;
+        }
+        (pos + large as usize, pos + 16)
+    } else if size32 == 0 {
+        (end, pos + 8)
+    } else {
+        let size = size32 as usize;
+        if size < 8 || size > end - pos {
+            return None;
+        }
+        (pos + size, pos + 8)
+    };
+    Some((box_end, ty, payload))
+}
+
+fn mp4_tkhd_at(buf: &[u8], box_start: usize, box_end: usize) -> Option<(i32, i32)> {
+    if box_end < box_start + 16 || box_end - 8 < box_start {
+        return None;
+    }
+    let w = (mp4_word_at(buf, box_end - 8)? >> 16) as i32;
+    let h = (mp4_word_at(buf, box_end - 4)? >> 16) as i32;
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+/// Largest-area `tkhd` linked through a top-level `moov`/`trak` structure
+/// in `buf` (the structural walk `mp4_track_dims` applies to its head
+/// scan, parameterised over the buffer so whole-file and tail windows
+/// can run the same trust rule). `None` when no linked track dims exist.
+fn mp4_structural_dims(buf: &[u8]) -> Option<(i32, i32)> {
+    const MAX_MOOV_RANGES: usize = 32;
+    let mut moov_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut moov_overflow = false;
+    {
+        let mut pos = 0usize;
+        while let Some((box_end, ty, payload)) = mp4_read_box(buf, pos, buf.len()) {
+            if &ty == b"moov" {
+                if moov_ranges.len() >= MAX_MOOV_RANGES {
+                    moov_overflow = true;
+                    break;
+                }
+                moov_ranges.push((payload, box_end));
+            }
+            if box_end <= pos {
+                break;
+            }
+            pos = box_end;
+        }
+    }
+    if moov_overflow {
+        moov_ranges.clear();
+    }
+    let (mut best, mut area) = ((0i32, 0i32), 0u64);
+    let mut visited = 0usize;
+    let mut stack: Vec<(usize, usize, bool, usize)> = moov_ranges
+        .into_iter()
+        .map(|(a, b)| (a, b, false, 0))
+        .collect();
+    while let Some((start, end, in_trak, depth)) = stack.pop() {
+        if depth > 6 {
+            continue;
+        }
+        let mut pos = start;
+        while let Some((box_end, ty, payload)) = mp4_read_box(buf, pos, end) {
+            visited += 1;
+            if visited > 10_000 {
+                break;
+            }
+            if &ty == b"tkhd" && in_trak {
+                if let Some((w, h)) = mp4_tkhd_at(buf, pos, box_end) {
+                    let a = w as u64 * h as u64;
+                    if a > area {
+                        area = a;
+                        best = (w.min(16384), h.min(16384));
+                    }
+                }
+            } else if matches!(
+                &ty,
+                b"moov"
+                    | b"trak"
+                    | b"mdia"
+                    | b"minf"
+                    | b"stbl"
+                    | b"edts"
+                    | b"udta"
+                    | b"sinf"
+                    | b"schi"
+                    | b"mvex"
+                    | b"moof"
+                    | b"traf"
+            ) {
+                stack.push((payload, box_end, in_trak || &ty == b"trak", depth + 1));
+            }
+            if box_end <= pos {
+                break;
+            }
+            pos = box_end;
+        }
+        if visited > 10_000 {
+            break;
+        }
+    }
+    (area > 0).then_some(best)
+}
+
+/// Largest `trak`/`tkhd` dims of each structurally parsed `moov` box in a
+/// tail window, preferring the LAST linked `moov` (the real EOF header):
+/// a fabricated `tkhd` byte pattern inside `mdat` data in the same window
+/// must not win merely for appearing first.
+fn mp4_tail_linked_dims(tail: &[u8]) -> Option<(i32, i32)> {
+    let mut linked: Option<(i32, i32)> = None;
+    let mut from = 0usize;
+    while from + 4 <= tail.len() {
+        let Some(rel) = tail[from..]
+            .windows(4)
+            .position(|w| w == b"moov".as_slice())
+        else {
+            break;
+        };
+        let idx = from + rel;
+        from = idx + 4;
+        if idx < 4 {
+            continue;
+        }
+        let box_start = idx - 4;
+        let Some((box_end, ty, payload)) = mp4_read_box(tail, box_start, tail.len()) else {
+            continue;
+        };
+        if &ty != b"moov" {
+            continue;
+        }
+        let (mut best, mut area) = ((0i32, 0i32), 0u64);
+        let mut pos = payload;
+        while let Some((child_end, child_ty, child_payload)) = mp4_read_box(tail, pos, box_end) {
+            if &child_ty == b"trak" {
+                let mut tpos = child_payload;
+                while let Some((tk_end, tk_ty, _)) = mp4_read_box(tail, tpos, child_end) {
+                    if &tk_ty == b"tkhd" {
+                        if let Some((w, h)) = mp4_tkhd_at(tail, tpos, tk_end) {
+                            if w <= 16384 && h <= 16384 {
+                                let a = w as u64 * h as u64;
+                                if a > area {
+                                    area = a;
+                                    best = (w, h);
+                                }
+                            }
+                        }
+                    }
+                    if tk_end <= tpos {
+                        break;
+                    }
+                    tpos = tk_end;
+                }
+            }
+            if child_end <= pos {
+                break;
+            }
+            pos = child_end;
+        }
+        if area > 0 {
+            linked = Some(best);
+        }
+    }
+    linked
+}
+
 /// Largest track dimensions from MP4 `tkhd` boxes in the bounded head of the
 /// payload (width/height are the box's trailing 16.16 fixed-point fields).
 /// `(0, 0)` when no usable `tkhd` is found.
@@ -2103,6 +2295,15 @@ fn mp4_track_dims(data: &[u8]) -> (i32, i32) {
         let h = (word(box_end - 4)? >> 16) as i32;
         (w > 0 && h > 0).then_some((w, h))
     };
+    // Whole-file structural walk when the payload fits twice the head
+    // scan window: the top-level walk jumps over `mdat` by box size, so
+    // an EOF `moov` is found (and trusted over any in-`mdat` fabrication)
+    // without scanning the media bytes.
+    if data.len() > PROBE_SCAN_BYTES && data.len() <= 2 * PROBE_SCAN_BYTES {
+        if let Some(best) = mp4_structural_dims(data) {
+            return best;
+        }
+    }
     // Structural walk: top-level boxes, then `moov` (and nested containers)
     // looking for `tkhd` as a direct `trak` descendant. Bounded depth/count.
     let (mut best, mut area) = ((0i32, 0i32), 0u64);
@@ -2184,6 +2385,16 @@ fn mp4_track_dims(data: &[u8]) -> (i32, i32) {
     }
     if area > 0 {
         return best;
+    }
+    // Tail-linked `moov` (files too large for the whole-file walk): a
+    // structurally linked EOF header beats both byte-scan fallbacks
+    // below, whose first-plausible rule lets a fabricated `tkhd` inside
+    // `mdat` data win over the real header at EOF.
+    if data.len() > PROBE_SCAN_BYTES {
+        let tail = &data[data.len() - PROBE_HEAD_BYTES.min(data.len())..];
+        if let Some(dims) = mp4_tail_linked_dims(tail) {
+            return dims;
+        }
     }
     // Fallback byte scan: first plausible `tkhd` (box size sane against the
     // scanned length, dimensions within the container caps), never the
@@ -2376,36 +2587,18 @@ fn tex_payload_native_estimate(payload: &[u8], pw: i32, ph: i32) -> u64 {
         }
         return px.saturating_mul(4);
     }
-    // WebP: retained canvas (RGBA, 4 B/px) + lossy YUV420 planes
-    // (Y = px, U/V = quarter each) + ALPH plane (px) when present.
+    // WebP: retained canvas (RGBA, 4 B/px) plus the shared retained-peak
+    // allowance (`webp_retained_peak`, the same formula the decoder
+    // charges): VP8 YUV planes at the VP8 header's own padded dims, VP8
+    // partition/macroblock retention, VP8L meta-Huffman tables and
+    // entropy image, ALPH retention and animated-frame retention. The
+    // old chunk walk charged only canvas + YUV + a flat ALPH plane and
+    // missed every retained table/frame the decoder actually holds.
+    // Over-cap meta groups map to `u64::MAX` (refuse outright), matching
+    // the decoder's peak rejection.
     if payload.starts_with(b"RIFF") && payload.get(8..12) == Some(b"WEBP".as_slice()) {
-        let (w, h) = (pw as u64, ph as u64);
-        let mut est = px.saturating_mul(4);
-        let mut pos = 12usize;
-        while pos + 8 <= payload.len() {
-            let fourcc = &payload[pos..pos + 4];
-            let size = u32::from_le_bytes([
-                payload[pos + 4],
-                payload[pos + 5],
-                payload[pos + 6],
-                payload[pos + 7],
-            ]) as usize;
-            match fourcc {
-                b"VP8 " => {
-                    let cw = (w + 1) / 2;
-                    let ch = (h + 1) / 2;
-                    est = est
-                        .saturating_add(px)
-                        .saturating_add(cw.saturating_mul(ch).saturating_mul(2));
-                }
-                b"ALPH" => {
-                    est = est.saturating_add(px);
-                }
-                _ => {}
-            }
-            pos = pos + 8 + size + (size & 1);
-        }
-        return est;
+        let retained = webp_retained_extra(payload, pw.max(0) as u32, ph.max(0) as u32);
+        return px.saturating_mul(4).saturating_add(retained);
     }
     px.saturating_mul(4)
 }
@@ -2547,8 +2740,17 @@ fn parse_tex_header_dims_with_cancel(
     // `read_container` anyway, and marching/probing thousands of them
     // only burned estimator CPU.
     'images: for img in 0..image_count.min(MAX_PROBE_IMAGES) {
+        // Poll between images (the ensure_texture path passes an
+        // always-true token, where the count/saturation bounds below
+        // are what limit the render-thread march).
+        if !should_continue() {
+            break 'images;
+        }
         let count = if img == 0 {
-            mipmap_count
+            // Mirror the real parser's first-image mip cap (32): an
+            // uncapped header count marched crafted zero-byte mip
+            // headers for the whole file length before saturating.
+            mipmap_count.min(32)
         } else {
             match i32_at(&mut pos) {
                 Some(c) if c > 0 => c.min(1024),
@@ -2622,6 +2824,12 @@ fn parse_tex_header_dims_with_cancel(
                 })
                 .unwrap_or(0),
             );
+            // Saturation early-exit: once a total alone exceeds the
+            // largest budget any caller checks against, marching the
+            // remaining headers cannot change the verdict.
+            if total > MAX_SCENE_TEXTURE_BYTES || payload_total > MAX_SCENE_TEXTURE_BYTES {
+                break 'images;
+            }
             match pos.checked_add(byte_count as usize) {
                 Some(next) if next <= bytes.len() => pos = next,
                 _ => break 'images,
@@ -2675,6 +2883,12 @@ fn parse_tex_header_dims_with_cancel(
                 } else if !dims.is_mp4 && flags & 32 != 0 {
                     dims.is_mp4 = tex_payload_is_mp4(&payload);
                 }
+            }
+            // Saturation early-exit (after the first image's dims are
+            // recorded): probing more payloads cannot change a verdict
+            // the saturated total already exceeds every budget.
+            if payload_estimate_total > MAX_SCENE_TEXTURE_BYTES {
+                break;
             }
         }
         dims.payload_estimate_bytes = payload_estimate_total;
@@ -2800,15 +3014,6 @@ pub fn predecode_textures(
             }
             let i = next.fetch_add(1, Ordering::Relaxed);
             let Some(path) = paths.get(i) else { break };
-            let file_bytes = match vfs.read_bytes(path) {
-                Ok(b) => b,
-                Err(e) => {
-                    if let Ok(mut map) = results.lock() {
-                        map.insert(path.clone(), Err(e.to_string()));
-                    }
-                    continue;
-                }
-            };
             // Reserve atomically *before* any probe decompression and before
             // decoding: charging after the decode let every worker start a
             // huge decode concurrently, each unaware of the others'
@@ -2836,21 +3041,56 @@ pub fn predecode_textures(
                     Some(cur.saturating_sub(amount))
                 });
             };
-            let pre_estimate =
-                tex_estimated_rgba_bytes_with_cancel(&file_bytes, false, should_continue)
-                    .max(file_bytes.len() as u64);
-            if !try_reserve(pre_estimate) {
-                // This texture does not fit the remaining budget: skip it
-                // (it decodes on the render thread when needed) and try
-                // the next, smaller one. Only a globally exhausted budget
-                // (nothing more can ever fit) stops the worker.
+            // Stat-reserve the carrier size BEFORE `read_bytes`: the file
+            // bytes are in flight from the read on, and counting them
+            // here means the zero-counter waiver and the remaining
+            // headroom other workers see already account for this read.
+            // (Reading first let every worker pull its file into memory
+            // uncounted, then race the reserve.)
+            let stat_reserve = vfs
+                .open_asset(path)
+                .map(|asset| asset.size() as u64)
+                .unwrap_or(0);
+            if !try_reserve(stat_reserve) {
                 if bytes.load(Ordering::Relaxed) >= PREDECODE_BUDGET_BYTES {
                     break;
                 }
                 continue;
             }
+            let file_bytes = match vfs.read_bytes(path) {
+                Ok(b) => b,
+                Err(e) => {
+                    release(stat_reserve);
+                    if let Ok(mut map) = results.lock() {
+                        map.insert(path.clone(), Err(e.to_string()));
+                    }
+                    continue;
+                }
+            };
+            let pre_estimate =
+                tex_estimated_rgba_bytes_with_cancel(&file_bytes, false, should_continue)
+                    .max(file_bytes.len() as u64);
+            // Top the stat reservation up to the header-only bound (the
+            // counter already holds `stat_reserve` for this read).
+            if pre_estimate > stat_reserve && !try_reserve(pre_estimate - stat_reserve) {
+                // This texture does not fit the remaining budget: skip it
+                // (it decodes on the render thread when needed) and try
+                // the next, smaller one. Only a globally exhausted budget
+                // (nothing more can ever fit) stops the worker.
+                release(stat_reserve);
+                if bytes.load(Ordering::Relaxed) >= PREDECODE_BUDGET_BYTES {
+                    break;
+                }
+                continue;
+            }
+            let mut reserved_estimate = stat_reserve.max(pre_estimate);
+            // Cancellation before the probe: skip the decode entirely
+            // instead of decoding at a partial estimate.
+            if !should_continue() {
+                release(reserved_estimate);
+                break;
+            }
             let estimate = tex_estimated_rgba_bytes_with_cancel(&file_bytes, true, should_continue);
-            let mut reserved_estimate = pre_estimate;
             if estimate > reserved_estimate {
                 if !try_reserve(estimate - reserved_estimate) {
                     release(reserved_estimate);
@@ -2863,6 +3103,13 @@ pub fn predecode_textures(
             } else if estimate < reserved_estimate {
                 release(reserved_estimate - estimate);
                 reserved_estimate = estimate;
+            }
+            // Cancellation during the probe (which stops at a partial
+            // estimate): skip the decode entirely — decoding here would
+            // spend the stale load's work against an under-reservation.
+            if !should_continue() {
+                release(reserved_estimate);
+                break;
             }
             let _ = reserved_estimate;
             let decoded = decode_tex_file(&file_bytes);
@@ -3818,16 +4065,28 @@ impl SceneRenderer {
                 if !self.predecoded.is_empty() {
                     tracing::debug!("texture {path} was not predecoded; decoding on this thread");
                 }
-                match vfs.read_bytes(path) {
-                    Err(e) => Err(e.to_string()),
-                    Ok(bytes) => {
-                        // Budget before decode, from the header estimate: decoding first
-                        // and rejecting afterwards wasted the full decode per layer.
-                        let estimate = tex_estimated_rgba_bytes(&bytes);
-                        if in_use.saturating_add(estimate) > MAX_SCENE_TEXTURE_BYTES {
-                            Err(budget_err.clone())
-                        } else {
-                            decode_tex_file(&bytes)
+                // Stat-reserve before reading: a carrier larger than the
+                // remaining scene budget is rejected without pulling it
+                // into memory at all (the header estimate below still
+                // gates the decoded size once the bytes are in hand).
+                let stat_size = vfs
+                    .open_asset(path)
+                    .map(|asset| asset.size() as u64)
+                    .unwrap_or(0);
+                if in_use.saturating_add(stat_size) > MAX_SCENE_TEXTURE_BYTES {
+                    Err(budget_err.clone())
+                } else {
+                    match vfs.read_bytes(path) {
+                        Err(e) => Err(e.to_string()),
+                        Ok(bytes) => {
+                            // Budget before decode, from the header estimate: decoding first
+                            // and rejecting afterwards wasted the full decode per layer.
+                            let estimate = tex_estimated_rgba_bytes(&bytes);
+                            if in_use.saturating_add(estimate) > MAX_SCENE_TEXTURE_BYTES {
+                                Err(budget_err.clone())
+                            } else {
+                                decode_tex_file(&bytes)
+                            }
                         }
                     }
                 }
@@ -4350,14 +4609,20 @@ impl SceneRenderer {
             }
         }
         let mut fonts: HashMap<Option<String>, Option<Arc<FontVec>>> = HashMap::new();
-        for (layer, plan) in graph.layers.iter().zip(plans.drain(..)) {
+        for (layer_index, (layer, plan)) in graph.layers.iter().zip(plans.drain(..)).enumerate() {
             // A composition (passthrough) layer with no visible effect just redraws what is
             // behind it; Wallpaper Engine draws nothing for it (linux-wallpaperengine skips it
             // too). Skipping avoids resampling the scene through a small FBO.
-            // Skip only when the plan has no steps at all: a Copy-only plan
-            // (no passes) still has to execute its copies.
+            // A plan is a plain passthrough iff its steps are exactly
+            // `[DrawBase, Composite]` (builder-made plans always carry
+            // those two steps, so the old empty-steps predicate never
+            // fired): a Copy-bearing plan still has to execute its copies.
+            // The composite must also be Normal-blended — any other blend
+            // of the base over the scene is not a passthrough.
             if matches!(layer.kind, SceneLayerKind::Composition { .. })
-                && plan.as_ref().is_some_and(|p| p.steps.is_empty())
+                && plan.as_ref().is_some_and(|p| {
+                    p.steps.is_empty() || plain_image_blend(p) == Some(BlendMode::Normal)
+                })
                 && layer.id.is_none_or(|id| !referenced.contains(&id))
             {
                 self.layers.push(None);
@@ -4404,7 +4669,8 @@ impl SceneRenderer {
                                     tint_is_driven(&o.alpha)
                                         || tint_is_driven(&o.brightness)
                                         || tint_is_driven(&o.color)
-                                }),
+                                })
+                                || graph.layer_tint_may_change(layer_index),
                             &mut warnings,
                         )
                         .map(|l| GpuLayer::Effects(Box::new(l))),
@@ -5323,7 +5589,7 @@ impl SceneRenderer {
                         }
                     }
                 },
-                EffectStep::Copy { source, target } => {
+                EffectStep::Copy { source, target, .. } => {
                     // A copy from a target that was never allocated (budget) would
                     // white-fill from `target_binding`'s fallback; the draw step
                     // checks `source` at render time and skips, and the miss is
@@ -5362,6 +5628,15 @@ impl SceneRenderer {
         // wrongly sized intermediates (tiled, shrunken copies of the layer). Skip it as a whole.
         if !failed_effects.is_empty() {
             for (step, gpu) in plan.steps.iter().zip(steps.iter_mut()) {
+                // Copy steps belonging to a failed effect are cleared too:
+                // they would otherwise copy the failed effect's stale
+                // buffers between its (rewritten) passes.
+                if let EffectStep::Copy { effect_index, .. } = step {
+                    if failed_effects.contains(effect_index) {
+                        *gpu = GpuStep::Pass(None);
+                    }
+                    continue;
+                }
                 let EffectStep::Pass(p) = step else { continue };
                 if !failed_effects.contains(&p.effect_index) {
                     continue;
@@ -6911,6 +7186,7 @@ mod perf_tests {
             EffectStep::Copy {
                 source: RenderTargetId::FboA,
                 target: RenderTargetId::FboB,
+                effect_index: 0,
             },
         );
         assert_eq!(plain_image_blend(&plan(steps)), None);
@@ -6945,6 +7221,7 @@ mod perf_tests {
             EffectStep::Copy {
                 source: RenderTargetId::FboA,
                 target: RenderTargetId::FboB,
+                effect_index: 0,
             },
         );
         assert!(plan_uses_target(&plan(steps), &RenderTargetId::FboB));
@@ -7165,6 +7442,43 @@ mod hostile_size_tests {
         data.extend(tkhd(640, 480));
         data.extend(tkhd(16000, 16000));
         assert_eq!(mp4_track_dims(&data), (640, 480));
+    }
+
+    #[test]
+    fn round14_mp4_tail_linked_moov_and_webp_retained_estimate() {
+        let bx = |ty: &[u8; 4], payload: &[u8]| -> Vec<u8> {
+            let mut v = ((8 + payload.len()) as u32).to_be_bytes().to_vec();
+            v.extend(ty.iter().copied());
+            v.extend(payload.iter().copied());
+            v
+        };
+        let tkhd = |w: u32, h: u32| -> Vec<u8> {
+            let mut payload = vec![0u8; 84];
+            payload[76..80].copy_from_slice(&((w << 16) as u32).to_be_bytes());
+            payload[80..84].copy_from_slice(&((h << 16) as u32).to_be_bytes());
+            bx(b"tkhd", &payload)
+        };
+        // Tail window: fabricated tkhd bytes in `mdat` come first, but the
+        // structurally linked EOF `moov` wins — and the LAST linked moov
+        // wins over an earlier linked one.
+        let mut tail = bx(b"mdat", &tkhd(16000, 16000));
+        tail.extend(bx(b"moov", &bx(b"trak", &tkhd(320, 240))));
+        tail.extend(bx(b"moov", &bx(b"trak", &tkhd(1920, 1080))));
+        assert_eq!(mp4_tail_linked_dims(&tail), Some((1920, 1080)));
+        // WebP estimator charges the shared retained-peak allowance
+        // (animated retention = 2x RGBA canvas) per image at header dims.
+        let mut webp = Vec::new();
+        webp.extend(b"RIFF");
+        webp.extend(0u32.to_le_bytes());
+        webp.extend(b"WEBP");
+        webp.extend(b"VP8X");
+        webp.extend(10u32.to_le_bytes());
+        webp.extend([0x02, 0, 0, 0]);
+        webp.extend(&99u32.to_le_bytes()[..3]);
+        webp.extend(&99u32.to_le_bytes()[..3]);
+        let px = 100u64 * 100;
+        let est = tex_payload_native_estimate(&webp, 100, 100);
+        assert!(est >= px * 4 + px * 4 * 2, "{est}");
     }
 }
 

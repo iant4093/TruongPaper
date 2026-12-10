@@ -996,7 +996,11 @@ async fn load_preview(
         let bytes = {
             use std::io::Read;
             let mut source_bytes = Vec::new();
+            // `by_ref().take(..)`: a plain `opened.take(..)` moves the
+            // receiver into the adapter, and the same fd is re-read and
+            // re-hashed below — a compile break on non-Unix targets.
             opened
+                .by_ref()
                 .take(checked.len() + 1)
                 .read_to_end(&mut source_bytes)?;
             anyhow::ensure!(

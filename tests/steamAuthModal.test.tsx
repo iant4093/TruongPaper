@@ -887,6 +887,24 @@ describe('<SteamAuthModal />', () => {
     await act(async () => { fireEvent.click(screen.getByText('Sign In')); });
     expect(invokeMock).toHaveBeenCalledWith('steam_login_credentials', { username: 'ian', password: 'pw' });
     expect(useAppStore.getState()).toMatchObject({ steamSigningIn: true, authModalOpen: true, steamAccount: null });
+    // Seed the mid-attempt residue SEPARATELY proven non-null below: a QR
+    // matrix, a pending 2FA prompt and a stale error all landed DURING
+    // this credentials attempt (e.g. a prior attempt's events / a failed
+    // code submit). Success must CLEAR all three — asserting only that
+    // they end null from an initially-null seed would pass even if the
+    // success transition never touched them.
+    await act(async () => {
+      useAppStore.setState({
+        qrMatrix: [[true, false], [false, true]],
+        need2Fa: { kind: 'totp', prompt: 'Enter the code' },
+        steamAuthError: 'stale mid-attempt error',
+      });
+    });
+    expect(useAppStore.getState()).toMatchObject({
+      qrMatrix: [[true, false], [false, true]],
+      need2Fa: { kind: 'totp', prompt: 'Enter the code' },
+      steamAuthError: 'stale mid-attempt error',
+    });
     await act(async () => { approve('ian'); });
     expect(useAppStore.getState()).toMatchObject({ authModalOpen: false, steamAccount: 'ian', steamSigningIn: false, qrMatrix: null, need2Fa: null, steamAuthError: null });
     expect(screen.queryByRole('dialog')).toBeNull();

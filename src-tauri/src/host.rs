@@ -350,6 +350,34 @@ fn restore_clobbered_entry(
     }
 }
 
+/// The chain-head key an unwind should restore next: among the stash
+/// entries `pred` selects whose `written` currently matches the span
+/// source's fields, the maximal insertion sequence (key breaks ties
+/// deterministically) — never HashMap iteration order. Identical
+/// adjacent writes can leave several matching entries, and picking an
+/// arbitrary one (first/`next()` in iteration order) restores out of
+/// chain order and strands the unwind; the seq-max entry is the standing
+/// write whose restore exposes its predecessor. Every restore/cascade
+/// pick goes through this one helper so the rule cannot drift between
+/// call sites. `pred` layers the site's own filter (own-target entries,
+/// landed cascade predecessors, one source, ...) on top of the match.
+fn restore_chain_head(
+    stash: &HashMap<(String, String), ClobberedSpanSource>,
+    monitors: &HashMap<String, MonitorRuntime>,
+    pred: impl Fn(&(String, String), &ClobberedSpanSource) -> bool,
+) -> Option<(String, String)> {
+    stash
+        .iter()
+        .filter(|(key, entry)| {
+            pred(key, entry)
+                && monitors
+                    .get(&key.0)
+                    .is_some_and(|rt| entry.written.matches(rt))
+        })
+        .max_by(|a, b| a.1.seq.cmp(&b.1.seq).then_with(|| a.0.cmp(b.0)))
+        .map(|(key, _)| key.clone())
+}
+
 #[derive(Default)]
 pub struct WallpaperHost {
     active_vfs: RwLock<Option<(String, Arc<WeVirtualFileSystem>)>>,
@@ -533,8 +561,13 @@ impl WallpaperHost {
         };
         if changed {
             let global_paused = *self.global_paused.lock();
-            let restored =
-                Self::drain_clobbered_stash_locked(&mut stash_guard, &mut monitors, global_paused);
+            let connected = self.connected_monitors.lock().clone();
+            let restored = Self::drain_clobbered_stash_locked(
+                &mut stash_guard,
+                &mut monitors,
+                global_paused,
+                &connected,
+            );
             drop(monitors);
             drop(stash_guard);
             if restored {
@@ -553,34 +586,35 @@ impl WallpaperHost {
         stash: &mut HashMap<(String, String), ClobberedSpanSource>,
         monitors: &mut HashMap<String, MonitorRuntime>,
         global_paused: bool,
+        connected: &[String],
     ) -> bool {
-        let drained: HashMap<(String, String), ClobberedSpanSource> = std::mem::take(stash);
-        if drained.is_empty() {
+        let mut pending: HashMap<(String, String), ClobberedSpanSource> = std::mem::take(stash);
+        if pending.is_empty() {
             return false;
         }
-        let mut pending: Vec<((String, String), ClobberedSpanSource)> =
-            drained.into_iter().collect();
         let mut restored = false;
-        while let Some(pos) = pending.iter().position(|((source_id, _), entry)| {
-            monitors
-                .get(source_id)
-                .is_some_and(|rt| entry.written.matches(rt))
-        }) {
-            let ((source_id, target_id), entry) = pending.remove(pos);
-            restored |= Self::materialize_written(
-                monitors,
-                global_paused,
-                &(source_id.clone(), target_id),
-                &entry.written,
-            );
-            restored |= restore_clobbered_entry(monitors, &source_id, entry);
+        // Chain-head picks go through `restore_chain_head` (seq-max among
+        // matching): identical adjacent writes can leave several entries
+        // matching the source fields, and an arbitrary first match could
+        // restore a predecessor before the standing write, stranding the
+        // unwind at the predecessor's fields.
+        while let Some(key) = restore_chain_head(&pending, monitors, |_, _| true) {
+            let Some(entry) = pending.remove(&key) else {
+                break;
+            };
+            restored |=
+                Self::materialize_written(monitors, global_paused, connected, &key, &entry.written);
+            restored |= restore_clobbered_entry(monitors, &key.0, entry);
         }
         // Entries the chain unwind never matched (a direct apply landed on
         // the source meanwhile) are discarded too: materialize them in seq
         // order first so no target keeps pre-apply fields.
+        let mut pending: Vec<((String, String), ClobberedSpanSource)> =
+            pending.into_iter().collect();
         pending.sort_by(|a, b| a.1.seq.cmp(&b.1.seq).then_with(|| a.0.cmp(&b.0)));
         for (key, entry) in &pending {
-            restored |= Self::materialize_written(monitors, global_paused, key, &entry.written);
+            restored |=
+                Self::materialize_written(monitors, global_paused, connected, key, &entry.written);
         }
         restored
     }
@@ -596,10 +630,19 @@ impl WallpaperHost {
     fn materialize_written(
         monitors: &mut HashMap<String, MonitorRuntime>,
         global_paused: bool,
+        connected: &[String],
         (source_id, target_id): &(String, String),
         written: &SpanSourceSnapshot,
     ) -> bool {
         if source_id == target_id {
+            return false;
+        }
+        // Only materialize onto a target that exists or is connected: a
+        // disconnected target's entry was (or is about to be) pruned by
+        // `retain_monitors`, and re-creating a phantom entry for it here
+        // resurrected a monitor the prune just dropped (visible to
+        // snapshot readers until the next retain).
+        if !monitors.contains_key(target_id) && !connected.contains(target_id) {
             return false;
         }
         let rt = monitors
@@ -622,9 +665,13 @@ impl WallpaperHost {
     /// drawn spanned (Photo/Scene, still `None`, or no entry yet — the incoming runtime
     /// creates it). Only a source pinned to its own per-display window
     /// (Web/Video/Application) blocks routing, because the renderer would not draw its
-    /// runtime on `target`. The *target's* pin is honoured too: a target showing a
-    /// Web/Video/Application wallpaper stays per-display, so its apply routes to the
-    /// target itself instead of stealing the span source (see `route_apply_locked`).
+    /// runtime on `target`. The *target's* current pinned runtime does NOT block: routing
+    /// keys on the incoming runtime's eligibility alone (a Photo/Scene apply to a
+    /// Web-pinned target still lands on the span source it will be drawn from; the paired
+    /// per-display install restores the stash if the kind turns out per-display). Installed
+    /// attribution ([`Self::routed_entry_id`]) is unchanged: it still reads the target's
+    /// pinned runtime, because it describes what is drawn now, not what an incoming apply
+    /// should route to.
     pub fn route_apply(&self, target: &str, incoming_is_gpu: bool) -> String {
         // Decided under the stash lock (stash -> monitors, then span_source
         // inside `route_apply_locked`): reading the span source and then the
@@ -712,19 +759,15 @@ impl WallpaperHost {
         if source == target {
             return target.to_string();
         }
-        // A target pinned to its own per-display window (Web/Video/
-        // Application) stays on that display: routing its apply to the span
-        // source would steal the source runtime every other display draws
-        // for an apply the renderer will not draw on this target anyway.
-        let target_pinned = monitors.get(target).is_some_and(|rt| {
-            matches!(
-                rt.active,
-                ActiveRuntime::Webview { .. } | ActiveRuntime::Application { .. }
-            )
-        });
-        if target_pinned {
-            return target.to_string();
-        }
+        // The target's *current* pinned runtime (Web/Video/Application)
+        // deliberately does not block routing here: this decision keys on
+        // the *incoming* runtime's eligibility (`incoming_is_gpu`, checked
+        // above), not on what the target shows right now. A Photo/Scene
+        // apply to a Web-pinned target routes to the span source (which is
+        // where it will be drawn from); if the paired runtime instead
+        // lands per-display, `replace_runtime` restores the stash. (The
+        // renderer/`routed_entry_id` pin checks are about installed
+        // attribution and are unchanged.)
         let source_eligible = monitors.get(source).is_none_or(|rt| {
             !matches!(
                 rt.active,
@@ -1153,24 +1196,15 @@ impl WallpaperHost {
             // restored sources — the `restore_clobbered_span_source` drain,
             // inlined here under the already-held locks).
             let mut restored_sources: Vec<String> = Vec::new();
+            let connected = self.connected_monitors.lock().clone();
             loop {
-                // Chain head = maximal insertion sequence among the entries
-                // whose written snapshot currently matches (the standing
-                // landed predecessor / this target's latest write), never
-                // HashMap iteration order: identical adjacent writes can
-                // leave several matching entries, and picking an arbitrary
-                // one restores out of chain order and strands the unwind.
-                let key = stash
-                    .iter()
-                    .filter(|((source_id, target), entry)| {
-                        (target == monitor_id
-                            || (entry.landed && restored_sources.contains(source_id)))
-                            && monitors
-                                .get(source_id)
-                                .is_some_and(|rt| entry.written.matches(rt))
-                    })
-                    .max_by(|a, b| a.1.seq.cmp(&b.1.seq).then_with(|| a.0.cmp(b.0)))
-                    .map(|(key, _)| key.clone());
+                // Chain head via `restore_chain_head` (maximal insertion
+                // sequence among matching entries: the standing landed
+                // predecessor / this target's latest write), never HashMap
+                // iteration order.
+                let key = restore_chain_head(&stash, &monitors, |key, entry| {
+                    key.1 == monitor_id || (entry.landed && restored_sources.contains(&key.0))
+                });
                 let Some(key) = key else {
                     if restored_sources.is_empty() {
                         // This target landed but its guard is deferred behind a
@@ -1192,7 +1226,7 @@ impl WallpaperHost {
                 // span-toggle drain), or the target's own entry keeps its
                 // pre-apply source/wallpaper/uniforms/transition under the
                 // runtime installed below.
-                Self::materialize_written(&mut monitors, global, &key, &entry.written);
+                Self::materialize_written(&mut monitors, global, &connected, &key, &entry.written);
                 if restore_clobbered_entry(&mut monitors, &key.0, entry)
                     && !restored_sources.contains(&key.0)
                 {
@@ -1207,21 +1241,14 @@ impl WallpaperHost {
             // longer matches are superseded by this apply (its generation
             // moves on below, so they could never match again) and drop.
             loop {
-                let key = stash
-                    .iter()
-                    .filter(|((source_id, _), entry)| {
-                        source_id == monitor_id
-                            && monitors
-                                .get(source_id)
-                                .is_some_and(|rt| entry.written.matches(rt))
-                    })
-                    .map(|(key, _)| key.clone())
-                    .next();
+                // Same chain-head rule (`restore_chain_head`): seq-max
+                // matching, never an arbitrary iteration-order `.next()`.
+                let key = restore_chain_head(&stash, &monitors, |key, _| key.0 == monitor_id);
                 let Some(key) = key else { break };
                 let Some(entry) = stash.remove(&key) else {
                     break;
                 };
-                Self::materialize_written(&mut monitors, global, &key, &entry.written);
+                Self::materialize_written(&mut monitors, global, &connected, &key, &entry.written);
                 restore_clobbered_entry(&mut monitors, &key.0, entry);
             }
             // Entries dropped by the retain below are discarded too:
@@ -1235,7 +1262,13 @@ impl WallpaperHost {
             dropped.sort_by(|a, b| stash[a].seq.cmp(&stash[b].seq).then_with(|| a.cmp(b)));
             for key in &dropped {
                 if let Some(entry) = stash.get(key) {
-                    Self::materialize_written(&mut monitors, global, key, &entry.written);
+                    Self::materialize_written(
+                        &mut monitors,
+                        global,
+                        &connected,
+                        key,
+                        &entry.written,
+                    );
                 }
             }
             stash.retain(|(source_id, _), _| source_id != monitor_id);
@@ -1430,7 +1463,7 @@ impl WallpaperHost {
                 .cloned()
                 .collect();
             if !disconnected.is_empty() {
-                let mut drained: Vec<((String, String), ClobberedSpanSource)> = disconnected
+                let mut drained: HashMap<(String, String), ClobberedSpanSource> = disconnected
                     .into_iter()
                     .filter_map(|key| stash.remove(&key).map(|entry| (key, entry)))
                     .collect();
@@ -1440,42 +1473,36 @@ impl WallpaperHost {
                 // (its target landed earlier, its restore deferred behind
                 // this write): cascade into those stash entries too, or the
                 // source strands at the predecessor's fields on disconnect.
+                // Both picks go through `restore_chain_head` (seq-max
+                // matching), never iteration order over identical writes.
                 loop {
-                    if let Some(pos) = drained.iter().position(|((source_id, _), entry)| {
-                        monitors
-                            .get(source_id)
-                            .is_some_and(|rt| entry.written.matches(rt))
-                    }) {
-                        let ((source_id, _), entry) = drained.remove(pos);
-                        if restore_clobbered_entry(&mut monitors, &source_id, entry)
-                            && !restored_sources.contains(&source_id)
+                    if let Some(key) = restore_chain_head(&drained, &monitors, |_, _| true) {
+                        let Some(entry) = drained.remove(&key) else {
+                            break;
+                        };
+                        if restore_clobbered_entry(&mut monitors, &key.0, entry)
+                            && !restored_sources.contains(&key.0)
                         {
-                            restored_sources.push(source_id);
+                            restored_sources.push(key.0.clone());
                         }
                         continue;
                     }
-                    // Seq-max landed chain head (see the `replace_runtime`
-                    // cascade): never HashMap iteration order over matching
-                    // identical writes.
-                    let predecessor = stash
-                        .iter()
-                        .filter(|((source_id, _), entry)| {
-                            entry.landed && restored_sources.contains(source_id)
-                        })
-                        .filter(|((source_id, _), entry)| {
-                            monitors
-                                .get(source_id)
-                                .is_some_and(|rt| entry.written.matches(rt))
-                        })
-                        .max_by(|a, b| a.1.seq.cmp(&b.1.seq).then_with(|| a.0.cmp(b.0)))
-                        .map(|(key, _)| key.clone());
+                    let predecessor = restore_chain_head(&stash, &monitors, |key, entry| {
+                        entry.landed && restored_sources.contains(&key.0)
+                    });
                     let Some(key) = predecessor else {
                         break;
                     };
                     let Some(entry) = stash.remove(&key) else {
                         break;
                     };
-                    Self::materialize_written(&mut monitors, global, &key, &entry.written);
+                    Self::materialize_written(
+                        &mut monitors,
+                        global,
+                        connected,
+                        &key,
+                        &entry.written,
+                    );
                     restore_clobbered_entry(&mut monitors, &key.0, entry);
                 }
                 for (key, mut entry) in drained {
@@ -1515,7 +1542,13 @@ impl WallpaperHost {
             orphaned.sort_by(|a, b| stash[a].seq.cmp(&stash[b].seq).then_with(|| a.cmp(b)));
             for key in &orphaned {
                 if let Some(entry) = stash.get(key) {
-                    Self::materialize_written(&mut monitors, global, key, &entry.written);
+                    Self::materialize_written(
+                        &mut monitors,
+                        global,
+                        connected,
+                        key,
+                        &entry.written,
+                    );
                 }
             }
             monitors.retain(|id, _| connected.contains(id));
@@ -1980,9 +2013,13 @@ impl WallpaperHost {
                         // written is identical; keep seq/landed as they were.
                         entry.get_mut().written = written;
                     } else {
-                        if identical {
-                            entry.get_mut().landed = false;
-                        }
+                        // ANY field rewrite (identical or not) is a new
+                        // pending routed write: an earlier landing no
+                        // longer describes it, so `landed` clears here —
+                        // keeping it for a non-identical rewrite let a
+                        // cascade treat this fresh write as its landed
+                        // predecessor.
+                        entry.get_mut().landed = false;
                         entry.get_mut().written = written;
                         entry.get_mut().seq =
                             self.next_clobber_seq.fetch_add(1, Ordering::AcqRel) + 1;
@@ -2014,8 +2051,9 @@ impl WallpaperHost {
                     .cmp(&stash[b_key].seq)
                     .then_with(|| a_key.cmp(b_key))
             });
+            let connected = self.connected_monitors.lock().clone();
             for (key, written) in &superseded {
-                Self::materialize_written(&mut monitors, global, key, written);
+                Self::materialize_written(&mut monitors, global, &connected, key, written);
             }
             stash.retain(|(source_id, _), _| source_id != monitor_id);
             let rt = monitors
@@ -2197,15 +2235,11 @@ impl WallpaperHost {
                         }
                     }
                     if standing {
-                        // Identical rewrite of a landed entry is a new
-                        // pending write: its landing is superseded.
-                        let identical = entry.get().written.matches_snapshot(&written)
-                            && previous
-                                .as_ref()
-                                .is_some_and(|cur| entry.get().written.matches_snapshot(cur));
-                        if identical {
-                            entry.get_mut().landed = false;
-                        }
+                        // Any rewrite is a new pending write (its seq is
+                        // refreshed below): an earlier landing no longer
+                        // describes it, so `landed` clears unconditionally
+                        // (mirrors `set_source`'s occupied branch).
+                        entry.get_mut().landed = false;
                         entry.get_mut().written = written;
                         entry.get_mut().seq =
                             self.next_clobber_seq.fetch_add(1, Ordering::AcqRel) + 1;

@@ -56,7 +56,10 @@ it('previews a result and downloads only after the explicit button', async () =>
   expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_inspect_url')).toEqual([['steam_inspect_url', { urlOrId: item.workshopId }]]);
   expect(screen.getByRole('dialog', {name:'Workshop Preview'})).toBeTruthy();
   expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'steam_download_workshop_item')).toBe(false);
-  invokeMock.mockImplementation(async (cmd) => { if (cmd === 'steam_download_workshop_item') throw new Error('Steam login required'); return item; });
+  // The REAL backend signed-out string (commands/steam.rs: "Sign in to
+  // Steam first (QR code or username/password)"), not an invented fixture
+  // spelling — the preview's login-error regex must match what Rust sends.
+  invokeMock.mockImplementation(async (cmd) => { if (cmd === 'steam_download_workshop_item') throw new Error('Sign in to Steam first (QR code or username/password)'); return item; });
   await act(async () => { fireEvent.click(screen.getByRole('button', {name:'Download with Steam'})); });
   expect(invokeMock).toHaveBeenCalledWith('steam_download_workshop_item', { urlOrId: item.workshopId, source: 'steam' });
   expect(useAppStore.getState().authModalOpen).toBe(true);
@@ -474,6 +477,13 @@ it('a keyword held behind the preview re-arms when the view becomes inactive (ac
     await act(async () => { await vi.advanceTimersByTimeAsync(500); });
     expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_browse_workshop')).toHaveLength(1);
     expectLastBrowse({ query: expect.objectContaining({ search: 'mountain', page: 1 }) });
+    // Move focus OFF the search box while the view is still INACTIVE (the
+    // preview-closed path above could otherwise be what "restores" it):
+    // reactivation itself must be what pulls focus back to the search box.
+    const otherControl = screen.getByRole('button', { name: 'Preview Test mountain' });
+    otherControl.focus();
+    expect(document.activeElement).toBe(otherControl);
+    expect(document.activeElement).not.toBe(input);
     // Reactivation: focus returns to the search box, and the already-applied
     // held search does not fire a second time for the same keyword.
     invokeMock.mockClear();

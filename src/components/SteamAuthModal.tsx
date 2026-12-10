@@ -32,9 +32,16 @@ export const SteamAuthModal: React.FC = () => {
       if (attempt !== startAttemptRef.current) return;
       setStartingAttempt(false);
       // Mirror the 2FA settle: disabling the controls drops focus to
-      // <body>, so hand it back to this attempt's primary control.
+      // <body>, so hand it back to this attempt's primary control — or,
+      // when that control no longer exists (the QR button unmounts once
+      // signing in / the code lands), to the modal heading/close. Never
+      // steal focus the user has since put on a real control.
       if (focusTarget) window.setTimeout(() => {
-        if (attempt === startAttemptRef.current) focusTarget()?.focus();
+        if (attempt !== startAttemptRef.current) return;
+        if (document.activeElement !== document.body) return;
+        const target = focusTarget();
+        if (target?.isConnected) target.focus();
+        else (titleRef.current ?? closeBtnRef.current)?.focus();
       }, 0);
     });
   };
@@ -49,6 +56,9 @@ export const SteamAuthModal: React.FC = () => {
   const passwordInputRef = useRef<HTMLInputElement | null>(null);
   const qrButtonRef = useRef<HTMLButtonElement | null>(null);
   const firstRef = useRef<HTMLButtonElement | null>(null);
+  const titleRef = useRef<HTMLHeadingElement | null>(null);
+  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const qrButtonHadFocusRef = useRef(false);
 
   // Every close path also drops the local "verifying" latch, so reopening (or a new
   // 2FA prompt) never starts stuck on Verifying… from an abandoned attempt. The
@@ -69,6 +79,16 @@ export const SteamAuthModal: React.FC = () => {
   // it there keeps it from outliving the attempt (e.g. tabs re-enabled after
   // a mid-attempt close/reopen, where the old attempt is still pending).
   useEffect(() => { if (steamSigningIn) setStartingAttempt(false); }, [steamSigningIn]);
+  // QR unmount focus fallback: starting a QR sign-in unmounts the focused
+  // QR button (replaced by the generating message / the code canvas),
+  // dropping focus to <body> mid-sign-in. Land on the modal heading while
+  // signing in so keyboard users keep their place inside the dialog.
+  useEffect(() => {
+    if (tab === 'qr' && steamSigningIn && !qrMatrix && qrButtonHadFocusRef.current && document.activeElement === document.body) {
+      qrButtonHadFocusRef.current = false;
+      titleRef.current?.focus();
+    }
+  }, [steamSigningIn, qrMatrix, tab]);
 
   useEffect(() => {
     const canvas = qrCanvasRef.current;
@@ -109,8 +129,8 @@ export const SteamAuthModal: React.FC = () => {
       <div className="panel" ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby="steam-auth-title"
         style={{ width: 'min(420px, calc(100vw - 32px))', maxHeight: 'calc(100vh - 32px)', overflowY: 'auto', padding: 24 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
-          <h3 id="steam-auth-title" style={{ margin: 0, fontSize: 18 }}>Sign in to Steam</h3>
-          <button type="button" className="button" onClick={close}>
+          <h3 id="steam-auth-title" ref={titleRef} tabIndex={-1} style={{ margin: 0, fontSize: 18 }}>Sign in to Steam</h3>
+          <button type="button" ref={closeBtnRef} className="button" onClick={close}>
             Close
           </button>
         </div>
@@ -171,7 +191,10 @@ export const SteamAuthModal: React.FC = () => {
                 Generating Steam QR session...
               </div>
             ) : (
-              <button type="button" ref={qrButtonRef} className="button button-primary" onClick={() => runSignInAttempt(() => startSteamQrLogin(), () => qrButtonRef.current)}>
+              <button type="button" ref={qrButtonRef} className="button button-primary"
+                onFocus={() => { qrButtonHadFocusRef.current = true; }}
+                onBlur={(event) => { if (event.relatedTarget instanceof Node) qrButtonHadFocusRef.current = false; }}
+                onClick={() => runSignInAttempt(() => startSteamQrLogin(), () => qrButtonRef.current)}>
                 {steamAuthError ? 'New QR code' : 'Show QR code'}
               </button>
             )}
@@ -227,7 +250,16 @@ export const SteamAuthModal: React.FC = () => {
                   void Promise.resolve(submitSteam2FaCode(twoFaCode)).finally(() => {
                     // A newer attempt owns verifying/focus now: don't touch either.
                     if (attempt !== twoFaAttemptRef.current) return;
-                    setVerifying(false); window.setTimeout(() => twoFaInputRef.current?.focus(), 0);
+                    setVerifying(false);
+                    window.setTimeout(() => {
+                      // Recheck at fire time: a newer attempt, a closed modal,
+                      // a cleared 2FA prompt, or a deliberate focus move since
+                      // scheduling must not be overridden.
+                      if (attempt !== twoFaAttemptRef.current) return;
+                      if (!useAppStore.getState().authModalOpen || !useAppStore.getState().need2Fa) return;
+                      if (document.activeElement !== document.body) return;
+                      twoFaInputRef.current?.focus();
+                    }, 0);
                   });
                 }}
                 style={{ display: 'flex', flexDirection: 'column', gap: 12 }}

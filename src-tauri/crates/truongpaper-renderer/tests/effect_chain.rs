@@ -185,7 +185,8 @@ fn named_fbo_target_copy_and_full_frame_bind() {
         p.steps[2],
         EffectStep::Copy {
             source: RenderTargetId::FboA,
-            target: q
+            target: q,
+            effect_index: 0
         }
     );
     let second = p.passes().nth(1).unwrap();

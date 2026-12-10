@@ -50,7 +50,13 @@ export function Dropdown<T extends string | number>({
   // would pass the scroll-into-view guard before fresh placement commits,
   // scrolling to the previous open's spot.
   useEffect(() => {
-    if (!open) { positionRef.current = {}; setPosition({}); hasMeasuredRef.current = false; }
+    if (!open) {
+      positionRef.current = {}; setPosition({}); hasMeasuredRef.current = false;
+      // Every close path (including forced closes from placement/reconcile
+      // that never touch the type-ahead buffer) starts the next open clean.
+      search.current = { prefix: '', time: 0 };
+      setKeyboardDriven(false);
+    }
   }, [open]);
   const selected = options.findIndex(([key]) => key === value);
 
@@ -180,14 +186,25 @@ export function Dropdown<T extends string | number>({
           visibility = cs.visibility;
         } catch { /* signature falls back to geometry alone */ }
         let inert = (el as HTMLElement).inert || el.hasAttribute?.('inert');
-        if (!inert) {
+        // Scroll/clip ancestors' rects+overflows join the signature: an
+        // ancestor scrolling/resizing or changing overflow clips the menu
+        // even when the trigger's own rect is unchanged.
+        let clipSignature = '';
+        {
           let ancestor = el.parentElement;
-          while (ancestor && !inert) {
-            inert = (ancestor as HTMLElement).inert || ancestor.hasAttribute?.('inert');
+          while (ancestor) {
+            if (!inert) inert = (ancestor as HTMLElement).inert || ancestor.hasAttribute?.('inert');
+            try {
+              const style = getComputedStyle(ancestor);
+              if (/auto|scroll|overlay|hidden|clip/.test(style.overflowY) || /auto|scroll|overlay|hidden|clip/.test(style.overflowX)) {
+                const cr = ancestor.getBoundingClientRect();
+                clipSignature += `|${cr.left},${cr.top},${cr.width},${cr.height},${style.overflowX},${style.overflowY}`;
+              }
+            } catch { /* geometry falls back to the trigger signature alone */ }
             ancestor = ancestor.parentElement;
           }
         }
-        const signature = `${r.left}|${r.top}|${r.width}|${r.height}|${display}|${visibility}|${inert ? 1 : 0}`;
+        const signature = `${r.left}|${r.top}|${r.width}|${r.height}|${display}|${visibility}|${inert ? 1 : 0}${clipSignature}`;
         if (signature !== lastSignature) {
           lastSignature = signature;
           place();
@@ -201,6 +218,18 @@ export function Dropdown<T extends string | number>({
       resizeObserver = new ResizeObserver(schedule);
       resizeObserver.observe(trigger.current);
       if (trigger.current.parentElement) resizeObserver.observe(trigger.current.parentElement);
+      // Scroll ancestors too: their resize moves the clip rect (their own
+      // scroll fires the window scroll listener, but a resize does not).
+      let ancestor = trigger.current.parentElement;
+      while (ancestor) {
+        try {
+          const style = getComputedStyle(ancestor);
+          if (/auto|scroll|overlay|hidden|clip/.test(style.overflowY) || /auto|scroll|overlay|hidden|clip/.test(style.overflowX)) {
+            resizeObserver.observe(ancestor);
+          }
+        } catch { /* skip this ancestor */ }
+        ancestor = ancestor.parentElement;
+      }
     }
     return () => {
       cancelAnimationFrame(frame);
@@ -280,6 +309,12 @@ export function Dropdown<T extends string | number>({
   const onKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
     const { key } = event;
     const last = options.length - 1;
+    // Enter/Space auto-repeat guard at the TOP, capturing open state before
+    // any branch closes the menu: a repeat arriving while the menu was open
+    // at keydown must not re-choose (or re-trigger the button's native
+    // click activation, which would reopen it).
+    const wasOpen = open;
+    if (wasOpen && event.repeat && (key === 'Enter' || key === ' ')) { event.preventDefault(); return; }
     if (key === 'Escape' && open) {
       // Gated on the shared escape stack like the document handler: a newer
       // layer (modal/confirm over this dropdown) owns Escape, and this
@@ -352,7 +387,11 @@ export function Dropdown<T extends string | number>({
           // Seed the stationary-pointer guard with the click position: an
           // item appearing under a stationary cursor on this open fires
           // mouseenter with these coordinates and must not count as hover.
-          lastPointerRef.current = { x: event.clientX, y: event.clientY };
+          // Synthetic clicks (detail 0 / 0,0 — programmatic .click()) carry
+          // no real pointer position: ignore them for the seed.
+          if (event.detail !== 0 && !(event.clientX === 0 && event.clientY === 0)) {
+            lastPointerRef.current = { x: event.clientX, y: event.clientY };
+          }
           // A mouse open may not focus the trigger in WKWebView (buttons there
           // do not take focus on click): focus it explicitly so keyboard and
           // Escape handling have a home.

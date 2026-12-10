@@ -678,9 +678,18 @@ struct WebpRetained {
     meta_groups: u32,
     /// Declared size (clamped to the buffer) of the consumed VP8 stream:
     /// `init_partitions` retains the partition buffers plus, for the final
-    /// partition, BOTH the `read_to_end` buffer and its chunk copy, so the
-    /// probe charges ~2x this (see `webp_retained_peak`).
+    /// partition, BOTH the `read_to_end` buffer (capacity-doubled) and its
+    /// chunk copy, so the probe charges ~3x this (see
+    /// `webp_retained_peak`).
     vp8_payload_bytes: u64,
+    /// Claimed partition allocations (`first_alloc + Σ ceil4(claimed_i)`)
+    /// the decoder attempts from the VP8 partition headers, whether or not
+    /// the claimed bytes are actually present: each non-final partition is
+    /// allocated (`vec![[0; 4]; size.div_ceil(4)]`) BEFORE its `read_exact`,
+    /// so a truncated stream claiming huge partitions peaks at the claimed
+    /// total, and the probe charges `max(3×payload, claimed)` (see
+    /// `webp_retained_peak`).
+    vp8_partition_claimed_bytes: u64,
     /// Entropy-image pixel count of the consumed VP8L stream's meta-Huffman
     /// image (`w*h` of the subsampled entropy image, `0` when no meta image
     /// is present): the decoder retains its 4B/px data buffer (while it is
@@ -703,6 +712,175 @@ fn vp8_header_dims(bytes: &[u8], payload: usize, size: usize) -> Option<(u32, u3
     let le16 = |at: usize| u32::from(u16::from_le_bytes([bytes[at], bytes[at + 1]])) & 0x3fff;
     let (w, h) = (le16(payload + 6), le16(payload + 8));
     (w > 0 && h > 0).then_some((w, h))
+}
+
+/// Bounded VP8 boolean-decoder probe mirroring image-webp's header parse
+/// up to `num_partitions` (first-partition bytes only; a parse that runs
+/// past the complete 4-byte chunks fails closed to the first-partition
+/// allocation). See [`vp8_partition_claimed_bytes`].
+struct Vp8BoolProbe<'a> {
+    data: &'a [u8],
+    chunk_index: usize,
+    value: u64,
+    range: u32,
+    bit_count: i32,
+}
+
+impl<'a> Vp8BoolProbe<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self {
+            data,
+            chunk_index: 0,
+            value: 0,
+            range: 255,
+            bit_count: -8,
+        }
+    }
+
+    fn bit(&mut self, probability: u32) -> Option<bool> {
+        if self.bit_count < 0 {
+            let start = self.chunk_index.checked_mul(4)?;
+            let chunk = self.data.get(start..start.checked_add(4)?)?;
+            self.chunk_index += 1;
+            self.value = (self.value << 32) | u64::from(u32::from_be_bytes(chunk.try_into().ok()?));
+            self.bit_count += 32;
+        }
+        let split = 1 + (((self.range - 1) * probability) >> 8);
+        let bigsplit = u64::from(split) << (self.bit_count as u32);
+        let retval = if let Some(new_value) = self.value.checked_sub(bigsplit) {
+            self.range -= split;
+            self.value = new_value;
+            true
+        } else {
+            self.range = split;
+            false
+        };
+        let shift = self.range.leading_zeros().saturating_sub(24);
+        self.range <<= shift;
+        self.bit_count -= shift as i32;
+        Some(retval)
+    }
+
+    fn flag(&mut self) -> Option<bool> {
+        self.bit(128)
+    }
+
+    fn literal(&mut self, n: u32) -> Option<u32> {
+        let mut v = 0u32;
+        for _ in 0..n {
+            v = (v << 1) + u32::from(self.flag()?);
+        }
+        Some(v)
+    }
+
+    fn optional_signed(&mut self, n: u32) -> Option<()> {
+        if !self.flag()? {
+            return Some(());
+        }
+        self.literal(n)?;
+        self.flag()?;
+        Some(())
+    }
+}
+
+/// Claimed VP8 partition allocation total for the stream at `payload`
+/// (declared `size`, clamped to `bytes`): the first-partition buffer the
+/// decoder allocates from the frame tag (rounded to 4) plus, when the
+/// boolean-coded uncompressed header parses to `num_partitions > 1` and
+/// the claimed-size array is present in the clamped stream, each
+/// non-final partition's claimed size rounded to 4 — the allocations
+/// `init_partitions` makes before each `read_exact` can fail. Returns 0
+/// when no complete frame tag (and, for keyframes, start code) is present,
+/// and just the first allocation when the header/sizes do not parse
+/// (the only allocation reached on those paths).
+pub fn vp8_partition_claimed_bytes(bytes: &[u8], payload: usize, size: usize) -> u64 {
+    const MAX_SEGMENTS: usize = 4;
+    if size < 3 || payload.checked_add(3).is_none_or(|e| e > bytes.len()) {
+        return 0;
+    }
+    let tag = u32::from_le_bytes([bytes[payload], bytes[payload + 1], bytes[payload + 2], 0]);
+    let keyframe = tag & 1 == 0;
+    let first_partition_size = (tag >> 5) as usize;
+    let first_alloc = u64::try_from(first_partition_size.div_ceil(4) * 4).unwrap_or(u64::MAX);
+    let header_len = if keyframe {
+        if size < 10 || payload.checked_add(10).is_none_or(|e| e > bytes.len()) {
+            return 0;
+        }
+        if bytes.get(payload + 3..payload + 6) != Some(&[0x9d, 0x01, 0x2a][..]) {
+            return 0;
+        }
+        10usize
+    } else {
+        3usize
+    };
+    if first_partition_size == 0 {
+        return first_alloc;
+    }
+    let present_end = payload.saturating_add(size).min(bytes.len());
+    let first_start = payload.saturating_add(header_len);
+    let first_end = first_start
+        .saturating_add(first_partition_size)
+        .min(present_end);
+    let Some(first_data) = bytes.get(first_start..first_end) else {
+        return first_alloc;
+    };
+    let mut br = Vp8BoolProbe::new(first_data);
+    let parsed = (|| -> Option<usize> {
+        if keyframe {
+            br.literal(1)?;
+            br.literal(1)?;
+        }
+        if br.flag()? {
+            let update_map = br.flag()?;
+            let update_feature_data = br.flag()?;
+            if update_feature_data {
+                br.flag()?;
+                for _ in 0..MAX_SEGMENTS {
+                    br.optional_signed(7)?;
+                }
+                for _ in 0..MAX_SEGMENTS {
+                    br.optional_signed(6)?;
+                }
+            }
+            if update_map {
+                for _ in 0..3 {
+                    if br.flag()? {
+                        br.literal(8)?;
+                    }
+                }
+            }
+        }
+        br.flag()?;
+        br.literal(6)?;
+        br.literal(3)?;
+        if br.flag()? && br.flag()? {
+            for _ in 0..8 {
+                br.optional_signed(6)?;
+            }
+        }
+        Some(1usize << br.literal(2)?)
+    })();
+    let Some(num_partitions) = parsed else {
+        return first_alloc;
+    };
+    if num_partitions <= 1 {
+        return first_alloc;
+    }
+    let sizes_start = first_start.saturating_add(first_partition_size);
+    let sizes_len = 3 * (num_partitions - 1);
+    if sizes_start
+        .checked_add(sizes_len)
+        .is_none_or(|e| e > present_end)
+    {
+        return first_alloc;
+    }
+    let mut total = first_alloc;
+    for i in 0..num_partitions - 1 {
+        let at = sizes_start + 3 * i;
+        let claimed = u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], 0]) as usize;
+        total = total.saturating_add(u64::try_from(claimed.div_ceil(4) * 4).unwrap_or(u64::MAX));
+    }
+    total
 }
 
 /// Sniffs a WebP container's RIFF chunks for [`WebpRetained`], gated PER
@@ -774,6 +952,13 @@ fn sniff_webp_retained(bytes: &[u8]) -> WebpRetained {
     let riff_size = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
     let declared_end = riff_size.saturating_add(8);
     let mut scan_bound = declared_end;
+    // Simple paths (first chunk VP8/VP8L) ignore the RIFF size: the
+    // vendored decoder reads that first chunk header unconditionally, so
+    // a `riff_size` ≤ 4 must not hide the consumed stream from the
+    // charges below. Admit exactly the first header.
+    if (&first_chunk == b"VP8 " || &first_chunk == b"VP8L") && scan_bound <= 12 {
+        scan_bound = 13;
+    }
     if &first_chunk == b"VP8X" && bytes.len() >= 20 {
         let vp8x_size = read_size(16);
         scan_bound = declared_end
@@ -909,6 +1094,8 @@ fn sniff_webp_retained(bytes: &[u8]) -> WebpRetained {
                 out.lossy_vp8 = true;
                 out.vp8_dims = vp8_header_dims(bytes, *payload, *size);
                 out.vp8_payload_bytes = clamped_len(*payload, *size);
+                out.vp8_partition_claimed_bytes =
+                    vp8_partition_claimed_bytes(bytes, *payload, *size);
             }
             Some((fc, _, payload, size)) if fc == b"VP8L" => {
                 out.vp8l = true;
@@ -929,6 +1116,8 @@ fn sniff_webp_retained(bytes: &[u8]) -> WebpRetained {
                 if let Some((_, _, next_payload, next_size)) = frame_subchunks.get(1) {
                     out.vp8_dims = vp8_header_dims(bytes, *next_payload, *next_size);
                     out.vp8_payload_bytes = clamped_len(*next_payload, *next_size);
+                    out.vp8_partition_claimed_bytes =
+                        vp8_partition_claimed_bytes(bytes, *next_payload, *next_size);
                 }
                 out.alph_lossless = *alph_lossless;
                 out.alph_raw = !*alph_lossless;
@@ -968,6 +1157,7 @@ fn sniff_webp_retained(bytes: &[u8]) -> WebpRetained {
             let size = read_size(16);
             out.vp8_dims = vp8_header_dims(bytes, 20, size);
             out.vp8_payload_bytes = clamped_len(20, size);
+            out.vp8_partition_claimed_bytes = vp8_partition_claimed_bytes(bytes, 20, size);
         }
     } else if &first_chunk == b"VP8L" {
         // Simple lossless: no YUV/ALPH charges regardless of stray chunks.
@@ -1021,6 +1211,7 @@ fn sniff_webp_retained(bytes: &[u8]) -> WebpRetained {
             if let Some((payload, size)) = eff_vp8_payload {
                 out.vp8_dims = vp8_header_dims(bytes, payload, size);
                 out.vp8_payload_bytes = clamped_len(payload, size);
+                out.vp8_partition_claimed_bytes = vp8_partition_claimed_bytes(bytes, payload, size);
             }
             if vp8x_alpha {
                 if let Some((alph_lossless, (payload, size))) = eff_alph {
@@ -1093,14 +1284,23 @@ pub fn webp_retained_peak(bytes: &[u8], w: u32, h: u32) -> Option<u64> {
         extra = extra.saturating_add(padded_px.saturating_mul(3) / 2);
         // `init_partitions` retains the earlier partition buffers (one
         // copy each) and, for the final partition, BOTH the `read_to_end`
-        // buffer and the `vec![[0; 4]; …]` chunk copy it is copied into —
-        // ~2x the consumed VP8 payload is the retained upper bound (the
-        // fixed header bytes before the partitions only shrink the
-        // remainder). Plus the retained `macroblocks` vec: one
-        // `MacroBlock` (~32 B) per 16x16 macroblock, with Vec growth
-        // capacity up to 2x the final length, charged 64 B/macroblock.
-        extra = extra.saturating_add(retained.vp8_payload_bytes.saturating_mul(2));
-        extra = extra.saturating_add((padded_px / 256).saturating_mul(64));
+        // buffer (whose capacity can double past its length, leaving the
+        // old buffer alive during growth) and the `vec![[0; 4]; …]` chunk
+        // copy it is copied into — ~3x the consumed VP8 payload bounds
+        // that final-partition peak. The claimed-size allocations (each
+        // partition buffer is allocated from its claimed size BEFORE the
+        // `read_exact` that can fail on a truncated stream) are charged
+        // at their claimed total when that exceeds the 3x actual-payload
+        // bound. Plus the retained `macroblocks` vec: one `MacroBlock`
+        // (~32 B) per 16x16 macroblock, charged ~90 B transiently (entry
+        // at up-to-2x Vec capacity plus the pre-growth buffer).
+        extra = extra.saturating_add(
+            retained
+                .vp8_payload_bytes
+                .saturating_mul(3)
+                .max(retained.vp8_partition_claimed_bytes),
+        );
+        extra = extra.saturating_add((padded_px / 256).saturating_mul(90));
     }
     if retained.vp8l {
         extra = extra.saturating_add(px / 2);
@@ -1115,9 +1315,12 @@ pub fn webp_retained_peak(bytes: &[u8], w: u32, h: u32) -> Option<u64> {
     } else if retained.alph_raw {
         extra = extra.saturating_add(px);
     }
-    if retained.meta_groups > 1 {
+    if retained.meta_groups > 0 {
+        // A single group still allocates its Huffman tables (~118 KiB)
+        // plus the color cache (≤4 KiB at 10 bits).
         extra = extra
-            .saturating_add(u64::from(retained.meta_groups).saturating_mul(VP8L_META_GROUP_BYTES));
+            .saturating_add(u64::from(retained.meta_groups).saturating_mul(VP8L_META_GROUP_BYTES))
+            .saturating_add(4 * 1024);
     }
     Some(extra)
 }

@@ -2313,6 +2313,12 @@ pub async fn photo_list_albums(
                 }
                 None => album.album_url = String::new(),
             }
+            // Stored covers from legacy/crafted rows are only returned when
+            // they pass the same allowlist the add path applies; anything
+            // else becomes `None` (the UI fallback), never a verbatim URL.
+            album.cover_thumbnail_url = album
+                .cover_thumbnail_url
+                .filter(|url| truongpaper_photo_api::is_allowed_image_url(url));
             album
         })
         .collect())
@@ -2389,6 +2395,24 @@ pub async fn photo_set_favorite(
         let row = get_cached_photo(&conn, &photo_id)
             .map_err(e)?
             .ok_or_else(|| format!("Photo '{photo_id}' is not in the cache"))?;
+        if favorite {
+            // A blacklisted photo can never become a favorite, even if a
+            // cache row with the file present reappeared (e.g. restored from
+            // a backup) while its blacklist row survived. Unfavoriting is
+            // always allowed.
+            let blacklisted: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM photos_blacklist WHERE photo_id = ?1)",
+                    rusqlite::params![photo_id],
+                    |r| r.get(0),
+                )
+                .map_err(e)?;
+            if blacklisted {
+                return Err(format!(
+                    "Photo '{photo_id}' is blacklisted; cannot favorite it"
+                ));
+            }
+        }
         if favorite && !row.file_present {
             return Err(format!(
                 "Photo '{photo_id}' is not downloaded; cannot favorite it"
@@ -2748,14 +2772,38 @@ pub async fn photo_blacklist_and_skip(
                     if routed != routed_candidate {
                         continue;
                     }
+                    // Check the routed entry *and* the target's own entry: the
+                    // routed entry can be entryless (no runtime, or no photo
+                    // path) while the target's own entry is the one still
+                    // showing the blacklisted photo, and clearing only on the
+                    // routed entry would leave it on screen. The primary want
+                    // is the blacklisted file's path; the entry-time paths are
+                    // fallbacks for a missing cache row, the routed one as
+                    // before and the target's own only when the routed entry
+                    // is entryless.
+                    let shows = |id: &str, want: &Path| {
+                        app_state.host.monitor(id).is_some_and(|rt| {
+                            matches!(&rt.active, crate::host::ActiveRuntime::Photo { path: Some(p) } if p == want)
+                        })
+                    };
                     let expected_path = blacklisted_path
                         .as_ref()
                         .or_else(|| photo_paths_at_entry.get(&routed));
-                    let still_shows_blacklisted = expected_path.is_some_and(|want| {
-                        app_state.host.monitor(&routed).is_some_and(|rt| {
-                            matches!(&rt.active, crate::host::ActiveRuntime::Photo { path: Some(p) } if p == want)
-                        })
-                    });
+                    let routed_shows = expected_path.is_some_and(|want| shows(&routed, want));
+                    let own_shows = blacklisted_path
+                        .as_ref()
+                        .is_some_and(|want| shows(&mid, want))
+                        || (blacklisted_path.is_none()
+                            && app_state.host.monitor(&routed).is_none_or(|rt| {
+                                !matches!(
+                                    rt.active,
+                                    crate::host::ActiveRuntime::Photo { path: Some(_) }
+                                )
+                            })
+                            && photo_paths_at_entry
+                                .get(&mid)
+                                .is_some_and(|want| shows(&mid, want)));
+                    let still_shows_blacklisted = routed_shows || own_shows;
                     if still_shows_blacklisted {
                         // `Photo { path: None }`, not `None`: `empty_photo_displays` only finds
                         // Photo-API displays still waiting for a photo, so an `ActiveRuntime::None`

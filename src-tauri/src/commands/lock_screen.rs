@@ -132,7 +132,7 @@ mod sync {
         let Some(monitor) = live_monitors(app).into_iter().find(|m| m.is_primary) else {
             return Ok(None);
         };
-        let Some((effective_id, generation, wallpaper_id, wallpaper_source, source)) =
+        let Some((effective_id, generation, wallpaper_id, wallpaper_source, source, root)) =
             capture_source(state, &monitor.id).await?
         else {
             // Some wallpapers have no local still. Leave the last usable image in place.
@@ -148,7 +148,7 @@ mod sync {
             return Ok(Some(key));
         }
         let folder = state.app_data_dir.join("lock-screen").join("sync");
-        let output = prepare_output(source, folder.clone()).await?;
+        let output = prepare_output(source, root, folder.clone()).await?;
         // Encoding may take a while. A wallpaper change queues another pass, so drop this
         // result when the monitor already shows something else.
         if !state.settings.lock().sync_lock_screen
@@ -208,7 +208,150 @@ pub(crate) use sync::{request as request_sync, start as start_sync};
 /// Longest edge of the lock screen still.
 const STILL_MAX_EDGE: u32 = 3840;
 
-fn prepare_still(source: &Path, output: &Path) -> anyhow::Result<()> {
+/// Link count of the opened still source: a hardlinked file can be swapped
+/// through its other name outside the confined root, so stills require
+/// exactly one link. Unix reads it from the handle's metadata; Windows from
+/// `BY_HANDLE_FILE_INFORMATION` on the opened handle.
+fn opened_link_count(file: &fs::File) -> anyhow::Result<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Ok(file.metadata()?.nlink())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle as _;
+        #[repr(C)]
+        struct ByHandleFileInformation {
+            file_attributes: u32,
+            creation_time: [u32; 2],
+            last_access_time: [u32; 2],
+            last_write_time: [u32; 2],
+            volume_serial_number: u32,
+            file_size_high: u32,
+            file_size_low: u32,
+            number_of_links: u32,
+            file_index_high: u32,
+            file_index_low: u32,
+        }
+        extern "system" {
+            fn GetFileInformationByHandle(
+                file: *mut std::ffi::c_void,
+                information: *mut ByHandleFileInformation,
+            ) -> i32;
+        }
+        let mut info = ByHandleFileInformation {
+            file_attributes: 0,
+            creation_time: [0; 2],
+            last_access_time: [0; 2],
+            last_write_time: [0; 2],
+            volume_serial_number: 0,
+            file_size_high: 0,
+            file_size_low: 0,
+            number_of_links: 0,
+            file_index_high: 0,
+            file_index_low: 0,
+        };
+        // SAFETY: `file` is a live opened handle; `info` is a valid out-pointer.
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(u64::from(info.number_of_links))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        Ok(1)
+    }
+}
+
+/// Final path of an opened file (the path the handle actually denotes, after
+/// every symlink/junction resolution at open time).
+#[cfg(windows)]
+fn opened_handle_path(file: &fs::File) -> anyhow::Result<PathBuf> {
+    use std::os::windows::io::AsRawHandle as _;
+    extern "system" {
+        fn GetFinalPathNameByHandleW(
+            h_file: *mut std::ffi::c_void,
+            lpsz_file_path: *mut u16,
+            cch_file_path: u32,
+            dw_flags: u32,
+        ) -> u32;
+    }
+    let mut buf = vec![0u16; 1024];
+    let len = loop {
+        // SAFETY: `buf` is a valid writable UTF-16 buffer of `buf.len()` units.
+        let n = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle() as *mut std::ffi::c_void,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                0, // VOLUME_NAME_DOS (verbatim form, like `canonicalize` results)
+            )
+        };
+        if n == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        if (n as usize) < buf.len() {
+            break n as usize;
+        }
+        buf.resize(n as usize + 1, 0);
+    };
+    let final_path = String::from_utf16_lossy(&buf[..len]).replace('/', "\\");
+    let verbatim = if final_path.starts_with(r"\\?\") {
+        final_path
+    } else if let Some(rest) = final_path.strip_prefix(r"\\") {
+        format!(r"\\?\UNC\{rest}")
+    } else {
+        format!(r"\\?\{final_path}")
+    };
+    Ok(PathBuf::from(verbatim))
+}
+
+#[cfg(target_os = "macos")]
+fn opened_handle_path(file: &fs::File) -> anyhow::Result<PathBuf> {
+    use std::os::unix::ffi::OsStringExt as _;
+    use std::os::unix::io::AsRawFd as _;
+    // `fcntl(F_GETPATH)` (declared directly: no direct `libc` dependency),
+    // the macOS way to ask a descriptor for the path it denotes.
+    extern "C" {
+        fn fcntl(fd: std::ffi::c_int, cmd: std::ffi::c_int, ...) -> std::ffi::c_int;
+    }
+    const F_GETPATH: std::ffi::c_int = 50;
+    let mut buf = vec![0u8; 1024];
+    // SAFETY: `buf` is a valid writable PATH_MAX-sized (1024 on macOS)
+    // NUL-terminated string buffer for the variadic pointer argument.
+    let rc = unsafe { fcntl(file.as_raw_fd(), F_GETPATH, buf.as_mut_ptr()) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let end = buf
+        .iter()
+        .position(|&b| b == 0)
+        .ok_or_else(|| anyhow::anyhow!("opened still source path is not NUL-terminated"))?;
+    Ok(PathBuf::from(std::ffi::OsString::from_vec(
+        buf[..end].to_vec(),
+    )))
+}
+
+#[cfg(target_os = "linux")]
+fn opened_handle_path(file: &fs::File) -> anyhow::Result<PathBuf> {
+    use std::os::unix::io::AsRawFd as _;
+    Ok(fs::read_link(format!(
+        "/proc/self/fd/{}",
+        file.as_raw_fd()
+    ))?)
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+fn opened_handle_path(_file: &fs::File) -> anyhow::Result<PathBuf> {
+    Err(anyhow::anyhow!(
+        "cannot determine the opened still source's final path on this platform"
+    ))
+}
+
+fn prepare_still(source: &Path, root: &Path, output: &mut fs::File) -> anyhow::Result<()> {
     // Open once, without following symlinks, and decode from that handle's
     // bytes: the path-based decoder would reopen by name and could be raced
     // into following a swapped-in symlink after capture confined the path.
@@ -216,10 +359,37 @@ fn prepare_still(source: &Path, output: &Path) -> anyhow::Result<()> {
     // refused exactly as the streaming decoder would refuse them), and the
     // in-memory decoder still bounds the decoded size to STILL_MAX_EDGE.
     use std::io::Read as _;
+    // Confinement is rechecked here, not trusted from capture: the root is
+    // canonicalized with the same semantics capture used
+    // (`is_strictly_within` canonicalizes both sides), and the captured
+    // (non-canonical) source spelling must still sit under the root as
+    // spelled at capture — a root component swapped for a symlink between
+    // capture and now moves the canonical root and fails this pair closed.
+    let canon_root = root.canonicalize()?;
+    if source == root || !source.starts_with(root) {
+        return Err(anyhow::anyhow!("still source is outside its confined root"));
+    }
     let canon = source.canonicalize()?;
+    if canon == canon_root || !canon.starts_with(&canon_root) {
+        return Err(anyhow::anyhow!("still source is outside its confined root"));
+    }
     let mut file = crate::photo_preview::open_no_follow_sync(&canon)?;
     if !file.metadata()?.is_file() {
         return Err(anyhow::anyhow!("still source is not a regular file"));
+    }
+    if opened_link_count(&file)? > 1 {
+        return Err(anyhow::anyhow!(
+            "still source has multiple hard links; refusing to use it"
+        ));
+    }
+    // The opened handle's final path must be exactly the canonical source
+    // (so a swap between canonicalize and open is caught) and strictly
+    // within the canonical confined root.
+    let final_path = opened_handle_path(&file)?;
+    if final_path != canon || final_path == canon_root || !final_path.starts_with(&canon_root) {
+        return Err(anyhow::anyhow!(
+            "opened still source is outside its confined root"
+        ));
     }
     let cap = truongpaper_photo_api::decoder::MAX_DECODE_BYTES;
     let mut bytes = Vec::new();
@@ -231,10 +401,15 @@ fn prepare_still(source: &Path, output: &Path) -> anyhow::Result<()> {
     }
     let decoded = truongpaper_photo_api::decode_photo_bytes_for_wgpu(&bytes, STILL_MAX_EDGE)?;
     let image = image::DynamicImage::ImageRgba8(decoded.rgba).into_rgb8();
-    // The caller claimed this filename with create_new, so truncating our own placeholder is safe.
-    let mut writer = BufWriter::new(fs::File::create(output)?);
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut writer, 90).encode_image(&image)?;
-    writer.flush()?;
+    // Encode through the caller's claimed `create_new` handle — never a
+    // reopen-by-name `File::create`, which a swapped-in symlink at the
+    // placeholder path could redirect onto an arbitrary file.
+    {
+        let mut writer = BufWriter::new(&mut *output);
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut writer, 90).encode_image(&image)?;
+        writer.flush()?;
+    }
+    output.sync_all()?;
     Ok(())
 }
 
@@ -275,12 +450,12 @@ pub async fn wallpaper_set_lock_screen(
     // generation is re-checked before *and after* applying. If it changed during the OS
     // call, redo once from a fresh capture instead of leaving a stale still behind.
     for attempt in 0..2 {
-        let Some((effective_id, generation, wallpaper_id, wallpaper_source, source)) =
+        let Some((effective_id, generation, wallpaper_id, wallpaper_source, source, root)) =
             capture_source(&state, &monitor_id).await?
         else {
             return Err("This wallpaper has no preview image to use as a still".into());
         };
-        let output = prepare_output(source, folder.clone()).await?;
+        let output = prepare_output(source, root, folder.clone()).await?;
         if !still_current(&effective_id, generation, &wallpaper_id, &wallpaper_source) {
             let _ = tokio::fs::remove_file(&output).await;
             if attempt == 1 {
@@ -359,7 +534,15 @@ fn capture_route(state: &AppState, monitor_id: &str) -> String {
 /// could straddle a runtime change and pair a fresh generation with a stale
 /// identity. The span-source id itself is read inside `route_apply`'s own host
 /// lock; folding it into the same snapshot needs a host-side helper (host.rs is
-/// another agent's territory — see the round report).
+/// another agent's territory — see the round report). Residual (accepted,
+/// documented): no combined host snapshot exists — `monitors_snapshot` holds
+/// only the monitors map lock and `route_apply` reads the span source under a
+/// separate host lock, so a span toggle landing between the two reads pairs
+/// a fresh route with runtime fields from the other side of the toggle. This
+/// fails closed — the mismatched generation/identity reports "not current"
+/// and the caller redoes/retries the still instead of applying a stale one —
+/// so the single-snapshot reads stay as they are until the host grows a
+/// combined route+snapshot helper.
 fn still_current_route(
     state: &AppState,
     target: &str,
@@ -391,7 +574,7 @@ fn still_current_route(
 }
 
 /// The still source for a monitor, as
-/// `(effective_monitor_id, generation, wallpaper_id, source, path)`.
+/// `(effective_monitor_id, generation, wallpaper_id, source, path, confinement_root)`.
 /// `Ok(None)` = benign "no local still" (no active wallpaper, no preview, preview outside
 /// the install dir); unexpected failures (DB errors) propagate as `Err` so callers can log
 /// them instead of mistaking them for "no still".
@@ -400,8 +583,18 @@ fn still_current_route(
 /// monitor (see `WallpaperHost::route_apply`), so capture reads — and locks — the routed
 /// monitor, exactly like applies do; reading the target's own runtime would return the
 /// stale/empty secondary entry and a generation that never matches the shown wallpaper.
-/// A captured still source (see [`capture_source`]).
-type CapturedStill = (String, u64, Option<String>, WallpaperSource, PathBuf);
+/// A captured still source (see [`capture_source`]): the path plus the
+/// confinement root it was confined to at capture (the photos cache root for
+/// a photo still, the wallpaper's install dir for a preview), rechecked
+/// against the opened handle in [`prepare_still`].
+type CapturedStill = (
+    String,
+    u64,
+    Option<String>,
+    WallpaperSource,
+    PathBuf,
+    PathBuf,
+);
 
 async fn capture_source(
     state: &AppState,
@@ -428,7 +621,7 @@ fn capture_source_locked(
     // Cloned up front: the match below moves `runtime.wallpaper_id`/`active` path out.
     let wallpaper_id = runtime.wallpaper_id.clone();
     let wallpaper_source = runtime.source.clone();
-    let path = match runtime.active {
+    let (path, root) = match runtime.active {
         ActiveRuntime::Photo { path: Some(path) } => {
             // Confine photo stills to the photos cache root: a runtime photo
             // path outside it (stale or tampered) is no still at all, never a
@@ -437,7 +630,7 @@ fn capture_source_locked(
             if !is_strictly_within(&path, &root) {
                 return Ok(None);
             }
-            path
+            (path, root)
         }
         ActiveRuntime::None | ActiveRuntime::Photo { path: None } => return Ok(None),
         _ => {
@@ -453,7 +646,7 @@ fn capture_source_locked(
             if !is_strictly_within(&path, Path::new(&row.install_dir)) {
                 return Ok(None);
             }
-            path
+            (path, PathBuf::from(&row.install_dir))
         }
     };
     Ok(Some((
@@ -462,16 +655,23 @@ fn capture_source_locked(
         wallpaper_id,
         wallpaper_source,
         path,
+        root,
     )))
 }
 
 static STILL_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-async fn prepare_output(source: PathBuf, folder: PathBuf) -> Result<PathBuf, String> {
+async fn prepare_output(
+    source: PathBuf,
+    root: PathBuf,
+    folder: PathBuf,
+) -> Result<PathBuf, String> {
     // Claim a unique filename first (create_new placeholder): only a file this call created
     // may be removed on failure — a pre-existing file that happens to share the name is never
     // touched. A counter suffix makes same-millisecond collisions practically impossible, and
-    // the retry loop covers the rest.
+    // the retry loop covers the rest. The claimed handle stays open and is handed to
+    // `prepare_still`, which writes (and syncs) through it — the placeholder is never
+    // reopened by name, so a symlink swapped onto the path cannot redirect the write.
     for _attempt in 0..16 {
         let n = STILL_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let output = folder.join(format!(
@@ -481,20 +681,17 @@ async fn prepare_output(source: PathBuf, folder: PathBuf) -> Result<PathBuf, Str
         ));
         let claimed = {
             let (folder2, output2) = (folder.clone(), output.clone());
-            tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            tokio::task::spawn_blocking(move || -> std::io::Result<fs::File> {
                 fs::create_dir_all(&folder2)?;
-                fs::File::create_new(&output2)?;
-                Ok(())
+                fs::File::create_new(&output2)
             })
             .await
         };
         match claimed {
-            Ok(Ok(())) => {
-                let (still, src) = (output.clone(), source.clone());
-                let folder2 = folder.clone();
+            Ok(Ok(mut output_file)) => {
+                let (src, root2) = (source.clone(), root.clone());
                 let join = tokio::task::spawn_blocking(move || {
-                    let _ = folder2;
-                    prepare_still(&src, &still)
+                    prepare_still(&src, &root2, &mut output_file)
                 })
                 .await;
                 match join {

@@ -713,10 +713,31 @@ where
                 Ok(value) => serde_json::from_value(value),
                 Err(err) => {
                     if let Some(members) = top_level_object_members(&clamped) {
+                        // Last-wins duplicate accounting: only the LAST span
+                        // for a key decides the outcome. If that last span
+                        // is dropped below, the earlier duplicate is dropped
+                        // with it (the field takes its default) instead of
+                        // resurfacing as the winning value.
+                        let mut last_span: std::collections::HashMap<&str, usize> =
+                            std::collections::HashMap::new();
+                        for (idx, (key, _)) in members.iter().enumerate() {
+                            last_span.insert(key, idx);
+                        }
                         let mut kept = String::from("{");
                         let mut first = true;
-                        for (key, raw) in members {
-                            if serde_json::from_str::<serde_json::Value>(raw).is_ok() {
+                        for (idx, (key, raw)) in members.iter().enumerate() {
+                            if last_span.get(key) != Some(&idx) {
+                                continue;
+                            }
+                            // Assembled-depth accounting: a kept member sits
+                            // one level deeper inside the assembled document
+                            // than it does standalone, so probe it wrapped
+                            // (`[raw]`) — a member that only parses at its
+                            // standalone depth is dropped here instead of
+                            // poisoning the assembled parse (which would
+                            // lose every other survivor too).
+                            let wrapped = format!("[{raw}]");
+                            if serde_json::from_str::<serde_json::Value>(&wrapped).is_ok() {
                                 if !first {
                                     kept.push(',');
                                 }

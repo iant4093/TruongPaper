@@ -245,10 +245,42 @@ fn desktop_handles_valid(handles: &DesktopHandles) -> bool {
         Some(style) if style & WS_EX_NOREDIRECTIONBITMAP.0 == 0 => {}
         _ => return false,
     }
-    // DefView may be absent from the returned set only when its host pair was not
-    // found; when present it must be a live DefView window.
-    handles.shell_dll_defview.0.is_null()
-        || window_class_is(handles.shell_dll_defview, "SHELLDLL_DefView")
+    // Classic pairing recheck: the WorkerW in this set must still be the
+    // one paired with this DefView's host (the pairing the lookup's
+    // enumeration constructed), not merely any live WorkerW/DefView
+    // windows an Explorer restart may have recycled into the set since.
+    classic_defview_workerw_pairing_ok(handles)
+}
+
+/// Whether the classic `WorkerW` is still paired with the `SHELLDLL_DefView`
+/// in this handle set: DefView is a live window whose host (its parent) is
+/// followed in top-level z-order by exactly this `WorkerW` — the same
+/// `FindWindowExW(None, Some(host), "WorkerW", ..)` pairing the lookup
+/// enumeration stops at. An absent DefView, a dead/recycled host, or a
+/// WorkerW that is no longer the first WorkerW after that host fails
+/// validation so the caller retries the whole lookup.
+fn classic_defview_workerw_pairing_ok(handles: &DesktopHandles) -> bool {
+    let def_view = handles.shell_dll_defview;
+    let worker_w = handles.worker_w;
+    if def_view.0.is_null() || worker_w.0.is_null() {
+        return false;
+    }
+    if !window_class_is(def_view, "SHELLDLL_DefView") || !window_class_is(worker_w, "WorkerW") {
+        return false;
+    }
+    // SAFETY: read-only queries accepting any handle value.
+    let host = unsafe { GetParent(def_view).ok() };
+    let Some(host) = host else {
+        return false;
+    };
+    if host.0.is_null() || host == def_view || host == worker_w {
+        return false;
+    }
+    // SAFETY: read-only lookup accepting any handle value.
+    match unsafe { FindWindowExW(None, Some(host), w!("WorkerW"), PCWSTR::null()).ok() } {
+        Some(paired) => paired == worker_w,
+        None => false,
+    }
 }
 
 unsafe fn setup_desktop_layer_once() -> Option<DesktopHandles> {
@@ -402,30 +434,38 @@ fn read_window_exstyle(hwnd: HWND) -> Option<u32> {
 }
 
 /// Whether Progman carries `WS_EX_NOREDIRECTIONBITMAP` (Windows 11 24H2+ raised
-/// layered desktop). An OS-level property, so a *successful* detection
-/// (Progman found, style read) is cached together with the HWND it was read
-/// from. The cached handle is revalidated on every call by re-finding
-/// Progman and comparing HWNDs (plus the class check) *and re-reading its
-/// style*: an Explorer restart can recycle HWND values (a new Progman at
-/// the same HWND value must not inherit the old generation's bit), and a
-/// Progman that died between the lookup and the style read yields a failed
-/// (zero-with-error) read — caching that `false` (the old behaviour, and a
-/// plain `OnceLock<bool>`'s early-miss latch) misclassified every later
+/// layered desktop), as `Option`: `Some(true/false)` only when detection
+/// actually succeeded (Progman found, style read, handle revalidated);
+/// `None` when detection failed/was inconclusive (Progman absent, dying
+/// handle, failed style read). Callers must not read `None` as proven
+/// classic (`Some(false)`): a failed detection is unknown, not evidence
+/// the desktop is classic. An OS-level property, so a *successful*
+/// detection is cached together with the HWND it was read from. The
+/// cached handle is revalidated on every call by re-finding Progman and
+/// comparing HWNDs (plus the class check) *and re-reading its style*: an
+/// Explorer restart can recycle HWND values (a new Progman at the same
+/// HWND value must not inherit the old generation's bit), and a Progman
+/// that died between the lookup and the style read yields a failed
+/// (zero-with-error) read — caching that `false` (the old behaviour, and
+/// a plain `OnceLock<bool>`'s early-miss latch) misclassified every later
 /// WorkerW-parent check on a 24H2 system. A stale/absent handle, and a
 /// failed style read, are never cached.
-fn progman_is_raised_layered() -> bool {
-    static RAISED: parking_lot::Mutex<Option<(HWND, bool)>> = parking_lot::const_mutex(None);
+fn progman_is_raised_layered_proven() -> Option<bool> {
+    // The HWND is stored as a raw address: windows' HWND is not `Sync`, so it
+    // cannot live in a static directly.
+    static RAISED: parking_lot::Mutex<Option<(usize, bool)>> = parking_lot::const_mutex(None);
     let mut cache = RAISED.lock();
-    if let Some((hwnd, raised)) = *cache {
+    if let Some((hwnd_addr, raised)) = *cache {
+        let hwnd = HWND(hwnd_addr as *mut std::ffi::c_void);
         // SAFETY: read-only queries accepting any handle value.
         if find_progman_hwnd() == Some(hwnd) && window_class_is(hwnd, "Progman") {
             match read_window_exstyle(hwnd) {
                 Some(style) => {
                     let fresh = style & WS_EX_NOREDIRECTIONBITMAP.0 != 0;
                     if fresh != raised {
-                        *cache = Some((hwnd, fresh));
+                        *cache = Some((hwnd_addr, fresh));
                     }
-                    return fresh;
+                    return Some(fresh);
                 }
                 // Dying handle (failed read): trust neither the cached bit
                 // nor the zero read — drop and redetect below.
@@ -446,15 +486,17 @@ fn progman_is_raised_layered() -> bool {
             // the result when the handle still is Progman's HWND afterwards.
             let still_progman = find_progman_hwnd() == Some(p) && window_class_is(p, "Progman");
             if still_progman {
-                *cache = Some((p, raised));
-                raised
+                *cache = Some((p.0 as usize, raised));
+                Some(raised)
             } else {
-                false
+                // Died/recycled between find and read: unknown, not classic.
+                None
             }
         }
-        // Absent/failed lookup: report false for this call only and retry on
-        // the next one instead of caching the failure.
-        None => false,
+        // Absent/failed lookup: unknown for this call only (`None`, never
+        // proven classic) and retry on the next one instead of caching
+        // the failure.
+        None => None,
     }
 }
 
@@ -472,8 +514,12 @@ pub(crate) unsafe fn desktop_parent_order_ok(hwnd: HWND) -> bool {
     if window_class_is(parent, "WorkerW") {
         // On 24H2+ (Progman raised/layered) the required desktop parent is
         // Progman itself and WorkerW is its child — a WorkerW parent there is
-        // a grandchild placement, not the desktop parent.
-        return !progman_is_raised_layered();
+        // a grandchild placement, not the desktop parent. Only a PROVEN
+        // classic detection (`Some(false)`) accepts a WorkerW parent: a
+        // failed Progman detection is unknown (`None`), not classic
+        // proven, so it takes the mismatch/retry path (`false`) instead of
+        // accepting the placement on a guess.
+        return progman_is_raised_layered_proven() == Some(false);
     }
     if !window_class_is(parent, "Progman") {
         return false;

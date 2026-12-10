@@ -165,7 +165,7 @@ export const PhotoSourceSettings: React.FC<{ onMore: () => void }> = ({ onMore }
   );
 };
 
-export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void; onMore: () => void }> = ({ playlist, onClose, onMore }) => {
+export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void; onMore: () => void; onPlaylistDeleted?: (playlistId: string) => void }> = ({ playlist, onClose, onMore, onPlaylistDeleted }) => {
   const savePlaylist = useAppStore((s) => s.savePlaylist);
   const deletePlaylist = useAppStore((s) => s.deletePlaylist);
   const playbackNext = useAppStore((s) => s.playbackNext);
@@ -258,6 +258,10 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
   const pendingResetRef = useRef<string | null>(null);
   const lastPlaylistJsonRef = useRef(JSON.stringify(playlist));
   const lastPlaylistRef = useRef(playlist);
+  // Edit-base token: the store JSON this draft was seeded/synced from.
+  // save() rechecks it against the live store copy so a playlist changed
+  // elsewhere since editing began is never silently overwritten.
+  const baseJsonRef = useRef(JSON.stringify(playlist));
   // A different playlist, or a save from elsewhere, resets the form — but never while a
   // save is in flight: the store publishing the saved copy mid-flight would discard
   // edits made after the save started. Suppressing the reset outright would lose that
@@ -272,18 +276,36 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     const prevJson = lastPlaylistJsonRef.current;
     lastPlaylistJsonRef.current = json;
     lastPlaylistRef.current = playlist;
-    if (savingRef.current) { pendingResetRef.current = playlist.playlistId; return; }
+    // Deferral also while DELETING: a publish landing mid-delete must not
+    // reset the form (the delete's own completion owns what happens next).
+    if (savingRef.current || deletingRef.current) { pendingResetRef.current = playlist.playlistId; return; }
     const currentDraft = draftRef.current;
-    const dirtyVsPrev = JSON.stringify(currentDraft) !== prevJson;
+    const draftJson = JSON.stringify(currentDraft);
+    // Own normalized publish counts as a reset: the landing EQUALS the draft
+    // (e.g. the backend-normalized copy of our own save arriving after the
+    // save settled), so syncing to it loses nothing and must not warn.
+    if (draftJson === json) {
+      pendingResetRef.current = null;
+      baseJsonRef.current = json;
+      setDraft(playlist);
+      return;
+    }
+    // Dirty is judged against BOTH bases: the draft must actually diverge
+    // from what it was seeded from (prevJson — else it is just a stale copy
+    // a reset harmlessly refreshes) AND from the INCOMING playlist (else
+    // resetting would discard the user's edits).
+    const dirtyVsPrev = draftJson !== prevJson;
+    const dirtyVsIncoming = draftJson !== json;
     const samePlaylist = prevPlaylist.playlistId === playlist.playlistId && currentDraft.playlistId === playlist.playlistId;
-    if (samePlaylist && dirtyVsPrev) {
+    if (samePlaylist && dirtyVsPrev && dirtyVsIncoming) {
       toast.error(new Error('This playlist was changed elsewhere. Your unsaved edits are kept — compare before saving, or use Undo changes to discard them.'), 'Playlist changed elsewhere');
       return;
     }
-    if (dirtyVsPrev) {
+    if (dirtyVsPrev && dirtyVsIncoming) {
       toast.error(new Error(`Your unsaved edits to “${currentDraft.name}” were discarded because a different playlist is now shown.`), 'Playlist changed');
     }
     pendingResetRef.current = null;
+    baseJsonRef.current = json;
     setDraft(playlist);
   }, [playlist]);
   const dirty = JSON.stringify(draft) !== JSON.stringify(playlist);
@@ -293,6 +315,16 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     // blocks this save (and this save registers while it runs, so the view's
     // writes wait it out); never save while this panel is deleting.
     if (savingRef.current || deletingRef.current || isAnyPlaylistsBusy()) return;
+    // Recheck the edit-base token against the live store copy: changed (or
+    // deleted) elsewhere since this draft was seeded — warn and don't
+    // overwrite (the Playlists view's save reconciliation, mirrored here).
+    const storeCopy = useAppStore.getState().playlists.find((p) => p.playlistId === draft.playlistId);
+    if (!storeCopy || JSON.stringify(storeCopy) !== baseJsonRef.current) {
+      toast.error(new Error(storeCopy
+        ? 'This playlist was changed elsewhere. Your unsaved edits are kept — compare before saving, or use Undo changes to discard them.'
+        : 'This playlist was deleted elsewhere, so these edits were not saved.'), storeCopy ? 'Playlist changed elsewhere' : 'Playlist deleted elsewhere');
+      return;
+    }
     savingRef.current = true;
     setSaving(true);
     setPlaylistsBusy({ savingDraft: true });
@@ -317,6 +349,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
       if (pendingFor !== null && pendingFor === playlistRef.current.playlistId
         && (succeeded || pendingFor !== savingFor)) {
         pendingResetRef.current = null;
+        baseJsonRef.current = JSON.stringify(playlistRef.current);
         setDraft(playlistRef.current);
       }
     }
@@ -346,7 +379,10 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     };
     try {
       await deletePlaylist(playlist.playlistId);
-      onClose();
+      onPlaylistDeleted?.(playlist.playlistId);
+      // Close only if the panel still shows the deleted playlist: switching
+      // selection mid-delete must not close the drawer on the new playlist.
+      if (playlistRef.current.playlistId === playlist.playlistId) onClose();
       toast.info(`Deleted “${playlist.name}”`, undoDelete);
     } catch (err) {
       // Post-row backend failure ("Playlist deleted, but …" — the row is
@@ -356,7 +392,8 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
       const message = err instanceof Error ? err.message : String(err);
       const rowGone = !useAppStore.getState().playlists.some((existing) => existing.playlistId.trim() === playlist.playlistId.trim());
       if (message.startsWith('Playlist deleted, but') && rowGone) {
-        onClose();
+        onPlaylistDeleted?.(playlist.playlistId);
+        if (playlistRef.current.playlistId === playlist.playlistId) onClose();
         toast.info(message, undoDelete);
       } else {
         toast.error(err, 'Could not delete');
@@ -415,6 +452,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
           onClick={(event) => {
             const hadUndoFocus = undoHadFocusRef.current || document.activeElement === event.currentTarget;
             undoHadFocusRef.current = false;
+            baseJsonRef.current = JSON.stringify(playlist);
             setDraft(playlist);
             // Undo unmounts itself (no longer dirty): land focus on the
             // editor's name field instead of <body>.

@@ -219,10 +219,6 @@ export const App: React.FC = () => {
     // 'none' shows the system wallpaper: neither the photo source nor any selection is current.
     return m.activeSource.kind === 'photo_api' ? s.selectedPhotoSource : false;
   });
-  const currentKind = useAppStore((s) => {
-    const m = s.monitors.find((x) => x.monitorId === s.selectedMonitorId) ?? s.monitors[0];
-    return m?.activeSource.kind;
-  });
   const steamModalOpen = useAppStore((s) => s.authModalOpen);
   const previewWorkshopId = useAppStore((s) => s.inspectedWorkshop?.workshopId ?? null);
   const closeSteamAuthModal = useAppStore((s) => s.closeSteamAuthModal);
@@ -290,7 +286,8 @@ export const App: React.FC = () => {
       const inInspector = active instanceof Node && !!inspectorSlotRef.current?.contains(active);
       if (active === document.body || inInspector) {
         const opener = openerRef.current;
-        if (opener?.isConnected) opener.focus();
+        const openerDisabled = !!opener && 'disabled' in opener && !!(opener as HTMLButtonElement).disabled;
+        if (opener?.isConnected && !openerDisabled) opener.focus();
         else viewContentRef.current?.querySelector<HTMLElement>('h2[tabindex="-1"], [tabindex="-1"]')?.focus();
       }
     }
@@ -302,7 +299,7 @@ export const App: React.FC = () => {
     if (!pendingNavFocusRef.current) return;
     let cancelled = false;
     const tryFocus = (): boolean => {
-      if (cancelled) return true;
+      if (cancelled || !pendingNavFocusRef.current) return true;
       const active = document.activeElement;
       const inInspector = active instanceof Node && !!inspectorSlotRef.current?.contains(active);
       if (active !== document.body && !inInspector) { pendingNavFocusRef.current = false; return true; }
@@ -315,7 +312,7 @@ export const App: React.FC = () => {
     if (tryFocus()) return;
     let observer: MutationObserver | null = null;
     if (typeof MutationObserver !== 'undefined' && viewContentRef.current) {
-      observer = new MutationObserver(() => { tryFocus(); });
+      observer = new MutationObserver(() => { if (tryFocus()) observer?.disconnect(); });
       observer.observe(viewContentRef.current, { childList: true, subtree: true });
     }
     const frame = requestAnimationFrame(() => { tryFocus(); });
@@ -347,7 +344,10 @@ export const App: React.FC = () => {
     return false;
   });
   const activeId = monitors.find(([id]) => id === selectedMonitorId)?.[0] ?? monitors[0]?.[0] ?? '';
-  const navigate = (tab: StudioTab) => { setActiveTab(tab); };
+  // Shared navigation focus landing: switching views moves focus to the
+  // destination heading (the pending-nav effect above) instead of dropping
+  // it to <body> when the outgoing view unmounts.
+  const navigate = (tab: StudioTab) => { pendingNavFocusRef.current = true; setActiveTab(tab); };
   const navigateFromDrawer = (tab: StudioTab) => {
     // Not closeDetails: refocusing the opener would strand focus on the
     // outgoing view. The pending flag lands it on the destination heading.
@@ -356,6 +356,11 @@ export const App: React.FC = () => {
     setActiveTab(tab);
   };
   const openSettings = useCallback(() => setActiveTab('settings'), []);
+  // A playlist deleted from the details drawer must not leave the Playlists
+  // tab's App-lifted draft open for a playlist that no longer exists.
+  const clearPlaylistDraftFor = useCallback((playlistId: string) => {
+    setPlaylistDraftState((prev) => (prev && (prev.draft?.playlistId === playlistId || prev.original?.playlistId === playlistId) ? null : prev));
+  }, []);
 
   const view = (() => {
     switch (activeTab) {
@@ -416,12 +421,14 @@ export const App: React.FC = () => {
               onChange={selectMonitor} placeholder="No displays connected" />
           </div>
           {(() => {
-            // For a 'none' source there is no current wallpaper to open, so an open
-            // drawer must still be closable from here (otherwise the button is dead).
-            const hide = (showInspector && showingCurrent) || (detailsOpen && currentKind === 'none');
+            // Closing via this button only applies when it represents the
+            // current selection legitimately open; a 'none'/unloaded/no-monitor
+            // source has nothing current to show, so the button stays disabled
+            // even if a stale-selection drawer happens to be open.
+            const hide = showInspector && showingCurrent;
             return (
               <button type="button" className={`button details-toggle ${hide ? 'is-active' : ''}`} aria-pressed={hide}
-                disabled={!detailsOpen && !currentInspectable}
+                disabled={!currentInspectable && !hide}
                 onClick={(event) => { openerRef.current = event.currentTarget; if (hide) closeDetails(); else openCurrentDetails(); }}>
                 {hide ? 'Hide details' : 'Current wallpaper'}
               </button>
@@ -448,7 +455,7 @@ export const App: React.FC = () => {
           </main>
           {showInspector && <div className="inspector-scrim" aria-hidden="true" onClick={closeDetails} />}
           <div className="inspector-slot" ref={inspectorSlotRef} inert={!showInspector} aria-hidden={!showInspector}>
-            <DetailsDrawer active={showInspector} closeRef={closeButtonRef} onClose={closeDetails} onNavigate={navigateFromDrawer} />
+            <DetailsDrawer active={showInspector} closeRef={closeButtonRef} onClose={closeDetails} onNavigate={navigateFromDrawer} onPlaylistDeleted={clearPlaylistDraftFor} />
           </div>
         </div>
         <PlaybackBar />

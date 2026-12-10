@@ -69,7 +69,9 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
       media?.removeEventListener?.('change', update);
     };
   }, []);
-  const effectiveMinColumn = (narrowViewport || (width > 0 && width <= 922))
+  // Exact breakpoint (mirrors the stylesheet): ≤1150px viewport → 190px
+  // minimum; wider → the desktop minimum. No container-width fallback.
+  const effectiveMinColumn = narrowViewport
     ? Math.min(minColumn, 190)
     : minColumn;
   const cols = Math.max(1, Math.floor((width + COL_GAP) / (effectiveMinColumn + COL_GAP)));

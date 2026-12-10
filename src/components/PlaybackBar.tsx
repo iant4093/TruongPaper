@@ -114,6 +114,7 @@ export const PlaybackBar: React.FC = () => {
   const [nextPending, setNextPending] = useState(false);
   nextPendingRef.current = nextPending;
   const nextSnapshotRef = useRef<{ monitorId?: string; itemId: string | null } | null>(null);
+  const nextAttemptRef = useRef(0);
   useEffect(() => {
     const snap = nextSnapshotRef.current;
     if (!nextPending || !snap) return;
@@ -128,10 +129,15 @@ export const PlaybackBar: React.FC = () => {
   const runNext = () => {
     if (!info.monitorId || pending || nextPending || retryingIds.size > 0) return;
     const snap = { monitorId: info.monitorId, itemId: info.itemId };
+    const attempt = ++nextAttemptRef.current;
     nextSnapshotRef.current = snap;
     setNextPending(true);
     playbackNext(info.monitorId)
       .catch(async (err) => {
+        // Attempt-token check: the failsafe (below) or a newer Next attempt
+        // superseding this one during the awaits makes this catch stale —
+        // it must neither toast over the newer attempt nor clear its state.
+        if (attempt !== nextAttemptRef.current) return;
         const clearIfSnap = () => {
           if (nextSnapshotRef.current === snap) { nextSnapshotRef.current = null; setNextPending(false); }
         };
@@ -141,6 +147,7 @@ export const PlaybackBar: React.FC = () => {
         // worked — log the refresh failure instead of toasting a false
         // "could not go to the next one" over a successful advance.
         try { await useAppStore.getState().refreshLive(); } catch { /* fall through to the identity check */ }
+        if (attempt !== nextAttemptRef.current) return;
         // Non-photo advances (playlist Next) can likewise land before the
         // enqueue reports failure: re-read live state and, if the item
         // identity moved, the next worked — no false error toast over it.
@@ -159,12 +166,16 @@ export const PlaybackBar: React.FC = () => {
     // Failsafe: if the next item is identical (same title/preview/id), the change
     // detection above can never fire — don't strand the button disabled forever.
     window.setTimeout(() => {
-      if (nextSnapshotRef.current === snap) { nextSnapshotRef.current = null; setNextPending(false); }
+      if (nextSnapshotRef.current === snap) {
+        nextSnapshotRef.current = null; setNextPending(false);
+        // Invalidate the still-in-flight attempt's catch (token check above).
+        nextAttemptRef.current += 1;
+      }
     }, 8000);
   };
   const applyMonitorSource = useAppStore((s) => s.applyMonitorSource);
   const none = info.kind === 'none';
-  const state = none ? 'System wallpaper' : info.paused ? 'Paused' : info.autoPaused ? 'Auto-paused' : 'Playing';
+  const state = !info.monitorId ? 'No display' : none ? 'System wallpaper' : info.paused ? 'Paused' : info.autoPaused ? 'Auto-paused' : 'Playing';
   const removeWallpaper = () => {
     if (!info.monitorId || pending || nextPending || retryingIds.size > 0) return;
     removalSeqRef.current += 1;
@@ -173,12 +184,22 @@ export const PlaybackBar: React.FC = () => {
       async () => {
         // Only claim the system wallpaper once this display has actually
         // landed on 'none': re-read live state (like the catch below) and
-        // verify the tuple before the success toast.
-        try { await useAppStore.getState().refreshLive(); } catch { /* fall through to the live check */ }
-        const freshMonitor = useAppStore.getState().monitors.find((m) => m.monitorId === monitorId);
+        // verify the tuple before the success toast. The check must use a
+        // FRESH fetch result, not stale local state: refreshLive may reject
+        // or drop its snapshot (superseded seq), leaving the store showing
+        // the pre-removal source — retry once for a fresh read, and if the
+        // refresh stays inconclusive suppress the "did not change" toast
+        // (the apply itself resolved) instead of falsely claiming failure.
+        let refreshOk = false;
+        let freshMonitor = useAppStore.getState().monitors.find((m) => m.monitorId === monitorId);
+        for (let attempt = 0; attempt < 2 && freshMonitor?.activeSource.kind !== 'none'; attempt += 1) {
+          try { await useAppStore.getState().refreshLive(); refreshOk = true; }
+          catch { /* inconclusive: retry once, then suppress */ }
+          freshMonitor = useAppStore.getState().monitors.find((m) => m.monitorId === monitorId);
+        }
         if (freshMonitor?.activeSource.kind === 'none') {
           toast.success(`${info.monitorName ?? 'This display'} now shows the system wallpaper`);
-        } else {
+        } else if (refreshOk) {
           toast.error(new Error(`${info.monitorName ?? 'This display'} did not change`), 'Could not remove the wallpaper');
         }
       },
@@ -281,6 +302,11 @@ export const PlaybackBar: React.FC = () => {
     // <body>), so the settle must not steal focus back to the footer.
     if (pointerAwayRef.current) { pointerAwayRef.current = false; return; }
     const target = footerRef.current?.querySelector<HTMLElement>(`[data-playback-action="${action}"]:not(:disabled)`);
+    if (!target) {
+      // All actions disabled (e.g. no monitors): land on the now-playing
+      // heading (tabIndex -1) rather than stranding focus on <body>.
+      footerRef.current?.querySelector<HTMLElement>('.now-playing-title')?.focus();
+    }
     if (target) {
       // Tag this restore so its own focus event does not re-set the stale action.
       programmaticRefocusRef.current = true;
@@ -299,7 +325,7 @@ export const PlaybackBar: React.FC = () => {
       <footer ref={footerRef} className="playback-bar" onFocusCapture={captureAction} onClickCapture={captureAction}>
         <div className="now-playing-image"><Thumb src={info.preview} alt={info.title} height={36} /></div>
         <div className="now-playing-copy">
-          <div className="now-playing-title">{info.title}</div>
+          <div className="now-playing-title" tabIndex={-1}>{info.title}</div>
           <div className="now-playing-meta">
             {state}{info.monitorName ? ` on ${info.monitorName}` : ''}{info.playlistName ? ` · Playlist: ${info.playlistName}` : ''}
           </div>

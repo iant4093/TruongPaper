@@ -48,12 +48,16 @@ export const LocalImport: React.FC<{
   // drag-off release or a pointercancel after such a press closes the menu.
   const menuItemPressRef = useRef(false);
   const pressedItemRef = useRef<HTMLElement | null>(null);
+  // Press origin inside the root for non-item presses (trigger/padding):
+  // a drag-off release from those must close the menu too.
+  const pressedInsideRef = useRef<HTMLElement | null>(null);
   const pressedPointerIdRef = useRef<number | null>(null);
   const pressTokenRef = useRef(0);
   const clearItemPress = () => {
     menuPointerDownRef.current = false;
     menuItemPressRef.current = false;
     pressedItemRef.current = null;
+    pressedInsideRef.current = null;
     pressedPointerIdRef.current = null;
     pressTokenRef.current += 1;
   };
@@ -96,6 +100,10 @@ export const LocalImport: React.FC<{
       menuPointerDownRef.current = !!(target instanceof Node && root.current?.contains(target));
       const item = target instanceof Element ? target.closest<HTMLElement>('.menu-popover .menu-item') : null;
       pressedItemRef.current = item;
+      const insideEl = target instanceof Element && root.current?.contains(target)
+        ? target.closest<HTMLElement>('.menu-item, .menu-popover, button')
+        : null;
+      pressedInsideRef.current = insideEl && root.current?.contains(insideEl) ? insideEl : null;
       menuItemPressRef.current = !!item;
       pressedPointerIdRef.current = pid;
       pressTokenRef.current += 1;
@@ -104,6 +112,9 @@ export const LocalImport: React.FC<{
       const pe = event as PointerEvent;
       const pid = typeof pe.pointerId === 'number' ? pe.pointerId : null;
       if (pressedPointerIdRef.current !== null && pid !== null && pid !== pressedPointerIdRef.current) return;
+      // Ignore non-primary button releases (a right-button pointerup must
+      // not hijack/close the tracked left-button press), like pointerdown.
+      if (pe.pointerType === 'mouse' && typeof pe.button === 'number' && pe.button !== 0) return;
       // Drag-off release: pressed on a menu item, released anywhere else
       // (another item, menu padding, outside the popover) — no click will
       // land on the pressed item, so close rather than leave a stale open
@@ -124,6 +135,22 @@ export const LocalImport: React.FC<{
           return;
         }
       }
+      // Drag-off release for trigger/padding-origin presses too: pressed
+      // inside the root (not on an item), released outside the pressed
+      // element's rect — no click will land, so close rather than leave
+      // a stale open menu.
+      const pressedInside = pressedInsideRef.current;
+      if (pressedInside && !menuItemPressRef.current) {
+        const rect = pressedInside.getBoundingClientRect();
+        const withinRect = typeof pe.clientX === 'number' && typeof pe.clientY === 'number'
+          ? pe.clientX >= rect.left && pe.clientX <= rect.right && pe.clientY >= rect.top && pe.clientY <= rect.bottom
+          : true;
+        if (!withinRect) {
+          clearItemPress();
+          setChoosing(false);
+          return;
+        }
+      }
       const token = pressTokenRef.current;
       window.setTimeout(() => {
         // Cancellable by token: a newer press supersedes this cleanup.
@@ -131,6 +158,7 @@ export const LocalImport: React.FC<{
         menuPointerDownRef.current = false;
         menuItemPressRef.current = false;
         pressedItemRef.current = null;
+        pressedInsideRef.current = null;
         pressedPointerIdRef.current = null;
       }, 0);
     };
@@ -203,23 +231,40 @@ export const LocalImport: React.FC<{
     const hadTriggerFocusAtStart = document.activeElement === triggerRef.current;
     // Busy + status inside the try: a throwing onStatus must not strand
     // the shared busy mark (the finally clears it either way).
-    setSharedBusy(true);
+    let importedItem: WallpaperItem | null = null;
     try {
+      setSharedBusy(true);
       onStatus?.('Copying into your library…');
-      const item = await importLocalWallpaper(path);
-      onImported?.(item);
-      onStatus?.(`Imported “${item.title}”.`);
+      importedItem = await importLocalWallpaper(path);
     } catch (err) {
       reportError(err instanceof Error ? err.message : String(err));
     } finally {
       setSharedBusy(false);
+    }
+    // Success callbacks OUTSIDE the import try/catch: the import succeeded,
+    // so a throwing onImported/onStatus must not be reported as an import
+    // failure. The trigger refocus still runs (finally).
+    try {
+      if (importedItem) {
+        onImported?.(importedItem);
+        onStatus?.(`Imported “${importedItem.title}”.`);
+      }
+    } finally {
       refocusTrigger(hadTriggerFocusAtStart);
     }
   };
 
   return (
     <span className="local-import" ref={root}>
-      <button ref={triggerRef} type="button" className="button" aria-haspopup="menu" aria-expanded={choosing} disabled={busy} onClick={() => setChoosing((v) => !v)}>
+      <button ref={triggerRef} type="button" className="button" aria-haspopup="menu" aria-expanded={choosing} disabled={busy}
+        onClick={() => {
+          const next = !choosing;
+          setChoosing(next);
+          // Closing via the trigger: the focused menu item unmounts, so
+          // hand focus back to the trigger instead of dropping to <body>
+          // (WKWebView buttons take no click focus on their own).
+          if (!next) triggerRef.current?.focus();
+        }}>
         <FolderInput size={14} />{busy ? 'Importing…' : label}
       </button>
       {choosing && (

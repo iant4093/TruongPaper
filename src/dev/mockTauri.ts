@@ -1165,14 +1165,27 @@ export function createMockBackend(
    *  whole command, so it REJECTS here instead of coercing to a default.
    *  Missing fields take the serde defaults (which `sanitized()` then clamps). */
   const sanitizeAdjustments = (input: unknown): UniversalAdjustments => {
-    // The adjustments ARGUMENT itself is a required serde struct: missing, null,
-    // an array or a non-object fails deserialization, so reject here (the caller
+    // The adjustments ARGUMENT itself is a required serde struct: missing, null
+    // or a non-object fails deserialization, so reject here (the caller
     // validates before any mutation, leaving the stored adjustments untouched)
     // instead of silently falling back to all-default adjustments.
-    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    // Serde seq form is ACCEPTED: an array maps fields in struct order
+    // (volume, muted, audioSensitivity, playbackSpeed, fitMode, zoom, offsetX,
+    // offsetY, brightness, contrast, saturation, hueShift), missing trailing
+    // fields take the serde defaults — so `[]` is all-defaults. JSON semantics:
+    // an explicit undefined/hole inside the array length serializes as null and
+    // rejects like a wrong-typed field, hence the null conversion below.
+    if (!input || typeof input !== 'object') {
       throw new Error('Invalid adjustments: adjustments must be an object');
     }
-    const raw = input as Record<string, unknown>;
+    const raw: Record<string, unknown> = Array.isArray(input)
+      ? Object.fromEntries(
+        (['volume', 'muted', 'audioSensitivity', 'playbackSpeed', 'fitMode', 'zoom',
+          'offsetX', 'offsetY', 'brightness', 'contrast', 'saturation', 'hueShift'] as const)
+          .map((key, index) => [key, index < input.length ? (input[index] ?? null) : undefined] as const)
+          .filter(([, value]) => value !== undefined),
+      )
+      : (input as Record<string, unknown>);
     const numericField = (key: string, fallback: number): number => {
       const value = raw[key];
       if (value === undefined) return fallback;
@@ -1233,6 +1246,11 @@ export function createMockBackend(
     photo_trigger_refill: () => scheduleActiveFilterRefill(),
     photo_add_album: (args) => {
       if (typeof args.urlOrSlug !== 'string') throw new Error('photo_add_album: urlOrSlug must be a string');
+      // Serde parity (`display_name: Option<String>`): missing/null is None, but a
+      // present non-string fails deserialization — never String()-coerce it.
+      if (args.displayName !== undefined && args.displayName !== null && typeof args.displayName !== 'string') {
+        throw new Error('photo_add_album: displayName must be a string');
+      }
       // Backend `parse_album_slug` (see helper): Rust trim set, trailing slashes
       // dropped, slug after the last `/album/` (or last `/`), query/hash cut.
       const slug = parseAlbumSlug(args.urlOrSlug);
@@ -1240,7 +1258,7 @@ export function createMockBackend(
       const known = catalog.find((c) => c.slug === slug);
       // The backend proves the album exists (a sample photo for the slug) before saving.
       if (!known) throw new Error(`Album '${slug}' not found or has no public photos`);
-      const wantedName = args.displayName ? rustTrim(String(args.displayName)) : '';
+      const wantedName = typeof args.displayName === 'string' ? rustTrim(args.displayName) : '';
       const created: SavedAlbum = {
         albumSlug: slug,
         displayName: wantedName || known?.title || slug.replace(/-/g, ' '),
@@ -1518,10 +1536,21 @@ export function createMockBackend(
       // Mirror the backend `browse_url` validation (and the serde defaults for
       // missing fields): bogus page/sort/days or overlong/control search/tags
       // reject instead of returning a page.
-      if (!args.query || typeof args.query !== 'object' || Array.isArray(args.query)) {
+      if (!args.query || typeof args.query !== 'object') {
         throw new Error('Workshop browse query must be an object');
       }
-      const query = args.query as Partial<WorkshopBrowseQuery>;
+      // Serde seq form is ACCEPTED: an array maps fields in struct order (search,
+      // sort, page, days, tags) with missing trailing fields taking the struct
+      // defaults — so `[]` is all-defaults. Explicit undefined/holes inside the
+      // array length serialize as null and reject below like wrong-typed fields.
+      const queryArray = Array.isArray(args.query) ? args.query : null;
+      const query = (queryArray
+        ? Object.fromEntries(
+          (['search', 'sort', 'page', 'days', 'tags'] as const)
+            .map((key, index) => [key, index < queryArray.length ? (queryArray[index] ?? null) : undefined] as const)
+            .filter(([, value]) => value !== undefined),
+        )
+        : args.query) as Partial<WorkshopBrowseQuery>;
       const hasControl = (value: string) => /[\u0000-\u001f\u007f-\u009f]/.test(value);
       const page = query.page === undefined ? 1 : query.page;
       if (typeof page !== 'number' || !Number.isInteger(page) || page < 1 || page > 1000) {
@@ -1584,6 +1613,8 @@ export function createMockBackend(
         && args.source !== 'steam' && args.source !== 'ggnetwork') {
         throw new Error(`Unknown download source: expected 'steam' or 'ggnetwork'`);
       }
+      // Updater gate: no new download may register inside the install window.
+      ensureNotUpdaterShutdown();
       // Backend `track_download`: a second download of the same id is rejected and the
       // first download's record/steps stay exactly as they were.
       if (activeDownloads.has(workshopId)) throw new Error('This wallpaper is already downloading.');
@@ -2151,10 +2182,14 @@ export function createMockBackend(
         // the backend canonicalize: legacy spellings map (`from_setting`), unknown
         // type strings fall back to liquid_glass, and the duration clamps
         // (non-finite → 1.2, the db::save_playlist clamp).
-        if (typeof rawTransitionValue !== 'object' || Array.isArray(rawTransitionValue)) {
+        if (typeof rawTransitionValue !== 'object') {
           throw new Error('Playlist transition must be an object');
         }
-        const rawTransition = rawTransitionValue as Record<string, unknown>;
+        // Serde seq form is ACCEPTED: `[type, durationSeconds]` in field order
+        // (both required — a missing/short seq fails the type checks below).
+        const rawTransition = (Array.isArray(rawTransitionValue)
+          ? { type: rawTransitionValue[0], durationSeconds: rawTransitionValue[1] }
+          : rawTransitionValue) as Record<string, unknown>;
         if (typeof rawTransition.type !== 'string') {
           throw new Error('Playlist transition type must be a string');
         }
@@ -2199,6 +2234,10 @@ export function createMockBackend(
       const merged: AppSettings = { ...settings };
       for (const [key, value] of Object.entries(patch)) {
         if (!Object.hasOwn(settings, key)) continue;
+        // JSON semantics: an undefined patch value is dropped by serialization
+        // (incl. fpsCap / photoCaptionByMonitor), so the key is skipped entirely
+        // instead of overwriting the stored value with undefined.
+        if (value === undefined) continue;
         const current = settings[key as keyof AppSettings];
         if (key === 'fpsCap') {
           // Backend `fps_cap` is a serde_json::Value: any JSON value deserializes
@@ -2223,12 +2262,17 @@ export function createMockBackend(
             // retain, state.rs): Rust-whitespace-only/empty keys are dropped
             // silently, so bogus parts under them cannot reject the whole update.
             if (!rustTrim(monitorId)) continue;
+            // JSON semantics: an undefined caption entry serializes away (key
+            // dropped), so the monitor simply has no caption entry after the merge.
+            if (parts === undefined) continue;
             let normalizedParts: { time: boolean; album: boolean; exif: boolean };
             if (Array.isArray(parts)) {
               // Serde seq form: `[time?, album?, exif?]` in field order, missing
               // trailing parts default false; present non-booleans (or extra
-              // elements) reject like the serde type error would.
-              if (parts.length > 3 || parts.some((part) => part !== undefined && typeof part !== 'boolean')) {
+              // elements) reject like the serde type error would. JSON semantics:
+              // an explicit undefined/hole WITHIN the array length serializes as
+              // null and rejects (Array.from materializes holes as undefined).
+              if (parts.length > 3 || Array.from(parts).some((part) => typeof part !== 'boolean')) {
                 throw new Error('Invalid settings: photoCaptionByMonitor values need boolean time/album/exif');
               }
               normalizedParts = { time: parts[0] === true, album: parts[1] === true, exif: parts[2] === true };
@@ -2270,7 +2314,12 @@ export function createMockBackend(
         throw new Error('Shortcut is too long (64 characters maximum)');
       }
       const hotkeysChanged = merged.nextHotkey !== settings.nextHotkey || merged.pauseHotkey !== settings.pauseHotkey;
-      if (hotkeysChanged) {
+      // During the updater install window Rust skips hotkey REGISTRATION entirely
+      // (it was just unregistered on purpose): duplicate/invalid-accelerator
+      // validation is part of registration, so it is skipped too and the sanitized
+      // settings persist as-is. (The >64 length rejection above stays unconditional,
+      // mirroring `settings_update`.)
+      if (hotkeysChanged && !updaterShutdownRequested) {
         // Duplicate detection on the parsed shortcut, not the raw string: aliases
         // (`Control`/`Ctrl`, `CmdOrCtrl` on this mac-shaped mock), modifier order and
         // key case all denote the same accelerator.
@@ -2353,6 +2402,9 @@ export function createMockBackend(
       // Serde parity: `favorite: bool` — a missing/wrong-typed value rejects the
       // whole command before the lookup (no Boolean() coercion to false).
       if (typeof args.favorite !== 'boolean') throw new Error('library_set_favorite: favorite must be a boolean');
+      // Serde parity: `wallpaper_id: String` is required — a missing/non-string id
+      // rejects instead of silently matching nothing (unfavorite no-op included).
+      if (typeof args.wallpaperId !== 'string') throw new Error('library_set_favorite: wallpaperId must be a string');
       // Backend db::set_wallpaper_favorite: unfavoriting an unknown id deletes zero
       // rows and succeeds; favoriting one requires the wallpaper to exist.
       const favorite = args.favorite;
@@ -2365,6 +2417,10 @@ export function createMockBackend(
       return null;
     },
     playlist_delete: (args) => {
+      // Serde parity: `playlist_id: String` is required — a missing/non-string id
+      // rejects instead of silently matching nothing. Deserialization precedes the
+      // updater gate, like every other command's argument checks.
+      if (typeof args.playlistId !== 'string') throw new Error('playlist_delete: playlistId must be a string');
       ensureNotUpdaterShutdown();
       // Backend db::delete_playlist: deleting an unknown id is a success no-op
       // (zero rows), except displays still sourced to that id fall back to Photos.

@@ -515,25 +515,29 @@ fn preview_files_bytes(conn: &Connection, app_data_dir: &Path) -> CoreResult<u64
     Ok(total)
 }
 
-/// Total bytes of kept replacements (`*.jpg.kept` / `*.jpg.kept-*`) in the photos
-/// directory, counted toward the cache budget: they are real disk bytes the DB
-/// rows never account for.
-fn kept_files_bytes(app_data_dir: &Path) -> u64 {
-    let dir = app_data_dir.join("wallpapers").join("photos");
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return 0;
-    };
+/// Total bytes of kept replacements (`*.jpg.kept` / `*.jpg.kept-*`) belonging
+/// to *non-favorite, present* cache rows, counted toward the cache budget
+/// like previews: they are real disk bytes the DB rows never account for,
+/// and eviction (`try_remove_cached_photo_files`) deletes them alongside
+/// every final file it frees, crediting them per candidate — so both the
+/// budget total and the credit must include only rows eviction can choose.
+/// Scanning the directory instead also counted favorites' kept copies and
+/// orphans / `file_present = 0` rows' kept copies, which eviction can never
+/// free or credit, inflating `bytes_to_free`. The row set matches
+/// [`evictable_cache_bytes`]' basis (and [`preview_files_bytes`]).
+fn kept_files_bytes(conn: &Connection, app_data_dir: &Path) -> CoreResult<u64> {
+    let mut stmt = conn
+        .prepare("SELECT file_path FROM photos_cache WHERE file_present = 1 AND is_favorite = 0")?;
+    let paths = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
     let mut total = 0u64;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        if name.contains(".jpg.kept") {
-            total = total.saturating_add(entry.metadata().map(|m| m.len()).unwrap_or(0));
+    for rel_path in paths {
+        for kept in photo_kept_sibling_paths(&app_data_dir.join(rel_path)) {
+            total = total.saturating_add(std::fs::metadata(&kept).map(|m| m.len()).unwrap_or(0));
         }
     }
-    total
+    Ok(total)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -695,6 +699,19 @@ pub fn classify_candidate(
     if exists("SELECT 1 FROM photos_blacklist WHERE photo_id = ?1")? {
         return Ok(CandidateStatus::Blacklisted);
     }
+    // Canonicalize through `PhotoFilter::orientation()` semantics (any
+    // value other than "portrait" is landscape, matching the SQL filter
+    // clause): comparing the raw string against `Orientation::as_str()`
+    // made every non-canonical spelling (e.g. a garbage settings value)
+    // mismatch every photo, while the queue SQL treats it as landscape.
+    let required_orientation = required_orientation.map(|required| {
+        PhotoFilter {
+            required_orientation: Some(required.to_string()),
+            ..PhotoFilter::default()
+        }
+        .orientation()
+        .expect("a Some orientation maps to Some(Orientation)")
+    });
     if let Some(required) = required_orientation {
         let cached_dims: Option<(i64, i64)> = conn
             .query_row(
@@ -716,7 +733,7 @@ pub fn classify_candidate(
                 _ => None,
             });
         if let Some((w, h)) = dims {
-            if Orientation::from_dimensions(w, h).as_str() != required {
+            if Orientation::from_dimensions(w, h) != required {
                 return Ok(CandidateStatus::OrientationMismatch);
             }
         }
@@ -1361,14 +1378,15 @@ pub fn plan_cache_eviction(
     currently_displayed_ids: &[String],
 ) -> CoreResult<Vec<(String, PathBuf)>> {
     // Kept replacements hold real bytes no DB row accounts for: count them toward
-    // the budget so they cannot squat outside it. Preview thumbnails likewise,
+    // the budget so they cannot squat outside it, restricted to non-favorite
+    // present rows (see `kept_files_bytes`). Preview thumbnails likewise,
     // but only those of non-favorite existing rows (see `preview_files_bytes`):
     // `try_remove_cached_photo_files` deletes them with every evicted final,
     // so they count in the total here and in the per-eviction credit below —
     // favorites' and orphan previews could never be credited and inflated
     // `bytes_to_free`.
     let current_bytes = evictable_cache_bytes(conn)?
-        .saturating_add(kept_files_bytes(app_data_dir))
+        .saturating_add(kept_files_bytes(conn, app_data_dir)?)
         .saturating_add(preview_files_bytes(conn, app_data_dir)?);
     if current_bytes.saturating_add(incoming_bytes) <= max_cache_bytes {
         return Ok(Vec::new());
@@ -1522,9 +1540,15 @@ pub fn evict_old_cached_files_preserving_history_unlocked(
                     "photo cache eviction could not remove {}; restoring its row to present",
                     path.display()
                 );
+                // Recheck the blacklist in the same statement/transaction
+                // as the flip: a blacklist landing while the removal was
+                // attempted outside the lock also leaves `file_present = 0`,
+                // and restoring it would resurrect a blacklisted row as
+                // present (and evictable) again.
                 let conn = db.lock();
                 let _ = conn.execute(
-                    "UPDATE photos_cache SET file_present = 1 WHERE id = ?1 AND file_present = 0",
+                    "UPDATE photos_cache SET file_present = 1 WHERE id = ?1 AND file_present = 0 \
+                     AND NOT EXISTS (SELECT 1 FROM photos_blacklist WHERE photo_id = ?1)",
                     params![id],
                 );
             }
@@ -2127,6 +2151,23 @@ mod tests {
             c("new", Some(4000), Some(3000), Some("landscape"), &[]),
             CandidateStatus::UniqueAndUnseen
         );
+        // Non-canonical required orientations canonicalize via
+        // `PhotoFilter::orientation()`: anything but "portrait" is
+        // landscape (matching the SQL queue filter), not a universal
+        // mismatch.
+        assert_eq!(
+            c("new", Some(4000), Some(3000), Some("garbage"), &[]),
+            CandidateStatus::UniqueAndUnseen
+        );
+        assert_eq!(
+            c("new", Some(3000), Some(4000), Some("garbage"), &[]),
+            CandidateStatus::OrientationMismatch
+        );
+        assert_eq!(
+            c("new", Some(3000), Some(4000), Some("PORTRAIT"), &[]),
+            CandidateStatus::OrientationMismatch,
+            "only the exact \"portrait\" spelling is portrait, as in PhotoFilter::orientation()"
+        );
         // Orientation is only checked when dimensions are known.
         assert_eq!(
             c("new", None, None, Some("portrait"), &[]),
@@ -2235,6 +2276,76 @@ mod tests {
         let plan = plan_cache_eviction(&conn, &dir.0, 0, 150, &[]).unwrap();
         let ids: Vec<&str> = plan.iter().map(|(id, _)| id.as_str()).collect();
         assert_eq!(ids, vec!["cand1"]);
+    }
+
+    #[test]
+    fn plan_eviction_ignores_favorite_orphan_and_absent_kept_copies() {
+        let mut conn = db();
+        let dir = TempDir::new();
+        for (i, id) in ["cand1", "cand2", "fav", "gone"].iter().enumerate() {
+            add(&conn, &dir, &photo(id, "s", 4000, 3000, 100, i as i64));
+        }
+        for id in ["cand1", "cand2", "fav"] {
+            mark_photo_shown(&mut conn, id).unwrap();
+        }
+        set_favorite(&conn, "fav", true).unwrap();
+        mark_file_evicted(&conn, "gone").unwrap();
+        for (id, shown_at) in [("cand1", 1), ("cand2", 2)] {
+            conn.execute(
+                "UPDATE photos_cache SET last_shown_at = ?1 WHERE id = ?2",
+                params![shown_at, id],
+            )
+            .unwrap();
+        }
+        let photos_dir = dir.0.join("wallpapers/photos");
+        for (name, size) in [
+            ("cand1.jpg.kept", 10usize),
+            ("cand2.jpg.kept", 10),
+            ("fav.jpg.kept", 1000),
+            ("gone.jpg.kept", 1000),
+            ("orphan.jpg.kept", 1000),
+        ] {
+            std::fs::write(photos_dir.join(name), vec![0u8; size]).unwrap();
+        }
+
+        // Non-favorite present finals (cand1+cand2 = 200; `gone` is
+        // file_present=0) + their kept copies (20) = 220 against a 150
+        // budget frees 70, which cand1 alone
+        // credits (100 + 10). The favorite's, the absent row's and the
+        // orphan's 1000-byte kept copies must not inflate `bytes_to_free`
+        // into evicting cand2 as well.
+        let plan = plan_cache_eviction(&conn, &dir.0, 0, 150, &[]).unwrap();
+        let ids: Vec<&str> = plan.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, vec!["cand1"]);
+    }
+
+    #[test]
+    fn unlocked_eviction_restore_does_not_resurrect_a_blacklisted_row() {
+        let mut conn = db();
+        let dir = TempDir::new();
+        add(&conn, &dir, &photo("locked", "s", 1, 1, 100, 1));
+        mark_photo_shown(&mut conn, "locked").unwrap();
+        // The removal will fail: the final path is now a directory.
+        let final_path = dir.0.join("wallpapers/photos/locked.jpg");
+        std::fs::remove_file(&final_path).unwrap();
+        std::fs::create_dir(&final_path).unwrap();
+        // A blacklist row landing between the claim flip and the restore
+        // (simulated here by inserting it before the eviction; the claim
+        // ignores it, only the restore rechecks it).
+        conn.execute("INSERT INTO photos_blacklist VALUES ('locked', 's', 1)", [])
+            .unwrap();
+        let shared = Arc::new(Mutex::new(conn));
+        let evicted =
+            evict_old_cached_files_preserving_history_unlocked(&shared, &dir.0, 0, 0, &[]).unwrap();
+        assert!(evicted.is_empty(), "the locked file was not removed");
+        let conn = shared.lock();
+        assert!(
+            !get_cached_photo(&conn, "locked")
+                .unwrap()
+                .unwrap()
+                .file_present,
+            "restore must not flip a blacklisted row back to present"
+        );
     }
 
     #[test]

@@ -1933,8 +1933,9 @@ impl Drop for KillOnAbort {
                 // the capture-time "armed ⇒ unreaped" assumption is stale by
                 // execution. When a spawn stamp is on record, the captured
                 // pid is passed as caller-verified ONLY if it still carries
-                // that stamp right now; on mismatch the leader identity is
-                // dropped entirely (accumulated descendants still kill
+                // that stamp right now; on mismatch the leader pid is
+                // dropped (the pgid is kept for member-verified group
+                // recovery inside; accumulated descendants still kill
                 // per-pid under their own stamp re-verification inside).
                 // With NO stamp on record (spawn-window abort), the armed
                 // guard's unreaped-child identity is the only proof
@@ -1949,7 +1950,16 @@ impl Drop for KillOnAbort {
                         if stamp_still_matches {
                             (Some(leader), Some(leader))
                         } else {
-                            (None, None)
+                            // Reaped/stamp-mismatch: keep the captured pgid
+                            // (as pgid only, never as the leader pid) so
+                            // `kill_process_group` can still recover the
+                            // group by member verification — a current group
+                            // member whose stamp matches a snapshotted
+                            // descendant proves the group is still ours. The
+                            // leader pid itself is dropped (it may have been
+                            // recycled), and the untrusted root still blocks
+                            // any fresh snapshot inside.
+                            (Some(leader), None)
                         }
                     }
                     None => (None, None),
@@ -2072,11 +2082,11 @@ where
                         // abort there drops it and registers its own
                         // pending kill over the accumulated descendants —
                         // the leader stamp re-verification inside that
-                        // kill makes a reused pgid unreachable) and is
-                        // disarmed only AFTER the explicit kill is
-                        // spawned+registered pending synchronously, so
-                        // there is no abort window between the reap and a
-                        // registered kill. Do not SIGKILL the leader pid
+                        // kill makes a reused pgid unreachable) and stays
+                        // armed through the drain/escalation below —
+                        // disarmed only once both are done and the kill is
+                        // registered — so there is no abort window between
+                        // the reap and a registered kill. Do not SIGKILL the leader pid
                         // directly (it may have been reused) — the
                         // stamp-verified group kill + verified descendant
                         // kills reach the survivors.
@@ -2120,18 +2130,27 @@ where
                                 }
                             }
                         }
-                        // Register the kill pending BEFORE disarming the
-                        // guard (synchronous spawn — no await intervenes),
-                        // then disarm, then await the tracked kill: an
-                        // abort anywhere from here on leaves the pending
-                        // kill running instead of leaking the survivors.
+                        // Register the kill pending synchronously (no await
+                        // intervenes) while the guard stays armed, then await
+                        // the tracked kill: an abort anywhere from here on
+                        // leaves a registered kill (the pending one and/or
+                        // the guard's own Drop kill) running instead of
+                        // leaking the survivors.
                         let done_rx = spawn_tracked_kill(
                             root_pid,
                             None,
                             abort_guard.descendants.clone(),
                             abort_guard.leader_stamp.clone(),
                         );
-                        abort_guard.disarm();
+                        // The guard stays ARMED through the drain and the
+                        // possible escalation below (disarmed only after
+                        // both are done): an abort mid-drain/mid-escalation
+                        // drops it and registers its own tracked kill over
+                        // the accumulated descendants instead of leaking
+                        // pipe-holding survivors the escalation was about
+                        // to re-kill. Its Drop re-verifies the leader stamp
+                        // (reaped by now), keeping only member-verified
+                        // group recovery plus per-descendant kills.
                         await_tracked_kill(done_rx).await;
                         // Bounded drain: a setsid escapee holding the pipes past
                         // the kill must not hang the run unbounded. Escalate once
@@ -2219,6 +2238,10 @@ where
                                     }
                                 }
                             };
+                        // Drain/escalation done and the kill is registered:
+                        // only now is it safe to disarm (the caller's own
+                        // post-reap disarm below is then a no-op).
+                        abort_guard.disarm();
                         return (drained, Some(Ok(status)));
                     }
                     Ok(None) | Err(_) => {}

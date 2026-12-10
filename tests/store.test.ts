@@ -210,6 +210,10 @@ describe('store → invoke() contract', () => {
       await vi.waitFor(() => expect(calls().some(([cmd]) => cmd === 'photo_add_album')).toBe(true));
       await Promise.resolve();
       expect(localStorage.getItem('truongpaper.savedAlbums')).not.toBeNull();
+      // The migrated flag must stay UNSET after a failed import: setting it
+      // would suppress the retry on the next launch and strand the legacy
+      // albums in localStorage forever.
+      expect(localStorage.getItem('truongpaper.backendListsMigrated')).toBeNull();
     } finally {
       delete responses.photo_list_albums;
     }
@@ -1185,7 +1189,7 @@ describe('shared display selection', () => {
     expect(emitMock).not.toHaveBeenCalled();
   });
 
-  it('applies a newer-seq selected-monitor event and ignores stale or equal seqs', async () => {
+  it('applies a newer-seq selected-monitor event and ignores stale seqs (equal seq applies only across monitors)', async () => {
     const { emit } = await import('@tauri-apps/api/event');
     const emitMock = vi.mocked(emit);
     await useAppStore.getState().initAppListeners();
@@ -1202,8 +1206,13 @@ describe('shared display selection', () => {
     // deleting the seq guard would let a late-arriving older event win.
     handler({ payload: { monitorId: 'M4', seq } });
     expect(useAppStore.getState().selectedMonitorId).toBe('M3');
+    // Equal seq with a DIFFERENT monitor applies (backend/tray re-emits
+    // reuse the seq for a changed selection); an equal-seq SAME-monitor
+    // echo is the dropped case.
     handler({ payload: { monitorId: 'M5', seq: seq + 1 } });
-    expect(useAppStore.getState().selectedMonitorId).toBe('M3');
+    expect(useAppStore.getState().selectedMonitorId).toBe('M5');
+    handler({ payload: { monitorId: 'M5', seq: seq + 1 } });
+    expect(useAppStore.getState().selectedMonitorId).toBe('M5');
     // The next newer seq applies again.
     handler({ payload: { monitorId: 'M6', seq: seq + 2 } });
     expect(useAppStore.getState().selectedMonitorId).toBe('M6');

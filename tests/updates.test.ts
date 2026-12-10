@@ -34,6 +34,7 @@ function fakeUpdate(events: Array<{ event: string; data: Record<string, number> 
 
 beforeEach(() => {
   checkMock.mockReset();
+  getVersionMock.mockClear();
   messageMock.mockClear();
   invokeMock.mockReset();
   invokeMock.mockResolvedValue(undefined);
@@ -46,6 +47,9 @@ describe('services/updates', () => {
   it('appVersion() proxies getVersion()', async () => {
     const m = await freshModule();
     await expect(m.appVersion()).resolves.toBe('1.0.0');
+    // The proxy must actually CALL the plugin's getVersion (a hardcoded
+    // '1.0.0' return would pass the resolves assertion alone).
+    expect(getVersionMock).toHaveBeenCalledTimes(1);
   });
 
   it('returns null and notifies listeners when no update is available', async () => {
@@ -57,6 +61,19 @@ describe('services/updates', () => {
     expect(checkMock).toHaveBeenCalledWith({ timeout: 20000 });
     expect(seen).toEqual([null]);
     expect(m.availableUpdate()).toBeNull();
+  });
+
+  it('a throwing listener neither breaks checkForUpdate nor blocks later listeners', async () => {
+    const m = await freshModule();
+    checkMock.mockResolvedValue(fakeUpdate());
+    const seen: unknown[] = [];
+    m.onUpdateChange(() => { throw new Error('listener boom'); });
+    m.onUpdateChange((u) => seen.push(u));
+    // notify() catches per-listener: the check still resolves with the
+    // summary, and the listener registered AFTER the thrower still runs.
+    await expect(m.checkForUpdate()).resolves.toMatchObject({ version: '1.1.0' });
+    expect(seen).toEqual([expect.objectContaining({ version: '1.1.0' })]);
+    expect(m.availableUpdate()).toMatchObject({ version: '1.1.0' });
   });
 
   it('summarizes an available update and lets listeners unsubscribe', async () => {
@@ -433,6 +450,41 @@ describe('services/updates', () => {
     expect(first.close).toHaveBeenCalledTimes(1);
     expect(second.close).not.toHaveBeenCalled();
     expect(m.availableUpdate()?.version).toBe('1.2.0');
+  });
+
+  it('a throwing close() on a replaced update does not break the check', async () => {
+    const m = await freshModule();
+    const first = fakeUpdate();
+    const second = fakeUpdate();
+    second.version = '1.2.0';
+    // closeUpdate wraps the call: a synchronous throw from the plugin's
+    // close must be swallowed, not reject the replacing checkForUpdate.
+    first.close.mockImplementation(() => { throw new Error('close boom'); });
+    checkMock.mockResolvedValueOnce(first);
+    await m.checkForUpdate();
+    checkMock.mockResolvedValueOnce(second);
+    await expect(m.checkForUpdate()).resolves.toMatchObject({ version: '1.2.0' });
+    expect(first.close).toHaveBeenCalledTimes(1);
+    expect(m.availableUpdate()).toMatchObject({ version: '1.2.0' });
+  });
+
+  it('a rejecting close() on a replaced update does not break the check or leak an unhandled rejection', async () => {
+    const m = await freshModule();
+    const first = fakeUpdate();
+    const second = fakeUpdate();
+    second.version = '1.2.0';
+    first.close.mockRejectedValue(new Error('close async boom'));
+    checkMock.mockResolvedValueOnce(first);
+    await m.checkForUpdate();
+    checkMock.mockResolvedValueOnce(second);
+    await expect(m.checkForUpdate()).resolves.toMatchObject({ version: '1.2.0' });
+    expect(first.close).toHaveBeenCalledTimes(1);
+    // Let the rejected close promise settle: closeUpdate attaches a catch,
+    // so nothing may surface as an unhandled rejection (vitest would fail
+    // the run on one) and the pending update is still the new one.
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(m.availableUpdate()).toMatchObject({ version: '1.2.0' });
   });
 
   it('does not install or restart twice when install is started while one is in flight', async () => {

@@ -259,6 +259,9 @@ pub fn parse_backup(text: &str) -> Result<Backup, String> {
     if text.len() as u64 > MAX_BACKUP_BYTES {
         return Err("Backup file is larger than 10 MB".into());
     }
+    // Tolerate a UTF-8 BOM (exports edited/saved by Windows editors carry one);
+    // `serde_json` rejects it, so strip exactly one leading BOM.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let value: Value =
         serde_json::from_str(text).map_err(|e| format!("Not a TruongPaper backup: {e}"))?;
     if value.get("format").and_then(Value::as_str) != Some(BACKUP_FORMAT) {
@@ -295,6 +298,16 @@ pub fn apply_backup(
     let mut dropped_invalid_playlists = 0usize;
     let mut playlists_truncated = false;
     for p in &backup.playlists {
+        // Dedupe before the save: a valid id already saved is skipped without
+        // re-saving (a crafted backup repeating one id must not turn into
+        // repeated upserts under the lock). The check uses the trimmed id
+        // `save_playlist` stores; empty ids get a fresh server id per save
+        // and are never deduped. An invalid first entry does not mark its id
+        // seen, so a later valid entry with the same id is still processed.
+        let dedupe_key = p.playlist_id.trim();
+        if !dedupe_key.is_empty() && applied_playlists.contains(dedupe_key) {
+            continue;
+        }
         if applied_playlists.len() >= MAX_IMPORT_PLAYLISTS {
             playlists_truncated = true;
             break;
@@ -370,7 +383,11 @@ pub fn apply_backup(
         if !existing.contains(id) {
             continue;
         }
-        if !seen_property_ids.insert(id.to_string()) {
+        // Seen is only recorded once this id is actually stored (below): an
+        // entry whose cleaned properties come out empty, or whose blob is
+        // oversized, must not mark the id seen — a later whitespace-colliding
+        // entry for the same wallpaper may still carry valid properties.
+        if seen_property_ids.contains(id) {
             continue;
         }
         if stored_property_wallpapers >= MAX_IMPORT_WALLPAPER_PROPERTIES {
@@ -409,6 +426,7 @@ pub fn apply_backup(
         )
         .map_err(s)?;
         touched.insert(id.to_string());
+        seen_property_ids.insert(id.to_string());
         stored_property_wallpapers += 1;
     }
     if dropped_invalid_properties > 0 {
@@ -475,6 +493,11 @@ pub fn apply_backup(
     // entries: whitespace-colliding keys for one wallpaper share one counter,
     // so the per-wallpaper cap cannot be reset by re-spelling the key.
     let mut preset_counts: BTreeMap<String, usize> = BTreeMap::new();
+    // Preset ids attempted past the caps (trimmed): duplicates are skipped
+    // before the property cleaning/serialization below, so a crafted backup
+    // repeating one preset id cannot force repeated cleaning under the lock.
+    // Ids dropped by the caps are not marked seen (see at the insert point).
+    let mut seen_preset_ids: BTreeSet<String> = BTreeSet::new();
     'preset_wallpapers: for (raw_id, presets) in &backup.wallpaper_presets {
         let id = raw_id.trim();
         if !existing.contains(id) {
@@ -501,6 +524,15 @@ pub fn apply_backup(
             let inserted_for_wallpaper = preset_counts.get(id).copied().unwrap_or(0);
             if inserted_for_wallpaper >= MAX_IMPORT_PRESETS_PER_WALLPAPER {
                 preset_per_wallpaper_dropped += 1;
+                continue;
+            }
+            // Dedupe before cleaning/serialization: a repeat of an id already
+            // attempted past the caps is skipped without re-cleaning it. The
+            // id is marked seen here (after the caps, so a cap-dropped entry
+            // never consumes the id for a later valid wallpaper), covering
+            // repeats of inserted, pre-existing (`INSERT OR IGNORE` no-op)
+            // and oversized-blob presets alike.
+            if !seen_preset_ids.insert(preset_id.to_string()) {
                 continue;
             }
             let mut clean_props: Map<String, Value> = Map::new();
@@ -729,15 +761,54 @@ pub fn apply_backup(
         save_photo_filter_in(conn, filter)?;
     }
 
-    let missing: BTreeSet<String> = backup
-        .library_index
-        .iter()
-        .filter(|entry| !existing.contains(entry.wallpaper_id.trim()))
-        .filter_map(|entry| entry.workshop_id.as_ref().map(|id| id.trim()))
-        .filter(|id| !id.is_empty())
-        .map(|id| id.to_string())
-        .collect();
-    summary.missing_workshop_ids = missing.into_iter().collect();
+    // Missing workshop ids are reported only in canonical form (ASCII digits
+    // with leading zeros stripped, 6–12 digits and non-zero — the same rule
+    // `parse_workshop_id` applies), distinct and capped: a crafted backup
+    // must not smuggle arbitrary strings (or an unbounded list) into the
+    // summary the UI offers to re-download. Drops are tallied, warned once.
+    const MAX_MISSING_WORKSHOP_IDS: usize = 10_000;
+    let mut missing: Vec<String> = Vec::new();
+    let mut seen_missing: BTreeSet<String> = BTreeSet::new();
+    let mut dropped_missing_ids = 0usize;
+    let mut missing_truncated = false;
+    for entry in &backup.library_index {
+        if existing.contains(entry.wallpaper_id.trim()) {
+            continue;
+        }
+        let Some(raw_id) = entry.workshop_id.as_ref() else {
+            continue;
+        };
+        let trimmed = raw_id.trim();
+        let stripped = trimmed.trim_start_matches('0');
+        let valid = !trimmed.is_empty()
+            && trimmed.bytes().all(|b| b.is_ascii_digit())
+            && (6..=12).contains(&stripped.len());
+        if !valid {
+            dropped_missing_ids += 1;
+            continue;
+        }
+        if !seen_missing.insert(stripped.to_string()) {
+            continue;
+        }
+        if missing.len() >= MAX_MISSING_WORKSHOP_IDS {
+            missing_truncated = true;
+            break;
+        }
+        missing.push(stripped.to_string());
+    }
+    if dropped_missing_ids > 0 {
+        tracing::warn!(
+            "backup import: dropped {dropped_missing_ids} missing workshop ids that are \
+             not canonical numeric ids"
+        );
+    }
+    if missing_truncated {
+        tracing::warn!(
+            "backup import: missing workshop ids exceed the {MAX_MISSING_WORKSHOP_IDS} cap; \
+             reporting the first {MAX_MISSING_WORKSHOP_IDS}"
+        );
+    }
+    summary.missing_workshop_ids = missing;
     Ok((summary, applied_sources))
 }
 
@@ -760,11 +831,24 @@ fn restore_photo_favorites(conn: &Connection, favorite_ids: &[String]) -> Result
     // apply on every path, not only inside a caller's transaction.
     const MAX_PENDING_FAVORITES: usize = 10_000;
     fn restore_inner(conn: &Connection, favorite_ids: &[String]) -> Result<usize, String> {
-        let mut pending: Vec<String> =
+        let loaded_pending: Vec<String> =
             truongpaper_core::get_setting(conn, truongpaper_core::SETTING_PENDING_FAVORITES)
                 .map_err(s)?
                 .unwrap_or_default();
-        let mut pending_dirty = false;
+        // Normalize the existing pendings on load: trim, drop empties and
+        // overlong ids, dedupe (whitespace-colliding entries are one photo).
+        // A changed list is written back below even if no new id is added, so
+        // the stored pending list is clean for every later reader.
+        let mut seen_pending: BTreeSet<String> = BTreeSet::new();
+        let mut pending: Vec<String> = Vec::new();
+        for raw_id in &loaded_pending {
+            let id = raw_id.trim();
+            if id.is_empty() || id.len() > 256 || !seen_pending.insert(id.to_string()) {
+                continue;
+            }
+            pending.push(id.to_string());
+        }
+        let mut pending_dirty = pending != loaded_pending;
         let mut dropped = 0usize;
         for photo_id in favorite_ids {
             let updated = conn
@@ -1275,13 +1359,13 @@ mod tests {
     #[test]
     fn round_trip_restores_user_state_and_reports_missing_items() {
         let src = test_db();
-        add_wallpaper(&src, "workshop:1", Some("1"));
-        add_wallpaper(&src, "workshop:2", Some("2"));
-        db::set_wallpaper_favorite(&src, "workshop:1", true).unwrap();
-        db::set_user_property(&src, "workshop:1", "speed", &json!(3)).unwrap();
+        add_wallpaper(&src, "workshop:100001", Some("100001"));
+        add_wallpaper(&src, "workshop:100002", Some("100002"));
+        db::set_wallpaper_favorite(&src, "workshop:100001", true).unwrap();
+        db::set_user_property(&src, "workshop:100001", "speed", &json!(3)).unwrap();
         db::set_adjustments(
             &src,
-            "workshop:1",
+            "workshop:100001",
             &UniversalAdjustments {
                 zoom: 1.5,
                 ..Default::default()
@@ -1303,16 +1387,16 @@ mod tests {
         let parsed = parse_backup(&text).unwrap();
         assert_eq!(parsed.library_index.len(), 2);
 
-        // Destination only has workshop:1.
+        // Destination only has workshop:100001.
         let dst = test_db();
-        add_wallpaper(&dst, "workshop:1", Some("1"));
+        add_wallpaper(&dst, "workshop:100001", Some("100001"));
         let (summary, sources) = apply_backup(&dst, &parsed).unwrap();
         assert_eq!(summary.playlists, 1);
         assert_eq!(summary.favorites, 1);
         assert_eq!(summary.wallpapers, 1);
-        assert_eq!(summary.missing_workshop_ids, vec!["2".to_string()]);
+        assert_eq!(summary.missing_workshop_ids, vec!["100002".to_string()]);
         assert_eq!(sources.len(), 1);
-        let row = db::get_wallpaper(&dst, "workshop:1").unwrap().unwrap();
+        let row = db::get_wallpaper(&dst, "workshop:100001").unwrap().unwrap();
         assert!(row.is_favorite);
         assert_eq!(row.user_properties()["speed"], json!(3));
         assert!((row.adjustments(IpcFitMode::Fill).zoom - 1.5).abs() < 1e-6);
@@ -1390,6 +1474,8 @@ mod tests {
         );
         assert!(parse_backup(&big).unwrap_err().contains("10 MB"));
         assert!(parse_backup(r#"{"format":"truongpaper-backup","version":1}"#).is_ok());
+        // A UTF-8 BOM prefix (Windows-editor-saved exports) is tolerated.
+        assert!(parse_backup("\u{feff}{\"format\":\"truongpaper-backup\",\"version\":1}").is_ok());
     }
 
     #[test]

@@ -82,9 +82,13 @@ export function routedSpanPhoto(
     }
     return best;
   };
-  const resolved = latestPhoto(exacts.map((exact) => resolvedPhoto(exact)));
-  if (resolved) return resolved;
-  return latestPhoto(exacts.map((exact) => photoStatus?.currentPhotoByMonitor?.[exact.monitorId] ?? null));
+  // Newest across BOTH kinds unified: a fresher direct entry outranks an
+  // older resolved photo (and vice versa) — resolved-first would keep a
+  // stale resolved picture over the latest routed one.
+  return latestPhoto(exacts.flatMap((exact) => [
+    resolvedPhoto(exact),
+    photoStatus?.currentPhotoByMonitor?.[exact.monitorId] ?? null,
+  ]));
 }
 
 /** Span eligibility of a source monitor, from routed state: a scene on the
@@ -323,10 +327,28 @@ export const MonitorsView: React.FC = () => {
       // what it now shows. Re-read after every trust await too, and trust
       // whatever source is current when the applies actually start.
       const activeId = active.monitorId;
-      const readActiveSource = (): WallpaperSource | undefined =>
-        useAppStore.getState().monitors.find((m) => m.monitorId === activeId)?.activeSource;
+      const originVanishedToast = () => toast.error(new Error(`${monitorLabel(active)} is no longer connected`), 'Could not show it on every display');
+      // Clone source via the routed span source when the origin is a spanned
+      // secondary (mirror the lock-screen routing above): its own activeSource
+      // may be a stale/pinned entry while the picture on screen is the span
+      // (primary) source. Only when the origin is not pinned to its own
+      // native runtime and the primary is span-eligible.
+      const readActiveSource = (): WallpaperSource | undefined => {
+        const state = useAppStore.getState();
+        const origin = state.monitors.find((m) => m.monitorId === activeId);
+        if (!origin) return undefined;
+        if (state.settings?.multiMonitorMode === 'span') {
+          const primary = state.monitors.find((m) => m.isPrimary) ?? state.monitors[0];
+          if (primary && primary.monitorId !== activeId) {
+            const originItem = currentWallpaperForMonitor(origin, state.wallpapers, state.photoStatus).wallpaper;
+            const pinnedNative = !!originItem && (originItem.type === 'video' || originItem.type === 'web' || originItem.type === 'application');
+            if (!pinnedNative && isSpanEligibleMonitor(primary, state.monitors, state.wallpapers, state.photoStatus)) return primary.activeSource;
+          }
+        }
+        return origin.activeSource;
+      };
       let activeSource = readActiveSource();
-      if (!activeSource) return;
+      if (!activeSource) { originVanishedToast(); return; }
       for (;;) {
         const sourceNow = activeSource;
         if (sourceNow.kind === 'workshop') {
@@ -341,13 +363,13 @@ export const MonitorsView: React.FC = () => {
         }
         if (seq !== showsSeq.current) return;
         const reread = readActiveSource();
-        if (!reread) return;
+        if (!reread) { originVanishedToast(); return; }
         if (sourceKey(reread) === sourceKey(activeSource)) break;
         activeSource = reread;
       }
       const monitorsAtStart = useAppStore.getState().monitors;
       const targets = monitorsAtStart.map((m) => m.monitorId);
-      if (!targets.includes(activeId)) return;
+      if (!targets.includes(activeId)) { originVanishedToast(); return; }
       // Labels captured now, so a display that vanishes mid-clone is still
       // named by its own label (never by the clone origin's).
       const labelByMonitor = new Map(monitorsAtStart.map((m) => [m.monitorId, monitorLabel(m)]));
@@ -381,55 +403,77 @@ export const MonitorsView: React.FC = () => {
       };
       // Continue past a single display's failure and report the partial result,
       // instead of aborting the remaining displays on the first error.
-      // CancelledError is a parked trust prompt, not a failure to toast: it
-      // must never become firstError (that would swallow a later real error
-      // behind the CancelledError toast no-op, and report nothing at all when
-      // every failure was a park). Parked displays are counted and surfaced
-      // as replayable state instead: the trust prompt is showing for one of
-      // them, and the rest stay queued behind the user's confirmation.
+      // CancelledError is a parked trust prompt ONLY when the store's
+      // pendingUntrustedApplication slot actually exists for that monitor/
+      // wallpaper: a CancelledError from a superseded/tombstoned apply (thrown
+      // before any park) is a failure, not a park — classifying it parked
+      // would report success criteria over displays that never parked. It
+      // must never become firstError either (that would swallow a later real
+      // error behind the CancelledError toast no-op).
       let cloned = 0;
       let failed = 0;
       let parked = 0;
       const parkedIds = new Set<string>();
       let firstError: unknown = null;
+      const isParkedFor = (monitorId: string): boolean => {
+        const slot = useAppStore.getState().pendingUntrustedApplication;
+        return !!slot && slot.monitorId === monitorId
+          && (activeSource.kind !== 'workshop' || slot.wallpaperId === activeSource.wallpaperId);
+      };
       // The real per-display backend errors, kept for the final tally: a
       // display still failing at re-verification must report its original
       // cause, not a synthesized "did not change".
       const errorByMonitor = new Map<string, unknown>();
-      for (const monitorId of targets) {
-        if (monitorId === activeId) continue;
+      const applyTo = async (ids: string[]): Promise<void> => {
+        for (const monitorId of ids) {
+          if (monitorId === activeId) continue;
+          if (seq !== showsSeq.current) return;
+          try {
+            await applyMonitorSource(monitorId, activeSource);
+            // A resolved apply whose result never landed (superseded in the
+            // store, or a backend no-op) must not count as cloned: verify the
+            // display actually ended up showing the cloned source.
+            if (!matchesExpected(monitorId, activeSource)) {
+              failed += 1;
+              const err = new Error(`${labelFor(monitorId)} did not change`);
+              errorByMonitor.set(monitorId, err);
+              firstError ??= err;
+            } else cloned += 1;
+          }
+          catch (err) {
+            if (err instanceof CancelledError && isParkedFor(monitorId)) parkedIds.add(monitorId);
+            else {
+              failed += 1;
+              if (!(err instanceof CancelledError)) { errorByMonitor.set(monitorId, err); firstError ??= err; }
+            }
+          }
+        }
+      };
+      await applyTo(targets);
+      if (seq !== showsSeq.current) return;
+      // Hot-plugged displays during the apply loop: a second pass applies to
+      // them too, so the success criteria run over the attempted set (honest
+      // denominator) instead of counting an unattempted display as failed.
+      const lateIds = useAppStore.getState().monitors.map((m) => m.monitorId).filter((id) => !targets.includes(id));
+      if (lateIds.length > 0) {
+        targets.push(...lateIds);
+        await applyTo(lateIds);
         if (seq !== showsSeq.current) return;
-        try {
-          await applyMonitorSource(monitorId, activeSource);
-          // A resolved apply whose result never landed (superseded in the
-          // store, or a backend no-op) must not count as cloned: verify the
-          // display actually ended up showing the cloned source.
-          if (!matchesExpected(monitorId, activeSource)) {
-            failed += 1;
-            const err = new Error(`${labelFor(monitorId)} did not change`);
-            errorByMonitor.set(monitorId, err);
-            firstError ??= err;
-          } else cloned += 1;
-        }
-        catch (err) {
-          if (err instanceof CancelledError) { parked += 1; parkedIds.add(monitorId); }
-          else { failed += 1; errorByMonitor.set(monitorId, err); firstError ??= err; }
-        }
       }
       // Re-verify EVERY display after the loop (not only at apply time and
       // not only the origin): a display cloned early can be rotated or
       // superseded while later displays are still being applied, and the
       // final tally must reflect where every display ended up. Parked
       // (trust-awaiting) displays stay parked unless they have since landed.
-      // Re-enumerate at verification: a display hot-plugged during the clone
-      // joins the counts/success criteria (union with the original targets,
-      // so a display that vanished mid-clone still counts as failed).
-      let verifyTargets = targets;
+      // Success criteria run over the ATTEMPTED set only (original targets
+      // plus any late hot-plugged displays the second pass applied to): a
+      // display that arrives after the second pass is honestly excluded
+      // rather than counted failed, while one that vanished mid-clone is
+      // still in the attempted set and counts as failed.
+      const verifyTargets = targets;
       {
         let finalCloned = 0;
         let finalFailed = 0;
-        const freshIds = useAppStore.getState().monitors.map((m) => m.monitorId);
-        verifyTargets = [...new Set([...targets, ...freshIds])];
         // Recompute the reported error from the FINAL states: an early apply
         // failure that has since landed (or a display cloned early and later
         // superseded) must not keep blaming the wrong display/error — but a
@@ -439,12 +483,18 @@ export const MonitorsView: React.FC = () => {
           if (monitorId === activeId) continue;
           if (matchesExpected(monitorId, activeSource)) {
             finalCloned += 1;
-            if (parkedIds.delete(monitorId)) parked -= 1;
-          } else if (!parkedIds.has(monitorId)) {
+            parkedIds.delete(monitorId);
+          } else if (parkedIds.has(monitorId) && isParkedFor(monitorId)) {
+            // Still parked: its trust prompt is actually showing for it.
+          } else {
+            // Prompt settled/dismissed during the loop (or never parked):
+            // clear the park so it counts (and reports) as failed now.
+            parkedIds.delete(monitorId);
             finalFailed += 1;
             firstError ??= errorByMonitor.get(monitorId) ?? new Error(`${labelFor(monitorId)} did not change`);
           }
         }
+        parked = parkedIds.size;
         cloned = finalCloned;
         failed = finalFailed;
       }

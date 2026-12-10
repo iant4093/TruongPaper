@@ -36,7 +36,7 @@ use crate::json::Value;
 use crate::particles::{ParticleFile, ParticleOverrides, ParticleSystemInstance};
 use crate::scene_assets::{material_texture_path, MaterialFile, ModelJsonFile};
 use crate::scene_camera::{
-    active_camera_with_attachments, collect_camera_objects, CameraObjectRef,
+    active_camera_with_attachments_and_current, collect_camera_objects, CameraObjectRef,
 };
 use crate::scene_math::{
     alignment_offset, build_pass_matrices, layer_model_matrix, layer_pivot_matrix, mat4_mul_sane,
@@ -1560,11 +1560,12 @@ impl SceneGraph {
                     node.attachment + parent_align.extend(0.0)
                 })
                 .collect();
-            let asset = active_camera_with_attachments(
+            let asset = active_camera_with_attachments_and_current(
                 &self.camera_objects,
                 &self.scene.objects,
                 props,
                 &cam_attachments,
+                &self.camera_node_states(),
             );
             let nearz = raw_number(raw, "nearz")
                 .filter(|v| *v > 0.0)
@@ -1741,20 +1742,23 @@ impl SceneGraph {
                         }
                     }
                     Some(k) => {
-                        // Only the cycle MEMBERS (stack[k..]) are rooted/
-                        // detached; the stack below the entry (ancestors
-                        // above the cycle entry in walk order, i.e. nodes
-                        // whose parent chain leads into the cycle) stays
-                        // parented to the rooted entry node.
-                        let name = objects[i].name.clone();
+                        // Downstream cycle: root ONLY the first-processed
+                        // cycle member (the entry `stack[k]`, where this
+                        // walk entered the cycle). Cutting its parent edge
+                        // breaks the loop; the other members keep their
+                        // edges and now chain into the rooted entry, and
+                        // the stack below the entry (whose chains lead
+                        // into the cycle) stays parented to it. Warn only
+                        // about the rooted member (state 1 from here so
+                        // its own turn does not warn again) — the walk
+                        // start `i` is not a cycle member.
+                        let root = stack[k];
+                        let name = objects[root].name.clone();
                         self.warn(format!(
-                            "object {i} ({name}) is part of a parent cycle; treated as root"
+                            "object {root} ({name}) is part of a parent cycle; treated as root"
                         ));
-                        for &node in &stack[k..] {
-                            parents[node] = None;
-                            state[node] = 2;
-                        }
-                        for &node in &stack[..k] {
+                        parents[root] = None;
+                        for &node in &stack {
                             state[node] = 1;
                         }
                     }
@@ -2389,6 +2393,60 @@ impl SceneGraph {
             cur = node.parent;
         }
         true
+    }
+
+    /// Whether this layer's tint (alpha/color/brightness) can be rewritten
+    /// after load by an animation track or by any script on its object:
+    /// keyframe animations and script layer-state write-backs change the
+    /// resolved layer values per frame without carrying a script/user
+    /// binding on the tint property itself, so the renderer's direct-draw
+    /// eligibility must treat those layers as tint-driven (FBO path).
+    pub fn layer_tint_may_change(&self, layer_index: usize) -> bool {
+        if self.animations.iter().any(|(li, prop, _)| {
+            *li == layer_index
+                && matches!(
+                    prop,
+                    ScriptProperty::Alpha | ScriptProperty::Color | ScriptProperty::Brightness
+                )
+        }) {
+            return true;
+        }
+        let Some(layer) = self.layers.get(layer_index) else {
+            return false;
+        };
+        self.scene
+            .objects
+            .get(layer.object_index)
+            .is_some_and(object_has_script)
+    }
+
+    /// Current per-object local TRS + own visibility from the live nodes
+    /// (script- and animation-written transforms included), aligned with
+    /// `scene.objects` by index. The camera composition reads these so a
+    /// scripted/animated ancestor moves the camera exactly as it moves
+    /// every other descendant.
+    pub fn camera_node_states(&self) -> Vec<Option<(Vec3, Vec3, Vec3, bool)>> {
+        self.nodes
+            .iter()
+            .enumerate()
+            .map(|(obj_idx, node)| {
+                let visible = match node.layer {
+                    Some(pl) => self.layers.get(pl).is_some_and(|l| l.visible),
+                    None => node.script_visible.unwrap_or_else(|| {
+                        self.scene
+                            .objects
+                            .get(obj_idx)
+                            .is_none_or(|o| resolve_bound_bool(&o.visible, &self.user_props))
+                    }),
+                };
+                Some((
+                    node.transform.origin,
+                    node.transform.angles,
+                    node.transform.scale,
+                    visible,
+                ))
+            })
+            .collect()
     }
 
     /// Resolved parent (`scene.objects` index) of any `scene.objects` entry.

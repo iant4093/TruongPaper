@@ -811,18 +811,30 @@ fn zip64_local_offset(header: &[u8; 46], extra: &[u8]) -> Option<u64> {
         preceding += 8;
     }
     let mut i = 0usize;
+    // LAST header_start field wins (the zip crate applies each ZIP64 extra
+    // block in order, overwriting the previous value): a duplicate ZIP64
+    // subfield later in the extra field overrides an earlier one. A later
+    // subfield too short for the offset field contributes nothing (the
+    // zip parser reads it as absent) and does not clear the earlier value.
+    let mut last: Option<u64> = None;
     while i + 4 <= extra.len() {
         let id = u16::from_le_bytes([extra[i], extra[i + 1]]);
         let data_len = u16::from_le_bytes([extra[i + 2], extra[i + 3]]) as usize;
         let data_start = i + 4;
         if id == 0x0001 {
-            let at = data_start.checked_add(preceding)?;
-            let bytes = extra.get(at..at.checked_add(8)?)?;
-            return Some(u64::from_le_bytes(bytes.try_into().ok()?));
+            if let Some(at) = data_start.checked_add(preceding) {
+                if let Some(bytes) = at
+                    .checked_add(8)
+                    .and_then(|end| extra.get(at..end))
+                    .filter(|b| b.len() == 8)
+                {
+                    last = Some(u64::from_le_bytes(bytes.try_into().ok()?));
+                }
+            }
         }
         i = data_start.checked_add(data_len)?;
     }
-    None
+    last
 }
 
 /// Modeled local-header offset addition check (mirrors the zip crate's
@@ -1007,8 +1019,18 @@ fn zip_entry_count_eocd(
     // keying on it rescanned the same range per planted candidate), and
     // the ZIP64 walk cache must live here too, not per-candidate.
     let mut first_cdfh_cache: HashMap<u64, (u64, Option<u64>)> = HashMap::new();
-    let mut walk_cache: HashMap<(u64, u64, u64), Option<u64>> = HashMap::new();
-    let mut zip64_walk_cache: HashMap<(u64, u64), Option<u64>> = HashMap::new();
+    // Plain-path walk/scan work budget, global across every EOCD candidate
+    // like the ZIP64 scan budget below: first-CDFH scans and plain CD walks
+    // charge their bytes here (once, at cache insertion) so planted
+    // signatures cannot multiply the prescan work candidate after candidate.
+    const MAX_PLAIN_WORK_BYTES: u64 = 64 * 1024 * 1024;
+    let mut plain_work: u64 = 0;
+    // Walk caches keyed by (start, bound, total, archive_offset): the walk
+    // result depends on the archive offset (per-entry offset-addition
+    // checks), so a key without it could replay a verdict computed for a
+    // different offset.
+    let mut walk_cache: HashMap<(u64, u64, u64, u64), Option<u64>> = HashMap::new();
+    let mut zip64_walk_cache: HashMap<(u64, u64, u64), Option<u64>> = HashMap::new();
     // ZIP64 record-scan work budget, GLOBAL across every EOCD candidate
     // (planted signatures must not reset it per candidate and re-scan
     // the same range unboundedly in aggregate).
@@ -1016,9 +1038,10 @@ fn zip_entry_count_eocd(
     let validate_candidate = |file: &mut File,
                               i: usize,
                               first_cdfh_cache: &mut HashMap<u64, (u64, Option<u64>)>,
-                              walk_cache: &mut HashMap<(u64, u64, u64), Option<u64>>,
-                              zip64_walk_cache: &mut HashMap<(u64, u64), Option<u64>>,
-                              zip64_scan_work: &mut u64|
+                              walk_cache: &mut HashMap<(u64, u64, u64, u64), Option<u64>>,
+                              zip64_walk_cache: &mut HashMap<(u64, u64, u64), Option<u64>>,
+                              zip64_scan_work: &mut u64,
+                              plain_work: &mut u64|
      -> Option<(u64, u64)> {
         let eocd_abs = tail_start + i as u64;
         let comment_len = u64::from(u16::from_le_bytes([tail[i + 20], tail[i + 21]]));
@@ -1075,6 +1098,10 @@ fn zip_entry_count_eocd(
                     return None;
                 };
                 let mut selected: Option<(u64, u64)> = None;
+                // Set when the stage-A-selected record carries a nonzero
+                // locator-agreeing `disk_with_cd` (see the scan closure):
+                // `Some(abuts)` stops the record scan.
+                let mut stage_a_disk_failed: Option<bool> = None;
                 // Work/bytes budget for the record scan (NOT a bare hit
                 // count): junk signatures cost only their 56-byte probe
                 // read, so the scan continues well past any fixed hit cap
@@ -1122,18 +1149,19 @@ fn zip_entry_count_eocd(
                         if record_size < 40 {
                             return true;
                         }
-                        // Charge zip's per-candidate allocation BEFORE any
-                        // equality/disk check (budget accounting mirrors
-                        // zip's parse order): its parse allocates the
-                        // `record_size - 44` extensible-data sector for
-                        // every parse-passing candidate.
+                        if record_size.checked_add(12) != Some(locator_abs - pos) {
+                            return true;
+                        }
+                        // Charge zip's per-candidate allocation only AFTER
+                        // the record-size fit guard (like zip's parse, which
+                        // allocates the extensible-data sector only for a
+                        // record whose size abuts the locator): junk
+                        // signatures with wild claimed sizes cost only the
+                        // probe read.
                         *scan_work = scan_work.saturating_add(record_size.saturating_sub(44));
                         if *scan_work > MAX_ZIP64_SCAN_WORK_BYTES {
                             walk_failed = true;
                             return false;
-                        }
-                        if record_size.checked_add(12) != Some(locator_abs - pos) {
-                            return true;
                         }
                         // Disk requirements (mirror the zip crate): record
                         // disk_number must be 0; record disk_with_cd must
@@ -1144,12 +1172,17 @@ fn zip_entry_count_eocd(
                         if u32::from_le_bytes(rec[16..20].try_into().unwrap_or_default()) != 0 {
                             return true;
                         }
-                        if u32::from_le_bytes(rec[20..24].try_into().unwrap_or_default()) != 0 {
-                            return true;
-                        }
-                        if u32::from_le_bytes(rec[20..24].try_into().unwrap_or_default())
-                            != loc_disk_cd
-                        {
+                        // NOTE: no `disk_with_cd == 0` check here — zip's
+                        // stage-A selection only requires the record to AGREE
+                        // with the locator (handled just below); a nonzero
+                        // locator-agreeing value is selected at stage-A and
+                        // fails the LATER disk check (`disk_number !=
+                        // disk_with_central_directory`) in `ZipArchive`, whose
+                        // next-EOCD fallback is modeled after the CD-fit
+                        // check below.
+                        let rec_disk_with_cd =
+                            u32::from_le_bytes(rec[20..24].try_into().unwrap_or_default());
+                        if rec_disk_with_cd != loc_disk_cd {
                             return true;
                         }
                         let num_on_disk =
@@ -1159,19 +1192,6 @@ fn zip_entry_count_eocd(
                         let cd_off = u64::from_le_bytes(rec[48..56].try_into().unwrap_or_default());
                         if num_on_disk != num_total {
                             return true;
-                        }
-                        // Over-cap declared total: RETURN it as the
-                        // selected total (don't skip to a later record),
-                        // so the caller's prescan rejects the archive on
-                        // the cap exactly like zip's selection would —
-                        // skipping would let a later, smaller planted
-                        // record shadow the record zip selects.
-                        if num_total > MAX_ENTRIES as u64 {
-                            let Some(archive_off) = pos.checked_sub(loc_offset) else {
-                                return true;
-                            };
-                            selected = Some((num_total, archive_off));
-                            return false;
                         }
                         // CD-fit (the zip crate's check, with checked
                         // arithmetic like zip's per-entry offset math): the
@@ -1188,6 +1208,36 @@ fn zip_entry_count_eocd(
                         let Some(archive_off) = pos.checked_sub(loc_offset) else {
                             return true;
                         };
+                        // Stage-A disk failure (see the locator-agreement
+                        // note above): this record is the one zip selects,
+                        // and `ZipArchive`'s later disk check rejects it
+                        // (`disk_number` 0 != nonzero `disk_with_cd`). Model
+                        // zip's fallback outcome here: stop the record scan;
+                        // if the CD abuts this record (`cd_off + archive_off
+                        // + cd_size == pos`) zip returns the error at once
+                        // (fail closed below), otherwise it falls back to
+                        // the next EOCD candidate (the outer loop).
+                        if rec_disk_with_cd != 0 {
+                            let cd_size =
+                                u64::from_le_bytes(rec[40..48].try_into().unwrap_or_default());
+                            let abuts = cd_off
+                                .checked_add(archive_off)
+                                .and_then(|s| s.checked_add(cd_size))
+                                == Some(pos);
+                            stage_a_disk_failed = Some(abuts);
+                            return false;
+                        }
+                        // Over-cap declared total, AFTER the CD-fit check
+                        // (a fit failure continues the scan instead):
+                        // RETURN it as the selected total (don't skip to a
+                        // later record), so the caller's prescan rejects the
+                        // archive on the cap exactly like zip's selection
+                        // would — skipping would let a later, smaller
+                        // planted record shadow the record zip selects.
+                        if num_total > MAX_ENTRIES as u64 {
+                            selected = Some((num_total, archive_off));
+                            return false;
+                        }
                         // Bounded CD walk validation (memoised), mirroring
                         // zip's walk bounds: records are walked to EOF
                         // (`len`), not merely to this record's position,
@@ -1213,12 +1263,14 @@ fn zip_entry_count_eocd(
                         // fixed header plus a maximal 65535-byte extra
                         // field, capped at the bytes actually remaining
                         // in the file from the CD start (the walk bound).
-                        // The cache key is (start, total) only — the
-                        // record position does not affect the walk.
+                        // The cache key is (start, total, archive_offset):
+                        // the record position does not affect the walk, but
+                        // the archive offset feeds the per-entry
+                        // offset-addition checks inside it.
                         let walk_work = num_total
                             .saturating_mul(46 + 65_535)
                             .min(len.saturating_sub(cd_start_abs));
-                        let walk_key = (cd_start_abs, num_total);
+                        let walk_key = (cd_start_abs, num_total, archive_off);
                         if !zip64_walk_cache.contains_key(&walk_key) {
                             *scan_work = scan_work.saturating_add(walk_work);
                             if *scan_work > MAX_ZIP64_SCAN_WORK_BYTES {
@@ -1245,11 +1297,19 @@ fn zip_entry_count_eocd(
                         false
                     },
                 );
-                if selected.is_none() && !walk_failed {
+                if selected.is_none() && !walk_failed && stage_a_disk_failed.is_none() {
                     // Charge the sequential scan bytes past the last hit
                     // (the scan read them to exhaustion) to the budget.
                     *scan_work =
                         scan_work.saturating_add(locator_abs.saturating_sub(scan_charged_to));
+                }
+                if let Some(abuts) = stage_a_disk_failed {
+                    // The stage-A-selected record fails zip's later disk
+                    // check: an abutting CD fails the archive outright
+                    // (over-cap sentinel); otherwise this EOCD candidate is
+                    // rejected and the outer scan falls back to the next
+                    // EOCD, exactly like `ZipArchive`'s retry loop.
+                    return if abuts { Some((u64::MAX, 0)) } else { None };
                 }
                 if let Some(found) = selected {
                     return Some(found);
@@ -1313,8 +1373,19 @@ fn zip_entry_count_eocd(
                             b"PK\x01\x02",
                             cancelled,
                         );
+                        // Charge the sequential scan bytes actually read
+                        // to the global plain-work budget (once, here at
+                        // cache insertion; cache hits below are free).
+                        let scanned = f
+                            .map(|pos| pos.saturating_add(4).saturating_sub(cd_off))
+                            .unwrap_or_else(|| eocd_abs.saturating_sub(cd_off));
+                        *plain_work = plain_work.saturating_add(scanned);
                         first_cdfh_cache.insert(cd_off, (eocd_abs, f));
-                        f
+                        if *plain_work > MAX_PLAIN_WORK_BYTES {
+                            None
+                        } else {
+                            f
+                        }
                     }
                 };
                 found?
@@ -1330,9 +1401,22 @@ fn zip_entry_count_eocd(
         // every record's extra field must parse (see `cd_walk_end`): a
         // walk failure rejects the candidate (zip's walk would fail it
         // too) instead of accepting the count. Results are memoised.
-        let walk_key = (cd_start, len, u64::from(total));
         let archive_off = cd_start - cd_off;
+        let walk_key = (cd_start, len, u64::from(total), archive_off);
         if !walk_cache.contains_key(&walk_key) {
+            // Charge the plain walk's estimated read bytes BEFORE spending
+            // them (per record: the 46-byte header plus a maximal
+            // 65535-byte extra field, capped at the bytes remaining from
+            // the CD start — the walk bound), once at cache insertion.
+            // Past the global budget the candidate fails closed instead
+            // of walking.
+            let walk_work = u64::from(total)
+                .saturating_mul(46 + 65_535)
+                .min(len.saturating_sub(cd_start));
+            *plain_work = plain_work.saturating_add(walk_work);
+            if *plain_work > MAX_PLAIN_WORK_BYTES {
+                return None;
+            }
             let walked = cd_walk_end(
                 file,
                 cd_start,
@@ -1396,6 +1480,7 @@ fn zip_entry_count_eocd(
             &mut walk_cache,
             &mut zip64_walk_cache,
             &mut zip64_scan_work,
+            &mut plain_work,
         ) {
             return Some(found);
         }

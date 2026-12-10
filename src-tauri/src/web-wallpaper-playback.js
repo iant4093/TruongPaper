@@ -70,6 +70,34 @@
     }
     return live;
   }
+  // Contexts the PAGE suspended while the host was paused (`suspend()` wrap
+  // below): the host thaw resumes only its own suspended set, so these
+  // stay suspended until the page resumes them itself. A page `resume()`
+  // while paused clears the record (intent: running at thaw, deferred —
+  // see the resume wrap).
+  const pageSuspendedContexts = new Set();
+  function addPageSuspendedContext(context) {
+    for (const ref of [...pageSuspendedContexts]) {
+      const live = derefMasterContext(ref);
+      if (!live || live.state === 'closed') {
+        pageSuspendedContexts.delete(ref);
+        continue;
+      }
+      if (live === context) return;
+    }
+    pageSuspendedContexts.add(masterContextRef(context));
+  }
+  function removePageSuspendedContext(context) {
+    for (const ref of [...pageSuspendedContexts]) {
+      if (derefMasterContext(ref) === context) pageSuspendedContexts.delete(ref);
+    }
+  }
+  function isPageSuspendedContext(context) {
+    for (const ref of pageSuspendedContexts) {
+      if (derefMasterContext(ref) === context) return true;
+    }
+    return false;
+  }
   // Every AudioContext ever constructed (or observed through a node's
   // `context`), WeakRef'd like masterContexts: the pause sweep suspends
   // ALL tracked contexts, not only the destination-connected ones in
@@ -264,6 +292,73 @@
       };
     }
   } catch {}
+  // The same deferred-intent clear for the remaining resource-reset paths:
+  // `setAttributeNode`/`removeAttributeNode` (node form of the above), an
+  // attached `Attr`'s `value` write (the node already in place), and a
+  // `<source>` child's `src` swap (its parent media element resets).
+  try {
+    const attrResets = (attr) => {
+      const attrName = String(attr?.name ?? '').toLowerCase();
+      return attrName === 'src' || attrName === 'srcobject';
+    };
+    if (typeof media.setAttributeNode === 'function') {
+      const nativeSetAttributeNode = media.setAttributeNode;
+      media.setAttributeNode = function (attr) {
+        if (paused && attrResets(attr)) playingMedia.delete(this);
+        return nativeSetAttributeNode.call(this, attr);
+      };
+    }
+    if (typeof media.removeAttributeNode === 'function') {
+      const nativeRemoveAttributeNode = media.removeAttributeNode;
+      media.removeAttributeNode = function (attr) {
+        if (paused && attrResets(attr)) playingMedia.delete(this);
+        return nativeRemoveAttributeNode.call(this, attr);
+      };
+    }
+  } catch {}
+  try {
+    if (typeof Attr !== 'undefined') {
+      const attrValueDesc = Object.getOwnPropertyDescriptor(Attr.prototype, 'value');
+      if (attrValueDesc && typeof attrValueDesc.set === 'function' && attrValueDesc.configurable) {
+        const nativeAttrValueSet = attrValueDesc.set;
+        Object.defineProperty(Attr.prototype, 'value', {
+          ...attrValueDesc,
+          set(value) {
+            if (paused) {
+              try {
+                const owner = this.ownerElement;
+                const attrName = String(this.name ?? '').toLowerCase();
+                if (owner instanceof HTMLMediaElement && (attrName === 'src' || attrName === 'srcobject')) {
+                  playingMedia.delete(owner);
+                }
+              } catch {}
+            }
+            return nativeAttrValueSet.call(this, value);
+          },
+        });
+      }
+    }
+  } catch {}
+  try {
+    if (typeof HTMLSourceElement !== 'undefined') {
+      const sourceSrcDesc = Object.getOwnPropertyDescriptor(HTMLSourceElement.prototype, 'src');
+      if (sourceSrcDesc && typeof sourceSrcDesc.set === 'function' && sourceSrcDesc.configurable) {
+        const nativeSourceSrcSet = sourceSrcDesc.set;
+        Object.defineProperty(HTMLSourceElement.prototype, 'src', {
+          ...sourceSrcDesc,
+          set(value) {
+            if (paused) {
+              try {
+                const parent = this.parentNode;
+                if (parent instanceof HTMLMediaElement) playingMedia.delete(parent);
+              } catch {}
+            }
+            return nativeSourceSrcSet.call(this, value);
+          },
+        });
+      }
+    }
+  } catch {}
   media.play = function () {
     if (paused) {
       // Deferred page-intent play: track the element first so its
@@ -350,18 +445,41 @@
       window[name] = wrapped;
     } catch {}
   }
-  // A page `ctx.resume()` while host-paused must not start the context
-  // sounding mid-pause: no-op (resolved) while paused — the host thaw
-  // resumes exactly the contexts it suspended (`suspendedContexts`).
+  // Suspend/resume symmetry: a page `ctx.resume()` while host-paused must
+  // not start the context sounding mid-pause, and a page `ctx.suspend()`
+  // while host-paused records the page's intent to stay suspended — the
+  // host thaw resumes exactly its own suspended set minus the
+  // page-suspended records (`pageSuspendedContexts`), so a context the
+  // page suspended during the pause stays suspended after it. A page
+  // `resume()` while paused is a deferred intent (no-op now, tracked by
+  // clearing the page record and joining the host set the thaw resumes).
   // Wrapped per constructor prototype (the `webkit` prototype can be a
   // distinct object); the marker keeps a double-install inert.
   for (const name of ['AudioContext', 'webkitAudioContext']) {
     const Ctor = window[name];
     const proto = Ctor && Ctor.prototype;
-    if (!proto || typeof proto.resume !== 'function' || proto.resume.__truongpaperWrapped) continue;
+    if (!proto) continue;
+    if (typeof proto.suspend === 'function' && !proto.suspend.__truongpaperWrapped) {
+      const nativeSuspend = proto.suspend;
+      const wrappedSuspend = function (...args) {
+        const result = nativeSuspend.apply(this, args);
+        if (paused) addPageSuspendedContext(this);
+        return result;
+      };
+      wrappedSuspend.__truongpaperWrapped = true;
+      try { proto.suspend = wrappedSuspend; } catch {}
+    }
+    if (typeof proto.resume !== 'function' || proto.resume.__truongpaperWrapped) continue;
     const nativeResume = proto.resume;
     const wrappedResume = function (...args) {
-      if (paused) return Promise.resolve();
+      removePageSuspendedContext(this);
+      if (paused) {
+        // No-op for sounding now (mid-pause), but the page's resume intent
+        // is deferred to the thaw: join the host-suspended set so the
+        // thaw actually resumes this context.
+        addSuspendedContext(this);
+        return Promise.resolve();
+      }
       return nativeResume.apply(this, args);
     };
     wrappedResume.__truongpaperWrapped = true;
@@ -521,7 +639,45 @@
     let installed = false;
     try { installed = animation.pause === wrapper; } catch {}
     if (!installed) return;
-    wrappedAnimations.set(animation, { nativePause, ownPause });
+    // `timeline`/`startTime` assignment traps: writing either while
+    // host-paused can restart the animation immediately (a fresh
+    // startTime on a paused/idle animation plays it) at the wrong rate.
+    // Trap the setters on the instance: delegate natively, then
+    // re-pause + rate-sync while paused (the thaw replays via
+    // `runningAnimations`). Removed again at thaw below.
+    const timingTraps = {};
+    for (const prop of ['timeline', 'startTime']) {
+      try {
+        let desc = null;
+        let obj = animation;
+        while (obj && !desc) {
+          desc = Object.getOwnPropertyDescriptor(obj, prop);
+          obj = Object.getPrototypeOf(obj);
+        }
+        if (!desc || typeof desc.set !== 'function') continue;
+        const nativeGet = desc.get;
+        const nativeSet = desc.set;
+        const getter = function () { return nativeGet ? nativeGet.call(this) : undefined; };
+        const setter = function (value) {
+          nativeSet.call(this, value);
+          if (paused) {
+            syncAnimationRate(animation);
+            if (animation.playState === 'running') {
+              try { hostPauseAnimation(animation); } catch {}
+            }
+          }
+        };
+        Object.defineProperty(animation, prop, {
+          configurable: true,
+          enumerable: desc.enumerable,
+          get: getter,
+          set: setter,
+        });
+        const own = Object.getOwnPropertyDescriptor(animation, prop);
+        if (own && own.get === getter) timingTraps[prop] = getter;
+      } catch {}
+    }
+    wrappedAnimations.set(animation, { nativePause, ownPause, timingTraps });
   }
   function unwrapAnimationPauses() {
     for (const [animation, record] of wrappedAnimations) {
@@ -531,6 +687,14 @@
       } catch {
         try { if (record.ownPause && 'value' in record.ownPause) animation.pause = record.ownPause.value; } catch {}
       }
+      // Drop the timing traps installed by `wrapAnimationPause` (only
+      // ours — a page replacement of the accessor is left alone).
+      try {
+        for (const prop of Object.keys(record.timingTraps ?? {})) {
+          const own = Object.getOwnPropertyDescriptor(animation, prop);
+          if (own && own.get === record.timingTraps[prop]) delete animation[prop];
+        }
+      } catch {}
     }
     wrappedAnimations.clear();
   }
@@ -563,9 +727,7 @@
         // Newly created WAAPI animations start at rate 1: apply the current playback
         // rate at creation (the `animationstart` listener would only catch it later,
         // and only for CSS-driven starts).
-        if (rate !== 1) {
-          try { animation.playbackRate = rate; } catch {}
-        }
+        if (rate !== 1) syncAnimationRate(animation);
         // The host's reveal exemption, as in the pause sweep: never freeze it.
         if (paused && animation.playState === 'running') {
           try {
@@ -623,9 +785,7 @@
       if (!new.target) throw new TypeError("Animation constructor requires 'new'");
       const animation = Reflect.construct(NativeAnimation, args, new.target);
       if (animation && animation.id !== 'truongpaper-reveal') {
-        if (rate !== 1) {
-          try { animation.playbackRate = rate; } catch {}
-        }
+        if (rate !== 1) syncAnimationRate(animation);
         if (paused && animation.playState === 'running') {
           try { hostPauseAnimation(animation); } catch {}
         }
@@ -657,10 +817,25 @@
   // Playback speed and picture controls (Details panel), the same math as the video host.
   let rate = 1;
   const setRate = Object.getOwnPropertyDescriptor(media, 'playbackRate');
+  // Sign-aware rate sync: a reversed animation/media element (negative
+  // native rate) keeps its direction — only the magnitude follows the
+  // host rate. Writing `+rate` unconditionally flipped every reversed
+  // element back to forward play.
   function syncRate(element) {
     try {
-      if (setRate?.set) setRate.set.call(element, rate);
-      else element.playbackRate = rate;
+      let sign = 1;
+      try {
+        const current = setRate?.get ? setRate.get.call(element) : element.playbackRate;
+        if (current < 0) sign = -1;
+      } catch {}
+      if (setRate?.set) setRate.set.call(element, sign * rate);
+      else element.playbackRate = sign * rate;
+    } catch {}
+  }
+  function syncAnimationRate(animation) {
+    try {
+      const sign = animation.playbackRate < 0 ? -1 : 1;
+      animation.playbackRate = sign * rate;
     } catch {}
   }
   // Media inside shadow trees escapes the document listeners above: `play` does not
@@ -686,7 +861,7 @@
       if (paused) pauseAnimations();
       if (rate !== 1) {
         for (const a of collectAnimations()) {
-          if (a.id !== 'truongpaper-reveal') { try { a.playbackRate = rate; } catch {} }
+          if (a.id !== 'truongpaper-reveal') syncAnimationRate(a);
         }
       }
     };
@@ -751,17 +926,29 @@
         // mark even when nested hosts below it were pruned, and a scanned
         // element ancestor must still recheck pruned hosts below it
         // rather than stranding a re-inserted subtree's inner roots —
-        // the dedupe above is what bounds the walk, not a skip.
+        // the dedupe above is what bounds the walk, not a skip. Walk the
+        // child list directly (light children + this node's shadow
+        // elements via the enqueue above): `querySelectorAll('*')` per
+        // node re-scanned every descendant subtree on every visit.
         try {
-          if (typeof cur.querySelectorAll === 'function') {
-            cur.querySelectorAll('*').forEach((el) => enqueue(el));
-          }
+          const kids = cur.children ?? cur.childNodes;
+          if (kids) for (const kid of kids) enqueue(kid);
         } catch {}
       }
     };
     scanForShadowRootsFn = scanForShadowRoots;
     shadowObserver = new MutationObserver((records) => {
       pruneDisconnectedShadowRoots();
+      // A `<source>` child added/removed under a media element resets its
+      // resource (like a `src` swap): clear any deferred play intent.
+      if (paused && typeof HTMLSourceElement !== 'undefined') {
+        for (const record of records) {
+          if (!(record.target instanceof HTMLMediaElement)) continue;
+          for (const node of [...(record.addedNodes ?? []), ...(record.removedNodes ?? [])]) {
+            if (node instanceof HTMLSourceElement) playingMedia.delete(record.target);
+          }
+        }
+      }
       for (const record of records) for (const node of record.addedNodes ?? []) scanForShadowRoots(node);
     });
     shadowObserver.observe(document.documentElement, { childList: true, subtree: true });
@@ -769,7 +956,7 @@
     scanForShadowRoots(document.documentElement);
   }
   document.addEventListener('animationstart', () => {
-    if (rate !== 1) for (const a of collectAnimations()) { if (a.id !== 'truongpaper-reveal') a.playbackRate = rate; }
+    if (rate !== 1) for (const a of collectAnimations()) { if (a.id !== 'truongpaper-reveal') syncAnimationRate(a); }
   }, true);
   // Wallpapers animate from the frame timestamp, performance.now(), Date.now() (GSAP, most
   // canvas effects) or timers: all of them run at `rate` and freeze while paused. `new
@@ -938,7 +1125,7 @@
       document.querySelectorAll('video, audio').forEach(syncRate);
       for (const element of activeMedia) syncRate(element);
       for (const a of collectAnimations()) {
-        if (a.id !== 'truongpaper-reveal') a.playbackRate = rate;
+        if (a.id !== 'truongpaper-reveal') syncAnimationRate(a);
       }
       // Pending native timers were armed with the old rate's remaining time: cancel and
       // re-arm each one so the new rate applies immediately instead of after the old
@@ -966,10 +1153,27 @@
       ? '' : `brightness(${brightness}) contrast(${contrast}) saturate(${saturation}) hue-rotate(${hue}rad)`;
   });
 
+  // Propagate the pause state to same-origin subframes (this preload runs
+  // in every frame with the same injected token, so the child's setter is
+  // reachable and token-valid). Cross-origin frames throw on
+  // `contentWindow` access and frames without the preload have no setter:
+  // both are caught/skipped here — a documented residual (a cross-origin
+  // subframe's media/animations cannot be paused from this frame at all).
+  function propagatePausedToSubframes(next) {
+    const frames = [];
+    try { document.querySelectorAll('iframe').forEach((f) => frames.push(f)); } catch {}
+    for (const root of [...wiredShadowRoots]) {
+      try { root.querySelectorAll('iframe').forEach((f) => frames.push(f)); } catch {}
+    }
+    for (const frameEl of frames) {
+      try { frameEl.contentWindow?.__truongpaper_set_paused?.(hostToken, next); } catch {}
+    }
+  }
   defineHostControl('__truongpaper_set_paused', (token, next) => {
     if (!hostToken || token !== hostToken) return;
     if (paused === next) return;
     paused = next;
+    propagatePausedToSubframes(next);
     syncMasterNodes();
     if (paused) {
       pausedSincePerf = realPerfNow();
@@ -996,8 +1200,19 @@
       pausedSincePerf = null;
       pausedSinceDate = null;
       thawTimers();
-      for (const context of liveSuspendedContexts()) { try { context.resume().catch(() => {}); } catch {} }
+      for (const context of liveSuspendedContexts()) {
+        // Page-suspended during the pause: the page's own suspend intent
+        // wins over the thaw — leave it suspended until the page itself
+        // resumes (the wrap clears the record then). Dead/closed
+        // page-suspended refs are pruned below along with the host set.
+        if (isPageSuspendedContext(context)) continue;
+        try { context.resume().catch(() => {}); } catch {}
+      }
       suspendedContexts.clear();
+      for (const ref of [...pageSuspendedContexts]) {
+        const live = derefMasterContext(ref);
+        if (!live || live.state === 'closed') pageSuspendedContexts.delete(ref);
+      }
       for (const [id, frame] of frames) schedule(id, frame);
       for (const element of playingMedia) {
         if (!element.ended) element.play()?.catch(() => {});

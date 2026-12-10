@@ -10,7 +10,7 @@ import { confirmAction, toast } from '../store/feedback';
 import { WALLPAPER_TYPE_LABEL, formatBytes, photoPreviewSrc, plural, wallpaperPreviewSrc } from '../lib/format';
 import { PhotoSourceSettings, PlaylistDetails } from './SourceDetails';
 import { ensureApplicationTrusted } from './applicationTrust';
-import { beginWallpaperFavorite, endWallpaperFavorite, useWallpaperFavoritePending } from './WallpaperCard';
+import { anyModalOpenInDom, beginWallpaperFavorite, endWallpaperFavorite, useAnyModalOpen, useWallpaperFavoritePending } from './WallpaperCard';
 import type { WallpaperSource } from '../types/ipc';
 import type { StudioTab } from '../App';
 
@@ -22,7 +22,10 @@ export const DetailsDrawer: React.FC<{
   /** False while the drawer is closed (inert but still mounted): document-level
    *  captures inside (usershortcut key capture) must disarm while closed. */
   active?: boolean;
-}> = ({ closeRef, onClose, onNavigate, active = true }) => {
+  /** A playlist deleted in the drawer: lets App clear the Playlists tab's
+   *  lifted draft for that playlist. */
+  onPlaylistDeleted?: (playlistId: string) => void;
+}> = ({ closeRef, onClose, onNavigate, active = true, onPlaylistDeleted }) => {
   const photoSource = useAppStore((s) => s.selectedPhotoSource);
   const selected = useAppStore((s) => s.wallpapers.find((w) => w.wallpaperId === s.selectedWallpaperId));
   const playlist = useAppStore((s) => s.playlists.find((p) => p.playlistId === s.selectedPlaylistId));
@@ -66,7 +69,14 @@ export const DetailsDrawer: React.FC<{
     applyHadFocusRef.current = false;
     if (document.activeElement !== document.body) return;
     const btn = applyBtnRef.current;
-    (btn && !btn.disabled ? btn : favoriteBtnRef.current ?? closeRef.current)?.focus();
+    const favBtn = favoriteBtnRef.current;
+    // Skip a disabled favorite button (a favorite write in flight at apply
+    // settle): fall through to the close button, then the view heading.
+    const target = (btn && !btn.disabled ? btn : null)
+      ?? (favBtn && !favBtn.disabled ? favBtn : null)
+      ?? closeRef.current
+      ?? document.querySelector<HTMLElement>('.view-content h2[tabindex="-1"]');
+    target?.focus();
   }, [applying, closeRef]);
   // Favorite toggle: guarded by the shared pending registry (a card star
   // write in flight disables this toggle and vice versa).
@@ -74,16 +84,79 @@ export const DetailsDrawer: React.FC<{
   const favPendingRenderRef = useRef(false);
   favPendingRenderRef.current = favPending;
   const favHadFocusRef = useRef(false);
-  const prevFavPendingRef = useRef(false);
+  // Keyed by wallpaperId: selection switching mid-write must not pair one
+  // wallpaper's pending transition with another's settle.
+  const prevFavPendingRef = useRef<{ id: string; pending: boolean }>({ id: '', pending: false });
+  const favAwayRef = useRef(false);
+  const favModalSuppressedRef = useRef(false);
+  const drawerRef = useRef<HTMLElement>(null);
+  const modalOpenPresent = useAnyModalOpen();
+  const inModal = (node: Node | null | undefined): boolean =>
+    anyModalOpenInDom() || (node instanceof Element && !!node.closest?.('[aria-modal="true"], .modal-backdrop'));
+  // Away tracking mirroring WallpaperCard's star: pointer/wheel/keyboard
+  // scroll/arrows away during the favorite flight, and a real focus move
+  // outside the drawer, end recovery; a modal merely suppresses it.
   useEffect(() => {
-    const wasPending = prevFavPendingRef.current;
-    prevFavPendingRef.current = favPending;
-    if (!wasPending || favPending || !favHadFocusRef.current) return;
+    const onFocusIn = (event: FocusEvent) => {
+      const target = event.target;
+      if (!(target instanceof Node) || !drawerRef.current) return;
+      if (drawerRef.current.contains(target)) { favAwayRef.current = false; return; }
+      if (!inModal(target)) { favHadFocusRef.current = false; favAwayRef.current = false; }
+    };
+    const onPointerDown = (event: Event) => {
+      const target = event.target;
+      const outside = !!(target instanceof Node && drawerRef.current && !drawerRef.current.contains(target));
+      if (outside) { if (!inModal(target)) favAwayRef.current = true; } else favAwayRef.current = false;
+    };
+    const onWheel = (event: Event) => {
+      const target = event.target;
+      if (target instanceof Node && drawerRef.current && !drawerRef.current.contains(target) && !inModal(target)) favAwayRef.current = true;
+    };
+    const onKeyDown = (event: Event) => {
+      const key = (event as KeyboardEvent).key;
+      if (key !== 'PageDown' && key !== 'PageUp' && key !== 'Home' && key !== 'End' && key !== ' ' && key !== 'Spacebar'
+        && key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== 'ArrowUp' && key !== 'ArrowDown') return;
+      if (!favPendingRenderRef.current) return;
+      if (document.activeElement !== document.body && event.target !== document.body) return;
+      if (inModal(event.target as Node)) return;
+      favAwayRef.current = true;
+    };
+    document.addEventListener('focusin', onFocusIn);
+    document.addEventListener('pointerdown', onPointerDown, true);
+    document.addEventListener('wheel', onWheel, true);
+    document.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      document.removeEventListener('focusin', onFocusIn);
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      document.removeEventListener('wheel', onWheel, true);
+      document.removeEventListener('keydown', onKeyDown, true);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  useEffect(() => {
+    const currentId = selected?.wallpaperId ?? '';
+    const prev = prevFavPendingRef.current;
+    const sameId = prev.id === currentId;
+    const cycleStart = sameId && !prev.pending && favPending;
+    const settled = sameId && prev.pending && !favPending;
+    prevFavPendingRef.current = { id: currentId, pending: favPending };
+    if (cycleStart) favAwayRef.current = false;
+    if (!sameId) favModalSuppressedRef.current = false;
+    if (modalOpenPresent || anyModalOpenInDom()) {
+      if (settled) favModalSuppressedRef.current = true;
+      return;
+    }
+    const due = settled || favModalSuppressedRef.current;
+    favModalSuppressedRef.current = false;
+    if (!due || !favHadFocusRef.current) return;
     favHadFocusRef.current = false;
-    if (document.activeElement !== document.body) return;
+    const activeEl = document.activeElement;
+    if (activeEl !== document.body && activeEl !== favoriteBtnRef.current) { favAwayRef.current = false; return; }
+    if (favAwayRef.current) { favAwayRef.current = false; return; }
+    if (activeEl !== document.body) return;
     const btn = favoriteBtnRef.current;
     if (btn && !btn.disabled) btn.focus();
-  }, [favPending]);
+  }, [favPending, modalOpenPresent, selected?.wallpaperId]);
   // Remove settle refocus: cancel/failure → the Remove button; success →
   // the drawer close button (or view heading when the drawer is gone).
   const removeBtnRef = useRef<HTMLButtonElement>(null);
@@ -131,13 +204,15 @@ export const DetailsDrawer: React.FC<{
     finally { setApplying(false); }
   };
   const remove = async () => {
-    if (!selected || removingRef.current) return;
+    if (!selected || removingRef.current || favPendingRenderRef.current) return;
     removingRef.current = true;
     setRemoving(true);
     removeOutcomeRef.current = 'cancel';
     try {
       const ok = await confirmAction(`Remove “${selected.title}” from your library?`, 'Remove', 'This deletes its files from this computer.');
       if (!ok) return;
+      // A favorite write may have started (card star) while the confirm was open.
+      if (favPendingRenderRef.current) { removeOutcomeRef.current = 'cancel'; return; }
       removeOutcomeRef.current = 'failure';
       await deleteWallpaper(selected.wallpaperId);
       removeOutcomeRef.current = 'success';
@@ -151,7 +226,7 @@ export const DetailsDrawer: React.FC<{
   };
 
   return (
-    <aside className="inspector-drawer" aria-label="Wallpaper details">
+    <aside ref={drawerRef} className="inspector-drawer" aria-label="Wallpaper details">
       <div className="inspector-heading">
         <span>Wallpaper details</span>
         <button type="button" ref={closeRef} className="icon-button" aria-label="Close wallpaper details" onClick={onClose}><X size={16} /></button>
@@ -180,12 +255,13 @@ export const DetailsDrawer: React.FC<{
           )}
           {selected && (
             <button type="button" ref={favoriteBtnRef} className="button" aria-pressed={!!selected.isFavorite} disabled={favPending} aria-busy={favPending || undefined}
-              onFocus={() => { favHadFocusRef.current = true; }}
+              onFocus={() => { favHadFocusRef.current = true; favAwayRef.current = false; }}
               onBlur={(event) => {
                 if (favPendingRenderRef.current) return;
                 if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) favHadFocusRef.current = false;
               }}
               onClick={async () => {
+                if (removingRef.current) return;
                 const wallpaperId = selected.wallpaperId;
                 if (!beginWallpaperFavorite(wallpaperId)) return;
                 try { await setWallpaperFavorite(wallpaperId, !selected.isFavorite); }
@@ -203,7 +279,7 @@ export const DetailsDrawer: React.FC<{
           <PhotoSourceSettings onMore={() => onNavigate('photos')} />
         </div>
       ) : playlist ? (
-        <PlaylistDetails playlist={playlist} onClose={onClose} onMore={() => onNavigate('playlists')} />
+        <PlaylistDetails playlist={playlist} onClose={onClose} onMore={() => onNavigate('playlists')} onPlaylistDeleted={onPlaylistDeleted} />
       ) : selected && (
         <>
           <div className="inspector-preview"><Thumb src={wallpaperPreviewSrc(selected)} alt={selected.title} height={150} /></div>

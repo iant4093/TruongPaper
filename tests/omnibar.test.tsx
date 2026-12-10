@@ -94,12 +94,30 @@ describe('<WorkshopImport />', () => {
     expect(screen.queryAllByRole('searchbox')).toHaveLength(0);
     expect(screen.queryByRole('textbox')).toBeNull();
     expect(screen.queryByRole('searchbox')).toBeNull();
+    // With the menu OPEN, recount with hidden fields INCLUDED — a field
+    // hidden inside the closed popover (or an aria-hidden slot) must not
+    // slip past the first count: hidden:true queries plus a raw DOM sweep
+    // for input/textarea/contenteditable (password fields have no textbox
+    // role at all, so only the DOM sweep can see them).
+    fireEvent.click(screen.getByRole('button', { name: /Import from computer/ }));
+    expect(screen.getAllByRole('menuitem').length).toBeGreaterThan(0);
+    expect(screen.queryAllByRole('textbox', { hidden: true })).toHaveLength(0);
+    expect(screen.queryAllByRole('searchbox', { hidden: true })).toHaveLength(0);
+    expect(document.querySelectorAll('input, textarea, [contenteditable]:not([contenteditable="false"])')).toHaveLength(0);
   });
 
   it('ignores pasted Workshop links and never opens the sign-in sheet on its own', async () => {
     render(<WorkshopImport />);
     const evt = new Event('paste', { bubbles: true, cancelable: true }) as Event & { clipboardData: unknown };
-    evt.clipboardData = { getData: () => 'steam://url/CommunityFilePage/2841928371' };
+    // A realistic DataTransfer shape: types/files/items alongside getData
+    // (a handler reading .types/.items must see the same event a browser
+    // would deliver, not a getData-only stub).
+    evt.clipboardData = {
+      getData: () => 'steam://url/CommunityFilePage/2841928371',
+      types: ['text/plain'],
+      files: [],
+      items: [{ kind: 'string', type: 'text/plain', getAsString: (cb: (s: string) => void) => cb('steam://url/CommunityFilePage/2841928371') }],
+    };
     await act(async () => { window.dispatchEvent(evt); });
     expect(evt.defaultPrevented).toBe(false);
     expect(invokeMock).not.toHaveBeenCalled();
@@ -118,7 +136,12 @@ describe('<WorkshopImport />', () => {
     document.addEventListener('paste', spy);
     try {
       const evt = new Event('paste', { bubbles: true, cancelable: true }) as Event & { clipboardData: unknown };
-      evt.clipboardData = { getData: () => 'steam://url/CommunityFilePage/2841928371' };
+      evt.clipboardData = {
+        getData: () => 'steam://url/CommunityFilePage/2841928371',
+        types: ['text/plain'],
+        files: [],
+        items: [{ kind: 'string', type: 'text/plain', getAsString: (cb: (s: string) => void) => cb('steam://url/CommunityFilePage/2841928371') }],
+      };
       await act(async () => { document.body.dispatchEvent(evt); });
       // Non-vacuous traversal: our own document listener DID see the event…
       expect(seen).toEqual(['document-saw-paste']);
@@ -142,12 +165,24 @@ describe('<WorkshopImport />', () => {
     const trigger = screen.getByRole('button', { name: /Import from computer/ });
     const descendant = trigger.querySelector('svg') ?? trigger.firstElementChild;
     expect(descendant, 'trigger should render a descendant element').toBeTruthy();
+    // Realistic clipboardData: getData PLUS types/files/items, so a handler
+    // branching on DataTransferItem/File presence sees a browser-shaped
+    // event (a getData-only stub could hide such a branch).
+    const makePaste = () => {
+      const evt = new Event('paste', { bubbles: true, cancelable: true }) as Event & { clipboardData: unknown };
+      evt.clipboardData = {
+        getData: () => 'steam://url/CommunityFilePage/2841928371',
+        types: ['text/plain'],
+        files: [],
+        items: [{ kind: 'string', type: 'text/plain', getAsString: (cb: (s: string) => void) => cb('steam://url/CommunityFilePage/2841928371') }],
+      };
+      return evt;
+    };
     const seen: string[] = [];
     const spy = () => { seen.push('document-saw-paste'); };
     document.addEventListener('paste', spy);
     try {
-      const evt = new Event('paste', { bubbles: true, cancelable: true }) as Event & { clipboardData: unknown };
-      evt.clipboardData = { getData: () => 'steam://url/CommunityFilePage/2841928371' };
+      const evt = makePaste();
       await act(async () => { descendant!.dispatchEvent(evt); });
       // Non-vacuous: the event really traversed the subtree to document…
       expect(seen).toEqual(['document-saw-paste']);
@@ -156,6 +191,30 @@ describe('<WorkshopImport />', () => {
       expect(invokeMock).not.toHaveBeenCalled();
       expect(useAppStore.getState().authModalOpen).toBe(false);
       expect(screen.queryByRole('menu')).toBeNull();
+      // Paste ON THE TRIGGER ITSELF, focused: a choosing-gated or
+      // subtree-scoped handler would be most likely to fire exactly here.
+      trigger.focus();
+      expect(document.activeElement).toBe(trigger);
+      const focusedEvt = makePaste();
+      await act(async () => { trigger.dispatchEvent(focusedEvt); });
+      expect(seen).toHaveLength(2);
+      expect(focusedEvt.defaultPrevented).toBe(false);
+      expect(invokeMock).not.toHaveBeenCalled();
+      expect(useAppStore.getState().authModalOpen).toBe(false);
+      expect(document.activeElement).toBe(trigger);
+      // Paste with the menu OPEN: LocalImport's document listeners are
+      // choosing-gated, so an open-menu paste is the remaining shape a
+      // global handler could hide behind — still no interception, and the
+      // open menu is undisturbed (paste is not one of its dismiss acts).
+      await act(async () => { fireEvent.click(trigger); });
+      expect(screen.getByRole('menu')).toBeTruthy();
+      const openEvt = makePaste();
+      await act(async () => { descendant!.dispatchEvent(openEvt); });
+      expect(seen).toHaveLength(3);
+      expect(openEvt.defaultPrevented).toBe(false);
+      expect(invokeMock).not.toHaveBeenCalled();
+      expect(useAppStore.getState().authModalOpen).toBe(false);
+      expect(screen.getByRole('menu')).toBeTruthy();
     } finally {
       document.removeEventListener('paste', spy);
     }

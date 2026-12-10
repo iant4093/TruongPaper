@@ -1053,3 +1053,32 @@ fn relative_animation_offsets_the_bound_base_value() {
     let x = g.layers[li].transform.origin.x;
     assert!((x - 105.0).abs() < 1e-3, "origin x {x}");
 }
+
+#[test]
+fn downstream_cycle_roots_only_the_entry_member() {
+    // Child -> DownA <-> DownB: the walk from Child enters the cycle at
+    // DownA. Only DownA is rooted; DownB keeps DownA as its parent and
+    // Child keeps DownA. The single cycle warning names DownA only.
+    let t = TempDir::new("sg-downstream-cycle");
+    write_image_assets(&t);
+    let g = load(
+        &t,
+        r#"{ "general": { "orthogonalprojection": { "width": 1920, "height": 1080 } }, "objects": [
+            { "id": 1, "name": "Child", "parent": 2, "image": "models/img.json", "origin": "0 0 0" },
+            { "id": 2, "name": "DownA", "parent": 3, "image": "models/img.json", "origin": "1 0 0" },
+            { "id": 3, "name": "DownB", "parent": 2, "image": "models/img.json", "origin": "0 1 0" }
+        ] }"#,
+        None,
+    );
+    let by_name = |n: &str| g.find_layer(n).expect(n);
+    assert_eq!(g.layers[by_name("DownA")].parent_object, None);
+    assert_eq!(g.layers[by_name("DownB")].parent_object, Some(1));
+    assert_eq!(g.layers[by_name("Child")].parent_object, Some(1));
+    let cycle_warnings: Vec<&String> = g
+        .warnings
+        .iter()
+        .filter(|w| w.contains("parent cycle"))
+        .collect();
+    assert_eq!(cycle_warnings.len(), 1, "{cycle_warnings:?}");
+    assert!(cycle_warnings[0].contains("DownA"), "{cycle_warnings:?}");
+}

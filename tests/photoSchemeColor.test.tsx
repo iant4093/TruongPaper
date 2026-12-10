@@ -2,7 +2,16 @@
 // tests/photoSchemeColor.test.tsx — Windows accent color while photos are on the main display.
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
-import { PhotoSchemeColorControls } from '../src/components/views/PhotosApiView';
+
+const invokeMock = vi.fn(async (cmd: string, _args?: unknown) => (cmd === 'photo_list_albums' ? [] : null));
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: (cmd: string, args?: unknown) => invokeMock(cmd, args),
+  convertFileSrc: (p: string) => p,
+}));
+
+import { PhotoSchemeColorControls, PhotosApiView } from '../src/components/views/PhotosApiView';
+import { isWindowsPlatform } from '../src/components/WindowControls';
+import { useAppStore } from '../src/store/useAppStore';
 import type { AppSettings } from '../src/types/ipc';
 
 afterEach(cleanup);
@@ -14,6 +23,40 @@ const pick = async (name: string) => {
 };
 
 describe('PhotoSchemeColorControls', () => {
+  it('the isWindowsPlatform gate in PhotosApiView hides the controls off-Windows', async () => {
+    // The controls component itself is platform-blind; the GATE is its
+    // call site (`isWindowsPlatform() && <PhotoSchemeColorControls/>` in
+    // PhotosApiView). Pin the full view on both platform stubs: Windows
+    // shows the combobox, non-Windows (macOS/Linux) shows nothing — no
+    // combobox, no "Windows color" caption at all.
+    const originalPlatform = navigator.platform;
+    const stubPlatform = (value: string) => {
+      Object.defineProperty(navigator, 'platform', { value, configurable: true });
+    };
+    const initial = useAppStore.getState();
+    useAppStore.setState({ settings: settings(), monitors: [], photoStatus: null, savedAlbums: [] });
+    try {
+      stubPlatform('Win32');
+      expect(isWindowsPlatform()).toBe(true);
+      const first = render(<PhotosApiView />);
+      expect(screen.getByRole('combobox', { name: 'Windows color for photos' })).toBeTruthy();
+      first.unmount();
+      cleanup();
+      for (const platform of ['MacIntel', 'Linux x86_64']) {
+        stubPlatform(platform);
+        expect(isWindowsPlatform(), platform).toBe(false);
+        const view = render(<PhotosApiView />);
+        expect(screen.queryByRole('combobox', { name: 'Windows color for photos' })).toBeNull();
+        expect(screen.queryByText('Windows color')).toBeNull();
+        view.unmount();
+        cleanup();
+      }
+    } finally {
+      stubPlatform(originalPlatform);
+      useAppStore.setState(initial, true);
+    }
+  });
+
   it('leaves the color alone by default and can match each photo', async () => {
     const onChange = vi.fn();
     render(<PhotoSchemeColorControls settings={settings()} onChange={onChange} />);

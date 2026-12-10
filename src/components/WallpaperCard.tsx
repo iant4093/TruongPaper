@@ -95,7 +95,7 @@ const subscribeAnyModalOpen = (listener: () => void): (() => void) => {
         anyModalListeners.forEach((l) => l());
       }
     });
-    anyModalObserver.observe(document.body, { childList: true, subtree: true });
+    anyModalObserver.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-modal', 'class'] });
   }
   return () => {
     anyModalListeners.delete(listener);
@@ -106,7 +106,7 @@ const subscribeAnyModalOpen = (listener: () => void): (() => void) => {
   };
 };
 const getAnyModalOpenSnapshot = (): boolean => anyModalOpenSnapshot;
-const useAnyModalOpen = (): boolean =>
+export const useAnyModalOpen = (): boolean =>
   useSyncExternalStore(subscribeAnyModalOpen, getAnyModalOpenSnapshot, getAnyModalOpenSnapshot);
 
 export interface WallpaperCardProps {
@@ -153,7 +153,10 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
   // honour as a click-away even when it landed on a non-focusable element
   // and focus never moved — unlike pointerAwayRef it survives pointerup,
   // and is cleared by a focus return to this card or a new apply cycle.
-  const clickAwayRef = useRef(false);
+  // SEPARATE per action: a shared flag let one action's settle consumption
+  // (or cycle-start reset) erase the other's away record.
+  const applyAwayRef = useRef(false);
+  const starAwayRef = useRef(false);
   const modalSuppressedRecoveryRef = useRef(false);
   // Previous applying value, so a new apply cycle (false→true) is the only
   // effect run that clears a stale click-away at cycle start — clearing on
@@ -182,6 +185,9 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
   useEffect(() => {
     const wasPending = prevFavoritePendingRef.current;
     prevFavoritePendingRef.current = favoritePending;
+    // Own cycle-start reset: a stale star away record from an earlier cycle
+    // must not block this cycle's recovery.
+    if (!wasPending && favoritePending) starAwayRef.current = false;
     const settled = wasPending && !favoritePending;
     if (modalOpenPresent || anyModalOpenInDom()) {
       if (settled) starModalSuppressedRef.current = true;
@@ -193,10 +199,10 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
     starHadFocusRef.current = false;
     const activeEl = document.activeElement;
     if (activeEl !== document.body && activeEl !== starRef.current) {
-      clickAwayRef.current = false;
+      starAwayRef.current = false;
       return;
     }
-    if (clickAwayRef.current) { clickAwayRef.current = false; return; }
+    if (starAwayRef.current) { starAwayRef.current = false; return; }
     if (activeEl === document.body) starRef.current?.focus();
   }, [favoritePending, modalOpenPresent]);
   // Focus inside a modal (the Application trust prompt opened from Apply)
@@ -214,12 +220,13 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
       if (target instanceof Node && cardRef.current && cardRef.current.contains(target)) {
         // Focus returning into this card (notably back to Apply) cancels
         // any earlier click-away / away-press record.
-        clickAwayRef.current = false;
+        applyAwayRef.current = false;
+        starAwayRef.current = false;
         if (target === applyRef.current) pointerAwayRef.current = false;
         return;
       }
       if (target instanceof Node && cardRef.current && !cardRef.current.contains(target)) {
-        if (!inModal(target)) { applyHadFocusRef.current = false; starHadFocusRef.current = false; clickAwayRef.current = false; }
+        if (!inModal(target)) { applyHadFocusRef.current = false; starHadFocusRef.current = false; applyAwayRef.current = false; starAwayRef.current = false; }
       }
     };
     const onPointerDown = (event: Event) => {
@@ -227,9 +234,10 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
       const outside = !!(target instanceof Node && cardRef.current && !cardRef.current.contains(target));
       pointerAwayRef.current = outside;
       if (outside) {
-        if (!inModal(target)) clickAwayRef.current = true;
+        if (!inModal(target)) { applyAwayRef.current = true; starAwayRef.current = true; }
       } else {
-        clickAwayRef.current = false;
+        applyAwayRef.current = false;
+        starAwayRef.current = false;
       }
     };
     const onPointerUp = () => { pointerAwayRef.current = false; };
@@ -238,19 +246,21 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
     // not reclaim focus to the tile.
     const onWheel = (event: Event) => {
       const target = event.target;
-      if (target instanceof Node && cardRef.current && !cardRef.current.contains(target) && !inModal(target)) clickAwayRef.current = true;
+      if (target instanceof Node && cardRef.current && !cardRef.current.contains(target) && !inModal(target)) { applyAwayRef.current = true; starAwayRef.current = true; }
     };
-    // Keyboard scroll on <body> during an apply/favorite flight is a move
-    // away too: PageDown/Up/Home/End/Space with focus lost to the body
-    // sets the same away flag wheel/pointer-away set, so the settle does
-    // not reclaim focus to the tile/star.
+    // Keyboard scroll/navigation on <body> during an apply/favorite flight
+    // is a move away too: PageDown/Up/Home/End/Space and ALL FOUR arrow keys
+    // with focus lost to the body set the same away flags wheel/pointer-away
+    // set, so the settle does not reclaim focus to the tile/star.
     const onKeyDown = (event: Event) => {
       const key = (event as KeyboardEvent).key;
-      if (key !== 'PageDown' && key !== 'PageUp' && key !== 'Home' && key !== 'End' && key !== ' ' && key !== 'Spacebar') return;
+      if (key !== 'PageDown' && key !== 'PageUp' && key !== 'Home' && key !== 'End' && key !== ' ' && key !== 'Spacebar'
+        && key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== 'ArrowUp' && key !== 'ArrowDown') return;
       if (!applyingRef.current && !isWallpaperFavoritePending(idRef.current)) return;
       if (document.activeElement !== document.body && event.target !== document.body) return;
       if (inModal(event.target as Node)) return;
-      clickAwayRef.current = true;
+      applyAwayRef.current = true;
+      starAwayRef.current = true;
     };
     document.addEventListener('keydown', onKeyDown, true);
     document.addEventListener('wheel', onWheel, true);
@@ -304,8 +314,8 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
     // is otherwise consumed only at the settle below or on focus return.
     const wasApplyingCycle = prevApplyingRef.current;
     prevApplyingRef.current = !!applying;
-    if (applying && !wasApplyingCycle) clickAwayRef.current = false;
-    if (!applyHadFocusRef.current) { modalSuppressedRecoveryRef.current = false; if (!applying) clickAwayRef.current = false; return; }
+    if (applying && !wasApplyingCycle) applyAwayRef.current = false;
+    if (!applyHadFocusRef.current) { modalSuppressedRecoveryRef.current = false; if (!applying) applyAwayRef.current = false; return; }
     const activeEl = document.activeElement;
     // While a modal owns focus (the trust prompt from this Apply), recovery
     // is suppressed, not forfeited: keep the rights so the settle after the
@@ -323,16 +333,16 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
     if (activeEl !== document.body && activeEl !== applyRef.current) {
       applyHadFocusRef.current = false;
       modalSuppressedRecoveryRef.current = false;
-      clickAwayRef.current = false;
+      applyAwayRef.current = false;
       return;
     }
     // Click-away on a non-focusable outside element during the in-flight
     // apply registered no focus change at all: consume the flag here so
     // the settle does not steal focus back to the tile.
-    if (clickAwayRef.current && !applying && activeEl === document.body) {
+    if (applyAwayRef.current && !applying && activeEl === document.body) {
       applyHadFocusRef.current = false;
       modalSuppressedRecoveryRef.current = false;
-      clickAwayRef.current = false;
+      applyAwayRef.current = false;
       return;
     }
     if ((applyDisabled || wasDisabled || modalSuppressedRecoveryRef.current) && !applying && activeEl === document.body) {
@@ -384,7 +394,7 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
           <button type="button" ref={starRef} className={`wallpaper-star${favorite ? ' is-on' : ''}`} aria-pressed={favorite}
             aria-label={favorite ? `Remove ${title} from favorites` : `Add ${title} to favorites`}
             disabled={favoritePending} aria-busy={favoritePending || undefined}
-            onFocus={() => { starHadFocusRef.current = true; }}
+            onFocus={() => { starHadFocusRef.current = true; starAwayRef.current = false; }}
             onBlur={(event) => {
               if (favoritePendingRenderRef.current) return;
               if (!(event.relatedTarget instanceof Node && event.currentTarget.closest('.wallpaper-card')?.contains(event.relatedTarget))) starHadFocusRef.current = false;
@@ -405,7 +415,7 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
         <div className="wallpaper-actions">
           <button ref={applyRef} type="button" className="button wallpaper-apply" disabled={!canApply || active || applying}
             aria-label={`${active ? 'Currently using' : applying ? 'Applying' : 'Set as wallpaper:'} ${title}`}
-            onFocus={() => { applyHadFocusRef.current = true; pointerAwayRef.current = false; clickAwayRef.current = false; }}
+            onFocus={() => { applyHadFocusRef.current = true; pointerAwayRef.current = false; applyAwayRef.current = false; }}
             onBlur={(event) => {
               // Moving focus to a real control outside this card ends recovery
               // rights; losing it to <body> (our own disable) keeps them.

@@ -460,6 +460,17 @@ mod imp {
             self.job.process_ids()
         }
 
+        /// Job pids with failure propagated (see
+        /// [`Job::process_ids_result`]): `Err` on a failed query or when
+        /// the job holds more processes than the list cap (overflow). An
+        /// `Err` is *unknown* membership — never an authoritative empty
+        /// list — so HWND ownership callers must not treat it as "no
+        /// processes", which would clear a stored HWND that may still
+        /// belong to the job.
+        fn pids_result(&self) -> Result<Vec<u32>, String> {
+            self.job.process_ids_result()
+        }
+
         /// Job membership with creation times and failure propagated (see
         /// [`Job::process_ids_with_creation`]); authoritative callers
         /// (suspend sync) must use this so a failed query cannot forget
@@ -681,26 +692,63 @@ mod imp {
             pid
         }
 
+        /// Ownership of `hwnd`: `Some(true)` when it exists and is owned
+        /// by a process still in the job, `Some(false)` when it is provably
+        /// not ours (gone, or its owner is not in a successfully queried
+        /// job list), and `None` when ownership is *unknown* because the
+        /// job pid query failed/overflowed. `None` must never be treated
+        /// as proven-not-ours: the fail-empty pid list says nothing about
+        /// the window, so callers keep the stored HWND and skip this pass
+        /// instead of clearing it and re-finding against an empty list.
+        fn window_ownership(&self, hwnd: HWND) -> Option<bool> {
+            // SAFETY: `IsWindow` accepts any value.
+            if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+                return Some(false);
+            }
+            match self.pids_result() {
+                Ok(pids) => Some(pids.contains(&Self::window_owner_pid(hwnd))),
+                Err(_) => None,
+            }
+        }
+
         /// `true` when `hwnd` exists and is owned by a process still in the job.
         /// Stored HWNDs must pass this before being stripped/attached: after a
         // setup gap a recycled HWND value could point at another process's window.
+        /// Unknown ownership (failed/overflowing pid query) is not ours
+        /// for acting purposes — fail-closed — but it is also not proven
+        /// foreign: see [`Self::window_ownership`].
         fn window_is_ours(&self, hwnd: HWND) -> bool {
-            // SAFETY: `IsWindow` accepts any value.
-            unsafe { IsWindow(Some(hwnd)) }.as_bool()
-                && self.pids().contains(&Self::window_owner_pid(hwnd))
+            self.window_ownership(hwnd) == Some(true)
         }
 
         /// The stored window if it still exists *and* still belongs to the job, else
-        /// a fresh search (which filters by job pid the same way).
+        /// a fresh search (which filters by job pid the same way). A failed/
+        /// overflowing pid query is unknown: keep the stored HWND untouched
+        /// and skip the re-find entirely for this pass (returning `None`
+        /// here, retrying next pass) rather than searching with a
+        /// fail-empty list and overwriting the stored HWND with `None`.
         fn current_window(&self) -> Option<HWND> {
+            let pids = match self.pids_result() {
+                Ok(pids) => pids,
+                Err(err) => {
+                    tracing::warn!(
+                        "application wallpaper: job pid query failed ({err}); \
+                         keeping the stored window and skipping the re-find this pass"
+                    );
+                    return None;
+                }
+            };
             let stored = *self.hwnd.lock();
             if let Some(h) = stored {
                 let hwnd = HWND(h as *mut _);
-                if self.window_is_ours(hwnd) {
+                // SAFETY: `IsWindow` accepts any value.
+                if unsafe { IsWindow(Some(hwnd)) }.as_bool()
+                    && pids.contains(&Self::window_owner_pid(hwnd))
+                {
                     return Some(hwnd);
                 }
             }
-            let found = find_window_of(&self.pids());
+            let found = find_window_of(&pids);
             *self.hwnd.lock() = found.map(|h| h.0 as isize);
             found
         }
@@ -733,17 +781,28 @@ mod imp {
             };
             // Re-verify ownership immediately before stripping/attaching: the stored
             // HWND was pid-checked by `current_window`, but never act on a window
-            // whose owner is no longer in the job.
-            if !self.window_is_ours(hwnd) {
-                let mut slot = self.hwnd.lock();
-                if *slot == Some(hwnd.0 as isize) {
-                    *slot = None;
+            // whose owner is no longer in the job. Only a proven-not-ours
+            // result clears the stored HWND: a failed/overflowing pid query
+            // is unknown (`None`) — keep the stored HWND, skip acting this
+            // pass, and retry next pass.
+            match self.window_ownership(hwnd) {
+                Some(true) => {}
+                Some(false) => {
+                    let mut slot = self.hwnd.lock();
+                    if *slot == Some(hwnd.0 as isize) {
+                        *slot = None;
+                    }
+                    drop(slot);
+                    self.reattach_pending.store(true, Ordering::Release);
+                    // Consume a deferred suspend/resume before leaving (see above).
+                    self.apply_deferred_suspended_locked();
+                    return false;
                 }
-                drop(slot);
-                self.reattach_pending.store(true, Ordering::Release);
-                // Consume a deferred suspend/resume before leaving (see above).
-                self.apply_deferred_suspended_locked();
-                return false;
+                None => {
+                    self.reattach_pending.store(true, Ordering::Release);
+                    self.apply_deferred_suspended_locked();
+                    return false;
+                }
             }
             let rect = *self.rect.lock();
             // SAFETY: Win32 window calls on an existing window; may block while the target is
@@ -758,16 +817,26 @@ mod imp {
                 // The desktop lookup is slow (message + enumeration): re-verify
                 // ownership after it, before hiding/stripping/reparenting, so a
                 // window whose owner left the job meanwhile is never touched.
-                if !self.window_is_ours(hwnd) {
-                    let mut slot = self.hwnd.lock();
-                    if *slot == Some(hwnd.0 as isize) {
-                        *slot = None;
+                // As above, only proven-not-ours clears the stored HWND; an
+                // unknown (failed pid query) keeps it and skips this pass.
+                match self.window_ownership(hwnd) {
+                    Some(true) => {}
+                    Some(false) => {
+                        let mut slot = self.hwnd.lock();
+                        if *slot == Some(hwnd.0 as isize) {
+                            *slot = None;
+                        }
+                        drop(slot);
+                        self.reattach_pending.store(true, Ordering::Release);
+                        // Consume a deferred suspend/resume before leaving.
+                        self.apply_deferred_suspended_locked();
+                        return false;
                     }
-                    drop(slot);
-                    self.reattach_pending.store(true, Ordering::Release);
-                    // Consume a deferred suspend/resume before leaving (see above).
-                    self.apply_deferred_suspended_locked();
-                    return false;
+                    None => {
+                        self.reattach_pending.store(true, Ordering::Release);
+                        self.apply_deferred_suspended_locked();
+                        return false;
+                    }
                 }
                 // Hidden while the styles change so the taskbar drops its button.
                 let _ = ShowWindow(hwnd, SW_HIDE);
@@ -1047,15 +1116,27 @@ mod imp {
                 };
                 // Window handles are not `Send`: rebuild it from the raw value.
                 let hwnd = HWND(h as *mut _);
-                if !s.window_is_ours(hwnd) {
-                    let mut slot = s.hwnd.lock();
-                    if *slot == current_stored {
-                        *slot = None;
+                // Only proven-not-ours clears the stored HWND: a failed/
+                // overflowing pid query is unknown, so keep it and let
+                // `attach()` skip this pass (its `current_window` likewise
+                // keeps the slot on query failure).
+                match s.window_ownership(hwnd) {
+                    Some(true) => {}
+                    Some(false) => {
+                        let mut slot = s.hwnd.lock();
+                        if *slot == current_stored {
+                            *slot = None;
+                        }
+                        drop(slot);
+                        drop(guard);
+                        s.attach();
+                        return;
                     }
-                    drop(slot);
-                    drop(guard);
-                    s.attach();
-                    return;
+                    None => {
+                        drop(guard);
+                        s.attach();
+                        return;
+                    }
                 }
                 // Checked again under the lock: an attach may have finished meanwhile.
                 // SAFETY: read-only queries.
@@ -1097,16 +1178,26 @@ mod imp {
                         return;
                     };
                     // The lookup above is slow: re-verify ownership after it,
-                    // before moving/reparenting the window.
-                    if !s.window_is_ours(hwnd) {
-                        let mut slot = s.hwnd.lock();
-                        if *slot == current_stored {
-                            *slot = None;
+                    // before moving/reparenting the window. As above, only
+                    // proven-not-ours clears the stored HWND; unknown
+                    // ownership (failed pid query) keeps it for the next pass.
+                    match s.window_ownership(hwnd) {
+                        Some(true) => {}
+                        Some(false) => {
+                            let mut slot = s.hwnd.lock();
+                            if *slot == current_stored {
+                                *slot = None;
+                            }
+                            drop(slot);
+                            drop(guard);
+                            s.attach();
+                            return;
                         }
-                        drop(slot);
-                        drop(guard);
-                        s.attach();
-                        return;
+                        None => {
+                            drop(guard);
+                            s.attach();
+                            return;
+                        }
                     }
                     unsafe {
                         crate::win_desktop::keep_over_monitor(hwnd, Some(&desktop), current_rect)

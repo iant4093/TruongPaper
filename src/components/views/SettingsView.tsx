@@ -181,11 +181,11 @@ const GlobalShortcuts: React.FC<{ nextHotkey: string; pauseHotkey: string; disab
     // A genuine external replacement (e.g. a backup restore) wins over a
     // draft. Consuming any stale protection here too stops it lingering and
     // later swallowing an unrelated change carrying the same values.
-    setSettingsBusy({ hotkeyProtection: null, hotkeyDraft: null, hotkeyPrevProps: reconciled });
+    setSettingsBusy({ hotkeyProtection: null, hotkeyDraft: null, hotkeyPrevProps: reconciled, hotkeyStatus: null });
   }, [nextHotkey, pauseHotkey]);
   const save = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (saving) return;
+    if (saving || disabled) return;
     setSettingsBusy({ hotkeyStatus: null, hotkeySaving: true });
     // Route through the parent's ordinary-save counter too: while a hotkey save
     // is in flight every other settings control (backup included) stays gated,
@@ -315,18 +315,29 @@ export const GpuPicker: React.FC<{ value: string; onChange: (next: string) => vo
   const options: Array<readonly [string, string]> = offerable.length === 0
     ? [['auto', 'Automatic (recommended)']]
     : offerable.map((a) => [keyOf(a), `${a.name} (${GPU_KIND_LABEL[a.kind]}${a === recommended && offerable.length > 1 ? ', recommended' : ''})`] as const);
+  // 'auto' is always offered: when the recommended adapter itself is not
+  // offerable (invalid name), no mapped option carries the 'auto' key.
+  if (!options.some(([key]) => key === 'auto')) options.unshift(['auto', 'Automatic (recommended)']);
   // Show a saved name or kind as the GPU it lands on. Matching mirrors the
-  // backend: Rust-trim both sides, ASCII-fold only (no Unicode lowercase).
+  // backend: Rust-trim both sides, ASCII-fold only (no Unicode lowercase),
+  // and over the OFFERABLE list only — a GPU the backend would reject as a
+  // setting must not be matched (and offered) as the saved value.
   const trimmedValue = rustTrim(value);
   const named = trimmedValue.startsWith('adapter:')
-    ? list.find((a) => asciiFold(rustTrim(a.name)) === asciiFold(rustTrim(trimmedValue.slice('adapter:'.length))))
+    ? offerable.find((a) => asciiFold(rustTrim(a.name)) === asciiFold(rustTrim(trimmedValue.slice('adapter:'.length))))
     : undefined;
   const ofKind = value === 'integrated' || value === 'dedicated'
-    ? list.find((a) => a.kind === value) ?? list.find((a) => a.kind !== 'other')
+    ? offerable.find((a) => a.kind === value) ?? offerable.find((a) => a.kind !== 'other')
     : undefined;
   const landed = named ?? ofKind;
   const selected = landed ? keyOf(landed)
-    : value === 'auto' || value === 'integrated' || value === 'dedicated' ? 'auto'
+    : value === 'auto' ? 'auto'
+    // Legacy integrated/dedicated are retained while the list is still
+    // loading (or failed to load): collapsing them to 'auto' would claim a
+    // choice the user never saved; the not-found push below labels them
+    // with the loading/failure note instead.
+    : value === 'integrated' || value === 'dedicated'
+      ? (adapters === null || loadFailed ? value : 'auto')
       : value;
   // A saved adapter missing from the list is only "(not found)" once a load has
   // actually succeeded: while loading show a placeholder, and on failure retain
@@ -373,15 +384,19 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
   const setSummary = (next: BackupImportSummary | null) => setSettingsBusy({ backupSummary: next });
 
   const doExport = async () => {
-    if (downloadingMissing || disabled) return;
+    if (downloadingMissing || disabled || playlistsBusyAny || isAnyPlaylistsBusy()) return;
     setBusyAction('export');
+    // Hold the shared playlists-busy registry for the whole export (dialog +
+    // write), like a restore: a playlist save/import/delete started mid-export
+    // would make the captured file inconsistent with the library it claims.
+    setPlaylistsBusy({ importingPlaylists: true });
     try {
       const path = await saveDialog({ defaultPath: 'truongpaper-backup.json', filters: BACKUP_FILTER, title: 'Save backup' });
       if (!path) return;
       await exportBackup(path);
       toast.success('Backup saved');
     } catch (err) { toast.error(err, 'Could not save the backup'); }
-    finally { setBusyAction(null); }
+    finally { setPlaylistsBusy({ importingPlaylists: false }); setBusyAction(null); }
   };
   const doImport = async () => {
     // A backup restore replaces playlists wholesale: refuse while a
@@ -442,7 +457,7 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
           Settings, playlists and favorites in one file. Wallpaper files are not included.
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          <button type="button" className="button" disabled={busy || downloadingMissing || disabled} aria-busy={busyAction === 'export'} onClick={() => void doExport()}><Download size={14} /> {busyAction === 'export' ? 'Saving backup…' : 'Save backup…'}</button>
+          <button type="button" className="button" disabled={busy || downloadingMissing || disabled || playlistsBusyAny} aria-busy={busyAction === 'export'} onClick={() => void doExport()}><Download size={14} /> {busyAction === 'export' ? 'Saving backup…' : 'Save backup…'}</button>
           <button type="button" className="button" disabled={busy || downloadingMissing || disabled || playlistsBusyAny} aria-busy={busyAction === 'import'} onClick={() => void doImport()}><Upload size={14} /> {busyAction === 'import' ? 'Restoring…' : 'Restore from backup…'}</button>
         </div>
         {summary && (
@@ -485,6 +500,12 @@ export const SettingsView: React.FC = () => {
   const controlsDisabled = saving || backupBusy || installing;
   /** Every change says it was saved, or why it was not. Controls stay disabled while it saves. */
   const updateSettings = (partial: Partial<AppSettings>) => {
+    // A backup restore replaces settings wholesale: block save handlers here
+    // too (not just via disabled controls) so no write can race the restore.
+    if (settingsBusyState.backupAction === 'import') {
+      toast.error(new Error('A backup is being restored — wait for it to finish before changing settings'), 'Could not save');
+      return Promise.resolve();
+    }
     bumpSavingCount(1);
     return store(partial)
       .then(() => toast.success('Saved'), (err) => toast.error(err, 'Could not save'))

@@ -238,9 +238,30 @@ fn fov_value(v: &Value, props: &UserPropertyMap) -> Option<f32> {
         // user property. Only a plain (non-`user`) wrapper object's
         // `value` is unwrapped here.
         let had_user = current.as_object().is_some_and(|o| o.contains_key("user"));
+        // Binding default for the non-numeric fallbacks below: a Bool
+        // resolution (conditional binding, or a bool user property) and a
+        // non-numeric string both fail f32 conversion, so
+        // `resolve_bound_value` semantics take the binding's `value`
+        // default instead — re-resolved next round (it may itself be a
+        // nested binding).
+        let binding_default = current
+            .as_object()
+            .and_then(|o| o.get("value"))
+            .filter(|v| !v.is_null())
+            .cloned();
         match resolve_json_binding(&current, props) {
             serde_json::Value::Number(n) => return n.as_f64().map(|n| n as f32),
-            serde_json::Value::String(s) => return s.trim().parse().ok(),
+            serde_json::Value::String(s) => match s.trim().parse::<f32>() {
+                Ok(n) => return Some(n),
+                Err(_) => match binding_default {
+                    Some(inner) => current = inner,
+                    None => return None,
+                },
+            },
+            serde_json::Value::Bool(_) => match binding_default {
+                Some(inner) => current = inner,
+                None => return None,
+            },
             serde_json::Value::Object(obj) => {
                 if had_user {
                     current = serde_json::Value::Object(obj);
@@ -280,6 +301,33 @@ pub fn active_camera_with_attachments(
     objects: &[SceneObject],
     props: &UserPropertyMap,
     attachments: &[Vec3],
+) -> Option<CameraView> {
+    active_camera_inner(refs, objects, props, attachments, &[])
+}
+
+/// `active_camera_with_attachments` plus the graph's CURRENT per-object
+/// local transforms and own visibility (`(origin, angles, scale, visible)`
+/// aligned with `objects` by index; `None`/missing entries fall back to
+/// the authored bound values): script- and animation-written ancestor
+/// transforms move the camera exactly as they move every other
+/// descendant, instead of the composition re-deriving the chain from the
+/// authored origin/angles/scale/visible bindings.
+pub fn active_camera_with_attachments_and_current(
+    refs: &[CameraObjectRef],
+    objects: &[SceneObject],
+    props: &UserPropertyMap,
+    attachments: &[Vec3],
+    current: &[Option<(Vec3, Vec3, Vec3, bool)>],
+) -> Option<CameraView> {
+    active_camera_inner(refs, objects, props, attachments, current)
+}
+
+fn active_camera_inner(
+    refs: &[CameraObjectRef],
+    objects: &[SceneObject],
+    props: &UserPropertyMap,
+    attachments: &[Vec3],
+    current: &[Option<(Vec3, Vec3, Vec3, bool)>],
 ) -> Option<CameraView> {
     let mut id_to_index: HashMap<i32, usize> = HashMap::new();
     for (i, obj) in objects.iter().enumerate() {
@@ -347,11 +395,9 @@ pub fn active_camera_with_attachments(
                     }
                 }
                 Some(k) => {
-                    for &node in &stack[k..] {
-                        parents[node] = None;
-                        state[node] = 2;
-                    }
-                    for &node in &stack[..k] {
+                    // Mirror the graph: root only the entry member.
+                    parents[stack[k]] = None;
+                    for &node in &stack {
                         state[node] = 1;
                     }
                 }
@@ -395,14 +441,27 @@ pub fn active_camera_with_attachments(
                 None => chain.truncate(1),
             }
         }
-        // A hidden ancestor hides the camera, exactly like any other layer.
+        // A hidden ancestor hides the camera, exactly like any other layer
+        // (current graph visibility when supplied, authored otherwise).
         if chain
             .iter()
-            .any(|&i| !resolve_bound_bool(&objects[i].visible, props))
+            .any(|&i| match current.get(i).copied().flatten() {
+                Some((_, _, _, visible)) => !visible,
+                None => !resolve_bound_bool(&objects[i].visible, props),
+            })
         {
             return None;
         }
         let local_trs = |idx: usize| -> (Vec3, Quat, Vec3) {
+            // Current graph node transform (script/animation-written)
+            // wins over the authored bound values when supplied.
+            if let Some(Some((origin, angles, scale, _))) = current.get(idx).copied() {
+                let origin = sane(origin);
+                let angles = sane(angles);
+                let scale = sane(scale);
+                let quat = Quat::from_euler(EulerRot::ZYX, angles.z, angles.y, angles.x);
+                return (origin, quat, scale);
+            }
             let obj = &objects[idx];
             let origin = sane(parse_vec3_or(
                 &resolve_bound_value(&obj.origin, props),
@@ -737,5 +796,66 @@ mod tests {
         let mut props = UserPropertyMap::new();
         props.insert("camfov".into(), serde_json::json!(60));
         assert_eq!(fov_value(&v, &props), Some(60.0));
+    }
+
+    #[test]
+    fn round14_fov_bool_and_conditional_bindings_take_default() {
+        // Conditional binding resolves to a Bool under
+        // `resolve_json_binding`; numeric fov semantics
+        // (`resolve_bound_value`) take the binding default (50), not
+        // the bool-as-number and not None.
+        let v = Value::parse(r#"{"user":{"name":"mode","condition":"2"},"value":50}"#).unwrap();
+        let mut props = UserPropertyMap::new();
+        props.insert("mode".into(), serde_json::json!(2));
+        assert_eq!(fov_value(&v, &props), Some(50.0));
+        // Plain bool user property likewise falls back to the default.
+        let v = Value::parse(r#"{"user":"flag","value":50}"#).unwrap();
+        let mut props = UserPropertyMap::new();
+        props.insert("flag".into(), serde_json::json!(true));
+        assert_eq!(fov_value(&v, &props), Some(50.0));
+    }
+
+    #[test]
+    fn round14_camera_uses_current_ancestor_transform_and_visibility() {
+        // Authored parent origin (100,0,0); the graph's current node
+        // state moved it to (5,0,0) (script/animation write): the eye
+        // composes the current transform, and a currently-hidden
+        // ancestor hides the camera despite the authored visible=true.
+        let json = r#"{"camera":{"center":"0 0 -1","eye":"0 0 0","up":"0 1 0"},"general":{},"objects":[
+                {"id":1,"name":"parent","origin":"100 0 0"},
+                {"id":2,"name":"cam","parent":1,"camera":"default","origin":"0 0 0","fov":40}
+            ]}"#;
+        let scene = parse_scene_json(json).unwrap();
+        let raw = Value::parse(json).unwrap();
+        let refs = collect_camera_objects(&raw);
+        let props = UserPropertyMap::new();
+        let visible = vec![
+            Some((Vec3::new(5.0, 0.0, 0.0), Vec3::ZERO, Vec3::ONE, true)),
+            Some((Vec3::ZERO, Vec3::ZERO, Vec3::ONE, true)),
+        ];
+        let view = active_camera_with_attachments_and_current(
+            &refs,
+            &scene.objects,
+            &props,
+            &[],
+            &visible,
+        )
+        .unwrap();
+        assert_eq!(view.eye, Vec3::new(5.0, 0.0, 0.0), "{view:?}");
+        let hidden = vec![
+            Some((Vec3::new(5.0, 0.0, 0.0), Vec3::ZERO, Vec3::ONE, false)),
+            Some((Vec3::ZERO, Vec3::ZERO, Vec3::ONE, true)),
+        ];
+        assert!(active_camera_with_attachments_and_current(
+            &refs,
+            &scene.objects,
+            &props,
+            &[],
+            &hidden
+        )
+        .is_none());
+        // Without current states the authored origin (100,0,0) applies.
+        let authored = active_camera(&refs, &scene.objects, &props).unwrap();
+        assert_eq!(authored.eye, Vec3::new(100.0, 0.0, 0.0), "{authored:?}");
     }
 }

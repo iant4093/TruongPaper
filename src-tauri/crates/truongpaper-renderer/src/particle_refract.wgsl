@@ -53,7 +53,13 @@ fn vs_main(v: VsIn) -> VsOut {
 }
 
 fn refract_offset(n: vec2<f32>, amount: f32, strength: f32) -> vec2<f32> {
-    let o = n * amount * strength * 0.1;
+    // Clamp the amount BEFORE multiplying: a huge finite amount overflowed
+    // the product to inf, and the 0.15 length-cap rescale then computed
+    // inf * 0 = NaN. Capping first (then x normal x scale, then the 0.15
+    // length cap) keeps every intermediate finite; the cap is far above
+    // any amount that can reach the 0.15 saturation length on its own.
+    let capped_amount = clamp(amount, -1.0e30, 1.0e30);
+    let o = n * capped_amount * strength * 0.1;
     let len = length(o);
     return select(o, o * (0.15 / max(len, 1e-6)), len > 0.15);
 }

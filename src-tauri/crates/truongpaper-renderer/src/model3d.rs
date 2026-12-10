@@ -149,8 +149,14 @@ fn normal_matrix(model: Mat4) -> Mat4 {
     let exact: Vec<f32> = cof.iter().map(|&c| (c / det) as f32).collect::<Vec<_>>();
     // Finite-but-huge entries also take the rescaled path: the shader
     // normalises with `length()` in f32, whose squares overflow around
-    // 1e19 even though the entries themselves are finite f32.
-    let exact_ok = exact.iter().all(|v| v.is_finite() && v.abs() <= 1e19);
+    // 1e19 even though the entries themselves are finite f32. Tiny
+    // nonzero entries (<1e-12, huge model scales) take it too: their
+    // squares underflow the same normalisation toward denormals/zero,
+    // while the rescaled cofactor path (a positive uniform rescale)
+    // preserves every direction at magnitudes the shader handles.
+    let exact_ok = exact
+        .iter()
+        .all(|v| v.is_finite() && v.abs() <= 1e19 && (*v == 0.0 || v.abs() >= 1e-12));
     let entries: [f32; 9] = if exact_ok {
         exact.try_into().unwrap()
     } else {
@@ -383,6 +389,18 @@ const MAX_DEPTH_TARGETS: usize = 8;
 /// different same-sized colour targets, so the second target depth-tested against the
 /// first target's stale depth.
 type DepthKey = (usize, u32, u32);
+
+/// Cache key for a caller-supplied colour identity: offset by one so key
+/// 0 stays reserved for the pre-created initial depth target and caller
+/// identities 0 and 1 map to distinct keys (1 and 2) instead of
+/// colliding through a `max(1)` clamp.
+fn depth_cache_key(color_identity: usize, size: (u32, u32)) -> DepthKey {
+    (
+        color_identity.saturating_add(1),
+        size.0.max(1),
+        size.1.max(1),
+    )
+}
 
 /// Per-target depth buffers plus which targets have been cleared this frame.
 #[derive(Default)]
@@ -654,7 +672,7 @@ impl ModelResources {
         // `TextureView` wrapper: wgpu 23 views of one texture are distinct
         // allocations, so keying by the view wrapper missed the cache (and
         // reallocated depth) whenever a caller recreated views per draw.
-        let key: DepthKey = (color_identity.max(1), size.0, size.1);
+        let key: DepthKey = depth_cache_key(color_identity, size);
         let _ = color;
         let mut cache = self.depth_cache.try_borrow_mut().ok()?;
         let created = if cache.targets.contains_key(&key) {
@@ -1391,6 +1409,24 @@ mod tests {
         assert!(!model_is_mirrored(&Mat4::from_scale(Vec3::new(
             -1.0, -1.0, 1.0
         ))));
+    }
+
+    #[test]
+    fn round14_normal_matrix_tiny_entries_rescale_and_depth_keys_distinct() {
+        // Huge model scale: exact inverse-transpose entries are 1e-13,
+        // below the shader-normalisation floor — the rescaled cofactor
+        // path scales them back to unit magnitude (directions kept).
+        let n = normal_matrix(Mat4::from_scale(Vec3::splat(1e13)));
+        assert_eq!(n.x_axis, Vec4::new(1.0, 0.0, 0.0, 0.0));
+        assert_eq!(n.y_axis, Vec4::new(0.0, 1.0, 0.0, 0.0));
+        assert_eq!(n.z_axis, Vec4::new(0.0, 0.0, 1.0, 0.0));
+        // Caller identities 0 and 1 are distinct keys, and neither is the
+        // reserved initial-target key 0.
+        let k0 = depth_cache_key(0, (64, 32));
+        let k1 = depth_cache_key(1, (64, 32));
+        assert_ne!(k0, k1);
+        assert_ne!(k0, (0, 64, 32));
+        assert_ne!(k1, (0, 64, 32));
     }
 
     #[test]

@@ -33,6 +33,178 @@ function parsedTabIndex(el: HTMLElement): number | null {
   return Number.isFinite(value) ? value : null;
 }
 
+/** The shadow root `node` sits in, or null for document/fragment roots. */
+function shadowRootOf(node: Node): ShadowRoot | null {
+  try {
+    const root = node.getRootNode() as ShadowRoot | null;
+    return root && 'host' in root ? root : null;
+  } catch { return null; }
+}
+
+/** Composed-tree parent: an assigned slot wins over the light parent, and a shadow
+ *  root's host continues the walk — so shadow/slot boundaries are transparent. */
+function composedParent(node: Element): Element | null {
+  try {
+    const slot = (node as HTMLElement).assignedSlot as Element | null | undefined;
+    if (slot) return slot;
+  } catch { /* fall through to the parent chain */ }
+  try {
+    if (node.parentElement) return node.parentElement;
+  } catch { /* fall through to the host chain */ }
+  return shadowRootOf(node)?.host ?? null;
+}
+
+/** Whether `ancestor` composed-contains `el` (crossing shadow/slot boundaries,
+ *  which `Node.contains` does not). */
+function composedContains(ancestor: Element, el: Element): boolean {
+  let node: Element | null = el;
+  const seen = new Set<Element>();
+  while (node && !seen.has(node)) {
+    if (node === ancestor) return true;
+    seen.add(node);
+    node = composedParent(node);
+  }
+  return false;
+}
+
+/** The deepest active element in `doc`, descending through open shadow roots:
+ *  `document.activeElement` stops at the host, so shadow focus is otherwise
+ *  invisible to flat-tree comparisons. */
+function deepActiveElement(doc: Document | null | undefined): Element | null {
+  try {
+    let el: Element | null = doc?.activeElement ?? null;
+    const seen = new Set<Element>();
+    while (el && !seen.has(el)) {
+      seen.add(el);
+      let inner: Element | null = null;
+      try { inner = (el as HTMLElement).shadowRoot?.activeElement ?? null; } catch { inner = null; }
+      if (!inner || inner === el) break;
+      el = inner;
+    }
+    return el;
+  } catch {
+    try { return doc?.activeElement ?? null; } catch { return null; }
+  }
+}
+
+/** Every element of the flat (composed) tree under `root`, in flat-tree order:
+ *  shadow-root children for hosts, assigned nodes for slots. */
+function flatElements(root: Element): Element[] {
+  const out: Element[] = [];
+  const seen = new Set<Element>();
+  const visit = (node: Element): void => {
+    if (seen.has(node)) return;
+    seen.add(node);
+    out.push(node);
+    const el = node as HTMLElement;
+    if (el.tagName === 'SLOT') {
+      let assigned: Node[] = [];
+      try {
+        const slot = el as unknown as HTMLSlotElement;
+        if (typeof slot.assignedNodes === 'function') assigned = slot.assignedNodes({ flatten: true });
+      } catch { assigned = []; }
+      if (assigned.length > 0) {
+        for (const child of assigned) {
+          if (child.nodeType === 1) visit(child as Element);
+        }
+        return;
+      }
+    }
+    let shadow: ShadowRoot | null = null;
+    try { shadow = el.shadowRoot ?? null; } catch { shadow = null; }
+    if (shadow) {
+      for (const child of [...shadow.children]) visit(child);
+      return;
+    }
+    for (const child of [...el.children]) visit(child);
+  };
+  visit(root);
+  return out;
+}
+
+/** The topmost composed ancestor of `el` (its flat-tree root element). */
+function topmostComposedAncestor(el: Element): Element {
+  let node: Element = el;
+  const seen = new Set<Element>();
+  for (;;) {
+    if (seen.has(node)) return node;
+    seen.add(node);
+    const parent = composedParent(node);
+    if (!parent || parent === node) return node;
+    node = parent;
+  }
+}
+
+/** Focus-navigation scope owner: the host of the innermost shadow tree the element
+ *  belongs to in the COMPOSED tree (slotted light children belong to the slot's
+ *  shadow scope), else its document. Positive tabindex sorts within this scope. */
+function focusScopeOwner(el: Element): object {
+  let node: Element | null = el;
+  const seen = new Set<Element>();
+  while (node && !seen.has(node)) {
+    seen.add(node);
+    const root = shadowRootOf(node);
+    if (root) return root.host ?? (root as unknown as object);
+    node = composedParent(node);
+  }
+  try { return el.ownerDocument ?? el.getRootNode(); } catch { return el; }
+}
+
+/** Whether a flat-tree ancestor-or-self is a modal dialog whose OUTSIDE ancestors
+ *  must not inert its contents (the walk stops here). */
+function isModalDialogStop(node: Element): boolean {
+  try {
+    if (node.tagName === 'DIALOG') {
+      try { if (node.matches(':modal')) return true; } catch { /* unsupported pseudo */ }
+      if ((node as unknown as HTMLDialogElement).open) return true;
+    }
+    if (node.getAttribute?.('role') === 'dialog' && node.getAttribute?.('aria-modal') === 'true') return true;
+  } catch { /* not a stop */ }
+  return false;
+}
+
+/** Flat-tree inert check: `closest('[inert]')` stops at shadow boundaries, so walk
+ *  composed ancestors (slots/hosts) — stopping at a modal dialog element. */
+function hasInertAncestorOrSelf(el: Element): boolean {
+  let node: Element | null = el;
+  const seen = new Set<Element>();
+  while (node && !seen.has(node)) {
+    seen.add(node);
+    try {
+      if (node.hasAttribute?.('inert')) return true;
+    } catch { /* keep walking */ }
+    if (isModalDialogStop(node)) break;
+    node = composedParent(node);
+  }
+  return false;
+}
+
+/** Whether `el` is rendered-visible per computed style along its composed
+ *  ancestors (display/content-visibility/hidden, nearest specified visibility). */
+function isVisiblyRendered(el: Element): boolean {
+  try {
+    if (typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') return true;
+    let node: Element | null = el;
+    const seen = new Set<Element>();
+    let visibilityDecided = false;
+    while (node && !seen.has(node)) {
+      seen.add(node);
+      let style: CSSStyleDeclaration;
+      try { style = window.getComputedStyle(node as HTMLElement); } catch { return true; }
+      const styled = style as CSSStyleDeclaration & { contentVisibility?: string };
+      if (styled.contentVisibility === 'hidden') return false;
+      if (style.display === 'none') return false;
+      if (node.hasAttribute?.('hidden') && style.display === '') return false;
+      if (!visibilityDecided && style.visibility) {
+        if (style.visibility === 'hidden' || style.visibility === 'collapse') return false;
+        visibilityDecided = true;
+      }
+      node = composedParent(node);
+    }
+    return true;
+  } catch { return true; }
+}
+
 
 /** The `<img>` whose `usemap` references this area's `<map>`, if any. The reference
  *  is the fragment after the FIRST `#` in the `usemap` value, and resolves to the
@@ -43,10 +215,14 @@ function referencingImgForArea(el: HTMLElement): HTMLElement | null {
   let mapNode: HTMLElement | null = el.parentElement;
   while (mapNode && mapNode.tagName !== 'MAP') mapNode = mapNode.parentElement;
   if (!mapNode) return null;
-  const doc = el.ownerDocument;
-  if (!doc) return null;
-  const maps = [...doc.querySelectorAll('map')];
-  for (const img of doc.querySelectorAll('img')) {
+  // Flat-tree search (shadow/slot imgs included): ANY visible referencing img
+  // qualifies — return the first visible one, else the first referencing one so
+  // the map still counts as referenced (its visibility decides in `isTabbable`).
+  const flat = flatElements(topmostComposedAncestor(el));
+  const maps = flat.filter((candidate) => candidate.tagName === 'MAP');
+  const referencing: HTMLElement[] = [];
+  for (const img of flat) {
+    if (img.tagName !== 'IMG') continue;
     const usemap = img.getAttribute('usemap');
     if (usemap === null) continue;
     const hashAt = usemap.indexOf('#');
@@ -56,9 +232,9 @@ function referencingImgForArea(el: HTMLElement): HTMLElement | null {
     const firstMatchingMap = maps.find(
       (candidate) => candidate.id === fragment || candidate.getAttribute('name') === fragment,
     );
-    if (firstMatchingMap === mapNode) return img as HTMLElement;
+    if (firstMatchingMap === mapNode) referencing.push(img as HTMLElement);
   }
-  return null;
+  return referencing.find((img) => isVisiblyRendered(img)) ?? referencing[0] ?? null;
 }
 
 /** An `<area href>` is a tab stop only when it sits in a `<map>` that some
@@ -182,7 +358,7 @@ function isTabbable(el: HTMLElement): boolean {
     if (el.matches(':disabled')) return false;
   } catch { /* selector unsupported: the checks above still apply */ }
   if (isInputElement(el) && el.type === 'hidden') return false;
-  if (el.closest('[inert]')) return false;
+  if (hasInertAncestorOrSelf(el)) return false;
   // An `<area>` has no rendering of its own: its visibility is that of the `<img>`
   // whose `usemap` references its map (computed display/visibility of the img and
   // its ancestors), never the area's own computed style.
@@ -214,15 +390,38 @@ function isTabbable(el: HTMLElement): boolean {
   if (typeof checkable.checkVisibility === 'function') {
     try {
       if (!checkable.checkVisibility({ checkVisibilityCSS: true })) {
-        // `display: contents` generates no box of its own, so the box-based
-        // checkVisibility result must not hide it: its ancestors (already walked
-        // above) decide. A contents control is tabbable.
+        // `display: contents` generates no box of its own, so a MISSING-BOX
+        // verdict must not hide it: its ancestors (already walked above) decide.
+        // The exemption does NOT cover a visibility rejection: distinguish via
+        // the options — failing only WITH `checkVisibilityCSS` (passing without
+        // it) is a `visibility:hidden` verdict, and a nearest-specified hidden/
+        // collapse visibility on the element/ancestors is one too.
         let isContents = false;
         try {
           isContents = typeof window !== 'undefined' && typeof window.getComputedStyle === 'function'
             && window.getComputedStyle(visibilityEl).display === 'contents';
         } catch { /* keep the visibility verdict */ }
         if (!isContents) return false;
+        let cssOnlyFailure = false;
+        try {
+          cssOnlyFailure = checkable.checkVisibility({ checkVisibilityCSS: false }) === true;
+        } catch { cssOnlyFailure = false; }
+        if (cssOnlyFailure) return false;
+        try {
+          if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+            let node: Element | null = visibilityEl;
+            const seen = new Set<Element>();
+            while (node && !seen.has(node)) {
+              seen.add(node);
+              const visibility = window.getComputedStyle(node as HTMLElement).visibility;
+              if (visibility) {
+                if (visibility === 'hidden' || visibility === 'collapse') return false;
+                break;
+              }
+              node = composedParent(node);
+            }
+          }
+        } catch { /* keep the missing-box exemption */ }
       }
     } catch { /* keep the element */ }
   } else if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
@@ -264,7 +463,15 @@ function collectFocusable(root: HTMLElement): HTMLElement[] {
       if (node.matches(FOCUSABLE)) out.push(node as HTMLElement);
     } catch { /* selector unsupported on this node: still traverse below */ }
     const el = node as HTMLElement;
+    // A negative-tabindex scope owner (shadow host / slot) is not entered: its
+    // shadow/assigned scope is not part of the sequential order from here.
+    let negativeOwner = false;
+    try {
+      const parsed = parsedTabIndex(el);
+      negativeOwner = parsed !== null && parsed < 0;
+    } catch { negativeOwner = false; }
     if (el.tagName === 'SLOT') {
+      if (negativeOwner) return;
       let assigned: Node[] = [];
       try {
         const slot = el as unknown as HTMLSlotElement;
@@ -281,6 +488,7 @@ function collectFocusable(root: HTMLElement): HTMLElement[] {
     let shadow: ShadowRoot | null = null;
     try { shadow = el.shadowRoot ?? null; } catch { shadow = null; }
     if (shadow) {
+      if (negativeOwner) return;
       for (const child of [...shadow.children]) visit(child);
       return;
     }
@@ -290,33 +498,41 @@ function collectFocusable(root: HTMLElement): HTMLElement[] {
   return out;
 }
 
-/** Tabbable elements in tab order: positive tabIndex first (ascending), then document order. */
+/** Tabbable elements in tab order: positive tabIndex first (ascending) WITHIN each
+ *  focus-navigation scope (shadow-root/slot scope owner), scopes in flat-tree
+ *  order, then document order within the scope. */
 function tabbableIn(root: HTMLElement): HTMLElement[] {
   const items = collectFocusable(root).filter(isTabbable);
-  // Radio groups (same name + same form owner): only the checked radio — or,
-  // when none is checked, the first enabled one — is a tab stop; every other
-  // member is reachable with arrow keys once the group has focus. Unnamed
+  // Radio groups (same tree root + same name + same form owner): only the checked
+  // radio — or, when none is checked, the first enabled one — is a tab stop; every
+  // other member is reachable with arrow keys once the group has focus. Unnamed
   // radios are singleton groups and always stay. The representative is chosen
-  // from the FULL group in the document, but it must be keyboard-focusable:
-  // the checked radio only when it is itself tabbable, else the first tabbable
-  // member there — a checked-but-disabled/hidden representative carries no stop.
-  const radioGroups = new Map<HTMLFormElement | null, Map<string, HTMLElement[]>>();
+  // from the FULL group in that tree root (document or shadow root), but it must
+  // be keyboard-focusable: the checked radio only when it is itself tabbable,
+  // else the first tabbable member there — a checked-but-disabled/hidden
+  // representative carries no stop.
+  const radioGroups = new Map<object, Map<HTMLFormElement | null, Map<string, HTMLElement[]>>>();
   for (const el of items) {
     if (isInputElement(el) && el.type === 'radio' && el.name) {
+      let rootKey: object;
+      try { rootKey = el.getRootNode() ?? el.ownerDocument; } catch { rootKey = el.ownerDocument; }
       const formKey = el.form;
-      if (!radioGroups.has(formKey)) radioGroups.set(formKey, new Map());
-      const byName = radioGroups.get(formKey)!;
+      if (!radioGroups.has(rootKey)) radioGroups.set(rootKey, new Map());
+      const byForm = radioGroups.get(rootKey)!;
+      if (!byForm.has(formKey)) byForm.set(formKey, new Map());
+      const byName = byForm.get(formKey)!;
       if (!byName.has(el.name)) byName.set(el.name, []);
       byName.get(el.name)!.push(el);
     }
   }
   const radioTabStops = new Set<HTMLElement>();
-  for (const [formKey, byName] of radioGroups) {
+  for (const [rootKey, byForm] of radioGroups) {
+    for (const [formKey, byName] of byForm) {
     for (const [name, members] of byName) {
       let representative: HTMLElement | undefined;
-      const doc = members[0].ownerDocument;
-      const fullMembers = doc
-        ? [...doc.querySelectorAll<HTMLInputElement>('input[type="radio"]')]
+      const rootNode = rootKey as { querySelectorAll?: Document['querySelectorAll'] };
+      const fullMembers = typeof rootNode.querySelectorAll === 'function'
+        ? [...rootNode.querySelectorAll<HTMLInputElement>('input[type="radio"]')]
           .filter((candidate) => candidate.name === name && candidate.form === formKey)
         : [];
       if (fullMembers.length > 0) {
@@ -330,6 +546,7 @@ function tabbableIn(root: HTMLElement): HTMLElement[] {
       }
       if (representative && members.includes(representative)) radioTabStops.add(representative);
     }
+    }
   }
   // Filter unconditionally (no empty-set shortcut): when the sole group's
   // representative lives OUTSIDE this root, no in-root radio is a stop — filtering
@@ -337,14 +554,22 @@ function tabbableIn(root: HTMLElement): HTMLElement[] {
   const groupFiltered = items.filter(
     (el) => !(isInputElement(el) && el.type === 'radio' && el.name) || radioTabStops.has(el),
   );
-  return groupFiltered
-    .map((el, index) => {
-      const parsed = parsedTabIndex(el);
-      const rankValue = parsed ?? el.tabIndex;
-      return { el, index, rank: rankValue > 0 ? rankValue : Number.POSITIVE_INFINITY };
-    })
-    .sort((a, b) => (a.rank - b.rank) || (a.index - b.index))
-    .map(({ el }) => el);
+  // Positive tabindex sorts WITHIN its scope owner only: group by scope (groups
+  // keep first flat-tree appearance order), sort each group positive-first.
+  const scoped = new Map<object, Array<{ el: HTMLElement; index: number; rank: number }>>();
+  groupFiltered.forEach((el, index) => {
+    const parsed = parsedTabIndex(el);
+    const rankValue = parsed ?? el.tabIndex;
+    const scope = focusScopeOwner(el);
+    if (!scoped.has(scope)) scoped.set(scope, []);
+    scoped.get(scope)!.push({ el, index, rank: rankValue > 0 ? rankValue : Number.POSITIVE_INFINITY });
+  });
+  const ordered: HTMLElement[] = [];
+  for (const group of scoped.values()) {
+    group.sort((a, b) => (a.rank - b.rank) || (a.index - b.index));
+    for (const entry of group) ordered.push(entry.el);
+  }
+  return ordered;
 }
 
 export function useModalFocus(
@@ -358,7 +583,7 @@ export function useModalFocus(
   closeRef.current = onClose;
   useEffect(() => {
     if (!active) return;
-    const previous = document.activeElement as HTMLElement | null;
+    const previous = deepActiveElement(document) as HTMLElement | null;
     const layer = pushEscapeLayer();
     const focusable = () => (dialogRef.current ? tabbableIn(dialogRef.current) : []);
     const initial = initialFocusRef?.current;
@@ -397,7 +622,7 @@ export function useModalFocus(
         let innerActive: Element | null = null;
         try {
           const innerDoc = iframeElement.contentDocument;
-          innerActive = innerDoc?.activeElement ?? null;
+          innerActive = deepActiveElement(innerDoc);
           if (innerDoc?.body) innerItems = tabbableIn(innerDoc.body as HTMLElement);
         } catch { /* inaccessible: the focus-boundary guard below covers exits */ }
         // Focus inside the frame is on a non-tabbable element (the inner body, a
@@ -437,9 +662,11 @@ export function useModalFocus(
         target?.focus();
         return;
       }
-      const activeElement = document.activeElement as HTMLElement | null;
+      // Resolve through open shadow roots first: `document.activeElement` stops at
+      // the host, so a shadow button would never compare equal to its flat item.
+      const activeElement = deepActiveElement(document) as HTMLElement | null;
       // The focused button may have just become disabled, which drops focus to <body>: pull it back in.
-      if (!dialog.contains(activeElement)) {
+      if (!activeElement || !composedContains(dialog, activeElement)) {
         event.preventDefault();
         (event.shiftKey ? items[items.length - 1] : items[0])?.focus();
         return;
@@ -462,8 +689,8 @@ export function useModalFocus(
         return;
       }
       const first = items[0], last = items[items.length - 1];
-      if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
-      else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+      if (event.shiftKey && activeElement === first) { event.preventDefault(); last.focus(); }
+      else if (!event.shiftKey && activeElement === last) { event.preventDefault(); first.focus(); }
     };
     document.addEventListener('keydown', onKey, true);
     // Keydowns inside an embedded document never reach this document, so a
@@ -491,12 +718,32 @@ export function useModalFocus(
       });
     };
     const loadWatchedFrames = new Set<HTMLIFrameElement>();
+    // Shadow roots discovered by flat-tree scans are observed too (the dialog-root
+    // observer cannot see inside them), so frames inserted into a shadow tree
+    // later are still found and attached.
+    const observedShadowRoots = new Set<ShadowRoot>();
+    const observeShadowRoot = (shadowRoot: ShadowRoot) => {
+      if (observedShadowRoots.has(shadowRoot) || typeof MutationObserver === 'undefined') return;
+      observedShadowRoots.add(shadowRoot);
+      const observer = new MutationObserver(() => scanIframes());
+      observer.observe(shadowRoot, { childList: true, subtree: true });
+      iframeCleanups.push(() => {
+        observer.disconnect();
+        observedShadowRoots.delete(shadowRoot);
+      });
+    };
     const scanIframes = () => {
       const root = dialogRef.current;
       if (!root) return;
-      const frames = isIframeElement(root)
-        ? [root]
-        : [...root.querySelectorAll<HTMLIFrameElement>('iframe')];
+      // Flat-tree discovery: iframes inside shadow trees (or slotted) are found too,
+      // not just light-DOM descendants.
+      const flat = flatElements(root);
+      const frames = flat.filter((el) => isIframeElement(el as HTMLElement)) as HTMLIFrameElement[];
+      for (const el of flat) {
+        let shadow: ShadowRoot | null = null;
+        try { shadow = (el as HTMLElement).shadowRoot ?? null; } catch { shadow = null; }
+        if (shadow) observeShadowRoot(shadow);
+      }
       for (const frame of frames) {
         attachIframeListeners(frame);
         if (loadWatchedFrames.has(frame)) continue;

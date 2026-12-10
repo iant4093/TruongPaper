@@ -27,9 +27,37 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
     private srcLevel = '';
     get src() { return this.srcLevel; }
     set src(value: string) { this.srcLevel = String(value); }
+    // `srcObject` is the OTHER resource-reflecting IDL attribute: the
+    // preload wraps its prototype setter exactly like `src`'s, so the mock
+    // needs a real prototype accessor for that branch to execute at all.
+    private srcObjectLevel: unknown = null;
+    get srcObject() { return this.srcObjectLevel; }
+    set srcObject(value: unknown) { this.srcObjectLevel = value; }
+    // Attribute-path resource resets: setAttribute('src', …) /
+    // removeAttribute('src') bypass the IDL setters in a real browser, and
+    // the preload intercepts them on the prototype — so they must exist
+    // here (and reflect into src) for those branches to execute.
+    private attrs = new Map<string, string>();
+    setAttribute(name: string, value: string) {
+      const key = String(name).toLowerCase();
+      this.attrs.set(key, String(value));
+      if (key === 'src') this.srcLevel = String(value);
+    }
+    getAttribute(name: string) {
+      const key = String(name).toLowerCase();
+      return this.attrs.has(key) ? this.attrs.get(key)! : null;
+    }
+    removeAttribute(name: string) {
+      const key = String(name).toLowerCase();
+      this.attrs.delete(key);
+      if (key === 'src') this.srcLevel = '';
+    }
     load() {
       this.paused = true;
-      this.dispatchEvent(new Event('emptied'));
+      // The native load empties ASYNCHRONOUSLY: queue the event so a test
+      // can prove the preload's load() WRAPPER discarded the deferred play
+      // synchronously, before any emptied listener could have run.
+      queueMicrotask(() => { this.dispatchEvent(new Event('emptied')); });
     }
     outputLevel() { return this.level; }
     pause() { this.paused = true; }
@@ -98,7 +126,13 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
     play() { this.playState = 'running'; }
     // The preload wraps Animation.prototype.play AND .reverse: both are
     // direct WAAPI starts that must re-pause/rate-sync while paused.
-    reverse() { this.playState = 'running'; }
+    // Native reverse() negates the playback rate (a zero rate lands at
+    // -1); the preload's wrap is sign-aware about exactly this, so the
+    // fake must apply the same negation or the sign pin below is vacuous.
+    reverse() {
+      this.playbackRate = this.playbackRate === 0 ? -1 : -this.playbackRate;
+      this.playState = 'running';
+    }
   }
   // Fake shadow root with capturable listeners, so a test can dispatch a
   // `play` event through the handler the preload wires into the root.
@@ -118,6 +152,9 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
     animations: Array<{ id?: string; playState: string; playbackRate: number; pause(): void; play(): void }> = [];
     getAnimations() { return this.animations; }
     querySelectorAll() { return this.elements; }
+    // The preload's scan walks child lists directly now (children ??
+    // childNodes), so a shadow root's elements must surface as children.
+    get children() { return this.elements; }
     addEventListener(type: string, handler: (event: { target: unknown; composedPath?: () => unknown[] }) => void, options?: boolean | { capture?: boolean }) {
       const capture = options === true || (typeof options === 'object' && options !== null && options.capture === true);
       this.handlers.set(type, [...(this.handlers.get(type) ?? []), { handler, capture }]);
@@ -174,7 +211,13 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
     state = opts.audioContextState ?? 'running';
     destination = {};
     suspend = vi.fn(async () => { this.state = 'suspended'; });
-    resume = vi.fn(async () => { this.state = 'running'; });
+    // resume lives on the PROTOTYPE (no per-instance field): the preload
+    // wraps AudioContext.prototype.resume, and an own instance field
+    // would shadow that wrap entirely — a page ctx.resume() while paused
+    // must be the wrapped no-op, not a direct native call. Native calls
+    // are counted here so tests can still prove who resumed whom.
+    resumeCalls = 0;
+    async resume() { this.resumeCalls += 1; this.state = 'running'; }
     addEventListener = vi.fn();
     createGain() { return { gain: { value: 1 } }; }
   }
@@ -204,7 +247,9 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
     (win as unknown as Record<string, unknown>).webkitAudioContext = FakeWebkitAudioContext;
   }
   const rootChildren: unknown[] = [];
-  const root = { style: {} as Record<string, string>, querySelectorAll: () => rootChildren };
+  // `children` is the SAME live array the scan reaches via the document
+  // element (the preload walks children/childNodes directly now).
+  const root = { style: {} as Record<string, string>, querySelectorAll: () => rootChildren, children: rootChildren };
   // Captured document listeners: tests dispatch real play/animationstart/
   // transitionrun events through the handlers the preload registered.
   const docHandlers = new Map<string, Array<(event: { target: unknown }) => void>>();
@@ -418,13 +463,23 @@ it('load() while paused discards the deferred play (resource reset)', async () =
   await idle.play();
   await playing.play();
   expect(idle.paused).toBe(true);
-  // load() resets the resource: the preload's load wrapper (and the
-  // emptied it fires) discards idle's deferred play for the OLD resource.
+  // load() resets the resource: the preload's load wrapper discards
+  // idle's deferred play for the OLD resource. The mock's native load
+  // empties ASYNCHRONOUSLY (queued microtask), and there is NO await
+  // between load() and the resume below — so at resume time the emptied
+  // listener cannot have run yet: only the synchronous wrapper discard
+  // can explain idle staying paused. (The listener's own discard path is
+  // pinned separately by the dispatched-emptied tests.)
   idle.load();
   expect(idle.paused).toBe(true);
   win.__truongpaper_set_paused(false);
   expect(idle.paused).toBe(true); // NOT replayed
   expect(playing.paused).toBe(false); // control replayed
+  // Let the queued emptied land late: it must not resurrect anything.
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(idle.paused).toBe(true);
+  expect(playing.paused).toBe(false);
 });
 
 it('assigning src while paused discards the deferred play and stores the new src', async () => {
@@ -436,6 +491,69 @@ it('assigning src while paused discards the deferred play and stores the new src
   // the assignment, then the native setter stores the new value.
   idle.src = 'replacement.mp4';
   expect(idle.src).toBe('replacement.mp4');
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(true); // NOT replayed
+  expect(playing.paused).toBe(false); // control replayed
+});
+
+it('assigning srcObject while paused discards the deferred play and stores the new srcObject', async () => {
+  const { win, idle, playing } = page();
+  win.__truongpaper_set_paused(true);
+  await idle.play();
+  await playing.play();
+  // The srcObject setter wrapper (the src twin through the other
+  // reflecting property) clears the deferred play synchronously, then
+  // the native setter stores the new value.
+  const stream = { id: 'replacement-stream' };
+  idle.srcObject = stream;
+  expect(idle.srcObject).toBe(stream);
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(true); // NOT replayed
+  expect(playing.paused).toBe(false); // control replayed
+});
+
+it('setAttribute/removeAttribute src resets while paused discard the deferred play; unrelated attributes do not', async () => {
+  const { win, idle, playing } = page();
+  // Leg 1 — setAttribute('src'): the attribute path bypasses the IDL
+  // setter, so only the prototype interception can discard. Uppercase
+  // 'SRC' folds to the same reset (preload lowercases the name).
+  win.__truongpaper_set_paused(true);
+  await idle.play();
+  await playing.play();
+  idle.setAttribute('SRC', 'replacement.mp4');
+  expect(idle.src).toBe('replacement.mp4');
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(true); // NOT replayed
+  expect(playing.paused).toBe(false); // control replayed
+  // Leg 2 — setAttribute('poster') is NOT a resource reset: the deferred
+  // play survives and replays at thaw.
+  win.__truongpaper_set_paused(true);
+  await idle.play();
+  idle.setAttribute('poster', 'poster.png');
+  expect(idle.getAttribute('poster')).toBe('poster.png');
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(false); // replayed: poster is not a reset
+  // Leg 3 — removeAttribute('src') discards like setAttribute does.
+  win.__truongpaper_set_paused(true);
+  await idle.play();
+  idle.removeAttribute('src');
+  expect(idle.src).toBe('');
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(true); // NOT replayed
+});
+
+it('a dispatched emptied after a DEFERRED (suppressed) play discards that deferred play', async () => {
+  const { win, idle, playing } = page();
+  win.__truongpaper_set_paused(true);
+  // Neither element ever really played: both plays are SUPPRESSED while
+  // paused and deferred. The suppressed branch trackMedia()s the element
+  // first — that wiring is what lets a later emptied discard the deferred
+  // intent (an element only tracked via a real play would miss this).
+  await idle.play();
+  await playing.play();
+  expect(idle.paused).toBe(true);
+  expect(playing.paused).toBe(true);
+  idle.dispatchEvent(new Event('emptied'));
   win.__truongpaper_set_paused(false);
   expect(idle.paused).toBe(true); // NOT replayed
   expect(playing.paused).toBe(false); // control replayed
@@ -610,22 +728,71 @@ it('direct Animation play()/reverse() while paused re-pauses and rate-syncs', ()
   const { win } = p;
   win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 });
   win.__truongpaper_set_paused(true);
+  // Construct through window.Animation — the preload's WRAPPED
+  // constructor, not the native fake directly: `new Animation(...)`
+  // autoplays without calling play(), so only the constructor wrap can
+  // catch it. Constructing the native class would bypass that wrapper
+  // entirely and leave autopause/rate at construction unproven.
+  type AnimCtor = new (id?: string) => InstanceType<typeof p.FakeAnimation>;
+  const Anim = (win as unknown as { Animation: AnimCtor }).Animation;
+  const anim = new Anim('direct-anim');
+  // Constructor wrap executed: auto-paused at creation, rate synced.
+  expect(anim.playState).toBe('paused');
+  expect(anim.playbackRate).toBe(2);
   // A direct WAAPI start escapes every sweep: only the
-  // Animation.prototype play/reverse wrap (live now that the sandbox
-  // provides the Animation global) can catch it.
-  const anim = new p.FakeAnimation('direct-anim');
-  expect(anim.playState).toBe('running');
-  expect(anim.playbackRate).toBe(1);
+  // Animation.prototype play/reverse wrap can catch it.
   anim.play();
   expect(anim.playState).toBe('paused'); // immediately host-re-paused
   expect(anim.playbackRate).toBe(2); // rate-synced to the current speed
   anim.reverse();
   expect(anim.playState).toBe('paused');
-  expect(anim.playbackRate).toBe(2);
-  // Host-tracked: the thaw replays it (at the synced rate).
+  // Sign-aware sync: native reverse() negated the rate to -2, and the
+  // wrap preserves that sign (magnitude overwritten with the host rate).
+  expect(anim.playbackRate).toBe(-2);
+  // Host-tracked: the thaw replays it (at the synced, signed rate).
   win.__truongpaper_set_paused(false);
   expect(anim.playState).toBe('running');
-  expect(anim.playbackRate).toBe(2);
+  expect(anim.playbackRate).toBe(-2);
+  // Reveal exemption through the constructor wrap: the host's reveal
+  // animation is neither auto-paused nor rate-synced at construction,
+  // and its later play()/reverse() while paused escape the wrap too.
+  win.__truongpaper_set_paused(true);
+  const revealAnim = new Anim('truongpaper-reveal');
+  expect(revealAnim.playState).toBe('running');
+  expect(revealAnim.playbackRate).toBe(1);
+  revealAnim.play();
+  expect(revealAnim.playState).toBe('running');
+  revealAnim.reverse();
+  expect(revealAnim.playState).toBe('running');
+  expect(revealAnim.playbackRate).toBe(-1); // native negation only, no host sync
+  win.__truongpaper_set_paused(false);
+  // No-new: calling the wrapped constructor as a plain function is a
+  // TypeError, like the native Animation constructor.
+  let thrown: unknown;
+  try { (Anim as unknown as (id?: string) => unknown)('no-new'); } catch (e) { thrown = e; }
+  expect((thrown as Error).name).toBe('TypeError');
+  expect((thrown as Error).message).toMatch(/Animation constructor requires 'new'/);
+  // Subclass: new.target is forwarded, so the instance carries the
+  // subclass prototype AND still gets the construction-time pause/rate.
+  win.__truongpaper_set_paused(true);
+  class SubAnim extends Anim {}
+  const sub = new SubAnim('sub-anim');
+  expect(sub).toBeInstanceOf(SubAnim);
+  expect(sub).toBeInstanceOf(p.FakeAnimation);
+  expect(sub.playState).toBe('paused');
+  expect(sub.playbackRate).toBe(2);
+  // Zero-rate reverse at host rate 1: native reverse lands at -1, and
+  // with rate === 1 the wrap leaves the rate alone — direction kept.
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 1 });
+  win.__truongpaper_set_paused(false);
+  win.__truongpaper_set_paused(true);
+  const zero = new Anim('zero-anim');
+  expect(zero.playState).toBe('paused');
+  zero.playbackRate = 0;
+  zero.reverse();
+  expect(zero.playbackRate).toBe(-1);
+  expect(zero.playState).toBe('paused');
+  win.__truongpaper_set_paused(false);
 });
 
 it('document sweeps reach untracked autoplay media via querySelectorAll only — volume-synced, but never play()-tracked for resume replay', async () => {
@@ -1198,7 +1365,41 @@ it('freezes animations and audio contexts created while paused until resume', ()
   expect(ctx.state).toBe('suspended');
   win.__truongpaper_set_paused(false);
   expect(anim.playState).toBe('running');
-  expect(ctx.resume).toHaveBeenCalledTimes(1);
+  expect(ctx.resumeCalls).toBe(1);
+  expect(ctx.state).toBe('running');
+  // Never-connected twin: a context created while RUNNING through the
+  // wrapped constructor (tracked at construction) but NEVER connected to
+  // a destination is still reached by the pause sweep — left running it
+  // would advance its clock and sound the moment the page connects it
+  // mid-pause. The sweep suspends it; the thaw resumes exactly it.
+  const lone = new Ctx();
+  expect(lone.state).toBe('running');
+  expect(lone.suspend).not.toHaveBeenCalled();
+  win.__truongpaper_set_paused(true);
+  expect(lone.suspend).toHaveBeenCalledTimes(1);
+  expect(lone.state).toBe('suspended');
+  win.__truongpaper_set_paused(false);
+  expect(lone.resumeCalls).toBe(1);
+  expect(lone.state).toBe('running');
+});
+
+it('a page ctx.resume() while host-paused is a prototype-wrapped no-op until the thaw', async () => {
+  const p = page();
+  const { win } = p;
+  win.__truongpaper_set_paused(true);
+  const Ctx = (win as unknown as { AudioContext: new () => InstanceType<typeof p.FakeAudioContext> }).AudioContext;
+  const ctx = new Ctx();
+  expect(ctx.state).toBe('suspended'); // born-paused suspension
+  expect(ctx.resumeCalls).toBe(0);
+  // The page tries to start its context mid-pause: the WRAPPED prototype
+  // resume resolves without calling native (an instance-field resume
+  // would shadow the wrap and start it — the hole this pins).
+  await ctx.resume();
+  expect(ctx.resumeCalls).toBe(0);
+  expect(ctx.state).toBe('suspended');
+  // The thaw resumes it exactly once, through the same prototype path.
+  win.__truongpaper_set_paused(false);
+  expect(ctx.resumeCalls).toBe(1);
   expect(ctx.state).toBe('running');
 });
 
@@ -1229,7 +1430,7 @@ it('AudioContext wrapper forwards new.target to subclasses and throws TypeError 
   expect(ctx.suspend).toHaveBeenCalledTimes(1);
   expect(ctx.state).toBe('suspended');
   win.__truongpaper_set_paused(false);
-  expect(ctx.resume).toHaveBeenCalledTimes(1);
+  expect(ctx.resumeCalls).toBe(1);
   expect(ctx.state).toBe('running');
 });
 
@@ -1286,7 +1487,7 @@ it('webkitAudioContext wrapper forwards new.target to subclasses and throws Type
   expect(ctx.suspend).toHaveBeenCalledTimes(1);
   expect(ctx.state).toBe('suspended');
   win.__truongpaper_set_paused(false);
-  expect(ctx.resume).toHaveBeenCalledTimes(1);
+  expect(ctx.resumeCalls).toBe(1);
   expect(ctx.state).toBe('running');
   // Multi-arg forwarding through the VENDOR name too (mirroring the standard
   // AudioContext pin): every constructor argument arrives verbatim, by
@@ -1315,7 +1516,7 @@ it('a context BORN suspended (state !== running at construction) while paused is
   // …and resume only replays contexts the host itself suspended: a
   // born-suspended context must NOT get a host resume() call (its suspended
   // state is the page/autoplay-policy's business, not the host's pause).
-  expect(ctx.resume).not.toHaveBeenCalled();
+  expect(ctx.resumeCalls).toBe(0);
   expect(ctx.state).toBe('suspended');
 });
 
@@ -1340,9 +1541,9 @@ it('a context the PAGE suspended before the host pause is not resumed by the hos
   return pageSuspended.suspend().then(() => {
     expect(pageSuspended.state).toBe('suspended');
     (pageSuspended.suspend as ReturnType<typeof vi.fn>).mockClear();
-    (pageSuspended.resume as ReturnType<typeof vi.fn>).mockClear();
+    pageSuspended.resumeCalls = 0;
     (control.suspend as ReturnType<typeof vi.fn>).mockClear();
-    (control.resume as ReturnType<typeof vi.fn>).mockClear();
+    control.resumeCalls = 0;
     // Host pause: the sweep suspends only RUNNING live contexts — the
     // control (host-suspended now), not the already-page-suspended one.
     win.__truongpaper_set_paused(true);
@@ -1352,9 +1553,9 @@ it('a context the PAGE suspended before the host pause is not resumed by the hos
     // page-suspended context stays suspended (its state is the page's
     // business, exactly like the born-suspended case above).
     win.__truongpaper_set_paused(false);
-    expect(control.resume).toHaveBeenCalledTimes(1);
+    expect(control.resumeCalls).toBe(1);
     expect(control.state).toBe('running');
-    expect(pageSuspended.resume).not.toHaveBeenCalled();
+    expect(pageSuspended.resumeCalls).toBe(0);
     expect(pageSuspended.state).toBe('suspended');
   });
 });
@@ -2322,6 +2523,40 @@ it('closed shadow roots: host.shadowRoot stays null, and only wrap-created roots
   idle.paused = false;
   closed.dispatch('play', { target: host, composedPath: () => [idle, closed, host] });
   expect(idle.paused).toBe(true);
+  // Animation COLLECTION reaches the wired closed root too (its
+  // getAnimations walk): rate syncs and the pause sweep freezes its
+  // animations exactly like an open root's — closed only hides the root
+  // from host.shadowRoot, not from the wrap that wired it.
+  const closedAnim = {
+    id: 'closed-anim',
+    playState: 'running',
+    playbackRate: 1,
+    pause() { this.playState = 'paused'; },
+    play() { this.playState = 'running'; },
+  };
+  closed.animations.push(closedAnim);
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 });
+  expect(closedAnim.playbackRate).toBe(2);
+  win.__truongpaper_set_paused(false);
+  expect(closedAnim.playState).toBe('running');
+  win.__truongpaper_set_paused(true);
+  expect(closedAnim.playState).toBe('paused');
+  // PRUNE on disconnect: the host's isConnected is the only reachability
+  // signal a closed root has (via the recorded wiredShadowHosts map).
+  // Once disconnected, the next collection prunes the root — listeners
+  // removed, observer unobserved — and its animations stop being walked.
+  host.isConnected = false;
+  closedAnim.playState = 'running';
+  closedAnim.playbackRate = 1;
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 3 });
+  expect(closedAnim.playbackRate).toBe(1); // pruned: no longer walked
+  expect(p.mutationObservers[0].unobserve).toHaveBeenCalledWith(closed);
+  expect(closed.handlers.get('play') ?? []).toHaveLength(0);
+  win.__truongpaper_set_paused(false);
+  closedAnim.playState = 'running';
+  win.__truongpaper_set_paused(true);
+  expect(closedAnim.playState).toBe('running'); // pruned: not frozen either
+  win.__truongpaper_set_paused(false);
   // Open mode still exposes the root on the host.
   const openHost = new p.FakeElement();
   const open = openHost.attachShadow({ mode: 'open' });

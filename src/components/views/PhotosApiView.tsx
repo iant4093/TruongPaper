@@ -92,12 +92,14 @@ export const CaptionControls: React.FC<{
   onChange: (patch: Partial<AppSettings>) => void;
 }> = ({ settings, monitors, onChange }) => {
   const [scope, setScope] = useState<string>(ALL_DISPLAYS);
-  // With exactly one display there is no picker, but that display's own
-  // stored override still governs what it shows: scope the controls to it
-  // (patching the All-displays default would leave the override shadowing
-  // the change on the only display that exists). With several, a display
-  // that was unplugged falls back to "All displays".
-  const current = monitors.length === 1 ? monitors[0].monitorId
+  // With exactly one display there is no picker: scope to that display
+  // only while it HAS its own override (patching the All-displays default
+  // would leave the override shadowing the change on the only display that
+  // exists); with no override, edits go to the All-displays default it
+  // follows instead of minting a shadowing per-display override. With
+  // several displays, an unplugged selection falls back to "All displays".
+  const current = monitors.length === 1
+    ? (hasOwnCaption(settings, monitors[0].monitorId) ? monitors[0].monitorId : ALL_DISPLAYS)
     : monitors.some((m) => m.monitorId === scope) ? scope : ALL_DISPLAYS;
   const parts = captionFor(settings, current);
   const own = hasOwnCaption(settings, current);
@@ -108,6 +110,7 @@ export const CaptionControls: React.FC<{
       label={label}
       description={description}
       checked={parts[part]}
+      disabled={settings === null}
       onChange={(next) => onChange(captionPatch(settings, current, part, next))}
     />
   );
@@ -140,6 +143,14 @@ export const CaptionControls: React.FC<{
               </button>
             </div>
           )}
+        </div>
+      )}
+      {monitors.length === 1 && own && (
+        <div>
+          <button type="button" className="button" style={{ marginTop: 6 }}
+            onClick={() => onChange(followDefaultCaptionPatch(settings, current))}>
+            Use All displays setting
+          </button>
         </div>
       )}
       {toggle('time', 'Time and date')}
@@ -400,7 +411,10 @@ export const PhotosApiView: React.FC = () => {
   };
   const onPhotos = activeMonitor?.activeSource.kind === 'photo_api';
   const hide = (photo: PhotoItem) =>
-    runPhotoAction(() => blacklistAndSkipPhoto(photo.id), 'Photo hidden. “Show all photos again” in Storage brings hidden photos back.');
+    // Honest wording: the backend has no un-hide path — `photo_reset_history`
+    // only clears shown history, never the blacklist — so a hidden photo
+    // does not come back via "Show all photos again".
+    runPhotoAction(() => blacklistAndSkipPhoto(photo.id), 'Photo hidden — it will not show again.');
   const clearCache = async () => {
     if (!await confirmAction(`Clear ${formatBytes(cached)} of cached photos?`, 'Clear cache', 'They will be downloaded again when needed. Favorites stay.')) return;
     // A refill may have started while the confirm was open: recheck at action time.
@@ -411,7 +425,7 @@ export const PhotosApiView: React.FC = () => {
     await runPhotoAction(clearPhotoCache, 'Cache cleared');
   };
   const removeSavedAlbum = async (slug: string, name: string) => {
-    if (!await confirmAction(`Remove the album “${name}”?`, 'Remove album', 'Its photos will no longer be used.')) return;
+    if (!await confirmAction(`Remove the album “${name}”?`, 'Remove album', 'It will be removed from your saved albums. Its downloaded photos stay on this computer.')) return;
     // A refill may have started while the confirm was open: recheck at action
     // time, like clearCache, instead of mutating under it.
     if (useAppStore.getState().photoStatus?.isRefilling) {
@@ -432,7 +446,7 @@ export const PhotosApiView: React.FC = () => {
 
   const submitAlbum = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (albumSubmitting) return;
+    if (albumSubmitting || photoActionPending) return;
     const submittedInput = albumInput;
     const parsed = parseImportLink(submittedInput);
     if (!parsed || parsed.kind !== 'photo_album') {
@@ -685,12 +699,12 @@ export const PhotosApiView: React.FC = () => {
           type="text"
           aria-label="Ian Truong Photography album link or slug"
           value={albumInput}
-          disabled={albumSubmitting}
+          disabled={albumSubmitting || photoActionPending}
           onChange={(e) => setAlbumInput(e.target.value)}
           placeholder="Paste an album link or slug"
           className="button"
         />
-        <button type="submit" className="button" disabled={albumSubmitting}>
+        <button type="submit" className="button" disabled={albumSubmitting || photoActionPending}>
           <Plus size={14} /> {albumSubmitting ? 'Adding…' : 'Add'}
         </button>
       </form>
@@ -884,7 +898,7 @@ export const PhotosApiView: React.FC = () => {
           <button type="button" className="button" disabled={photoStatus?.isRefilling} onClick={() => void clearCache()}>
             <Trash2 size={14} /> Clear cache
           </button>
-          <button type="button" className="button" disabled={photoStatus?.isRefilling} onClick={() => void runPhotoAction(() => resetPhotoHistory(), 'All photos can show again')}>
+          <button type="button" className="button" disabled={photoStatus?.isRefilling} onClick={() => void runPhotoAction(() => resetPhotoHistory(), 'History cleared — photos you have seen can show again. Hidden photos stay hidden.')}>
             <History size={14} /> Show all photos again
           </button>
         </div>

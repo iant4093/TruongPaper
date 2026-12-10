@@ -432,6 +432,12 @@ struct Engine {
     context: ID3D11DeviceContext,
     _manager: IMFDXGIDeviceManager,
     targets: Option<RenderTargets>,
+    /// A format-change (or frame tick) reported a video stream whose
+    /// native size could not yet be read (zero/failed query). While set,
+    /// the run loop re-queries the size on subsequent frames/iterations
+    /// until it is nonzero, instead of latching `Failed` forever on the
+    /// first failed query (which no later event may ever revisit).
+    video_size_pending: bool,
 }
 
 /// Creates a D3D11 device suitable for the media engine (video decode + BGRA render targets).
@@ -539,6 +545,7 @@ impl Engine {
             context,
             _manager: manager,
             targets: None,
+            video_size_pending: false,
         })
     }
 
@@ -596,6 +603,24 @@ impl Engine {
                         backoff_until = None;
                     }
                     *shared.status.lock() = status;
+                }
+            }
+            // Size re-query path: a format change whose size query came
+            // back zero/failed set `video_size_pending` (no later event
+            // may revisit it). Retry the size query here, on subsequent
+            // iterations/frames, until it is nonzero: success clears the
+            // Failed latch/backoff and reports Ready (like a Ready event
+            // above); still-zero while Failed keeps retrying on the idle
+            // poll instead of latching Failed forever.
+            if self.video_size_pending {
+                if let Some(status) = self.ready_status_if_sized() {
+                    self.video_size_pending = false;
+                    failed = false;
+                    frame_errors = 0;
+                    backoff_until = None;
+                    *shared.status.lock() = status;
+                } else if failed {
+                    continue;
                 }
             }
             if failed {
@@ -712,8 +737,42 @@ impl Engine {
         true
     }
 
-    fn status_for_event(&self, event: u32, param1: usize, param2: u32) -> Option<WinVideoStatus> {
+    /// `Ready` when the engine currently reports a video stream with a
+    /// nonzero native size, else `None` (no video yet, or the size query
+    /// failed / reported zero — a transient the caller retries).
+    fn ready_status_if_sized(&self) -> Option<WinVideoStatus> {
+        // SAFETY: engine queries on its own thread.
+        unsafe {
+            if !self.engine.HasVideo().as_bool() {
+                return None;
+            }
+            let (mut width, mut height) = (0u32, 0u32);
+            if self
+                .engine
+                .GetNativeVideoSize(Some(&mut width), Some(&mut height))
+                .is_err()
+                || width == 0
+                || height == 0
+            {
+                return None;
+            }
+            Some(WinVideoStatus::Ready {
+                width,
+                height,
+                has_audio: self.engine.HasAudio().as_bool(),
+            })
+        }
+    }
+
+    fn status_for_event(
+        &mut self,
+        event: u32,
+        param1: usize,
+        param2: u32,
+    ) -> Option<WinVideoStatus> {
         if event == MF_MEDIA_ENGINE_EVENT_ERROR.0 as u32 {
+            // Terminal engine error: no size re-query may resurrect it.
+            self.video_size_pending = false;
             let hr = HRESULT(param2 as i32);
             return Some(WinVideoStatus::Failed(format!(
                 "Media Foundation error {} ({}, hr {:#010x}); HEVC/VP9 clips need the matching \
@@ -732,28 +791,30 @@ impl Engine {
                     // Loaded metadata with no video stream is terminal. A format
                     // change reporting no video (audio-only switch mid-stream, or
                     // a transient state before the video format settles) is not:
-                    // stay in the current state and let a later event decide.
-                    return is_loaded_metadata
-                        .then(|| WinVideoStatus::Failed("no decodable video stream".to_string()));
-                }
-                let (mut width, mut height) = (0u32, 0u32);
-                // A failed/zero size query is not Ready: stay Loading so a later
-                // format-change event can retry instead of reporting a bogus 0x0 frame.
-                if self
-                    .engine
-                    .GetNativeVideoSize(Some(&mut width), Some(&mut height))
-                    .is_err()
-                    || width == 0
-                    || height == 0
-                {
+                    // stay in the current state, mark the size pending so the
+                    // run loop re-queries it on subsequent frames until a
+                    // video stream with a nonzero size appears.
+                    if is_loaded_metadata {
+                        self.video_size_pending = false;
+                        return Some(WinVideoStatus::Failed(
+                            "no decodable video stream".to_string(),
+                        ));
+                    }
+                    self.video_size_pending = true;
                     return None;
                 }
-                return Some(WinVideoStatus::Ready {
-                    width,
-                    height,
-                    has_audio: self.engine.HasAudio().as_bool(),
-                });
             }
+            // A failed/zero size query is not Ready and must not latch:
+            // stay in the current state and mark the size pending so the
+            // run loop re-queries on subsequent frames until nonzero,
+            // instead of reporting a bogus 0x0 frame or waiting forever
+            // for a later format-change event that may never come.
+            if let Some(ready) = self.ready_status_if_sized() {
+                self.video_size_pending = false;
+                return Some(ready);
+            }
+            self.video_size_pending = true;
+            return None;
         }
         None
     }
@@ -781,8 +842,17 @@ impl Engine {
                 .context("OnVideoStreamTick");
         }
         let (mut width, mut height) = (0u32, 0u32);
-        self.engine
-            .GetNativeVideoSize(Some(&mut width), Some(&mut height))?;
+        let size_query = self
+            .engine
+            .GetNativeVideoSize(Some(&mut width), Some(&mut height));
+        if size_query.is_err() || width == 0 || height == 0 {
+            // Failed/zero size on a frame tick: mark the size pending so
+            // the run loop re-queries it on subsequent iterations until
+            // nonzero (see `video_size_pending`) instead of this error
+            // streak latching Failed forever once it hits the cap.
+            self.video_size_pending = true;
+        }
+        size_query?;
         if width == 0 || height == 0 {
             // A tick that produced a frame but reports a zero native size is
             // a transfer failure, not an idle tick: count it toward the

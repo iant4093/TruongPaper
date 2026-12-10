@@ -450,21 +450,99 @@ function parseJson5Minimal(text, label) {
     }
     withoutComments += ch;
   }
-  const noSingleQuotes = withoutComments.replace(/'(?:\\.|[^'\\])*'/g, (raw) => {
-    let value = '';
-    for (let i = 1; i < raw.length - 1; i += 1) {
-      const ch = raw[i];
-      if (ch === '\\' && i + 1 < raw.length - 1 + 1) {
-        const esc = raw[i + 1];
-        value += esc === 'n' ? '\n' : esc === 't' ? '\t' : esc === 'r' ? '\r' : esc;
+  // Scanner-based subset transforms (NOT regexes over the whole text):
+  // a regex pass cannot tell string content from syntax — `'(?:...)*'`
+  // matches apostrophes INSIDE double-quoted strings ("it's"), and the
+  // trailing-comma / unquoted-key patterns rewrite commas and
+  // `word:`-shaped text inside string values ("a,}", "{k: v}"). Both
+  // passes below track double-quoted strings and only transform outside
+  // them.
+  let noSingleQuotes = '';
+  for (let i = 0; i < withoutComments.length; i += 1) {
+    const ch = withoutComments[i];
+    if (ch === '"') {
+      // Double-quoted string: copy verbatim (escapes included).
+      noSingleQuotes += ch;
+      i += 1;
+      while (i < withoutComments.length) {
+        const c = withoutComments[i];
+        noSingleQuotes += c;
+        if (c === '\\' && i + 1 < withoutComments.length) { noSingleQuotes += withoutComments[i + 1]; i += 2; continue; }
         i += 1;
-      } else value += ch;
+        if (c === '"') break;
+      }
+      i -= 1;
+      continue;
     }
-    return JSON.stringify(value);
-  });
-  const normalized = noSingleQuotes
-    .replace(/,(?=\s*[}\]])/g, '')
-    .replace(/(^|[{,]\s*)([A-Za-z_$][A-Za-z0-9_$]*)\s*:/g, '$1"$2":');
+    if (ch === "'") {
+      // Single-quoted string (outside any double-quoted string): decode
+      // the subset escapes and re-emit as a JSON string.
+      let value = '';
+      i += 1;
+      let closed = false;
+      while (i < withoutComments.length) {
+        const c = withoutComments[i];
+        if (c === "'") { closed = true; break; }
+        if (c === '\\' && i + 1 < withoutComments.length) {
+          const esc = withoutComments[i + 1];
+          value += esc === 'n' ? '\n' : esc === 't' ? '\t' : esc === 'r' ? '\r' : esc;
+          i += 2;
+          continue;
+        }
+        value += c;
+        i += 1;
+      }
+      noSingleQuotes += closed ? JSON.stringify(value) : `'${value}`;
+      continue;
+    }
+    noSingleQuotes += ch;
+  }
+  let normalized = '';
+  let lastSignificant = '';
+  for (let i = 0; i < noSingleQuotes.length; i += 1) {
+    const ch = noSingleQuotes[i];
+    if (ch === '"') {
+      // String content is never rewritten (commas, `key:` shapes, …).
+      normalized += ch;
+      i += 1;
+      while (i < noSingleQuotes.length) {
+        const c = noSingleQuotes[i];
+        normalized += c;
+        if (c === '\\' && i + 1 < noSingleQuotes.length) { normalized += noSingleQuotes[i + 1]; i += 2; continue; }
+        i += 1;
+        if (c === '"') break;
+      }
+      i -= 1;
+      lastSignificant = '"';
+      continue;
+    }
+    if (ch === ',') {
+      // Trailing comma (outside strings): drop when the next
+      // non-whitespace char closes an object/array.
+      let j = i + 1;
+      while (j < noSingleQuotes.length && /\s/.test(noSingleQuotes[j])) j += 1;
+      if (noSingleQuotes[j] === '}' || noSingleQuotes[j] === ']') continue;
+      normalized += ch;
+      lastSignificant = ch;
+      continue;
+    }
+    if (/[A-Za-z_$]/.test(ch) && (lastSignificant === '' || lastSignificant === '{' || lastSignificant === ',')) {
+      // Candidate unquoted key: identifier followed (after optional
+      // whitespace) by ':'. Quote it; anything else passes through.
+      let j = i;
+      while (j < noSingleQuotes.length && /[A-Za-z0-9_$]/.test(noSingleQuotes[j])) j += 1;
+      let k = j;
+      while (k < noSingleQuotes.length && /\s/.test(noSingleQuotes[k])) k += 1;
+      if (noSingleQuotes[k] === ':') {
+        normalized += JSON.stringify(noSingleQuotes.slice(i, j));
+        lastSignificant = '"';
+        i = j - 1;
+        continue;
+      }
+    }
+    normalized += ch;
+    if (!/\s/.test(ch)) lastSignificant = ch;
+  }
   try {
     return JSON.parse(normalized);
   } catch (err) {
@@ -490,21 +568,56 @@ function parseConfigTextByExt(text, ext, label) {
 /** Cargo config files in Cargo's lookup order: walking up from the crate
  *  dir (`src-tauri`) through the repo root and EVERY ancestor above it to
  *  the filesystem root, then `$CARGO_HOME` (default `~/.cargo`). Within
- *  each directory the extensionless `.cargo/config` wins over
- *  `.cargo/config.toml` (Cargo's order for the pair). */
+ *  each directory the choice is EXCLUSIVE: the extensionless
+ *  `.cargo/config`, when present, shadows `.cargo/config.toml` in that
+ *  directory ENTIRELY (Cargo reads only the extensionless file there) —
+ *  merging keys across the pair would let a shadowed `.toml` supply a
+ *  `target-dir` the extensionless file never declared. */
 function cargoConfigCandidates() {
   /** @type {string[]} */
   const candidates = [];
+  /** @param {string} cargoDir */
+  const pushExclusive = (cargoDir) => {
+    const plain = join(cargoDir, 'config');
+    candidates.push(existsSync(plain) ? plain : join(cargoDir, 'config.toml'));
+  };
   let dir = join(root, 'src-tauri');
   for (;;) {
-    candidates.push(join(dir, '.cargo', 'config'), join(dir, '.cargo', 'config.toml'));
+    pushExclusive(join(dir, '.cargo'));
     const parent = dirname(dir);
     if (parent === dir) break;
     dir = parent;
   }
   const cargoHome = process.env.CARGO_HOME?.trim() ? resolve(process.env.CARGO_HOME) : join(homedir(), '.cargo');
-  candidates.push(join(cargoHome, 'config'), join(cargoHome, 'config.toml'));
+  pushExclusive(cargoHome);
   return [...new Set(candidates)];
+}
+/** `include` paths declared by a parsed Cargo config, in the shapes
+ *  Cargo accepts: a top-level `include = ["…", …]` array, an
+ *  `[include] path = "…"` / `path = ["…", …]` table, or an array of
+ *  inline tables carrying `path`. Relative paths resolve against the
+ *  including file's directory (`~/` against the home directory).
+ *  @param {Record<string, unknown>} parsed @param {string} fromPath @returns {string[]} */
+function cargoConfigIncludePaths(parsed, fromPath) {
+  /** @type {string[]} */
+  const paths = [];
+  /** @param {unknown} value */
+  const collect = (value) => {
+    if (typeof value === 'string' && value.trim()) {
+      const trimmed = value.trim();
+      paths.push(trimmed.startsWith('~/') ? join(homedir(), trimmed.slice(2)) : resolve(dirname(fromPath), trimmed));
+    } else if (Array.isArray(value)) {
+      for (const entry of value) {
+        if (typeof entry === 'string') collect(entry);
+        else if (entry && typeof entry === 'object' && !Array.isArray(entry)) collect(/** @type {Record<string, unknown>} */ (entry).path);
+      }
+    }
+  };
+  collect(parsed.include);
+  if (parsed.include && typeof parsed.include === 'object' && !Array.isArray(parsed.include)) {
+    collect(/** @type {Record<string, unknown>} */ (parsed.include).path);
+  }
+  return paths;
 }
 /** `build.target` / `build.target-dir` from Cargo config files, read with
  *  the minimal TOML subset. Each key is resolved independently in lookup
@@ -520,20 +633,41 @@ function cargoConfigBuildValues() {
   let target;
   /** @type {{ value: string, baseDir: string } | undefined} */
   let targetDir;
-  for (const path of cargoConfigCandidates()) {
+  // Lookup queue: candidates in Cargo order, with each file's `include`
+  // targets inserted immediately behind it (the including file's own keys
+  // win over its includes, includes win over farther candidates — the
+  // same nearest-wins resolution). A seen-set bounds include cycles.
+  const queue = cargoConfigCandidates();
+  const seen = new Set();
+  for (let qi = 0; qi < queue.length; qi += 1) {
+    const path = queue[qi];
     if (target !== undefined && targetDir !== undefined) break;
+    if (seen.has(path)) continue;
+    seen.add(path);
     if (!existsSync(path)) continue;
-    /** @type {{ build?: { target?: unknown, 'target-dir'?: unknown } }} */
+    /** @type {{ build?: { target?: unknown, 'target-dir'?: unknown }, include?: unknown }} */
     let parsed;
     try {
-      parsed = /** @type {{ build?: { target?: unknown, 'target-dir'?: unknown } }} */ (
+      parsed = /** @type {{ build?: { target?: unknown, 'target-dir'?: unknown }, include?: unknown }} */ (
         parseTomlMinimal(readFileSync(path, 'utf8'), `Cargo config ${path}`)
       );
-    } catch {
-      // A malformed cargo config is Cargo's own problem to report at build
-      // time; for resolution purposes it simply yields no values here.
-      continue;
+    } catch (err) {
+      // A malformed cargo config is NOT silent: Cargo would refuse the
+      // build on it anyway, so surface the path + parse error here
+      // instead of resolving as if the file declared nothing (which
+      // could silently pick the wrong target dir).
+      fail(`Cargo config ${path} is not valid TOML: ${err instanceof Error ? err.message : String(err)} (release.mjs reads it via a minimal TOML subset: tables, key=value scalars/arrays/inline tables).`);
     }
+    // Follow `include`: queued includes are real config Cargo merges, so
+    // their build.target/target-dir must be visible here too. A missing
+    // include target is surfaced, never skipped silently.
+    const includes = cargoConfigIncludePaths(/** @type {Record<string, unknown>} */ (parsed), path);
+    for (const includePath of includes) {
+      if (!existsSync(includePath)) {
+        fail(`Cargo config ${path} includes ${includePath}, which does not exist.`);
+      }
+    }
+    queue.splice(qi + 1, 0, ...includes);
     const build = parsed.build;
     if (!build || typeof build !== 'object' || Array.isArray(build)) continue;
     if (target === undefined) {
@@ -569,6 +703,13 @@ const cargoConfigTarget = (() => {
  *  stale export from an earlier hook run must never masquerade as the
  *  requested target — see the env scrub at the CLI spawn below. */
 const requestedTriple = targetArg ?? cargoConfigTarget ?? hostTargetTriple();
+/** The triple whose PLATFORM config the CLI merges: explicit `--target`
+ *  or the host platform ONLY. A Cargo-resolved triple
+ *  (CARGO_BUILD_TARGET / `.cargo` build.target) must NOT divert the
+ *  platform selection — the CLI picks the platform file from the
+ *  requested/host target, so a stray cargo target for another OS would
+ *  otherwise merge the wrong platform's config into this build. */
+const platformTriple = targetArg ?? hostTargetTriple();
 /**
  * Effective config = tauri.conf.json, merged with the platform config
  * beside it, then patched by every `--config` value in TWO phases:
@@ -579,13 +720,32 @@ const requestedTriple = targetArg ?? cargoConfigTarget ?? hostTargetTriple();
  * explicit empty `endpoints: []` does NOT resurrect the base endpoint).
  * @type {Record<string, unknown>}
  */
-const effectiveConf = JSON.parse(readFileSync(join(root, 'src-tauri', 'tauri.conf.json'), 'utf8'));
+/** Base config = the SOLE base file, first present wins — the same
+ *  chain the platform config below uses: `tauri.conf.json`, else
+ *  `tauri.conf.json5`, else `Tauri.toml`, each parsed JSON5-first (the
+ *  CLI reads config files as JSON5 in either spelling). Hardcoding the
+ *  `.json` spelling would silently ignore a repo whose base config is
+ *  `.json5`/`Tauri.toml` (or crash with a bare ENOENT). */
+const effectiveConf = (() => {
+  const baseCandidates = ['tauri.conf.json', 'tauri.conf.json5', 'Tauri.toml'];
+  for (const fileName of baseCandidates) {
+    const basePath = join(root, 'src-tauri', fileName);
+    if (!existsSync(basePath)) continue;
+    const ext = fileName.toLowerCase().match(/\.[^.]+$/)?.[0] ?? '';
+    const parsed = parseConfigTextByExt(readFileSync(basePath, 'utf8'), ext, `Base config ${basePath}`);
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      fail(`Base config ${basePath} must be a JSON object.`);
+    }
+    return /** @type {Record<string, unknown>} */ (parsed);
+  }
+  fail(`No base Tauri config found in src-tauri (looked for ${baseCandidates.join(', ')}).`);
+})();
 {
-  const platformSlug = requestedTriple?.includes('windows')
+  const platformSlug = platformTriple?.includes('windows')
     ? 'windows'
-    : requestedTriple?.includes('darwin')
+    : platformTriple?.includes('darwin')
       ? 'macos'
-      : requestedTriple?.includes('linux')
+      : platformTriple?.includes('linux')
         ? 'linux'
         : null;
   if (platformSlug) {
@@ -799,9 +959,75 @@ const targetDirBase = cargoTargetDirArg
     : cargoConfigTargetDir
       ? resolve(cargoConfigTargetDir.baseDir, cargoConfigTargetDir.value)
       : join(srcTauriDir, 'target');
-const tauriDebugBuild = args.slice(0, flagEndIndex()).some((a) => a === '--debug' || a === '-d' || (/^-[a-z]*d/.test(a) && !a.startsWith('--')));
+/** Token-aware scan for the Tauri `-d/--debug` flag and the Cargo
+ *  `--profile` value. A regex/cluster scan misreads VALUE tokens:
+ *  `-cdebug.json`, `-fdebug`, `-rdebug` carry the letter `d` inside a
+ *  `-c`/`-f`/`-r` VALUE (attached or separate), and a `--profile` that is
+ *  itself the value of `--config`/`-c` is not a profile either. This
+ *  walk consumes known value-taking flags' values (`-c`/`-t`/`-f`/`-r`
+ *  attached, `-c=v`, or the following token in separate form; long
+ *  `--config`/`--target`/`--features`/`--runner`/`--target-dir`
+ *  likewise) so a `d` or `--profile` inside a value can never count.
+ *  `-d` counts only before the `--` terminator (a runner arg's `-d` is
+ *  Cargo's, not Tauri's); `--profile` is read anywhere (before `--` is
+ *  Tauri-shaped, after it is the Cargo runner's). */
+function scanDebugAndProfile() {
+  const valueShorts = new Set(['c', 't', 'f', 'r']);
+  const valueLongs = new Set(['--config', '--features', '--runner', '--target', '--target-dir']);
+  let debug = false;
+  /** @type {string | undefined} */
+  let profile;
+  const end = flagEndIndex();
+  for (let i = 0; i < args.length; i += 1) {
+    const a = args[i];
+    if (a.startsWith('--profile=')) {
+      if (profile === undefined) profile = a.slice('--profile='.length);
+      continue;
+    }
+    if (a === '--profile') {
+      const value = args[i + 1];
+      if (profile === undefined && value !== undefined && !value.startsWith('--')) profile = value;
+      if (value !== undefined && !value.startsWith('--')) i += 1; // consume the value token
+      continue;
+    }
+    if (a === '--debug') {
+      if (i < end) debug = true;
+      continue;
+    }
+    if (valueLongs.has(a)) {
+      // Consume the separate value token (even if it looks like a flag
+      // value such as `debug`/`--profile`, it is data here, not a flag).
+      if (i + 1 < args.length) i += 1;
+      continue;
+    }
+    if (a.startsWith('-') && !a.startsWith('--') && a.length > 1) {
+      const cluster = a.slice(1);
+      for (let j = 0; j < cluster.length; j += 1) {
+        const ch = cluster[j];
+        if (ch === 'd') {
+          if (i < end) debug = true;
+          continue;
+        }
+        if (ch === 'v') continue;
+        if (valueShorts.has(ch)) {
+          // Rest of the cluster (after an optional '=') is the attached
+          // value; with no rest, the NEXT token is the value. Either
+          // way the walk stops here — characters inside the value are
+          // never flags.
+          if (cluster.slice(j + 1).length === 0 && i + 1 < args.length) i += 1;
+          break;
+        }
+        // Unknown short: stop the cluster walk (it may own an attached
+        // value the CLI will judge) rather than guessing further flags.
+        break;
+      }
+    }
+  }
+  return { debug, profile };
+}
+const { debug: tauriDebugBuild, profile: scannedProfile } = scanDebugAndProfile();
 // Cargo's `dev` profile writes to the `debug/` segment, never `dev/`.
-const cargoProfileArg = findAnywhereFlagValue('--profile') ?? (tauriDebugBuild ? 'debug' : 'release');
+const cargoProfileArg = scannedProfile ?? (tauriDebugBuild ? 'debug' : 'release');
 const cargoProfile = cargoProfileArg === 'dev' ? 'debug' : cargoProfileArg;
 const tripleSourced = targetArg ?? cargoConfigTarget;
 const targetReleaseDir = tripleSourced

@@ -61,14 +61,42 @@ export const ToggleRow: React.FC<{ label: string; description?: string; checked:
   // element elsewhere fires no focusin to clear hadFocus — without this,
   // re-enable would steal focus back from wherever the user went.
   useEffect(() => {
+    const outside = (event: Event) => {
+      const target = event.target;
+      return !(target instanceof Node && inputRef.current?.parentElement?.contains(target));
+    };
     const onPointerDown = (event: Event) => {
       if (!disablingRef.current) return;
-      const target = event.target;
-      if (target instanceof Node && inputRef.current?.parentElement?.contains(target)) return;
-      hadFocusRef.current = false;
+      if (outside(event)) hadFocusRef.current = false;
+    };
+    // Wheel / keyboard-scroll / focusin outside during the disabled window
+    // are moves away too (focus may sit on <body> through all of them): any
+    // of them cancels the reclaim, not just pointerdown.
+    const onWheel = (event: Event) => {
+      if (!disablingRef.current) return;
+      if (outside(event)) hadFocusRef.current = false;
+    };
+    const onKeyDown = (event: Event) => {
+      if (!disablingRef.current) return;
+      const key = (event as KeyboardEvent).key;
+      if (key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== 'ArrowUp' && key !== 'ArrowDown'
+        && key !== 'PageDown' && key !== 'PageUp' && key !== 'Home' && key !== 'End' && key !== ' ' && key !== 'Spacebar') return;
+      if (outside(event)) hadFocusRef.current = false;
+    };
+    const onFocusIn = (event: Event) => {
+      if (!disablingRef.current) return;
+      if (outside(event)) hadFocusRef.current = false;
     };
     document.addEventListener('pointerdown', onPointerDown, true);
-    return () => document.removeEventListener('pointerdown', onPointerDown, true);
+    document.addEventListener('wheel', onWheel, true);
+    document.addEventListener('keydown', onKeyDown, true);
+    document.addEventListener('focusin', onFocusIn, true);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      document.removeEventListener('wheel', onWheel, true);
+      document.removeEventListener('keydown', onKeyDown, true);
+      document.removeEventListener('focusin', onFocusIn, true);
+    };
   }, []);
   return (
     <label className="toggle-row">
@@ -108,14 +136,41 @@ export function SegmentedControl<T extends string>({ value, options, onChange, d
   // ToggleRow): a click on a non-focusable element fires no focusin/blur
   // to clear it, and the body-only reclaim check alone would steal focus.
   useEffect(() => {
+    const outside = (event: Event) => {
+      const target = event.target;
+      return !(target instanceof Node && containerRef.current?.contains(target));
+    };
     const onPointerDown = (event: Event) => {
       if (!disablingRef.current) return;
-      const target = event.target;
-      if (target instanceof Node && containerRef.current?.contains(target)) return;
-      pendingRefocusRef.current = null;
+      if (outside(event)) pendingRefocusRef.current = null;
+    };
+    // Wheel / keyboard-scroll / focusin outside during the disabled window
+    // cancel the pending refocus too (see ToggleRow).
+    const onWheel = (event: Event) => {
+      if (!disablingRef.current) return;
+      if (outside(event)) pendingRefocusRef.current = null;
+    };
+    const onKeyDown = (event: Event) => {
+      if (!disablingRef.current) return;
+      const key = (event as KeyboardEvent).key;
+      if (key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== 'ArrowUp' && key !== 'ArrowDown'
+        && key !== 'PageDown' && key !== 'PageUp' && key !== 'Home' && key !== 'End' && key !== ' ' && key !== 'Spacebar') return;
+      if (outside(event)) pendingRefocusRef.current = null;
+    };
+    const onFocusIn = (event: Event) => {
+      if (!disablingRef.current) return;
+      if (outside(event)) pendingRefocusRef.current = null;
     };
     document.addEventListener('pointerdown', onPointerDown, true);
-    return () => document.removeEventListener('pointerdown', onPointerDown, true);
+    document.addEventListener('wheel', onWheel, true);
+    document.addEventListener('keydown', onKeyDown, true);
+    document.addEventListener('focusin', onFocusIn, true);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      document.removeEventListener('wheel', onWheel, true);
+      document.removeEventListener('keydown', onKeyDown, true);
+      document.removeEventListener('focusin', onFocusIn, true);
+    };
   }, []);
   return (
     <div ref={containerRef} className="segmented-control" role="group" aria-label={label}

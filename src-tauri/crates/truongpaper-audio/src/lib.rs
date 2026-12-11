@@ -22,7 +22,8 @@ use std::time::{Duration, Instant};
 pub mod sound_layer;
 pub use sound_layer::{
     effective_volume, plan_scene_sounds, select_sound_path, SceneSoundPlayer, SoundLayerPlan,
-    SoundPlaybackMode,
+    SoundPlaybackMode, MAX_DECODED_SOUND_BYTES, MAX_SOUND_CANDIDATES_PER_LAYER,
+    MAX_SOUND_FILE_BYTES, MAX_SOUND_LAYER_BYTES, MAX_SOUND_PLAN_BYTES,
 };
 
 /// FFT window length in samples.

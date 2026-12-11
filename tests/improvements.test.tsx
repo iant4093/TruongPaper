@@ -8,6 +8,7 @@ import { installBrowserPreviewMocksIfNeeded } from '../src/dev/mockTauri';
 import { App } from '../src/App';
 import { TrayApp } from '../src/tray/TrayApp';
 import { useAppStore } from '../src/store/useAppStore';
+import { useFeedback } from '../src/store/feedback';
 import { OFFLINE_NOTICE } from '../src/lib/format';
 import { WriteQueue } from '../src/lib/writeQueue';
 
@@ -50,12 +51,18 @@ afterEach(async () => {
   localStorage.clear();
   useAppStore.setState(initial, true);
   // Restore the shared mock backend, not just Zustand state (see above).
+  // Each op is guarded INDIVIDUALLY: one rejected restore must neither
+  // skip the remaining ops nor throw out of afterEach and mask the real
+  // test result (a sequential await chain would do both).
   if (mockBaseline) {
     const { invoke } = await import('@tauri-apps/api/core');
-    await invoke('settings_update', { settings: structuredClone(mockBaseline.settings) });
-    await invoke('monitor_update_adjustments', { wallpaperId: NEON_REF, adjustments: structuredClone(mockBaseline.neonAdjustments) });
-    for (const [monitorId, volume] of mockBaseline.monitorVolumes) {
-      await invoke('monitor_set_volume', { monitorId, volume });
+    const restoreOps: Array<() => Promise<unknown>> = [
+      () => invoke('settings_update', { settings: structuredClone(mockBaseline!.settings) }),
+      () => invoke('monitor_update_adjustments', { wallpaperId: NEON_REF, adjustments: structuredClone(mockBaseline!.neonAdjustments) }),
+      ...mockBaseline.monitorVolumes.map(([monitorId, volume]) => () => invoke('monitor_set_volume', { monitorId, volume })),
+    ];
+    for (const op of restoreOps) {
+      try { await op(); } catch { /* keep restoring the rest */ }
     }
   }
 });
@@ -124,6 +131,60 @@ describe('wallpaper load errors', () => {
     expect(useAppStore.getState().monitors.find((m) => m.monitorId === 'DISPLAY-2')?.activeWallpaperId).toBe(NEON);
   });
 
+  it('PlaybackBar retry catch: a landed apply whose follow-up threw is suppressed (no toast) after the refreshLive re-read observes the cleared failure', async () => {
+    await act(async () => { render(<App />); });
+    await screen.findByRole('button', { name: 'Details for Neon Rain City' });
+    await act(async () => { useFeedback.setState({ toasts: [] }); });
+    // The apply throws WITHOUT clearing the failure locally; only the
+    // catch's refreshLive re-read observes it cleared (landed apply). If
+    // the re-read were deleted, the error would remain captured and the
+    // catch would toast — suppressed here only via the re-read.
+    // Fakes are installed BEFORE the failure is emitted: App's
+    // [pageVisible, refreshLive] effect calls refreshLive once when its
+    // identity changes, and installing first keeps that spurious call
+    // from dismissing the not-yet-emitted failure.
+    const landedApply = vi.fn(async () => { throw new Error('follow-up refresh failed after landing'); });
+    const landedRefreshLive = vi.fn(async () => {
+      useAppStore.getState().dismissWallpaperError('DISPLAY-2');
+    });
+    await act(async () => { useAppStore.setState({ applyMonitorSource: landedApply, refreshLive: landedRefreshLive }); });
+    await fail('GPU lost');
+    expect(screen.getByText(/Neon Rain City couldn.t be set as wallpaper/)).toBeTruthy();
+    landedRefreshLive.mockClear();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Try again:/ })); });
+    await vi.waitFor(() => expect(landedApply).toHaveBeenCalledWith('DISPLAY-2', { kind: 'workshop', wallpaperId: NEON }));
+    await vi.waitFor(() => expect(landedRefreshLive).toHaveBeenCalled());
+    await vi.waitFor(() => expect(screen.queryByText(/couldn.t be set as wallpaper/)).toBeNull());
+    // No false error toast over the landed retry, and the retrying mark cleared.
+    expect(useFeedback.getState().toasts.map((t) => t.message)).toEqual([]);
+    expect(screen.queryByText(/Could not set wallpaper/)).toBeNull();
+    expect(screen.queryByText(/follow-up refresh failed/)).toBeNull();
+  });
+
+  it('PlaybackBar retry catch: a real retry failure toasts "Could not set wallpaper" after the conclusive re-read loop and keeps the card', async () => {
+    await act(async () => { render(<App />); });
+    await screen.findByRole('button', { name: 'Details for Neon Rain City' });
+    await act(async () => { useFeedback.setState({ toasts: [] }); });
+    const failingApply = vi.fn(async () => { throw new Error('retry backend down'); });
+    // Re-read lands nothing (monitor tuple unchanged, failure still
+    // captured): the loop retries the conclusive re-read 3 times, then
+    // toasts the real failure. (Installed before emitting, and counts
+    // cleared below, for the App identity-effect reason above.)
+    const noopRefreshLive = vi.fn(async () => {});
+    await act(async () => { useAppStore.setState({ applyMonitorSource: failingApply, refreshLive: noopRefreshLive }); });
+    await fail('GPU lost twice');
+    expect(screen.getByText(/Neon Rain City couldn.t be set as wallpaper/)).toBeTruthy();
+    noopRefreshLive.mockClear();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Try again:/ })); });
+    await vi.waitFor(() => expect(useFeedback.getState().toasts.map((t) => t.message))
+      .toContain('Could not set wallpaper: retry backend down'));
+    expect(noopRefreshLive).toHaveBeenCalledTimes(3);
+    expect(failingApply).toHaveBeenCalledWith('DISPLAY-2', { kind: 'workshop', wallpaperId: NEON });
+    // The card and its captured failure survive a real failure.
+    expect(screen.getByText(/Neon Rain City couldn.t be set as wallpaper/)).toBeTruthy();
+    expect(useAppStore.getState().wallpaperErrors['DISPLAY-2']).toMatchObject({ message: 'GPU lost twice' });
+  });
+
   it('shows the same line in the tray popover and its Try again retries the display source', async () => {
     await act(async () => { render(<TrayApp />); });
     await screen.findByRole('button', { name: 'Next photo' });
@@ -149,18 +210,29 @@ describe('wallpaper load errors', () => {
     // Landed-check leg: the retry apply REJECTS but the failure it captured
     // is already gone (the apply landed and only a follow-up threw). TrayApp
     // must re-read live state and NOT surface the rejection as an error.
+    // The fake apply must NOT pre-dismiss the error locally: the dismissal
+    // happens ONLY inside the fake refreshLive re-read (simulating the
+    // fresh snapshot observing the landed/cleared failure), so deleting
+    // the `await refreshLive()` from the tray catch FAILS this leg — the
+    // captured error would still be present at the landed check and the
+    // rejection would surface as the action error.
     await act(async () => { await emit('wallpaper://error', { monitorId: 'DISPLAY-2', wallpaperId: NEON, message: 'GPU lost again' }); });
     expect(screen.getByText(/Neon Rain City couldn.t be set as wallpaper/)).toBeTruthy();
     const landedApply = vi.fn(async () => {
-      useAppStore.getState().dismissWallpaperError('DISPLAY-2');
       throw new Error('follow-up refresh failed after landing');
     });
-    await act(async () => { useAppStore.setState({ applyMonitorSource: landedApply }); });
+    const landedRefreshLive = vi.fn(async () => {
+      useAppStore.getState().dismissWallpaperError('DISPLAY-2');
+    });
+    await act(async () => { useAppStore.setState({ applyMonitorSource: landedApply, refreshLive: landedRefreshLive }); });
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Try again:/ })); });
     await vi.waitFor(() => expect(landedApply).toHaveBeenCalledWith('DISPLAY-2', { kind: 'workshop', wallpaperId: NEON }));
+    // The re-read itself is required and must have run before suppression.
+    await vi.waitFor(() => expect(landedRefreshLive).toHaveBeenCalled());
     await vi.waitFor(() => expect(screen.queryByText(/couldn.t be set as wallpaper/)).toBeNull());
     expect(document.querySelector('.tray-wallpaper-error')?.textContent ?? '').not.toContain('follow-up refresh failed');
     expect(screen.queryByText(/follow-up refresh failed/)).toBeNull();
+    await act(async () => { useAppStore.setState({ refreshLive: initial.refreshLive }); });
 
     // Contrast leg: a retry that rejects WITHOUT the captured failure
     // clearing must surface its error and keep the card. (Restore the real

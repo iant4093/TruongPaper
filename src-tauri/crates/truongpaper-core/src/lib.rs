@@ -879,6 +879,13 @@ impl AppSettings {
         self.rotation_interval_seconds =
             clamp_rotation_interval_seconds(self.rotation_interval_seconds);
         self.max_photo_cache_bytes = clamp_max_cache_bytes(self.max_photo_cache_bytes);
+        // 0 means unlimited; positive values are capped (mirrors the app layer's
+        // `sanitize_settings`, so core-only consumers cannot exceed the daily max).
+        if self.photo_downloads_per_day > 0 {
+            self.photo_downloads_per_day = self
+                .photo_downloads_per_day
+                .min(MAX_PHOTO_DOWNLOADS_PER_DAY);
+        }
         self.photo_caption_by_monitor =
             sanitize_photo_caption_by_monitor(std::mem::take(&mut self.photo_caption_by_monitor));
         match self.battery_policy.as_str() {
@@ -1148,6 +1155,27 @@ mod tests {
             assert_eq!(s.battery_policy, battery, "{battery}");
             assert_eq!(s.transition_type, transition, "{transition}");
         }
+
+        // Daily photo-download cap: over-max positive values clamp to the max,
+        // 0 (unlimited) and within-cap values are preserved.
+        let mut s = AppSettings {
+            photo_downloads_per_day: 10_000,
+            ..AppSettings::default()
+        };
+        s.sanitize();
+        assert_eq!(s.photo_downloads_per_day, MAX_PHOTO_DOWNLOADS_PER_DAY);
+        let mut s = AppSettings {
+            photo_downloads_per_day: 0,
+            ..AppSettings::default()
+        };
+        s.sanitize();
+        assert_eq!(s.photo_downloads_per_day, 0);
+        let mut s = AppSettings {
+            photo_downloads_per_day: 7,
+            ..AppSettings::default()
+        };
+        s.sanitize();
+        assert_eq!(s.photo_downloads_per_day, 7);
     }
 
     #[test]

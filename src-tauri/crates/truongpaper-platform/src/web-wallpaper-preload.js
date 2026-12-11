@@ -74,11 +74,83 @@
   // Object.assign): an own `__proto__` key from JSON must stay an own data
   // property instead of invoking Object.prototype's __proto__ setter and
   // replacing the target's prototype (losing the property entirely).
+  const hasOwnKey = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
+  // Realm-tolerant `Object.prototype` check (a payload object literal
+  // evaluated in another realm carries that realm's `Object.prototype`):
+  // the object prototype is the null-prototyped object whose own
+  // `constructor`'s `prototype` points back at it.
+  const isObjectPrototype = (candidate) => {
+    if (candidate === Object.prototype) return true;
+    if (!candidate || typeof candidate !== 'object') return false;
+    try {
+      return Object.getPrototypeOf(candidate) === null
+        && hasOwnKey(candidate, 'constructor')
+        && typeof candidate.constructor === 'function'
+        && candidate.constructor.prototype === candidate;
+    } catch (err) { return false; }
+  };
+  // A `__proto__` entry in a JS object *literal* — and the Rust dispatch
+  // embeds the JSON payload as a literal
+  // (`__truongpaper_dispatch_properties({...}, null)`) — creates no own key:
+  // with an object/array value it sets the object's prototype instead, so
+  // `Object.keys`/`getOwnPropertyNames` never see it and the property would
+  // silently drop out of the cache merge and every delivery. (The
+  // files-by-prop snapshot below already recovers an array prototype the
+  // same way.) Recover that lost value from the prototype when it is data:
+  // a non-null object that is neither `Object.prototype` nor a genuine
+  // prototype object of a builtin/class (whose `constructor.prototype`
+  // points back at it), and that is itself plain data (array, or a plain
+  // object's prototype chain). A primitive/`null` literal `__proto__` value
+  // never reaches the prototype (ignored / null-proto, indistinguishable
+  // from `Object.create(null)`) and stays unrecoverable at this layer.
+  // Returns `undefined` when there is nothing to recover (a recovered value
+  // is always an object, so `undefined` is unambiguous).
+  const recoveredProtoValue = (source) => {
+    if (!source || typeof source !== 'object' || Array.isArray(source)) return undefined;
+    if (hasOwnKey(source, '__proto__')) return undefined;
+    let proto;
+    try { proto = Object.getPrototypeOf(source); } catch (err) { return undefined; }
+    if (!proto || (typeof proto !== 'object' && typeof proto !== 'function')) return undefined;
+    if (isObjectPrototype(proto)) return undefined;
+    try {
+      const ctor = proto.constructor;
+      if (ctor && ctor.prototype === proto) return undefined;
+    } catch (err) { return undefined; }
+    if (Array.isArray(proto)) return proto;
+    let protoProto;
+    try { protoProto = Object.getPrototypeOf(proto); } catch (err) { return undefined; }
+    if (protoProto !== null && !isObjectPrototype(protoProto)) return undefined;
+    return proto;
+  };
+  // Own enumerable string keys (the `Object.keys` set, via
+  // `getOwnPropertyNames` + descriptor check so a non-enumerable own key is
+  // still excluded), plus a recovered literal `__proto__` (above) appended
+  // when present.
+  const payloadOwnKeys = (source) => {
+    if (!source || typeof source !== 'object') return [];
+    const keys = [];
+    for (const key of Object.getOwnPropertyNames(source)) {
+      const desc = Object.getOwnPropertyDescriptor(source, key);
+      if (desc && desc.enumerable) keys.push(key);
+    }
+    if (recoveredProtoValue(source) !== undefined) keys.push('__proto__');
+    return keys;
+  };
+  // Descriptor-safe value read for a payload key: a data descriptor's value
+  // is taken without invoking anything; an accessor goes through the normal
+  // read (the historical behavior); a recovered `__proto__` reads from the
+  // prototype.
+  const payloadOwnValue = (source, key) => {
+    if (key === '__proto__' && !hasOwnKey(source, key)) return recoveredProtoValue(source);
+    const desc = Object.getOwnPropertyDescriptor(source, key);
+    if (desc && 'value' in desc) return desc.value;
+    return source[key];
+  };
   const assignOwnKeys = (target, source) => {
     if (!source || typeof source !== 'object') return target;
-    for (const key of Object.keys(source)) {
+    for (const key of payloadOwnKeys(source)) {
       Object.defineProperty(target, key, {
-        value: source[key],
+        value: payloadOwnValue(source, key),
         enumerable: true,
         configurable: true,
         writable: true,
@@ -86,15 +158,89 @@
     }
     return target;
   };
-  // Shallow copy handed to a callback on each delivery (regular dispatch
-  // and every replay path): delivery records keep the original payload
-  // identity for dedupe, while the callback receives its own top-level
-  // copy, so a callback mutating its argument cannot corrupt the buffered
-  // `cachedProps`/`cachedGeneral` objects later replays are built from.
+  // Deep copy handed to a callback on each delivery (regular dispatch and
+  // every replay path): delivery records keep the original payload identity
+  // for dedupe, while the callback receives its own copy — deep, not just
+  // top-level — so a callback mutating a nested value (e.g.
+  // `payload.x.value = ...`, the shape of every user-property entry) cannot
+  // corrupt the buffered `cachedProps`/`cachedGeneral` objects later replays
+  // are built from, whose nested `{value}` wrappers the merge shares with
+  // the dispatched delta. Bounded (depth/node budget; subtrees past the
+  // budget are shared as-is) and cycle-safe (one clone per source object,
+  // so cycles and shared references stay consistent within a delivery).
+  // Only plain data is cloned (arrays, plain objects — including ones
+  // carrying a recovered literal `__proto__`, which arrive with a data
+  // object as their prototype); class instances and other builtins pass by
+  // reference, as payloads are JSON-shaped data. `Date`/`RegExp` values are
+  // cloned as themselves.
+  const PAYLOAD_COPY_MAX_DEPTH = 32;
+  const PAYLOAD_COPY_MAX_NODES = 10000;
   const copyPayloadForDelivery = (payload) => {
     if (!payload || typeof payload !== 'object') return payload;
-    if (Array.isArray(payload)) return payload.slice();
-    return assignOwnKeys({}, payload);
+    const seen = new Map();
+    let nodes = 0;
+    const cloneValue = (value, depth) => {
+      if (!value || typeof value !== 'object') return value;
+      if (seen.has(value)) return seen.get(value);
+      if (depth > PAYLOAD_COPY_MAX_DEPTH || ++nodes > PAYLOAD_COPY_MAX_NODES) return value;
+      try {
+        // Tag-based (not `instanceof`) so cross-realm Dates/RegExps clone too.
+        const tag = Object.prototype.toString.call(value);
+        if (tag === '[object Date]') {
+          const copy = new Date(value.getTime());
+          seen.set(value, copy);
+          return copy;
+        }
+        if (tag === '[object RegExp]') {
+          const copy = new RegExp(value.source, value.flags);
+          seen.set(value, copy);
+          return copy;
+        }
+      } catch (err) { /* exotic value: fall through to the plain-object path */ }
+      if (Array.isArray(value)) {
+        const copy = [];
+        seen.set(value, copy);
+        for (let i = 0; i < value.length; i++) {
+          if (i in value) copy[i] = cloneValue(value[i], depth + 1);
+        }
+        return copy;
+      }
+      let proto;
+      try { proto = Object.getPrototypeOf(value); } catch (err) { return value; }
+      const cloneable =
+        proto === null || isObjectPrototype(proto) || recoveredProtoValue(value) !== undefined;
+      if (!cloneable) return value;
+      const copy = {};
+      seen.set(value, copy);
+      for (const key of payloadOwnKeys(value)) {
+        let nested;
+        try {
+          nested = payloadOwnValue(value, key);
+        } catch (err) {
+          continue; // a throwing accessor must not break delivery of the rest
+        }
+        Object.defineProperty(copy, key, {
+          value: cloneValue(nested, depth + 1),
+          enumerable: true,
+          configurable: true,
+          writable: true,
+        });
+      }
+      return copy;
+    };
+    return cloneValue(payload, 0);
+  };
+  // Materialize a dispatched payload as a fresh plain object graph with any
+  // literal-arrived `__proto__` (at any depth) as own keys: deep copy for
+  // plain JSON-shaped payloads (preserving cycles/shared references within
+  // the payload), shallow own-key rebuild otherwise.
+  const normalizePayloadForDispatch = (payload) => {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return payload;
+    let proto;
+    try { proto = Object.getPrototypeOf(payload); } catch (err) { return assignOwnKeys({}, payload); }
+    const plain =
+      proto === null || isObjectPrototype(proto) || recoveredProtoValue(payload) !== undefined;
+    return plain ? copyPayloadForDelivery(payload) : assignOwnKeys({}, payload);
   };
   // Successful deliveries per listener+method: a small bounded set of
   // {fn, payload} pairs (by identity), so the late-appearance watcher below
@@ -175,12 +321,15 @@
   // object cannot tell those cases apart.
   const payloadCoveredBy = (payload, candidates) => {
     if (!payload || typeof payload !== 'object' || !candidates.length) return false;
-    const keys = Object.keys(payload);
+    // `payloadOwnKeys` (not `Object.keys`) so a literal-arrived `__proto__`
+    // recovered from the prototype counts as a key that must be covered,
+    // and `payloadOwnValue` so both sides read it descriptor-safely.
+    const keys = payloadOwnKeys(payload);
     if (!keys.length) return false;
     return keys.every((key) => candidates.some((c) =>
       !!c && typeof c === 'object'
-      && Object.prototype.hasOwnProperty.call(c, key)
-      && Object.is(c[key], payload[key])));
+      && payloadOwnKeys(c).includes(key)
+      && Object.is(payloadOwnValue(c, key), payloadOwnValue(payload, key))));
   };
   const deliveredMatches = (listener, name, fn, payload) => {
     const entries = deliveredEntries(listener, name, fn);
@@ -1163,6 +1312,18 @@
 
   // Called by Rust backend on startup and whenever user changes a property in PropertyInspector
   window.__truongpaper_dispatch_properties = function (propsPayload, generalSettings) {
+    // Normalize literal-arrived payloads up front: a `__proto__` property in
+    // the Rust JS-literal dispatch arrives as the object's prototype, not an
+    // own key (see `recoveredProtoValue`). Rebuilding each payload through
+    // `normalizePayloadForDispatch` materializes it (at any depth) as an own
+    // enumerable data property, so the cache merge, the delivery
+    // records/coverage checks, and listener reads all see the same key set.
+    if (propsPayload && typeof propsPayload === 'object' && !Array.isArray(propsPayload)) {
+      propsPayload = normalizePayloadForDispatch(propsPayload);
+    }
+    if (generalSettings && typeof generalSettings === 'object' && !Array.isArray(generalSettings)) {
+      generalSettings = normalizePayloadForDispatch(generalSettings);
+    }
     if (propsPayload) {
       // Own-key merge via defineProperty (`assignOwnKeys`): Object.assign
       // would route an own `__proto__` key through the prototype setter,

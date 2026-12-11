@@ -42,7 +42,38 @@ fn read_marker_old(new_dir: &Path) -> Option<PathBuf> {
 fn write_marker(new_dir: &Path, old_dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(new_dir)?;
     let tmp = new_dir.join(format!("{MIGRATION_MARKER}.tmp-{}", std::process::id()));
-    std::fs::write(&tmp, format!("{}\n", old_dir.display()))?;
+    // `create_new` (O_EXCL): the predictable `.tmp-<pid>` name must never be
+    // opened through a pre-planted symlink — `fs::write` would follow it and
+    // overwrite the link target. A colliding regular file is a leftover from
+    // a crashed attempt whose pid was reused: reclaim it (removing a regular
+    // file we then recreate with `create_new` cannot follow anything) and
+    // retry once. Any other collision (symlink, directory, …) fails closed
+    // instead of writing through it.
+    let create_tmp = || {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+    };
+    let mut file = match create_tmp() {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let meta = std::fs::symlink_metadata(&tmp)?;
+            if !meta.file_type().is_file() {
+                return Err(err);
+            }
+            std::fs::remove_file(&tmp)?;
+            create_tmp()?
+        }
+        Err(err) => return Err(err),
+    };
+    use std::io::Write as _;
+    let written = file.write_all(format!("{}\n", old_dir.display()).as_bytes());
+    drop(file);
+    if let Err(err) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
     if let Err(err) = std::fs::rename(&tmp, marker_path(new_dir)) {
         // A leftover marker from an abandoned attempt: replace it and retry once.
         let _ = std::fs::remove_file(marker_path(new_dir));
@@ -1165,7 +1196,11 @@ pub fn rewrite_moved_paths(
                 existing_rows.sort_by(|a, b| {
                     let a_canonical = a.0 == new_key;
                     let b_canonical = b.0 == new_key;
-                    b_canonical.cmp(&a_canonical).then_with(|| a.cmp(b))
+                    // Canonical *last*: `merged_marker_value` prefers the
+                    // existing value it is handed, so the row merged last
+                    // wins for owner tokens. The canonical-head row is the
+                    // authoritative spelling readers look up.
+                    a_canonical.cmp(&b_canonical).then_with(|| a.cmp(b))
                 });
                 let mut final_value = value_json.clone();
                 for (_, existing_json) in &existing_rows {
@@ -1634,5 +1669,83 @@ mod tests {
             )
             .unwrap();
         assert!(rewritten.starts_with(new), "{rewritten:?}");
+    }
+
+    #[test]
+    fn canonical_owner_token_wins_marker_merge() {
+        let conn = crate::state::test_db();
+        let old = r"C:\Users\me\AppData\Roaming\app";
+        let new = r"C:\Users\me\AppData\Local\app";
+        let dir_suffix = |root: &str| format!(r"{root}\wallpapers\w");
+        let token = |value: &str| serde_json::json!(value).to_string();
+        let rows: Vec<(String, String)> = vec![
+            // The row being renamed (old root, non-canonical head).
+            (
+                format!("legacy:pending_delete_owner:{}", dir_suffix(old)),
+                token("stale-token"),
+            ),
+            // The authoritative canonical-head row readers look up.
+            (
+                format!("pending_delete_owner:{}", dir_suffix(new)),
+                token("authoritative-token"),
+            ),
+            // Another non-canonical spelling of the same new-root dir.
+            (
+                format!("other:pending_delete_owner:{}", dir_suffix(new)),
+                token("other-token"),
+            ),
+        ];
+        for (key, value) in &rows {
+            conn.execute(
+                "INSERT INTO settings (key, value_json) VALUES (?1, ?2)",
+                params![key, value],
+            )
+            .unwrap();
+        }
+        rewrite_moved_paths(&conn, Path::new(old), Path::new(new)).unwrap();
+        let canonical_key = format!("pending_delete_owner:{}", dir_suffix(new));
+        let merged: String = conn
+            .query_row(
+                "SELECT value_json FROM settings WHERE key = ?1",
+                [&canonical_key],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<String>(&merged).unwrap(),
+            "authoritative-token",
+            "the canonical row must merge last so its owner token wins"
+        );
+        let remaining: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM settings WHERE key LIKE '%pending_delete_owner%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 1, "all spellings merge into the canonical key");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_marker_refuses_a_preplanted_symlink_tmp() {
+        let root = temp("marker-symlink");
+        let new_dir = root.join("Local");
+        let old_dir = root.join("Roaming");
+        std::fs::create_dir_all(&new_dir).unwrap();
+        let victim = root.join("victim.txt");
+        std::fs::write(&victim, "victim").unwrap();
+        let tmp = new_dir.join(format!("{MIGRATION_MARKER}.tmp-{}", std::process::id()));
+        std::os::unix::fs::symlink(&victim, &tmp).unwrap();
+        assert!(
+            write_marker(&new_dir, &old_dir).is_err(),
+            "a symlink at the predictable tmp path must fail closed"
+        );
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "victim");
+        assert!(
+            !marker_path(&new_dir).exists(),
+            "no marker is written through the symlink"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

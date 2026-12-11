@@ -651,8 +651,15 @@ impl WallpaperHost {
         // disconnected target's entry was (or is about to be) pruned by
         // `retain_monitors`, and re-creating a phantom entry for it here
         // resurrected a monitor the prune just dropped (visible to
-        // snapshot readers until the next retain).
-        if !monitors.contains_key(target_id) && !connected.contains(target_id) {
+        // snapshot readers until the next retain). An empty connected set
+        // means retain has never run (unit tests, pre-priming applies), so
+        // it is unknown, not disconnected — fall back to materializing like
+        // the routed paths (`routed_entry_id` / `route_apply_locked`) do,
+        // or a pre-priming apply loses its routed source/wallpaper/uniforms.
+        if !monitors.contains_key(target_id)
+            && !connected.is_empty()
+            && !connected.contains(target_id)
+        {
             return false;
         }
         let rt = monitors
@@ -1051,13 +1058,20 @@ impl WallpaperHost {
         // onto that monitor when the entry is discarded/restored (see
         // `materialize_written`), with no generation/kind guard on that path, so a
         // stale fit there would undo this defaults change on materialization. Refresh
-        // `written` to the new global fit for every such entry regardless of its
-        // source's current kind or generation (the chain walk above only covers
-        // qualified same-source entries). `previous` snapshots belong to the source
-        // and keep their fit.
+        // `written` to the new global fit — but only when the entry's *source* was
+        // itself updated by this defaults change (the source is Photo and is in
+        // `affected`): `written` must keep describing what the source actually
+        // shows, or the restore guard (`written.matches(source)`) fails and the
+        // source strands unrestored. When the source is not a Photo it was not
+        // updated and its uniforms are stale by design (a scene's fit fields are
+        // not the photo globals); rewriting `written` to the new fit there would
+        // diverge it from the source — and `materialize_written` never copies
+        // `adjustments.fit_mode` anyway, so the rewritten fit_mode would be
+        // silently dropped on materialization while the uniforms half broke the
+        // guard. `previous` snapshots belong to the source and keep their fit.
         let (from_fit, to_fit, transition, fit_mode) = new_global_fit;
         for (key, entry) in stash.iter_mut() {
-            if affected.contains(&key.1) {
+            if affected.contains(&key.1) && affected.contains(&key.0) {
                 entry.written.uniforms.from_fit_mode = from_fit;
                 entry.written.uniforms.to_fit_mode = to_fit;
                 entry.written.uniforms.transition_mode = transition;
@@ -2539,6 +2553,75 @@ mod tests {
             host.monitor("A").unwrap().uniforms.to_fit_mode,
             truongpaper_renderer::FitMode::Stretch as u32
         );
+    }
+
+    #[test]
+    fn materialize_written_treats_an_empty_connected_set_as_unknown() {
+        let mut source_rt = MonitorRuntime::default();
+        source_rt.wallpaper_id = Some("w".to_string());
+        let written = SpanSourceSnapshot::of(&source_rt);
+        let key = ("S".to_string(), "T".to_string());
+        // Retain has never run: empty connected set is unknown, so a
+        // pre-priming routed write still materializes onto the absent target.
+        let mut monitors = HashMap::new();
+        assert!(WallpaperHost::materialize_written(
+            &mut monitors,
+            false,
+            &[],
+            &key,
+            &written
+        ));
+        assert_eq!(monitors["T"].wallpaper_id.as_deref(), Some("w"));
+        // A known connected set without the target is a disconnected target:
+        // refuse rather than resurrect a phantom entry.
+        let mut monitors = HashMap::new();
+        assert!(!WallpaperHost::materialize_written(
+            &mut monitors,
+            false,
+            &["S".to_string()],
+            &key,
+            &written
+        ));
+        assert!(monitors.is_empty());
+    }
+
+    #[test]
+    fn photo_defaults_do_not_rewrite_written_of_a_scene_sourced_entry() {
+        use crate::models::{IpcFitMode, IpcTransitionType};
+        let host = WallpaperHost::new();
+        // Span source is a scene (not updated by photo defaults); target is a photo.
+        host.set_runtime("S", scene(), UniversalAdjustments::default(), false);
+        host.set_photo("T", PathBuf::from("/photo.jpg"), None);
+        let source_before = host.monitor("S").unwrap();
+        let written = SpanSourceSnapshot::of(&source_before);
+        host.clobbered_span_source.lock().insert(
+            ("S".to_string(), "T".to_string()),
+            ClobberedSpanSource {
+                previous: Some(written.clone()),
+                written,
+                landed: false,
+                seq: 1,
+            },
+        );
+        host.update_photo_defaults(IpcFitMode::Fill, IpcTransitionType::Crossfade);
+        // The photo target took the new defaults...
+        assert_eq!(
+            host.monitor("T").unwrap().uniforms.to_fit_mode,
+            truongpaper_renderer::FitMode::Fill as u32
+        );
+        // ...the scene source did not...
+        let source_after = host.monitor("S").unwrap();
+        assert_eq!(
+            source_after.uniforms.to_fit_mode,
+            source_before.uniforms.to_fit_mode
+        );
+        // ...and the stash `written` still matches the source, so the restore
+        // guard can still recognise (and restore) it instead of stranding it.
+        let stash = host.clobbered_span_source.lock();
+        let entry = &stash[&("S".to_string(), "T".to_string())];
+        assert!(entry
+            .written
+            .matches_snapshot(&SpanSourceSnapshot::of(&source_after)));
     }
 
     #[test]

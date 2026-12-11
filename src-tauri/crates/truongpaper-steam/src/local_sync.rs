@@ -1011,19 +1011,28 @@ where
             // the provider so new libraries/content dirs are discovered too.
             if Instant::now() >= next_retry {
                 next_retry = Instant::now() + WATCH_RETRY_INTERVAL;
-                // Prune stale watches (root gone, or replaced at the same path):
-                // unwatch them and queue for re-add below, so a recreated root
-                // gets a live watch on this very tick.
+                // Provider roots for this tick, fetched ONCE: every
+                // retention decision below is bounded by this set.
+                let provider_roots: Vec<PathBuf> = roots_provider();
+                let provider_set: HashSet<&PathBuf> = provider_roots.iter().collect();
+                // Prune stale watches (root gone, replaced at the same
+                // path, or no longer returned by the provider): unwatch
+                // them and queue for re-add below ONLY when the provider
+                // still returns them, so a recreated root gets a live
+                // watch on this very tick while a root the provider
+                // dropped is forgotten instead of tombstoned forever.
                 let stale: Vec<PathBuf> = watched
                     .iter()
                     .filter(|dir| {
-                        #[cfg(any(unix, windows))]
-                        {
-                            !dir.is_dir() || dir_identity(dir) != watched_ids.get(*dir).copied()
-                        }
-                        #[cfg(not(any(unix, windows)))]
-                        {
-                            !dir.is_dir()
+                        !provider_set.contains(*dir) || {
+                            #[cfg(any(unix, windows))]
+                            {
+                                !dir.is_dir() || dir_identity(dir) != watched_ids.get(*dir).copied()
+                            }
+                            #[cfg(not(any(unix, windows)))]
+                            {
+                                !dir.is_dir()
+                            }
                         }
                     })
                     .cloned()
@@ -1035,11 +1044,18 @@ where
                     if let Err(err) = watcher.unwatch(&dir) {
                         tracing::warn!("failed to unwatch stale {}: {err}", dir.display());
                     }
-                    if !unwatched.contains(&dir) {
+                    if provider_set.contains(&dir) && !unwatched.contains(&dir) {
                         unwatched.push(dir);
                     }
                 }
-                for dir in roots_provider() {
+                // Bounded tombstones: `unwatched`/`still_unwatched`
+                // entries the provider no longer returns are dropped
+                // here (no per-tick stat forever, and a path recreated
+                // later is not watched unless it is a library root
+                // again). Entries queued by the remove-event prune
+                // between ticks survive only until this tick.
+                unwatched.retain(|dir| provider_set.contains(dir));
+                for dir in provider_roots {
                     if !watched.contains(&dir) && !unwatched.contains(&dir) {
                         unwatched.push(dir);
                     }
@@ -1047,12 +1063,35 @@ where
                 let mut still_unwatched = Vec::new();
                 for dir in unwatched.drain(..) {
                     if dir.is_dir() {
+                        // Capture the identity BEFORE `watch`: if the
+                        // root is replaced between the watch call and a
+                        // post-watch capture, the stored identity would
+                        // describe the replacement while the OS watch
+                        // sits on the old inode — and the stale check
+                        // above would then never re-watch (events on
+                        // the real root missed forever). Verify after
+                        // instead and re-watch on mismatch.
+                        #[cfg(any(unix, windows))]
+                        let id_before = dir_identity(&dir);
                         match watcher.watch(&dir, RecursiveMode::Recursive) {
                             Ok(()) => {
                                 #[cfg(any(unix, windows))]
-                                if let Some(id) = dir_identity(&dir) {
-                                    watched_ids.insert(dir.clone(), id);
+                                {
+                                    if id_before.is_some() && dir_identity(&dir) == id_before {
+                                        if let Some(id) = id_before {
+                                            watched_ids.insert(dir.clone(), id);
+                                        }
+                                        watched.insert(dir);
+                                    } else {
+                                        tracing::warn!(
+                                            "workshop root {} changed while it was being watched; will re-watch",
+                                            dir.display()
+                                        );
+                                        let _ = watcher.unwatch(&dir);
+                                        still_unwatched.push(dir);
+                                    }
                                 }
+                                #[cfg(not(any(unix, windows)))]
                                 watched.insert(dir);
                             }
                             Err(err) => {

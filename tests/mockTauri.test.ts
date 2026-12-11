@@ -113,6 +113,14 @@ describe('createMockBackend (browser preview)', () => {
     expect(wrapped[0]).toBeNull();
     expect(wrapped[1]).not.toBeNull();
     expect(wrapped).not.toEqual(atThird);
+    // The wrap is a real cycle, not a one-off reset: the FOURTH advance
+    // leaves the wrapped first item and returns to the workshop item
+    // (the second item). A non-wrapping advance that sticks on the first
+    // item after wrapping would pass the assertions above but fail here.
+    expect(backend.handle('playback_next', { monitorId: 'DISPLAY-1' })).toBeNull();
+    const fourth = tuple();
+    expect(fourth[0]).toBe('workshop:2841928371');
+    expect(monitor('DISPLAY-1').activeSource).toEqual({ kind: 'playlist', playlistId: 'demo-playlist-1' });
   });
 
   it('monitor_set_volume stores the f32-rounded value on that display only', () => {
@@ -126,6 +134,140 @@ describe('createMockBackend (browser preview)', () => {
     expect(volume('DISPLAY-1')).not.toBe(0.123456789);
     expect(volume('DISPLAY-2')).toBe(before2);
     expect(volume('DISPLAY-1')).not.toBe(before1);
+  });
+
+  it('wallpaper_set_lock_screen rejects blank, >256-BYTE and unconnected ids and a display with no still; accepts connected stills', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    // Positive: DISPLAY-2 shows a workshop wallpaper with a preview still.
+    expect(backend.handle('wallpaper_set_lock_screen', { monitorId: 'DISPLAY-2' })).toBeNull();
+    // Blank ids (Rust-trim: ASCII space and NBSP U+00A0 both trim to empty).
+    for (const blank of ['', '   ', '\u00a0\u00a0']) {
+      expect(() => backend.handle('wallpaper_set_lock_screen', { monitorId: blank }), JSON.stringify(blank)).toThrow(/Invalid monitor id/);
+    }
+    // >256 BYTES rejects as Invalid even though the id is also unconnected:
+    // 257 ASCII chars, and 129 two-byte chars (258 bytes, only 129 chars) —
+    // a char-count check would pass the second and report "not connected".
+    expect(() => backend.handle('wallpaper_set_lock_screen', { monitorId: 'x'.repeat(257) })).toThrow(/Invalid monitor id/);
+    expect(() => backend.handle('wallpaper_set_lock_screen', { monitorId: 'é'.repeat(129) })).toThrow(/Invalid monitor id/);
+    // Exactly 256 bytes passes the length gate and fails only the live check.
+    expect(() => backend.handle('wallpaper_set_lock_screen', { monitorId: 'x'.repeat(256) })).toThrow(/is not connected/);
+    // Unconnected (valid shape, unknown display).
+    expect(() => backend.handle('wallpaper_set_lock_screen', { monitorId: 'DISPLAY-UNKNOWN' })).toThrow(/Monitor 'DISPLAY-UNKNOWN' is not connected/);
+    // No still: a connected display with source none has neither an active
+    // wallpaper preview nor a current photo filePath to publish.
+    backend.handle('monitor_apply_wallpaper', { monitorId: 'DISPLAY-1', source: { kind: 'none' } });
+    expect(() => backend.handle('wallpaper_set_lock_screen', { monitorId: 'DISPLAY-1' })).toThrow(/no preview image/);
+    // Non-string id is a type rejection, not coerced.
+    expect(() => backend.handle('wallpaper_set_lock_screen', { monitorId: 42 })).toThrow(/Invalid monitor id/);
+  });
+
+  it('library_import_local returns the stored wallpaper item (video + scene) and rejects a blank path', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    const video = backend.handle('library_import_local', { path: '/Users/me/Videos/clip.mp4' }) as Record<string, unknown>;
+    // The command returns the imported WallpaperItem itself (not null/unit):
+    // a null return would pass the generic handles-without-throwing loop.
+    expect(video).toMatchObject({
+      wallpaperId: 'local:clip-00000000',
+      title: 'clip',
+      type: 'video',
+      installDir: '/mock/TruongPaper/local/clip-00000000',
+    });
+    expect((video.projectJson as { file?: unknown }).file).toBe('clip.mp4');
+    // And it is actually STORED: visible in the library list and backend state.
+    const listed = backend.handle('library_list_wallpapers') as Array<{ wallpaperId: string }>;
+    expect(listed.find((w) => w.wallpaperId === 'local:clip-00000000')).toBeTruthy();
+    expect(backend.state().wallpapers.some((w) => w.wallpaperId === 'local:clip-00000000')).toBe(true);
+    // A non-video path imports as a scene item.
+    const scene = backend.handle('library_import_local', { path: '/media/My Scene' }) as Record<string, unknown>;
+    expect(scene).toMatchObject({ wallpaperId: 'local:my-scene-00000000', title: 'My Scene', type: 'scene' });
+    expect((scene.projectJson as { file?: unknown }).file).toBe('scene.json');
+    expect(backend.state().wallpapers.some((w) => w.wallpaperId === 'local:my-scene-00000000')).toBe(true);
+    // Blank path rejects (the dialog-cancelled case) — with the backend's
+    // own message, distinct from the non-string type rejection.
+    expect(() => backend.handle('library_import_local', { path: '' })).toThrow(/Choose a folder or a video file/);
+    expect(() => backend.handle('library_import_local', { path: 42 })).toThrow(/path must be a string/);
+    expect(() => backend.handle('library_import_local', {})).toThrow(/path must be a string/);
+  });
+
+  it('backup_export/import return the desktop summary (counts from live state) and reject blank paths', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    const wallpapers = backend.state().wallpapers;
+    const favWallpapers = wallpapers.filter((w) => w.isFavorite).length;
+    const playlistCount = (backend.handle('playlist_list') as unknown[]).length;
+    const exported = backend.handle('backup_export', { path: '/tmp/truongpaper-backup.json' }) as Record<string, unknown>;
+    expect(exported).toEqual({
+      settings: true,
+      hotkeysSkipped: false,
+      refreshFailures: [],
+      playlists: playlistCount,
+      favorites: favWallpapers,
+      wallpapers: wallpapers.length,
+      missingWorkshopIds: [],
+    });
+    // Import of a "complete" backup: no missing workshop ids. (Favorites
+    // counts starred WALLPAPERS only — photo favorites are a separate
+    // restore pass and never add to the summary count.)
+    const importedComplete = backend.handle('backup_import', { path: '/tmp/complete-backup.json' }) as Record<string, unknown>;
+    expect(importedComplete).toEqual({
+      settings: true,
+      hotkeysSkipped: false,
+      refreshFailures: [],
+      playlists: playlistCount,
+      favorites: favWallpapers,
+      wallpapers: wallpapers.length,
+      missingWorkshopIds: [],
+    });
+    // Import of a partial backup reports the workshop ids it could not restore.
+    const importedPartial = backend.handle('backup_import', { path: '/tmp/truongpaper-backup.json' }) as Record<string, unknown>;
+    expect(importedPartial).toMatchObject({
+      settings: true,
+      hotkeysSkipped: false,
+      missingWorkshopIds: ['3800000001', '3800000002'],
+    });
+    // Blank-path rejects carry the backend's own per-command messages
+    // (Rust-trimmed: whitespace-only is blank), distinct from type rejects.
+    for (const blank of ['', '   ']) {
+      expect(() => backend.handle('backup_export', { path: blank }), `export ${JSON.stringify(blank)}`).toThrow(/Choose where to save the backup\./);
+      expect(() => backend.handle('backup_import', { path: blank }), `import ${JSON.stringify(blank)}`).toThrow(/Choose a backup file\./);
+    }
+    expect(() => backend.handle('backup_export', { path: 42 })).toThrow(/path must be a string/);
+    expect(() => backend.handle('backup_import', {})).toThrow(/path must be a string/);
+  });
+
+  it('playlist_save rejects mode/items mismatches (photos_only+workshop-only, workshop_only+photo-only) without storing', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    const beforeIds = (backend.handle('playlist_list') as Array<{ playlistId: string }>).map((p) => p.playlistId);
+    const save = (playlist: Record<string, unknown>) => () => backend.handle('playlist_save', { playlist });
+    // photos_only whose items are ALL workshop items: the mode allows none.
+    expect(save({
+      playlistId: 'mismatch-photos', name: 'Mismatch Photos', mode: 'photos_only', intervalSeconds: 60,
+      items: [{ kind: 'workshop', wallpaperId: 'workshop:2841928371' }],
+    })).toThrow(/no items its mode allows/);
+    // workshop_only whose items are ALL photo draws: likewise.
+    expect(save({
+      playlistId: 'mismatch-workshop', name: 'Mismatch Workshop', mode: 'workshop_only', intervalSeconds: 60,
+      items: [{ kind: 'photo_api_draw' }],
+    })).toThrow(/no items its mode allows/);
+    // Neither mismatch was stored.
+    const afterIds = (backend.handle('playlist_list') as Array<{ playlistId: string }>).map((p) => p.playlistId);
+    expect(afterIds).toEqual(beforeIds);
+    expect(afterIds).not.toContain('mismatch-photos');
+    expect(afterIds).not.toContain('mismatch-workshop');
+    // Positive controls: the same items under their matching (and mixed)
+    // modes save fine, so the rejects above are the mode/items pairing,
+    // not the item shapes themselves.
+    expect(save({
+      playlistId: 'ok-photos', name: 'OK Photos', mode: 'photos_only', intervalSeconds: 60,
+      items: [{ kind: 'photo_api_draw' }],
+    })).not.toThrow();
+    expect(save({
+      playlistId: 'ok-workshop', name: 'OK Workshop', mode: 'workshop_only', intervalSeconds: 60,
+      items: [{ kind: 'workshop', wallpaperId: 'workshop:2841928371' }],
+    })).not.toThrow();
+    expect(save({
+      playlistId: 'ok-mixed', name: 'OK Mixed', mode: 'mixed', intervalSeconds: 60,
+      items: [{ kind: 'workshop', wallpaperId: 'workshop:2841928371' }, { kind: 'photo_api_draw' }],
+    })).not.toThrow();
   });
 
   it('browse, public catalog, GPU adapters and memory usage return their pinned shapes/values', () => {
@@ -1556,6 +1698,73 @@ describe('createMockBackend (browser preview)', () => {
     // afterwards-submitted valid code has nothing waiting for it.
     backend.handle('steam_cancel_login');
     expect(() => backend.handle('steam_submit_2fa_code', { code: 'AB12C' })).toThrow(/No Steam sign-in is waiting/);
+  });
+
+  it('steam_logout clears the account, quiesces in-flight downloads, and settles pending credentials + QR logins as cancelled', async () => {
+    // Credentials leg (twin of the steam_cancel_login pin above): sign in
+    // for real (2FA finish), start a download and a SECOND pending login,
+    // then log out underneath both.
+    const queued: Array<() => void> = [];
+    const progress: Array<{ workshopId?: string; progressPercent: number; state: string }> = [];
+    const backend = createMockBackend(
+      (e, p) => { if (e === 'steam-download://progress') progress.push(p as never); },
+      (fn) => { queued.push(fn); }
+    );
+    const flush = () => { for (let step = queued.shift(); step; step = queued.shift()) step(); };
+    const firstLogin = backend.handle('steam_login_credentials', { username: 'ian', password: 'secret' }) as Promise<string>;
+    backend.handle('steam_submit_2fa_code', { code: 'AB12C' });
+    flush();
+    await expect(firstLogin).resolves.toBe('ian');
+    expect(backend.handle('steam_account')).toBe('ian');
+    // A download in flight (steps queued, none run) and a second pending
+    // credentials login — the state logout must quiesce/settle.
+    backend.handle('steam_download_workshop_item', { urlOrId: '3000000004' });
+    const pendingLogin = backend.handle('steam_login_credentials', { username: 'ian', password: 'secret' }) as Promise<string>;
+    let pendingOutcome: string | null = null;
+    void pendingLogin.then(
+      () => { pendingOutcome = 'resolved'; },
+      (err: Error) => { pendingOutcome = `rejected:${err.message}`; },
+    );
+    expect(backend.handle('steam_logout')).toBeNull();
+    // Account cleared.
+    expect(backend.handle('steam_account')).toBeNull();
+    // The pending credentials login SETTLED as cancelled (not left pending,
+    // not resolved into a signed-in account).
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(pendingOutcome).toBe('rejected:Steam sign-in was cancelled.');
+    expect(backend.handle('steam_account')).toBeNull();
+    // Downloads quiesced AND deregistered: a cancel lookup now misses, and
+    // flushing the queued steps emits nothing — above all no completed
+    // step and no library entry for the download.
+    expect(backend.handle('steam_cancel_download', { urlOrId: '3000000004' })).toBe(false);
+    const progressBeforeFlush = progress.length;
+    flush();
+    expect(progress.length).toBe(progressBeforeFlush);
+    expect(progress.some((p) => p.workshopId === '3000000004')).toBe(false);
+    expect(backend.state().wallpapers.some((w) => w.workshopId === '3000000004')).toBe(false);
+
+    // QR leg (separate backend): a pending QR login is likewise settled as
+    // cancelled by logout, and its scheduled matrix step never fires after.
+    const qrQueued: Array<() => void> = [];
+    const authEvents: string[] = [];
+    const qrBackend = createMockBackend(
+      (e) => { authEvents.push(e); },
+      (fn) => { qrQueued.push(fn); }
+    );
+    const qrLogin = qrBackend.handle('steam_login_qr', {}) as Promise<string>;
+    let qrOutcome: string | null = null;
+    void qrLogin.then(
+      () => { qrOutcome = 'resolved'; },
+      (err: Error) => { qrOutcome = `rejected:${err.message}`; },
+    );
+    expect(qrBackend.handle('steam_logout')).toBeNull();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(qrOutcome).toBe('rejected:Steam sign-in was cancelled.');
+    expect(qrBackend.handle('steam_account')).toBeNull();
+    for (let step = qrQueued.shift(); step; step = qrQueued.shift()) step();
+    expect(authEvents).not.toContain('steam-auth://qr-matrix');
   });
 
   it('normalizes zero-padded Workshop ids to the canonical id (the Rust rule)', () => {

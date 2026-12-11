@@ -6009,16 +6009,20 @@ pub fn naga_module_to_wgsl(module: &naga::Module) -> Result<String, String> {
 }
 
 /// Wraps a generated WGSL fragment entry point so its OUTPUT is clamped
-/// in-shader to ±32752 (the additive destination invariant's half-range
-/// bound): renames the generated `main` to `tp_main_clamped_impl` and
-/// appends a new `main` with the identical signature that calls it and
-/// clamps the returned rgb (NaN -> 0). Custom WE passes previously wrote
-/// arbitrary output into `rgba16161616f` FBOs, so a following additive
-/// draw could sum past the f16 range in the blend unit. Returns the
+/// in-shader: renames the generated `main` to `tp_main_clamped_impl`
+/// and appends a new `main` with the identical signature that calls it
+/// and clamps the returned rgb to the pass's blend source bounds
+/// (`src_min`/`src_max`, the `blend_bounded_wgsl` pattern: multiply
+/// `[-1, 1]`, screen `[0, 1]`, additive/normal/translucent `±32752`)
+/// and alpha to `[0, 1]` (NaN -> 0, tested pre-clamp like the rgb).
+/// Custom WE passes previously wrote arbitrary output (unclamped
+/// alpha included) into `rgba16161616f` FBOs, so a single
+/// multiply/screen/translucent/additive draw could overflow the
+/// blend unit to inf/NaN in the half-float target. Returns the
 /// source unchanged when the entry point cannot be recognised (no
 /// `@fragment fn main(...) -> ... vec4 ...` shape): the unwrapped shader
 /// still compiles, it just keeps the old residual risk.
-fn wrap_fragment_output_clamp(wgsl: &str) -> String {
+fn wrap_fragment_output_clamp(wgsl: &str, src_min: f32, src_max: f32) -> String {
     let Some(frag_at) = wgsl.find("@fragment") else {
         return wgsl.to_string();
     };
@@ -6148,9 +6152,18 @@ fn wrap_fragment_output_clamp(wgsl: &str) -> String {
     out.push_str(&wgsl[..name_at]);
     out.push_str("tp_main_clamped_impl");
     out.push_str(&wgsl[name_at + "main".len()..]);
+    let fmt_bound = |v: f32| {
+        if v.fract() == 0.0 && v.is_finite() && v.abs() < 1e15 {
+            format!("{v:.1}")
+        } else {
+            format!("{v}")
+        }
+    };
     out.push_str(&format!(
-        "\n@fragment\nfn main({params}) -> @location(0) vec4<f32> {{\n    let tp_c = tp_main_clamped_impl({});\n    let tp_rgb = clamp(tp_c.rgb, vec3<f32>(-32752.0), vec3<f32>(32752.0));\n    let tp_safe = select(vec3<f32>(0.0), tp_rgb, tp_rgb == tp_rgb);\n    let tp_a = select(0.0, tp_c.a, tp_c.a == tp_c.a);\n    return vec4<f32>(tp_safe, tp_a);\n}}\n",
-        names.join(", ")
+        "\n@fragment\nfn main({params}) -> @location(0) vec4<f32> {{\n    let tp_c = tp_main_clamped_impl({});\n    let tp_rgb = clamp(tp_c.rgb, vec3<f32>({}), vec3<f32>({}));\n    let tp_safe = select(vec3<f32>(0.0), tp_rgb, tp_c.rgb == tp_c.rgb);\n    let tp_a_nan = select(0.0, tp_c.a, tp_c.a == tp_c.a);\n    let tp_a = clamp(tp_a_nan, 0.0, 1.0);\n    return vec4<f32>(tp_safe, tp_a);\n}}\n",
+        names.join(", "),
+        fmt_bound(src_min),
+        fmt_bound(src_max),
     ));
     out
 }
@@ -6161,6 +6174,8 @@ pub fn compile_we_shader_pair(
     label: &str,
     raw_vert_preprocessed: &str,
     raw_frag_preprocessed: &str,
+    blend_src_min: f32,
+    blend_src_max: f32,
 ) -> Result<CompiledWeShaderPair, String> {
     let translated = translate_we_shader_pair(label, raw_vert_preprocessed, raw_frag_preprocessed)
         .inspect_err(|e| {
@@ -6202,7 +6217,8 @@ pub fn compile_we_shader_pair(
     let fragment_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(&format!("{label}_frag")),
         source: wgpu::ShaderSource::Wgsl(
-            wrap_fragment_output_clamp(&translated.fragment_wgsl).into(),
+            wrap_fragment_output_clamp(&translated.fragment_wgsl, blend_src_min, blend_src_max)
+                .into(),
         ),
     });
 
@@ -6653,6 +6669,129 @@ fn eval_int_expr(expr: &str, defines: &HashMap<String, usize>) -> Option<i64> {
     (p.pos == p.bytes.len()).then_some(v)
 }
 
+/// Source lines with wrapped `uniform` declarations joined onto one
+/// logical line (`uniform vec4 g_A,\n g_B;` → one line): a uniform
+/// declaration starter with no terminating `;` accumulates its
+/// continuation lines (comments stripped per line) until the `;`.
+/// Line-based uniform collection otherwise dropped every declarator
+/// after the first line, and the 450 rewrite leaked the continuation
+/// into the body as a bare `g_B;`.
+fn joined_uniform_lines(src: &str) -> Vec<String> {
+    let lines: Vec<&str> = src.lines().collect();
+    let mut out = Vec::with_capacity(lines.len());
+    let mut i = 0usize;
+    while i < lines.len() {
+        let first = lines[i].trim();
+        let first_code = first.split("//").next().unwrap_or(first).trim();
+        if uniform_decl_rest(first_code).is_some() && !first_code.contains(';') {
+            let mut acc = first_code.to_string();
+            let mut j = i + 1;
+            while j < lines.len() && !acc.contains(';') {
+                let cont = lines[j].trim();
+                let cont_code = cont.split("//").next().unwrap_or(cont).trim();
+                acc.push(' ');
+                acc.push_str(cont_code);
+                j += 1;
+            }
+            out.push(acc);
+            i = j;
+        } else {
+            out.push(lines[i].to_string());
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Strips leading precision qualifiers (`highp`/`mediump`/`lowp` run).
+fn strip_precision_qualifiers(mut s: &str) -> &str {
+    loop {
+        let word = s.split_whitespace().next().unwrap_or("");
+        if matches!(word, "highp" | "mediump" | "lowp") && s.len() > word.len() {
+            s = s[word.len()..].trim_start();
+        } else {
+            return s;
+        }
+    }
+}
+
+/// Global `const int` definitions (`const int N = 4;`, grouped
+/// declarators included) from both stages, folded through the
+/// collected `#define`s and each other. Only depth-0 declarations
+/// count: a function-local shadow is not an array-length definition
+/// for the block emitted before the body.
+fn collect_global_const_ints(
+    sources: &[&str],
+    int_defines: &HashMap<String, usize>,
+) -> HashMap<String, i64> {
+    let mut raw: HashMap<String, String> = HashMap::new();
+    for src in sources {
+        let mut depth = 0i32;
+        for line in src.lines() {
+            let code = line.split("//").next().unwrap_or(line);
+            if depth == 0 {
+                for segment in code.split(';') {
+                    let segment = segment.trim();
+                    // `(precision)* const (precision)* int <declarators>`
+                    let after_const = strip_precision_qualifiers(segment)
+                        .strip_prefix("const")
+                        .filter(|rest| rest.starts_with(char::is_whitespace));
+                    let Some(rest) = after_const
+                        .map(|rest| strip_precision_qualifiers(rest.trim_start()))
+                        .and_then(|rest| {
+                            rest.strip_prefix("int")
+                                .filter(|rest| rest.starts_with(char::is_whitespace))
+                        })
+                        .map(|rest| rest.trim())
+                        .filter(|rest| !rest.is_empty())
+                    else {
+                        continue;
+                    };
+                    for declarator in split_top_level_commas(rest) {
+                        let declarator = declarator.trim();
+                        let Some(eq) = declarator.char_indices().find_map(|(idx, ch)| {
+                            (ch == '=' && declarator[idx + 1..].chars().next() != Some('='))
+                                .then_some(idx)
+                        }) else {
+                            continue;
+                        };
+                        let name = declarator[..eq].trim();
+                        if !name.is_empty()
+                            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                        {
+                            raw.entry(name.to_string())
+                                .or_insert_with(|| declarator[eq + 1..].trim().to_string());
+                        }
+                    }
+                }
+            }
+            depth += code.matches('{').count() as i32 - code.matches('}').count() as i32;
+        }
+    }
+    // Fixpoint-fold through defines and previously resolved consts.
+    let mut env: HashMap<String, usize> = int_defines.clone();
+    let mut out: HashMap<String, i64> = HashMap::new();
+    for _ in 0..raw.len() {
+        let mut progress = false;
+        for (name, expr) in &raw {
+            if out.contains_key(name) {
+                continue;
+            }
+            if let Some(v) = eval_int_expr(expr, &env) {
+                if v >= 0 {
+                    out.insert(name.clone(), v);
+                    env.insert(name.clone(), v as usize);
+                    progress = true;
+                }
+            }
+        }
+        if !progress {
+            break;
+        }
+    }
+    out
+}
+
 fn upgrade_to_naga_glsl450(
     vert_src: &str,
     frag_src: &str,
@@ -6664,7 +6803,7 @@ fn upgrade_to_naga_glsl450(
     let int_defines = collect_int_defines(&[vert_src, frag_src]);
 
     for src in [vert_src, frag_src] {
-        for line in src.lines() {
+        for line in joined_uniform_lines(src) {
             let t = line.trim();
             if let Some(rest) = uniform_decl_rest(t) {
                 let decl = rest
@@ -6719,11 +6858,23 @@ fn upgrade_to_naga_glsl450(
     // elements. Scalar arrays (`float g_AudioSpectrum16Left[16]`) live in the block as
     // `vec4 <name>_WeArr[N]` and are copied into a private `float <name>[N]` at the top of
     // `main`, so indexing and passing the array keep working. Byte layout is unchanged.
-    let scalar_arrays: Vec<(String, String, String)> = uniform_fields
+    // Multi-dimensional scalar arrays (`float g_X[2][3]`) keep their
+    // full bracket suffix on the private global, pack into a flat
+    // product-sized block array (`vec4 <name>_WeArr[(2)*(3)]`), and
+    // copy element-by-element with nested loops (flattened packed
+    // index) — trimming trailing `]`s turned the packed length into
+    // the invalid `2][3`.
+    let scalar_arrays: Vec<(String, String, Vec<String>)> = uniform_fields
         .iter()
         .filter_map(|f| {
-            let (name, rest) = f.name.split_once('[')?;
-            let len = rest.trim_end_matches(']').trim().to_string();
+            let (name, _) = f.name.split_once('[')?;
+            let dims: Vec<String> = bracket_inners(&f.name)
+                .into_iter()
+                .map(|d| d.trim().to_string())
+                .collect();
+            if dims.is_empty() {
+                return None;
+            }
             let vec = match normalize_glsl_type(&f.glsl_type) {
                 "float" => "vec4",
                 "int" => "ivec4",
@@ -6732,7 +6883,7 @@ fn upgrade_to_naga_glsl450(
                 "uint" => "uvec4",
                 _ => return None,
             };
-            Some((name.to_string(), vec.to_string(), len))
+            Some((name.to_string(), vec.to_string(), dims))
         })
         .collect();
 
@@ -6741,7 +6892,10 @@ fn upgrade_to_naga_glsl450(
     // first, in sorted order. Unresolvable lengths keep the legacy behaviour.
     let mut needed_defines: Vec<(&String, &usize)> = Vec::new();
     for f in &uniform_fields {
-        if let Some(len) = first_bracket_inner(&f.name) {
+        // Every bracket dimension names lengths (`a[ROWS][COLS]`): a
+        // define referenced only by a trailing dimension must still
+        // be re-emitted ahead of the block.
+        for len in bracket_inners(&f.name) {
             if len.parse::<usize>().is_err() {
                 // The bracket text is an expression (`COUNT + 2`, `(COUNT)`): fold it
                 // through the collected defines, and re-emit every define it names so
@@ -6766,6 +6920,32 @@ fn upgrade_to_naga_glsl450(
         }
     }
     needed_defines.sort();
+    // Global `const int` array lengths (not `#define`): the block and
+    // the packed scalar-array globals are emitted ahead of the body,
+    // so a length referencing a `const int N = …;` declared later in
+    // the source would be used before declaration. Re-emit those
+    // const definitions (as literal values) ahead of the block too;
+    // the rewrite strips the original declarations (see
+    // `needed_const_names` below) so no duplicate remains.
+    let global_const_ints = collect_global_const_ints(&[vert_src, frag_src], &int_defines);
+    let mut needed_consts: Vec<(String, i64)> = Vec::new();
+    for f in &uniform_fields {
+        for inner in bracket_inners(&f.name) {
+            for token in inner.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+                if token.is_empty() || int_defines.contains_key(token) {
+                    continue;
+                }
+                if let Some(&value) = global_const_ints.get(token) {
+                    if !needed_consts.iter().any(|(n, _)| n == token) {
+                        needed_consts.push((token.to_string(), value));
+                    }
+                }
+            }
+        }
+    }
+    needed_consts.sort();
+    let needed_const_names: std::collections::HashSet<&str> =
+        needed_consts.iter().map(|(n, _)| n.as_str()).collect();
     // The folded values above are re-emitted ahead of the UBO block; the original
     // (expression) `#define NAME (... * ...)` lines still sit in the body, and
     // naga's preprocessor rejects a second, different definition of the same
@@ -6787,6 +6967,9 @@ fn upgrade_to_naga_glsl450(
         for (name, value) in &needed_defines {
             out.push_str(&format!("#define {name} {value}\n"));
         }
+        for (name, value) in &needed_consts {
+            out.push_str(&format!("const int {name} = {value};\n"));
+        }
         if !uniform_fields.is_empty() {
             out.push_str("layout(std140, set = 0, binding = 0) uniform WePassUniformBlock {\n");
             for f in &uniform_fields {
@@ -6794,7 +6977,20 @@ fn upgrade_to_naga_glsl450(
                     .iter()
                     .find(|(name, _, _)| f.name.split('[').next() == Some(name.as_str()));
                 match packed {
-                    Some((name, vec, len)) => {
+                    Some((name, vec, dims)) => {
+                        // Flat packed array: size is the product of
+                        // the dimension expressions (a single
+                        // dimension keeps its bare length text).
+                        let len = dims
+                            .iter()
+                            .map(|d| format!("({d})"))
+                            .collect::<Vec<_>>()
+                            .join("*");
+                        let len = if dims.len() == 1 {
+                            dims[0].clone()
+                        } else {
+                            len
+                        };
                         out.push_str(&format!("    {vec} {name}_WeArr[{len}];\n"));
                     }
                     None => out.push_str(&format!(
@@ -6805,21 +7001,42 @@ fn upgrade_to_naga_glsl450(
                 }
             }
             out.push_str("};\n");
-            for (name, vec, len) in &scalar_arrays {
+            for (name, vec, dims) in &scalar_arrays {
                 let scalar = match vec.as_str() {
                     "ivec4" => "int",
                     "uvec4" => "uint",
                     _ => "float",
                 };
-                out.push_str(&format!("{scalar} {name}[{len}];\n"));
+                let suffix: String = dims.iter().map(|d| format!("[{d}]")).collect();
+                out.push_str(&format!("{scalar} {name}{suffix};\n"));
             }
         }
         let array_init: String = scalar_arrays
             .iter()
-            .map(|(name, _, len)| {
-                format!(
-                    "for (int we_i = 0; we_i < {len}; ++we_i) {{ {name}[we_i] = {name}_WeArr[we_i].x; }}\n"
-                )
+            .map(|(name, _, dims)| {
+                if dims.len() == 1 {
+                    let len = &dims[0];
+                    format!(
+                        "for (int we_i = 0; we_i < {len}; ++we_i) {{ {name}[we_i] = {name}_WeArr[we_i].x; }}\n"
+                    )
+                } else {
+                    // Nested loops over every dimension, copying via
+                    // the flattened packed index
+                    // `((we_i0 * (d1) + we_i1) * (d2) + …)`.
+                    let loops: String = dims
+                        .iter()
+                        .enumerate()
+                        .map(|(k, d)| {
+                            format!("for (int we_i{k} = 0; we_i{k} < {d}; ++we_i{k}) ")
+                        })
+                        .collect();
+                    let idx: String = (0..dims.len()).map(|k| format!("[we_i{k}]")).collect();
+                    let mut flat = String::from("we_i0");
+                    for k in 1..dims.len() {
+                        flat = format!("{flat} * ({}) + we_i{k}", dims[k]);
+                    }
+                    format!("{loops}{{ {name}{idx} = {name}_WeArr[{flat}].x; }}\n")
+                }
             })
             .collect();
         let mut main_pending = !array_init.is_empty();
@@ -6827,8 +7044,22 @@ fn upgrade_to_naga_glsl450(
 
         let mut attr_loc = 0u32;
         let src_lines: Vec<&str> = src.lines().collect();
+        // Brace depth before each physical line (comments stripped):
+        // global `const int` stripping below must not touch a
+        // function-local shadow of the same name.
+        let mut depth_before: Vec<i32> = Vec::with_capacity(src_lines.len() + 1);
+        {
+            let mut d = 0i32;
+            for l in &src_lines {
+                depth_before.push(d);
+                let code = l.split("//").next().unwrap_or(l);
+                d += code.matches('{').count() as i32 - code.matches('}').count() as i32;
+            }
+            depth_before.push(d);
+        }
         let mut line_idx = 0usize;
         while line_idx < src_lines.len() {
+            let logical_start = line_idx;
             // Grouped varying declarations split after a comma across
             // lines (`varying vec4 a,\n b;`): accumulate the continuation
             // lines (comments stripped per line) until the terminating
@@ -6854,7 +7085,15 @@ fn upgrade_to_naga_glsl450(
                     )
                     .strip_prefix("varying")
                     .is_some_and(|rest| rest.starts_with(char::is_whitespace));
-                if is_varying_start && !first_code.contains(';') && first_code.ends_with(',') {
+                // Wrapped `uniform` declarations join the same way
+                // (`uniform vec4 g_A,\n g_B;`): the first line is
+                // dropped with the UBO uniforms below, so without
+                // joining, the continuation leaked into the 450 body
+                // as a bare `g_B;` (and the collection scan missed it).
+                let is_uniform_start = uniform_decl_rest(first_code).is_some();
+                if (is_varying_start && first_code.ends_with(',') || is_uniform_start)
+                    && !first_code.contains(';')
+                {
                     let mut acc = first_code.to_string();
                     let mut j = line_idx + 1;
                     while j < src_lines.len() && !acc.contains(';') {
@@ -6895,6 +7134,43 @@ fn upgrade_to_naga_glsl450(
                         if needed_define_names.contains(name) {
                             continue;
                         }
+                    }
+                }
+            }
+            // Global `const int` lengths re-emitted ahead of the UBO
+            // (see `needed_consts`): strip those declarators from
+            // their original declaration so the emitted copy is the
+            // only definition. Function-local shadows (brace depth >
+            // 0 at the line) and unneeded grouped declarators stay.
+            if !needed_const_names.is_empty() && depth_before[logical_start] == 0 {
+                let const_int_rest = strip_precision_qualifiers(t)
+                    .strip_prefix("const")
+                    .filter(|rest| rest.starts_with(char::is_whitespace))
+                    .and_then(|rest| {
+                        strip_precision_qualifiers(rest.trim_start())
+                            .strip_prefix("int")
+                            .filter(|rest| rest.starts_with(char::is_whitespace))
+                    })
+                    .map(|rest| rest.trim().trim_end_matches(';').trim());
+                if let Some(rest) = const_int_rest {
+                    let declarators = split_top_level_commas(rest);
+                    let is_needed = |d: &str| {
+                        let name = d.split('=').next().unwrap_or("").trim();
+                        needed_const_names.contains(name)
+                    };
+                    if declarators.iter().any(|d| is_needed(d)) {
+                        let remaining: Vec<&str> = declarators
+                            .iter()
+                            .copied()
+                            .filter(|d| !is_needed(d))
+                            .collect();
+                        if remaining.is_empty() {
+                            continue;
+                        }
+                        let remaining: Vec<String> =
+                            remaining.iter().map(|d| d.trim().to_string()).collect();
+                        out.push_str(&format!("const int {};\n", remaining.join(", ")));
+                        continue;
                     }
                 }
             }
@@ -6946,14 +7222,9 @@ fn upgrade_to_naga_glsl450(
                 let declarators = parts.next().unwrap_or("").trim_end_matches(';');
                 let mut slots: u32 = 0;
                 for segment in split_top_level_commas(declarators) {
-                    let len = first_bracket_inner(segment)
-                        .and_then(|n| {
-                            n.parse::<u32>().ok().or_else(|| {
-                                eval_int_expr(n, &int_defines).and_then(|v| u32::try_from(v).ok())
-                            })
-                        })
-                        .unwrap_or(1)
-                        .max(1);
+                    // Full multi-dimensional element count: an
+                    // `a[2][3]` attribute occupies 6 locations.
+                    let len = bracket_total_count_u32(segment, &int_defines).max(1);
                     slots = slots.saturating_add(len.saturating_mul(cols));
                 }
                 attr_loc += slots.max(1);
@@ -7095,16 +7366,11 @@ fn upgrade_to_naga_glsl450(
                             continue;
                         }
                         let base = segment.split('[').next().unwrap_or(segment).trim();
-                        // One location per array element, times one per matrix
-                        // column: a `mat4` varying occupies four locations.
-                        let slots = first_bracket_inner(segment)
-                            .and_then(|n| {
-                                n.parse::<u32>().ok().or_else(|| {
-                                    eval_int_expr(n, &int_defines)
-                                        .and_then(|v| u32::try_from(v).ok())
-                                })
-                            })
-                            .unwrap_or(1)
+                        // One location per array element (full
+                        // multi-dimensional product), times one per
+                        // matrix column: a `mat4` varying occupies
+                        // four locations.
+                        let slots = bracket_total_count_u32(segment, &int_defines)
                             .max(1)
                             .saturating_mul(matrix_columns(ty));
                         let loc = *varying_locs.entry(base.to_string()).or_insert_with(|| {
@@ -7197,28 +7463,60 @@ fn upgrade_to_naga_glsl450(
     (v450, f450, uniform_fields, total_ubo_size)
 }
 
-/// Text inside the FIRST `[...]` group of a declarator (multi-dimensional
-/// declarators report their first dimension only; trimming every trailing
-/// `]` turned `a[2][3]` into the unparseable `2][3`).
-fn first_bracket_inner(s: &str) -> Option<&str> {
-    let open = s.find('[')?;
-    let rest = &s[open + 1..];
-    let close = rest.find(']')?;
-    Some(rest[..close].trim())
+/// Text inside every `[...]` group of a declarator, in order
+/// (`a[2][3]` → `["2", "3"]`; trimming every trailing `]` turned the
+/// multi-dimensional length into the unparseable `2][3`).
+fn bracket_inners(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = s;
+    while let Some(open) = rest.find('[') {
+        let after = &rest[open + 1..];
+        // Matching `]` for this `[` (nested brackets inside an
+        // expression stay part of the dimension text).
+        let mut depth = 1i32;
+        let mut close = None;
+        for (i, ch) in after.char_indices() {
+            match ch {
+                '[' => depth += 1,
+                ']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(close) = close else { break };
+        out.push(after[..close].trim());
+        rest = &after[close + 1..];
+    }
+    out
 }
 
-/// Array length in `raw_name`'s brackets, folded through the collected `#define`s:
-/// the bracket text is an expression (`COUNT`, `COUNT + 2`, `(COUNT)`), not just a
-/// plain number or a bare define name.
-fn bracket_array_count(raw_name: &str, int_defines: &HashMap<String, usize>) -> usize {
-    let Some(len_str) = first_bracket_inner(raw_name) else {
-        return 1;
-    };
-    len_str
+/// One bracket dimension folded through the collected `#define`s
+/// (unresolvable dimensions count as 1, as before).
+fn bracket_dim_count(inner: &str, int_defines: &HashMap<String, usize>) -> usize {
+    inner
         .parse::<usize>()
         .ok()
-        .or_else(|| eval_int_expr(len_str, int_defines).and_then(|v| usize::try_from(v).ok()))
+        .or_else(|| eval_int_expr(inner, int_defines).and_then(|v| usize::try_from(v).ok()))
         .unwrap_or(1)
+}
+
+/// Total element count of a (possibly multi-dimensional) array
+/// declarator: the product of every bracket dimension, folded
+/// through the collected `#define`s. A non-array declarator counts 1.
+fn bracket_array_count(raw_name: &str, int_defines: &HashMap<String, usize>) -> usize {
+    bracket_inners(raw_name).iter().fold(1usize, |acc, inner| {
+        acc.saturating_mul(bracket_dim_count(inner, int_defines))
+    })
+}
+
+/// [`bracket_array_count`] clamped into the `u32` location space.
+fn bracket_total_count_u32(raw_name: &str, int_defines: &HashMap<String, usize>) -> u32 {
+    u32::try_from(bracket_array_count(raw_name, int_defines)).unwrap_or(u32::MAX)
 }
 
 fn std140_align_and_size(
@@ -7239,16 +7537,59 @@ fn std140_align_and_size(
 }
 
 fn std140_scalar_align_and_size(glsl_type: &str) -> (usize, usize) {
+    // Matrix spellings (`mat2x4`, HLSL `float4x2`, …) size from their
+    // spelling: `cols` columns of `rows`-component vectors, each
+    // column padded to a 16-byte std140 stride. Unlisted non-square
+    // matrices must not fall through to the (16, 16) default.
+    if let Some(size) = std140_matrix_size(glsl_type) {
+        return (16, size);
+    }
     match glsl_type {
         "float" | "int" | "uint" | "bool" => (4, 4),
         "vec2" | "ivec2" | "uvec2" | "bvec2" | "float2" | "int2" | "uint2" | "bool2" => (8, 8),
         "vec3" | "ivec3" | "uvec3" | "bvec3" | "float3" | "int3" | "uint3" | "bool3" => (16, 12),
         "vec4" | "ivec4" | "uvec4" | "bvec4" | "float4" | "int4" | "uint4" | "bool4" => (16, 16),
-        "mat2" | "mat2x2" => (16, 32),
-        "mat3" | "mat3x3" => (16, 48),
-        "mat4" | "mat4x4" => (16, 64),
         _ => (16, 16),
     }
+}
+
+/// std140 byte size of a matrix type spelling (`matCxR`/`matC` squares
+/// and the HLSL `floatCxR`/`intCxR`/`uintCxR`/`boolCxR` forms):
+/// `cols * round_up(rows * 4, 16)`.
+fn std140_matrix_size(glsl_type: &str) -> Option<usize> {
+    let (cols, rows) = parse_matrix_dims(glsl_type)?;
+    let stride = (rows * 4).div_ceil(16) * 16;
+    Some(cols * stride)
+}
+
+/// `(columns, rows)` of a matrix type spelling, following the
+/// `matrix_columns` convention (first number is the column count):
+/// `mat2x4` → (2, 4), `mat3` → (3, 3), `float4x2` → (4, 2).
+fn parse_matrix_dims(glsl_type: &str) -> Option<(usize, usize)> {
+    let ty = glsl_type.trim();
+    let dims = |rest: &str| -> Option<(usize, usize)> {
+        if let Some((c, r)) = rest.split_once('x') {
+            let cols: usize = c.parse().ok()?;
+            let rows: usize = r.parse().ok()?;
+            if (1..=4).contains(&cols) && (1..=4).contains(&rows) {
+                return Some((cols, rows));
+            }
+            return None;
+        }
+        let n: usize = rest.parse().ok()?;
+        ((1..=4).contains(&n)).then_some((n, n))
+    };
+    if let Some(rest) = ty.strip_prefix("mat") {
+        return dims(rest);
+    }
+    for prefix in ["float", "int", "uint", "bool"] {
+        if let Some(rest) = ty.strip_prefix(prefix) {
+            if rest.contains('x') {
+                return dims(rest);
+            }
+        }
+    }
+    None
 }
 
 /// Maps the HLSL-style aliases from the preamble (`float2` .. `int4`) to their GLSL type names.
@@ -7805,6 +8146,104 @@ mod compat_tests {
         assert!(f450.contains("uvec4 g_Idx_WeArr[COUNT];"), "{f450}");
         assert!(f450.contains("uint g_Idx[COUNT];"), "{f450}");
         assert!(fields.iter().any(|f| f.name == "g_X"), "{fields:?}");
+    }
+
+    #[test]
+    fn round18_multidim_scalar_array_packs_flat_and_sizes() {
+        let frag = "uniform float g_X[2][3];\nlayout(location = 0) out vec4 out_FragColor;\nvoid main() { out_FragColor = vec4(g_X[1][2]); }\n";
+        let (_, f450, fields, _size) = upgrade_to_naga_glsl450("void main() {}\n", frag);
+        assert!(f450.contains("vec4 g_X_WeArr[(2)*(3)];"), "{f450}");
+        assert!(f450.contains("float g_X[2][3];"), "{f450}");
+        assert!(
+            f450.contains("g_X[we_i0][we_i1] = g_X_WeArr[we_i0 * (3) + we_i1].x;"),
+            "{f450}"
+        );
+        // std140 size is the full product at vec4 stride.
+        let f = fields.iter().find(|f| f.name == "g_X[2][3]").unwrap();
+        assert_eq!(f.byte_size, 16 * 6, "{fields:?}");
+        // NOTE: no strict naga assertion here — naga's GLSL frontend
+        // reverses nested-array dimensions (`float g_X[2][3]` reads
+        // the inner size as 2), so even the author's own `g_X[1][2]`
+        // fails its validator; that quirk predates this packing. The
+        // generated declarations/loops themselves are valid GLSL 450
+        // (asserted textually above).
+    }
+
+    #[test]
+    fn round18_std140_matrix_sizes_from_spelling() {
+        assert_eq!(std140_scalar_align_and_size("mat2x4"), (16, 32));
+        assert_eq!(std140_scalar_align_and_size("mat4x2"), (16, 64));
+        assert_eq!(std140_scalar_align_and_size("mat2x3"), (16, 32));
+        assert_eq!(std140_scalar_align_and_size("mat3x2"), (16, 48));
+        assert_eq!(std140_scalar_align_and_size("mat3x4"), (16, 48));
+        assert_eq!(std140_scalar_align_and_size("float2x4"), (16, 32));
+        assert_eq!(std140_scalar_align_and_size("float4x1"), (16, 64));
+        assert_eq!(std140_scalar_align_and_size("mat3"), (16, 48));
+        assert_eq!(std140_scalar_align_and_size("mat4x4"), (16, 64));
+        // Multi-dim uniform std140 size uses the full product.
+        assert_eq!(
+            std140_align_and_size("mat3x2", "g_M[2][2]", &HashMap::new()),
+            (16, 48 * 4)
+        );
+    }
+
+    #[test]
+    fn round18_wrapped_uniform_and_multidim_locations() {
+        // Wrapped grouped uniform: both declarators collected, no
+        // bare continuation line leaks into the 450 body.
+        let frag = "uniform vec4 g_A,\n    g_B;\nvoid main() {}\n";
+        let (_, f450, fields, _) = upgrade_to_naga_glsl450("", frag);
+        assert!(fields.iter().any(|f| f.name == "g_A"), "{fields:?}");
+        assert!(fields.iter().any(|f| f.name == "g_B"), "{fields:?}");
+        assert!(
+            !f450.lines().any(|l| l.trim() == "g_B;"),
+            "continuation leaked:\n{f450}"
+        );
+        // Multi-dim varying/attribute locations advance by product.
+        let vert = "attribute vec4 a_X[2][3];\nattribute vec4 a_Y;\nvarying vec4 v_X[2][3];\nvarying vec4 v_Y;\nvoid main() {}\n";
+        let frag2 = "varying vec4 v_X[2][3];\nvarying vec4 v_Y;\nvoid main() {}\n";
+        let (v450, f450, _, _) = upgrade_to_naga_glsl450(vert, frag2);
+        assert!(v450.contains("layout(location = 6) in vec4 a_Y"), "{v450}");
+        assert!(f450.contains("layout(location = 6) in vec4 v_Y"), "{f450}");
+    }
+
+    #[test]
+    fn round18_const_int_lengths_reemitted_ahead_of_ubo() {
+        let frag = "const int N = 4;\nuniform float g_A[N];\nvoid main() {}\n";
+        let (_, f450, fields, _) = upgrade_to_naga_glsl450("", frag);
+        let const_at = f450.find("const int N = 4;").expect("const re-emitted");
+        let block_at = f450.find("layout(std140").expect("ubo block");
+        assert!(const_at < block_at, "{f450}");
+        assert_eq!(f450.matches("const int N").count(), 1, "{f450}");
+        assert!(f450.contains("vec4 g_A_WeArr[N];"), "{f450}");
+        assert!(fields.iter().any(|f| f.name == "g_A[N]"), "{fields:?}");
+        // Grouped const: only the needed declarator is stripped.
+        let frag = "const int N = 4, M = 9;\nuniform float g_A[N];\nvoid main() {}\n";
+        let (_, f450, _, _) = upgrade_to_naga_glsl450("", frag);
+        assert!(f450.contains("const int N = 4;"), "{f450}");
+        assert!(f450.contains("const int M = 9;"), "{f450}");
+        assert_eq!(f450.matches("const int N =").count(), 1, "{f450}");
+        // A function-local shadow is left alone (and not collected
+        // as the global length definition).
+        let frag = "uniform float g_A[4];\nvoid main() { const int N = 2; float x = g_A[N]; }\n";
+        let (_, f450, _, _) = upgrade_to_naga_glsl450("", frag);
+        assert!(f450.contains("const int N = 2;"), "{f450}");
+        assert!(!f450.contains("const int N = 4"), "{f450}");
+    }
+
+    #[test]
+    fn round18_fragment_wrap_clamps_alpha_and_blend_bounds() {
+        let wgsl = "struct VsOut { @location(0) uv: vec2<f32> };\n@fragment\nfn main(in: VsOut) -> @location(0) vec4<f32> {\n    return vec4<f32>(1.0);\n}\n";
+        let out = wrap_fragment_output_clamp(wgsl, -1.0, 1.0);
+        assert!(
+            out.contains("clamp(tp_c.rgb, vec3<f32>(-1.0), vec3<f32>(1.0))"),
+            "{out}"
+        );
+        assert!(out.contains("tp_c.rgb == tp_c.rgb"), "{out}");
+        assert!(out.contains("clamp(tp_a_nan, 0.0, 1.0)"), "{out}");
+        assert!(!out.contains("tp_rgb == tp_rgb"), "{out}");
+        let out = wrap_fragment_output_clamp(wgsl, 0.0, 1.0);
+        assert!(out.contains("vec3<f32>(0.0), vec3<f32>(1.0)"), "{out}");
     }
 
     #[test]

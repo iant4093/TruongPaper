@@ -36,12 +36,23 @@ function hasSelection(field: Editable): boolean {
 /** Replaces the field's selection with `text` the way typing would (React sees the change). */
 function insertText(field: Editable, text: string) {
   field.focus();
-  if (!document.execCommand('insertText', false, text)) {
-    const start = field.selectionStart ?? field.value.length;
-    const end = field.selectionEnd ?? start;
+  let inserted = false;
+  try { inserted = document.execCommand('insertText', false, text); } catch { inserted = false; }
+  if (inserted) return;
+  // Number/email (and similar) inputs have no usable selection/setRangeText API:
+  // reading selectionStart or calling setRangeText throws InvalidStateError
+  // (or yields null) there, which used to surface as a spurious "Could not
+  // paste". Fall back to writing the value directly for those; textable
+  // fields keep the selection-replacing behavior above the fallback.
+  try {
+    const start = field.selectionStart;
+    const end = field.selectionEnd;
+    if (start === null || end === null) throw new Error('selection API unavailable');
     field.setRangeText(text, start, end, 'end');
-    field.dispatchEvent(new Event('input', { bubbles: true }));
+  } catch {
+    field.value = text;
   }
+  field.dispatchEvent(new Event('input', { bubbles: true }));
 }
 
 /** Menu entries for a right-click on `target`. */

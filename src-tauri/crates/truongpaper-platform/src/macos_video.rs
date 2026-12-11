@@ -477,6 +477,44 @@ fn standardized_preferred_transform(
     (standardized, render_size)
 }
 
+/// Whether `size` may be handed to `AVMutableVideoComposition.renderSize` and
+/// installed via `AVPlayerItem.setVideoComposition:`. The SDK documents that
+/// the `videoComposition` setter throws `NSInvalidArgumentException` when
+/// `renderSize` is less than or equal to zero (AVPlayerItem.h), and an
+/// uncaught throw here terminates the app — so a non-finite or non-positive
+/// dimension must never reach the setter.
+fn render_size_is_usable(size: VideoSize) -> bool {
+    size.width.is_finite() && size.height.is_finite() && size.width > 0.0 && size.height > 0.0
+}
+
+/// The standardized transform/render size for `transform` at `natural`, or
+/// `None` when the file-provided transform is singular or degenerate: a
+/// non-finite linear part, a zero determinant (the coded rect collapses to
+/// a segment or a point — including diagonal collapses whose width/height
+/// ranges are both positive), or a resulting render size that is not
+/// finite and positive on both axes. A singular linear part can also
+/// standardize to a zero render size (all-zero linear part), which is
+/// exactly the `setVideoComposition:` throw above. Callers fall back to
+/// the uncomposed (coded-orientation) item instead of installing it.
+fn usable_composition_transform(
+    transform: AffineTransform,
+    natural: VideoSize,
+) -> Option<(AffineTransform, VideoSize)> {
+    if !(transform.a.is_finite()
+        && transform.b.is_finite()
+        && transform.c.is_finite()
+        && transform.d.is_finite())
+    {
+        return None;
+    }
+    let determinant = transform.a * transform.d - transform.b * transform.c;
+    if !determinant.is_finite() || determinant == 0.0 {
+        return None;
+    }
+    let (standardized, render_size) = standardized_preferred_transform(transform, natural);
+    render_size_is_usable(render_size).then_some((standardized, render_size))
+}
+
 /// Applies the first video track's `preferredTransform` (rotation/flip metadata) through an
 /// `AVMutableVideoComposition`, so frames come out upright at the composition render size.
 /// Best-effort: any missing piece leaves the item uncomposed (coded orientation).
@@ -540,6 +578,18 @@ fn apply_preferred_transform(item: &AnyObject) -> bool {
         {
             return false;
         }
+        // Singular/degenerate preferred transforms (zero determinant or a
+        // zero render size after standardization) must skip the composition
+        // entirely: `setVideoComposition:` throws an uncaught
+        // `NSInvalidArgumentException` for a non-positive render size (see
+        // `render_size_is_usable`), terminating the app on a crafted MP4.
+        // Skipping is a *resolved* fallback (coded orientation stays), not
+        // a retryable "not loaded yet" — the file's transform cannot change,
+        // so returning `false` here would re-walk the tracks every frame.
+        let Some((standardized, render_size)) = usable_composition_transform(transform, natural)
+        else {
+            return true;
+        };
         // Verified against the SDK's AVVideoComposition.h: the mutable factory is
         // `+[AVMutableVideoComposition videoComposition]` (instructions/render size
         // are set manually below). There is no `videoCompositionWithAsset:applyingCuts:`
@@ -562,12 +612,12 @@ fn apply_preferred_transform(item: &AnyObject) -> bool {
         let Some(layer_instruction) = layer_instruction else {
             return false;
         };
-        // Standardize tx/ty against the natural size (see
+        // The standardized transform/render size were computed and validated
+        // above (`usable_composition_transform`, built on
         // `standardized_preferred_transform`): the file's translation is
         // unreliable across the 8 orientations, and the render size below
         // is the transformed range, so the instruction transform must map
         // the coded rect into exactly that range.
-        let (standardized, render_size) = standardized_preferred_transform(transform, natural);
         let _: () = msg_send![&*layer_instruction, setTransform: standardized, atTime: kCMTimeZero];
         let layer_array: Option<Retained<AnyObject>> =
             msg_send![class!(NSArray), arrayWithObject: &*layer_instruction];
@@ -582,6 +632,12 @@ fn apply_preferred_transform(item: &AnyObject) -> bool {
             return false;
         };
         let _: () = msg_send![&*composition, setInstructions: &*instructions];
+        // Re-validate at the setter: `setVideoComposition:` below throws for
+        // a non-positive render size, and nothing between the validation
+        // above and here may smuggle a degenerate size back in.
+        if !render_size_is_usable(render_size) {
+            return true;
+        }
         let _: () = msg_send![&*composition, setRenderSize: render_size];
         // `videoComposition` returns frameDuration = kCMTimeZero; without an
         // explicit duration the composition has no frame timing. Use the
@@ -1618,6 +1674,87 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn singular_or_degenerate_transforms_have_no_usable_composition() {
+        let natural = VideoSize {
+            width: 1920.0,
+            height: 1080.0,
+        };
+        let degenerate = [
+            // (a, b, c, d)
+            (0.0, 0.0, 0.0, 0.0), // collapses to a point: 0x0 render size
+            (1.0, 0.0, 0.0, 0.0), // squashes y away: zero-height render
+            (0.0, 0.0, 0.0, 1.0), // squashes x away: zero-width render
+            (1.0, 1.0, 1.0, 1.0), // diagonal collapse (det 0), ranges > 0
+            (f64::NAN, 0.0, 0.0, 1.0),
+            (1.0, f64::INFINITY, 0.0, 1.0),
+        ];
+        for (a, b, c, d) in degenerate {
+            let transform = AffineTransform {
+                a,
+                b,
+                c,
+                d,
+                tx: 0.0,
+                ty: 0.0,
+            };
+            assert!(
+                usable_composition_transform(transform, natural).is_none(),
+                "({a},{b},{c},{d}) must not reach setVideoComposition:"
+            );
+        }
+        // Ordinary orientations (and a non-uniform scale) stay usable.
+        for (a, b, c, d) in [
+            (1.0, 0.0, 0.0, 1.0),
+            (0.0, 1.0, -1.0, 0.0),
+            (2.0, 0.0, 0.0, 0.5),
+        ] {
+            let transform = AffineTransform {
+                a,
+                b,
+                c,
+                d,
+                tx: 9999.0,
+                ty: -555.0,
+            };
+            let (_, render) = usable_composition_transform(transform, natural)
+                .unwrap_or_else(|| panic!("({a},{b},{c},{d}) should be usable"));
+            assert!(
+                render_size_is_usable(render),
+                "render {render:?} for ({a},{b},{c},{d})"
+            );
+        }
+        // The setter-side guard itself: any non-positive/non-finite axis fails.
+        for size in [
+            VideoSize {
+                width: 0.0,
+                height: 10.0,
+            },
+            VideoSize {
+                width: 10.0,
+                height: 0.0,
+            },
+            VideoSize {
+                width: -1.0,
+                height: 10.0,
+            },
+            VideoSize {
+                width: f64::NAN,
+                height: 10.0,
+            },
+            VideoSize {
+                width: 10.0,
+                height: f64::INFINITY,
+            },
+        ] {
+            assert!(!render_size_is_usable(size), "{size:?}");
+        }
+        assert!(render_size_is_usable(VideoSize {
+            width: 1.0,
+            height: 1.0
+        }));
     }
 
     #[test]

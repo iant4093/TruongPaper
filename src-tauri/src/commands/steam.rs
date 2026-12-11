@@ -167,6 +167,38 @@ fn folder_activity(dir: &Path) -> (u64, Option<std::time::SystemTime>) {
     (bytes, newest)
 }
 
+/// How long a GGNetwork guest-download tempdir (`workshop-staging/.guest-*`,
+/// a `tempfile::TempDir` the guest installer creates) must be inactive
+/// before leftover recovery sweeps it. A killed app strands these forever
+/// when recovery skips every dot-prefixed staging entry; the age guard is
+/// what makes sweeping safe while another download may still be running —
+/// an active guest download keeps writing files inside its tempdir, so its
+/// newest content mtime stays fresh long before this age.
+const GUEST_TEMP_STALE_AGE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// Whether a guest tempdir's newest activity is older than
+/// [`GUEST_TEMP_STALE_AGE`] (an empty dir falls back to its own mtime; a
+/// future/unknown mtime is never stale).
+fn guest_temp_is_stale(newest_activity: Option<std::time::SystemTime>) -> bool {
+    match newest_activity {
+        Some(newest) => newest
+            .elapsed()
+            .is_ok_and(|age| age >= GUEST_TEMP_STALE_AGE),
+        None => false,
+    }
+}
+
+/// Whether the `.guest-*` tempdir at `path` is stale enough to sweep: no
+/// file inside it modified within [`GUEST_TEMP_STALE_AGE`].
+fn guest_tempdir_is_stale(path: &Path) -> bool {
+    let newest = folder_activity(path).1.or_else(|| {
+        std::fs::symlink_metadata(path)
+            .ok()
+            .and_then(|meta| meta.modified().ok())
+    });
+    guest_temp_is_stale(newest)
+}
+
 /// [`folder_activity`] off the async runtime; `None` without a folder.
 async fn watch_activity(dir: Option<&Path>) -> Option<(u64, Option<std::time::SystemTime>)> {
     let dir = dir?.to_path_buf();
@@ -1325,7 +1357,22 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
     }
     for entry in entries(sibling_dir(workshop_root, "workshop-staging")) {
         let name = entry.file_name().to_string_lossy().into_owned();
-        // `.guest-*` temp folders belong to GGNetwork downloads that may still be running.
+        // `.guest-*` temp folders belong to GGNetwork downloads: a still-
+        // running one must never be touched (its name carries no workshop id
+        // to check against the active registry), but a killed download's
+        // stranded tempdir would otherwise accumulate forever. Sweep only
+        // age-stale ones (no content modified within `GUEST_TEMP_STALE_AGE`;
+        // an active download keeps its newest mtime fresh), claimed like
+        // every other staging entry.
+        if name.starts_with(".guest-") {
+            if guest_tempdir_is_stale(&entry.path()) {
+                if let Some(token) = claim_deleting(&name) {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                    release_deleting(&name, token);
+                }
+            }
+            continue;
+        }
         if name.starts_with('.') {
             continue;
         }
@@ -1537,6 +1584,14 @@ fn restore_first_stale_sibling(backup: &Path) {
             .strip_suffix(".deleted-generation")
             .map(PathBuf::from)
         {
+            // The preserved first directory (rename onto `backup` failed
+            // above) resolves from its marker filename, but must never be
+            // deleted through the marker branch: the exact-path skip at the
+            // top of this loop only matches the directory's own path, not
+            // its marker's. Keep both the preserved copy and its marker.
+            if first_dir.as_ref() == Some(&base) {
+                continue;
+            }
             if std::fs::symlink_metadata(&base).is_ok() {
                 let _ = std::fs::remove_dir_all(&base);
                 if std::fs::symlink_metadata(&base).is_ok() {
@@ -1996,7 +2051,7 @@ fn upsert_synced(
 }
 
 /// Scans `<app_data>/wallpapers/workshop` + local Steam `431960` folders into the library.
-pub async fn sync_library(state: &AppState) -> Result<Vec<WallpaperItem>, String> {
+pub async fn sync_library(app: &AppHandle, state: &AppState) -> Result<Vec<WallpaperItem>, String> {
     let (found, local) = scan_library_roots(state).await?;
     // Downloads and Steam updates rewrite project.json files: drop the parsed copies.
     state.library.invalidate_all();
@@ -2004,7 +2059,13 @@ pub async fn sync_library(state: &AppState) -> Result<Vec<WallpaperItem>, String
         let conn = state.db.lock();
         upsert_synced(&conn, &found, &local)?;
     }
-    list_items(state).await
+    let items = list_items(state).await?;
+    // Newly discovered wallpapers are returned to the UI by this sync, so
+    // grant their previews here too (the same helper `library_list_wallpapers`
+    // uses) — otherwise previews outside the asset scope show broken until a
+    // later list/restart.
+    crate::commands::library::grant_preview_asset_scope(app, state, &items);
+    Ok(items)
 }
 
 async fn core_assets_needed(root: &Path) -> bool {
@@ -3173,9 +3234,10 @@ pub async fn steam_logout(state: State<'_, AppState>) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn steam_sync_local_folders(
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Vec<WallpaperItem>, String> {
-    sync_library(&state).await
+    sync_library(&app, &state).await
 }
 
 /// One availability batch at a time, so a fast UI cannot hammer the third-party mirror.
@@ -3305,6 +3367,38 @@ mod tests {
     }
 
     #[test]
+    fn guest_temp_staleness_uses_newest_activity_age() {
+        let now = std::time::SystemTime::now();
+        assert!(!guest_temp_is_stale(None));
+        assert!(!guest_temp_is_stale(Some(now)));
+        assert!(!guest_temp_is_stale(Some(now - GUEST_TEMP_STALE_AGE / 2)));
+        assert!(guest_temp_is_stale(Some(
+            now - GUEST_TEMP_STALE_AGE - std::time::Duration::from_secs(1)
+        )));
+        // A future mtime (clock skew) is never stale.
+        assert!(!guest_temp_is_stale(Some(
+            now + std::time::Duration::from_secs(3600)
+        )));
+    }
+
+    #[test]
+    fn leftovers_keep_fresh_guest_tempdirs() {
+        let base = std::env::temp_dir().join(format!("tp-leftover-guest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("workshop");
+        std::fs::create_dir_all(&root).unwrap();
+        // A just-created `.guest-*` tempdir may belong to a still-running
+        // GGNetwork download: recovery must keep it (only age-stale ones
+        // are swept — see `guest_temp_staleness_uses_newest_activity_age`).
+        let guest = base.join("workshop-staging").join(".guest-abc123");
+        std::fs::create_dir_all(&guest).unwrap();
+        std::fs::write(guest.join("wallpaper.zip"), "partial").unwrap();
+        recover_install_leftovers(&root, |_| false, None, None, None);
+        assert!(guest.is_dir(), "a fresh guest tempdir is never swept");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn leftovers_skip_stale_sibling_dirs_in_workshop_backup() {
         let base = std::env::temp_dir().join(format!("tp-leftover-stale-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -3356,6 +3450,38 @@ mod tests {
         );
         assert!(!stale_dir.exists());
         assert!(!stray_marker.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn restore_first_stale_sibling_preserves_copy_when_rename_fails() {
+        let base =
+            std::env::temp_dir().join(format!("tp-restore-stale-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let backup_parent = base.join("workshop-backup");
+        std::fs::create_dir_all(&backup_parent).unwrap();
+        // `backup` is a non-empty directory, so renaming the preserved stale
+        // dir onto it fails (the rename is refused over a non-empty target).
+        let backup = backup_parent.join("42");
+        std::fs::create_dir_all(&backup).unwrap();
+        std::fs::write(backup.join("project.json"), "occupant").unwrap();
+        let stale_dir = backup_parent.join(".42.stale-9-0");
+        std::fs::create_dir_all(&stale_dir).unwrap();
+        std::fs::write(stale_dir.join("project.json"), "preserved").unwrap();
+        let stale_marker = backup_generation_marker_path(&stale_dir);
+        std::fs::write(&stale_marker, "4\n").unwrap();
+        restore_first_stale_sibling(&backup);
+        // The preserved copy and its marker survive: the marker branch must
+        // not delete the preserved dir it resolves to.
+        assert_eq!(
+            std::fs::read_to_string(stale_dir.join("project.json")).unwrap(),
+            "preserved"
+        );
+        assert!(stale_marker.exists());
+        assert_eq!(
+            std::fs::read_to_string(backup.join("project.json")).unwrap(),
+            "occupant"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 

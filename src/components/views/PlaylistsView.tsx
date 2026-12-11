@@ -7,7 +7,7 @@ import { isAnyPlaylistsBusy, setPlaylistsBusy, usePlaylistsBusy } from '../playl
 import { save as saveDialog } from '@tauri-apps/plugin-dialog';
 import { Download, Pencil, Plus, Save, Trash2, Upload } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
-import { PLAYLIST_MODE_LABEL, ROTATION_INTERVALS, plural } from '../../lib/format';
+import { PLAYLIST_MODE_LABEL, ROTATION_INTERVALS, plural, rustTrim } from '../../lib/format';
 import { confirmAction, toast } from '../../store/feedback';
 import type { Playlist, WallpaperPreset } from '../../types/ipc';
 import { SectionTitle, ViewHeader } from '../ui';
@@ -73,7 +73,7 @@ const isValidAdjustments = (a: unknown): boolean => {
 /** Mirror the backend's scalar property rules (`validate_property_update`) so a bad entry
  *  is dropped up front instead of failing after earlier live writes have landed. */
 const isValidPropertyValue = (key: string, v: unknown): boolean => {
-  const trimmed = key.trim();
+  const trimmed = rustTrim(key);
   if (trimmed === '' || charCount(trimmed) > MAX_NAME_CHARS) return false;
   if (typeof v === 'string') return charCount(v) <= 4096;
   if (typeof v === 'boolean') return true;
@@ -90,14 +90,14 @@ const isValidIntervalSeconds = (v: unknown): boolean =>
 
 const isValidPlaylist = (p: unknown): p is Playlist =>
   isPlainRecord(p) &&
-  typeof p.playlistId === 'string' && p.playlistId.trim() !== '' && charCount(p.playlistId.trim()) <= MAX_ID_CHARS &&
-  typeof p.name === 'string' && p.name.trim() !== '' && charCount(p.name.trim()) <= MAX_NAME_CHARS &&
+  typeof p.playlistId === 'string' && rustTrim(p.playlistId) !== '' && charCount(rustTrim(p.playlistId)) <= MAX_ID_CHARS &&
+  typeof p.name === 'string' && rustTrim(p.name) !== '' && charCount(rustTrim(p.name)) <= MAX_NAME_CHARS &&
   ['photos_only', 'workshop_only', 'mixed'].includes(p.mode as string) &&
   isValidIntervalSeconds(p.intervalSeconds) &&
   Array.isArray(p.items) && p.items.length > 0 && p.items.length <= MAX_PLAYLIST_ITEMS &&
   p.items.every((i) =>
     isPlainRecord(i) &&
-    (i.kind === 'photo_api_draw' || (i.kind === 'workshop' && typeof i.wallpaperId === 'string' && (i.wallpaperId as string).trim() !== '' && charCount((i.wallpaperId as string).trim()) <= MAX_ID_CHARS)),
+    (i.kind === 'photo_api_draw' || (i.kind === 'workshop' && typeof i.wallpaperId === 'string' && rustTrim(i.wallpaperId as string) !== '' && charCount(rustTrim(i.wallpaperId as string)) <= MAX_ID_CHARS)),
   ) &&
   // Mirror `save_playlist`: at least one item the mode actually allows
   // (photos_only needs a photo draw; workshop_only needs a workshop item).
@@ -114,16 +114,16 @@ const isValidPlaylist = (p: unknown): p is Playlist =>
 
 const isValidPreset = (p: unknown): p is WallpaperPreset =>
   isPlainRecord(p) &&
-  typeof p.presetId === 'string' && p.presetId.trim() !== '' &&
-  typeof p.wallpaperId === 'string' && p.wallpaperId.trim() !== '' &&
-  typeof p.name === 'string' && p.name.trim() !== '' && charCount(p.name.trim()) <= MAX_NAME_CHARS &&
+  typeof p.presetId === 'string' && rustTrim(p.presetId) !== '' &&
+  typeof p.wallpaperId === 'string' && rustTrim(p.wallpaperId) !== '' &&
+  typeof p.name === 'string' && rustTrim(p.name) !== '' && charCount(rustTrim(p.name)) <= MAX_NAME_CHARS &&
   isPlainRecord(p.properties) &&
   Object.keys(p.properties).length <= MAX_PRESET_PROPERTIES &&
   Object.entries(p.properties).every(([k, v]) => isValidPropertyValue(k, v)) &&
   isValidAdjustments(p.adjustments);
 
 /** Slug form used everywhere albums are compared: trimmed and lower-cased. */
-export const normalizeAlbumSlug = (slug: string): string => slug.trim().toLowerCase();
+export const normalizeAlbumSlug = (slug: string): string => rustTrim(slug).toLowerCase();
 
 export function parsePlaylistExport(raw: string): PlaylistExportFile {
   const data = JSON.parse(raw.replace(/^\uFEFF/, '')) as Partial<PlaylistExportFile>;
@@ -137,20 +137,20 @@ export function parsePlaylistExport(raw: string): PlaylistExportFile {
   const seenIds = new Set<string>();
   const playlists: Playlist[] = [];
   for (const p of data.playlists.filter(isValidPlaylist)) {
-    const playlistId = p.playlistId.trim();
+    const playlistId = rustTrim(p.playlistId);
     if (seenIds.has(playlistId)) continue;
     seenIds.add(playlistId);
     playlists.push({
       ...p,
       playlistId,
-      name: p.name.trim(),
-      items: p.items.map((i) => (i.kind === 'workshop' ? { kind: 'workshop' as const, wallpaperId: i.wallpaperId.trim() } : i)),
+      name: rustTrim(p.name),
+      items: p.items.map((i) => (i.kind === 'workshop' ? { kind: 'workshop' as const, wallpaperId: rustTrim(i.wallpaperId) } : i)),
     });
   }
   const rawPresets = Array.isArray(data.presets) ? data.presets : [];
   // Trim ids/names like playlists above: padded values would miss their wallpaper
   // lookup (and the duplicate-name check) downstream.
-  const validPresets = rawPresets.filter(isValidPreset).map((p) => ({ ...p, presetId: p.presetId.trim(), wallpaperId: p.wallpaperId.trim(), name: p.name.trim() }));
+  const validPresets = rawPresets.filter(isValidPreset).map((p) => ({ ...p, presetId: rustTrim(p.presetId), wallpaperId: rustTrim(p.wallpaperId), name: rustTrim(p.name) }));
   // Aggregate budget: stop admitting presets once the total property count
   // would exceed the cap (the rest count as dropped, like invalid ones).
   let totalPresetProperties = 0;
@@ -409,7 +409,7 @@ export const PlaylistsView: React.FC<{
       if (anyPlaylistsBusy()) throw new Error('Saving, importing or deleting is in progress — undo is not available yet. Try again in a moment.');
       setDeletingPlaylist(true);
       try {
-        if (useAppStore.getState().playlists.some((existing) => existing.playlistId.trim() === p.playlistId.trim())) {
+        if (useAppStore.getState().playlists.some((existing) => rustTrim(existing.playlistId) === rustTrim(p.playlistId))) {
           throw new Error(`“${p.name}” already exists again, so undo did not overwrite it.`);
         }
         await savePlaylist(p);
@@ -429,7 +429,7 @@ export const PlaylistsView: React.FC<{
       // the playlist WAS deleted, so close its draft and offer Undo like
       // the success path instead of a plain "Could not delete" error.
       const message = err instanceof Error ? err.message : String(err);
-      const rowGone = !useAppStore.getState().playlists.some((existing) => existing.playlistId.trim() === p.playlistId.trim());
+      const rowGone = !useAppStore.getState().playlists.some((existing) => rustTrim(existing.playlistId) === rustTrim(p.playlistId));
       if (message.startsWith('Playlist deleted, but') && rowGone) {
         if (draftAtDelete?.playlistId === p.playlistId && livePlaylistsDraftRef.current === draftAtDelete) closeDraft();
         toast.info(message, undoDelete);
@@ -527,7 +527,7 @@ export const PlaylistsView: React.FC<{
     // Null-prototype objects: a "__proto__" key must assign as an own
     // property, not mutate the prototype (and vanish from Object.entries).
     const importedProps: Record<string, string | number | boolean> = Object.create(null);
-    for (const [rawKey, value] of Object.entries(preset.properties)) importedProps[rawKey.trim()] = value;
+    for (const [rawKey, value] of Object.entries(preset.properties)) importedProps[rustTrim(rawKey)] = value;
     const rollbackProps: Record<string, string | number | boolean> = Object.create(null);
     let missingKeys = 0;
     for (const key of Object.keys(importedProps)) {
@@ -791,7 +791,7 @@ export const PlaylistsView: React.FC<{
       if (fileRef.current) fileRef.current.value = '';
       return;
     }
-    const draftIdAtImport = draft?.playlistId.trim();
+    const draftIdAtImport = (draft ? rustTrim(draft.playlistId) : undefined);
     const draftAtImport = draft;
     const draftDirtyAtImport = draftDirty;
     let parsed: PlaylistExportFile;
@@ -809,10 +809,10 @@ export const PlaylistsView: React.FC<{
       // from one still exactly as the user approved overwriting.
       const promptPlaylists = new Map<string, string>();
       for (const p of parsed.playlists) {
-        const existing = useAppStore.getState().playlists.find((x) => x.playlistId.trim() === p.playlistId.trim());
-        if (existing) promptPlaylists.set(p.playlistId.trim(), JSON.stringify(existing));
+        const existing = useAppStore.getState().playlists.find((x) => rustTrim(x.playlistId) === rustTrim(p.playlistId));
+        if (existing) promptPlaylists.set(rustTrim(p.playlistId), JSON.stringify(existing));
       }
-      const overwrites = parsed.playlists.filter((p) => promptPlaylists.has(p.playlistId.trim()));
+      const overwrites = parsed.playlists.filter((p) => promptPlaylists.has(rustTrim(p.playlistId)));
       if (overwrites.length > 0) {
         const names = overwrites.map((p) => `“${p.name}”`).join(', ');
         if (!await confirmAction(
@@ -836,14 +836,14 @@ export const PlaylistsView: React.FC<{
         // Live-store recheck before each save: a playlist deleted, created or
         // overwritten since the prompt snapshot must not be clobbered (or
         // resurrected) by this import's stale file copy.
-        const importId = p.playlistId.trim();
-        const liveNow = useAppStore.getState().playlists.find((x) => x.playlistId.trim() === importId);
+        const importId = rustTrim(p.playlistId);
+        const liveNow = useAppStore.getState().playlists.find((x) => rustTrim(x.playlistId) === importId);
         const promptJson = promptPlaylists.get(importId);
         if (promptJson !== undefined ? (!liveNow || JSON.stringify(liveNow) !== promptJson) : !!liveNow) {
           skippedPlaylistsImport += 1;
           continue;
         }
-        try { await savePlaylist(p); savedCount += 1; savedPlaylistIds.add(p.playlistId.trim()); }
+        try { await savePlaylist(p); savedCount += 1; savedPlaylistIds.add(rustTrim(p.playlistId)); }
         catch (err) { failures.push(err); }
       }
       for (const preset of parsed.presets) {

@@ -266,8 +266,14 @@ fn compat_fold(c: char) -> Option<char> {
         // A4F9, 16F53; fullwidth FF0C rides the callers' FF arms).
         0xFE10 | 0xFE50 | 0xFE11 | 0xFE51 | 0x3001 | 0xFF64 | 0x00B8 | 0x060D | 0x066B | 0x201A
         | 0x2E12 | 0xA4F9 | 0x16F53 | 0xFF0C => ',',
-        // Vertical ideographic full stop folds to `.`.
-        0xFE12 => '.',
+        // Vertical ideographic full stop folds to `.`, plus the
+        // remaining UTS #39 single-codepoint '.' skeletons: Syriac
+        // supralinear/sublinear full stops, Arabic-indic zero digits,
+        // the musical augmentation dot, Meetei lum iyek, Vai full stop,
+        // the Lisu tone mya ti, the Kharoshthi punctuation dot and the
+        // Indic siyaq fraction half (all `002E` in confusables.txt).
+        0xFE12 | 0x0701 | 0x0702 | 0x0660 | 0x06F0 | 0x1D16D | 0xABEC | 0xA60E | 0xA4F8
+        | 0x10A50 | 0x1ECAE => '.',
         _ => match c {
             '\u{1D2C}' => 'a',
             '\u{1D2E}' => 'b',
@@ -464,8 +470,14 @@ fn compat_fold_str(c: char) -> Option<String> {
         '\u{244A}' => "\\\\",
         '\u{2CF9}' => "\\\\",
         // Double-colon-equal folds to the colon pair: a folded segment
-        // carrying it is an ADS-style colon segment.
-        '\u{2A74}' => "::",
+        // carrying it is an ADS-style colon segment. The proportion
+        // sign and squared four-dot punctuation carry the same `::`
+        // skeleton (UTS #39).
+        '\u{2A74}' | '\u{2237}' | '\u{2E2C}' => "::",
+        // Lisu tone marks with multi-dot skeletons (UTS #39): a folded
+        // segment carries a hidden `..` traversal or `.,` junk pair.
+        '\u{A4FA}' => "..",
+        '\u{A4FB}' => ".,",
         // ASCII multi-letter units.
         '\u{20A8}' => "Rs",
         '\u{2120}' => "SM",
@@ -715,7 +727,7 @@ pub fn fold_str(s: &str) -> String {
             '\u{00AD}'
             | '\u{034F}'
             | '\u{061C}'
-            | '\u{180B}'..='\u{180E}'
+            | '\u{180B}'..='\u{180F}'
             | '\u{200B}'..='\u{200F}'
             | '\u{202A}'..='\u{202E}'
             | '\u{2060}'..='\u{206F}'
@@ -797,7 +809,9 @@ pub fn fold_dos_char(c: char) -> char {
         // `fold_str`; this per-char shim returns their first char. (FE30
         // is a colon skeleton below, not a dot leader here.)
         '\u{3002}' | '\u{2024}' | '\u{2025}' | '\u{2026}' | '\u{FE19}' | '\u{FE52}'
-        | '\u{FF61}' => '.',
+        | '\u{FF61}' | '\u{0701}' | '\u{0702}' | '\u{0660}' | '\u{06F0}' | '\u{1D16D}'
+        | '\u{ABEC}' | '\u{A60E}' | '\u{A4F8}' | '\u{10A50}' | '\u{1ECAE}' | '\u{A4FA}'
+        | '\u{A4FB}' => '.',
         // Small presentation forms (see `fold_case`): ︰/﹕ → ':', ﹨ → '\\',
         // ﹍ → '_', ﹩ → '$'. The colon arm mirrors fold_str's UTS #39
         // single-colon skeleton set (FE30's NFKC `..` must not win here).
@@ -806,7 +820,7 @@ pub fn fold_dos_char(c: char) -> char {
         | '\u{16EC}' | '\u{05C3}' | '\u{1803}' | '\u{1809}' | '\u{1D108}' | '\u{0831}'
         | '\u{10AF5}' | '\u{1123A}' | '\u{1393}' | '\u{1015B}' | '\u{11DD9}' | '\u{A4FD}'
         | '\u{0903}' | '\u{0A83}' | '\u{11002}' | '\u{11082}' | '\u{11182}' | '\u{115BE}'
-        | '\u{116AC}' | '\u{11838}' => ':',
+        | '\u{116AC}' | '\u{11838}' | '\u{2237}' | '\u{2E2C}' => ':',
         '\u{FE68}' => '\\',
         '\u{FE4D}' => '_',
         '\u{FE69}' | '\u{0586}' => '$',
@@ -1762,7 +1776,7 @@ mod tests {
             builtin
         );
         assert_eq!(
-            fold_case("a\u{200B}b\u{00AD}c\u{FE0F}d\u{E0100}e\u{2060}f\u{061C}g\u{180E}h"),
+            fold_case("a\u{200B}b\u{00AD}c\u{FE0F}d\u{E0100}e\u{2060}f\u{061C}g\u{180E}\u{180F}h"),
             "abcdefgh"
         );
         // Completed UTS #39 skeleton sets and multi-solidus expansions.
@@ -1774,6 +1788,23 @@ mod tests {
         assert_eq!(fold_str("a\u{2AFB}b"), "a///b");
         assert_eq!(fold_str("a\u{2AFD}b"), "a//b");
         assert_eq!(fold_str("a\u{244A}b"), "a\\\\b");
+        // UTS #39 dot skeletons: single-dot forms fold to '.', the Lisu
+        // tone marks to '..' / '.,', proportion/squared-four-dot to
+        // '::' — in the string fold, the per-char DOS shim (first char),
+        // and through `compat_fold` (the `fold_str` fallback path).
+        assert_eq!(
+            fold_str("a\u{0701}b\u{0702}c\u{0660}d\u{06F0}e\u{1D16D}f\u{ABEC}g\u{A60E}h\u{A4F8}i\u{10A50}j\u{1ECAE}k"),
+            "a.b.c.d.e.f.g.h.i.j.k"
+        );
+        assert_eq!(fold_str("a\u{A4FA}b"), "a..b");
+        assert_eq!(fold_str("a\u{A4FB}b"), "a.,b");
+        assert_eq!(fold_str("a\u{2237}b\u{2E2C}c"), "a::b::c");
+        assert_eq!(fold_dos_char('\u{0701}'), '.');
+        assert_eq!(fold_dos_char('\u{A4FA}'), '.');
+        assert_eq!(fold_dos_char('\u{2237}'), ':');
+        assert_eq!(fold_dos_char('\u{2E2C}'), ':');
+        assert!(WeVirtualFileSystem::sanitize_virtual_path("\u{A4FA}").is_err());
+        assert!(WeVirtualFileSystem::sanitize_virtual_path("a\u{2237}b").is_err());
         assert!(WeVirtualFileSystem::sanitize_virtual_path("a\u{2AFD}b").is_err());
         assert!(WeVirtualFileSystem::sanitize_virtual_path("a\u{244A}b").is_err());
         // Roman-numeral / parenthesized-digit / ordinal compatibility folds.

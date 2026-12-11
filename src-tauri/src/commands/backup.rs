@@ -44,6 +44,18 @@ const MAX_IMPORT_PRESETS_PER_WALLPAPER: usize = 200;
 const MAX_IMPORT_PRESETS_TOTAL: usize = 10_000;
 const MAX_IMPORT_SOURCES: usize = 256;
 const MAX_IMPORT_ALBUMS: usize = 10_000;
+/// Per-field length caps for imported saved albums (bytes, like the other
+/// import caps): a crafted ≤10 MB backup must not persist multi-MB
+/// slug/title/description/category strings that then flow into every
+/// PhotoStatus, the albums UI, and any re-export. Over-cap entries are
+/// rejected fail-closed (skipped, tallied once) rather than truncated into
+/// a different album. The stored album URL is rebuilt from the capped slug,
+/// so capping the slug caps it too; cover URLs get their own cap below.
+const MAX_IMPORT_ALBUM_SLUG_BYTES: usize = 256;
+const MAX_IMPORT_ALBUM_TITLE_BYTES: usize = 512;
+const MAX_IMPORT_ALBUM_CATEGORY_BYTES: usize = 256;
+const MAX_IMPORT_ALBUM_DESCRIPTION_BYTES: usize = 8 * 1024;
+const MAX_IMPORT_ALBUM_COVER_URL_BYTES: usize = 2048;
 const MAX_IMPORT_FAVORITES: usize = 10_000;
 /// Import caps for per-wallpaper property maps: wallpapers whose properties
 /// are stored, properties kept per wallpaper (and per preset), and the
@@ -793,6 +805,7 @@ pub fn apply_backup(
     let mut seen_album_slugs: BTreeSet<String> = BTreeSet::new();
     let mut stored_albums = 0usize;
     let mut invalid_album_slugs = 0usize;
+    let mut overlong_album_entries = 0usize;
     let mut failed_album_upserts = 0usize;
     let mut albums_truncated = false;
     for album in &backup.saved_albums {
@@ -802,6 +815,28 @@ pub fn apply_backup(
             invalid_album_slugs += 1;
             continue;
         };
+        // Length caps (see the `MAX_IMPORT_ALBUM_*` constants): an over-cap
+        // slug/title/category/description — or a backup album URL far beyond
+        // anything an export produces (the stored URL is rebuilt from the
+        // capped slug regardless) — rejects the entry fail-closed. Checked
+        // before dedupe/cap accounting so a rejected entry neither marks the
+        // slug seen nor consumes a slot a later valid duplicate can use.
+        let album_url_over_cap = album.album_url.len() > MAX_IMPORT_ALBUM_COVER_URL_BYTES;
+        if slug.len() > MAX_IMPORT_ALBUM_SLUG_BYTES
+            || album.title.len() > MAX_IMPORT_ALBUM_TITLE_BYTES
+            || album
+                .category
+                .as_deref()
+                .is_some_and(|c| c.len() > MAX_IMPORT_ALBUM_CATEGORY_BYTES)
+            || album
+                .description
+                .as_deref()
+                .is_some_and(|d| d.len() > MAX_IMPORT_ALBUM_DESCRIPTION_BYTES)
+            || album_url_over_cap
+        {
+            overlong_album_entries += 1;
+            continue;
+        }
         if seen_album_slugs.contains(&slug) {
             continue;
         }
@@ -809,10 +844,10 @@ pub fn apply_backup(
             albums_truncated = true;
             break;
         }
-        let cover = album
-            .cover_thumbnail_url
-            .clone()
-            .filter(|url| truongpaper_photo_api::is_allowed_image_url(url));
+        let cover = album.cover_thumbnail_url.clone().filter(|url| {
+            url.len() <= MAX_IMPORT_ALBUM_COVER_URL_BYTES
+                && truongpaper_photo_api::is_allowed_image_url(url)
+        });
         let upsert = truongpaper_core::upsert_saved_album(
             conn,
             &SavedAlbumUpsert {
@@ -843,6 +878,11 @@ pub fn apply_backup(
     if invalid_album_slugs > 0 {
         tracing::warn!(
             "backup import: skipped {invalid_album_slugs} saved albums with invalid slugs"
+        );
+    }
+    if overlong_album_entries > 0 {
+        tracing::warn!(
+            "backup import: skipped {overlong_album_entries} saved albums with overlong slug/title/description/category/url fields"
         );
     }
     if failed_album_upserts > 0 {
@@ -1452,28 +1492,53 @@ pub async fn backup_import(
     // debug log, since the display keeps showing its previous wallpaper.
     if let Some(photo) = app.try_state::<crate::commands::photo::PhotoServiceState>() {
         for (monitor_id, source) in sources {
-            let res = {
+            enum RefreshOutcome {
+                Applied(Result<(), String>),
+                Superseded,
+            }
+            let outcome = {
                 let _apply = crate::commands::monitor::lock_monitor_apply(&monitor_id).await;
-                let res = crate::commands::monitor::apply_source(
-                    &app,
-                    &state,
-                    &photo,
-                    &monitor_id,
-                    &source,
-                )
-                .await;
-                // Noted while the `_apply` guard is still held (scheduler
-                // contract: the generation bump must land before the lock is
-                // released, or a waiting scheduled draw could recheck the
-                // pre-bump generation and overwrite this refresh).
-                if res.is_ok() {
-                    crate::scheduler::note_manual_rotation(Some(&monitor_id), true);
+                // Recheck under the apply lock: a user apply that landed after
+                // the import commit (while this refresh waited on the lock, or
+                // during the settings apply above) changed the persisted
+                // source, and refreshing the imported source now would silently
+                // overwrite that newer choice. Skip and report it as not
+                // refreshed (superseded) instead. A DB read failure likewise
+                // skips the refresh rather than applying blind.
+                let still_imported = db::monitor_sources(&state.db.lock())
+                    .map(|sources| sources.get(&monitor_id) == Some(&source))
+                    .unwrap_or(false);
+                if !still_imported {
+                    RefreshOutcome::Superseded
+                } else {
+                    let res = crate::commands::monitor::apply_source(
+                        &app,
+                        &state,
+                        &photo,
+                        &monitor_id,
+                        &source,
+                    )
+                    .await;
+                    // Noted while the `_apply` guard is still held (scheduler
+                    // contract: the generation bump must land before the lock is
+                    // released, or a waiting scheduled draw could recheck the
+                    // pre-bump generation and overwrite this refresh).
+                    if res.is_ok() {
+                        crate::scheduler::note_manual_rotation(Some(&monitor_id), true);
+                    }
+                    RefreshOutcome::Applied(res)
                 }
-                res
             };
-            match res {
-                Ok(()) => {}
-                Err(err) => {
+            match outcome {
+                RefreshOutcome::Superseded => {
+                    tracing::warn!(
+                        "backup import: {monitor_id} was changed after the import \
+                         committed; skipping its refresh (superseded)"
+                    );
+                    summary.refresh_failures.push(monitor_id);
+                }
+                RefreshOutcome::Applied(Ok(())) => {}
+                RefreshOutcome::Applied(Err(err)) => {
                     tracing::warn!(
                         "backup import: {monitor_id} not refreshed ({err}); \
                          it keeps its previous wallpaper"
@@ -1870,5 +1935,40 @@ mod tests {
         let stored = list_presets(&dst, "workshop:1").unwrap();
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0].name, "A");
+    }
+
+    #[test]
+    fn saved_album_import_rejects_overlong_fields() {
+        let dst = test_db();
+        let album = |slug: String, title: String, description: Option<String>| SavedAlbumBackup {
+            album_slug: slug,
+            title,
+            album_url: "https://iantruongphotography.com/album/x".into(),
+            description,
+            category: None,
+            cover_thumbnail_url: None,
+            image_count: None,
+            is_enabled: true,
+        };
+        let mut backup = parse_backup(r#"{"format":"truongpaper-backup","version":1}"#).unwrap();
+        backup.saved_albums = vec![
+            // Overlong title: rejected.
+            album("big-title".into(), "t".repeat(600), None),
+            // Overlong slug: rejected.
+            album("a".repeat(300), "ok".into(), None),
+            // Overlong description: rejected.
+            album(
+                "big-desc".into(),
+                "ok".into(),
+                Some("d".repeat(MAX_IMPORT_ALBUM_DESCRIPTION_BYTES + 1)),
+            ),
+            // Valid entries are still imported.
+            album("ok-album".into(), "OK".into(), Some("fine".into())),
+        ];
+        apply_backup(&dst, &backup).unwrap();
+        let rows = truongpaper_core::list_saved_albums(&dst).unwrap();
+        let slugs: Vec<&str> = rows.iter().map(|r| r.album_slug.as_str()).collect();
+        assert_eq!(slugs, vec!["ok-album"]);
+        assert_eq!(rows[0].description.as_deref(), Some("fine"));
     }
 }

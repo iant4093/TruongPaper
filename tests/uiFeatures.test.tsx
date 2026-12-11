@@ -512,6 +512,77 @@ describe('Displays: clone to all displays and lock screen', () => {
         await act(async () => { useAppStore.setState({ applyMonitorSource: realApply }); });
       }
 
+      // --- Landed verification, resolve-without-landing: the DISPLAY-2
+      // apply RESOLVES but lands nothing (backend no-op). The clone must
+      // verify the landed source and report the display as not changed —
+      // never the all-displays success toast a bare resolve would claim.
+      await act(async () => { useFeedback.setState({ toasts: [] }); });
+      const noopApply = vi.fn(async (_monitorId: string, _source: Parameters<typeof realApply>[1]) => {});
+      await act(async () => { useAppStore.setState({ applyMonitorSource: noopApply }); });
+      try {
+        await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Show the same on all displays/ })); });
+        await waitFor(() => expect(noopApply).toHaveBeenCalledWith('DISPLAY-2', { kind: 'workshop', wallpaperId: LOFI }));
+        await waitFor(() => expect(useFeedback.getState().toasts.map((t) => t.message).join(' | '))
+          .toContain('Could not show it on every display'));
+        expect(useFeedback.getState().toasts.map((t) => t.message).join(' | ')).toContain('did not change');
+        expect(useFeedback.getState().toasts.map((t) => t.message)).not.toContain(`Showing Lo-fi Train Window on all displays`);
+        expect(useAppStore.getState().monitors.find((m) => m.monitorId === 'DISPLAY-2')!.activeSource).toEqual({ kind: 'workshop', wallpaperId: NEON });
+      } finally {
+        await act(async () => { useAppStore.setState({ applyMonitorSource: realApply }); });
+      }
+
+      // --- Landed verification, superseded-after-landing: DISPLAY-2's
+      // apply LANDS the cloned source (passing the at-apply check), but
+      // while the clone loop is applying DISPLAY-3 a newer change
+      // supersedes DISPLAY-2 back to NEON. The clone's FINAL re-verify
+      // must catch it: no success toast, and the tally reports the
+      // superseded display (2 of 3 shown) with its did-not-change error.
+      await act(async () => { useFeedback.setState({ toasts: [] }); });
+      await act(async () => {
+        useAppStore.setState((state) => ({
+          monitors: [...state.monitors, {
+            monitorId: 'DISPLAY-3', name: 'Monitor 3', isPrimary: false, userPaused: false,
+            activeSource: { kind: 'workshop', wallpaperId: NEON }, activeWallpaperId: NEON,
+          } as never],
+        }));
+      });
+      const supersedingApply = vi.fn(async (monitorId: string, source: Parameters<typeof realApply>[1]) => {
+        if (monitorId === 'DISPLAY-2') {
+          useAppStore.setState((state) => ({
+            monitors: state.monitors.map((m) => m.monitorId === 'DISPLAY-2' ? { ...m, activeSource: source, activeWallpaperId: LOFI } : m),
+          }));
+          return;
+        }
+        if (monitorId === 'DISPLAY-3') {
+          // Supersede DISPLAY-2 AFTER it landed and passed its at-apply
+          // check, then land DISPLAY-3 itself.
+          useAppStore.setState((state) => ({
+            monitors: state.monitors.map((m) => m.monitorId === 'DISPLAY-2'
+              ? { ...m, activeSource: { kind: 'workshop', wallpaperId: NEON }, activeWallpaperId: NEON }
+              : m.monitorId === 'DISPLAY-3' ? { ...m, activeSource: source, activeWallpaperId: LOFI } : m),
+          }));
+          return;
+        }
+        return realApply(monitorId, source);
+      });
+      await act(async () => { useAppStore.setState({ applyMonitorSource: supersedingApply }); });
+      try {
+        await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Show the same on all displays/ })); });
+        await waitFor(() => expect(supersedingApply).toHaveBeenCalledWith('DISPLAY-3', { kind: 'workshop', wallpaperId: LOFI }));
+        await waitFor(() => expect(useFeedback.getState().toasts.map((t) => t.message).join(' | '))
+          .toContain('Showed it on 2 of 3 displays'));
+        const messages = useFeedback.getState().toasts.map((t) => t.message).join(' | ');
+        expect(messages).toContain('did not change');
+        expect(useFeedback.getState().toasts.map((t) => t.message)).not.toContain('Showing Lo-fi Train Window on all displays');
+        expect(useAppStore.getState().monitors.find((m) => m.monitorId === 'DISPLAY-2')!.activeSource).toEqual({ kind: 'workshop', wallpaperId: NEON });
+        expect(useAppStore.getState().monitors.find((m) => m.monitorId === 'DISPLAY-3')!.activeSource).toEqual({ kind: 'workshop', wallpaperId: LOFI });
+      } finally {
+        await act(async () => { useAppStore.setState({ applyMonitorSource: realApply }); });
+        await act(async () => {
+          useAppStore.setState((state) => ({ monitors: state.monitors.filter((m) => m.monitorId !== 'DISPLAY-3') }));
+        });
+      }
+
       // --- Trust prompt: origin on an untrusted Application (local source
       // seeded; the backend has not trusted it). Clone must prompt first:
       // Cancel leaves every display untouched and toasts why; confirming
@@ -558,29 +629,49 @@ describe('Displays: clone to all displays and lock screen', () => {
     }
   });
 
-  it('sets the lock screen still for the selected display and disables it with no still available', async () => {
+  it('sets the lock screen still for the SELECTED (non-primary) display with the branch-specific message, and disables it with no still available', async () => {
     await openApp();
     await goto('Displays', /^Displays$/);
     const before1 = useAppStore.getState().monitors.find((m) => m.monitorId === 'DISPLAY-1')!.activeSource;
+    const before2 = useAppStore.getState().monitors.find((m) => m.monitorId === 'DISPLAY-2')!.activeSource;
+    // Observe the actual invoke: the branch must publish the SELECTED
+    // display's still — DISPLAY-2 here (non-primary), not monitors[0] /
+    // the primary. The mock IPC delegates through
+    // window.__TAURI_INTERNALS__.invoke, so wrap that seam.
+    const internals = (window as unknown as { __TAURI_INTERNALS__: { invoke: (cmd: string, args?: unknown) => Promise<unknown> } }).__TAURI_INTERNALS__;
+    const invokeSpy = vi.spyOn(internals, 'invoke');
     try {
-      await act(async () => { useAppStore.getState().selectMonitor('DISPLAY-1'); });
+      await act(async () => { useAppStore.getState().selectMonitor('DISPLAY-2'); });
       const lockBtn = screen.getByRole('button', { name: /Lock Screen Still/ });
       expect((lockBtn as HTMLButtonElement).disabled).toBe(false);
       await act(async () => { fireEvent.click(lockBtn); });
-      expect(await screen.findByText(/Lock screen image set\.|still is selected in Finder/)).toBeTruthy();
+      // Branch-specific status (role=status slot), NOT an alternation
+      // regex: jsdom's navigator.platform carries no "Mac", so the
+      // non-mac branch message is the exact expectation — the Mac/Finder
+      // wording must NOT appear in this environment.
+      expect(navigator.platform).not.toMatch(/Mac/);
+      const status = await screen.findByRole('status');
+      expect(status.textContent).toBe('Lock screen image set.');
+      expect(status.textContent).not.toContain('Finder');
+      const lockCalls = invokeSpy.mock.calls
+        .filter(([cmd]) => cmd === 'wallpaper_set_lock_screen')
+        .map(([cmd, args]) => [cmd, args]);
+      expect(lockCalls).toEqual([['wallpaper_set_lock_screen', { monitorId: 'DISPLAY-2' }]]);
 
       // No picture on the selected display (system wallpaper): no still to
       // publish, so the control must be disabled.
       await act(async () => {
         useAppStore.setState((state) => ({
-          monitors: state.monitors.map((m) => m.monitorId === 'DISPLAY-1'
+          monitors: state.monitors.map((m) => m.monitorId === 'DISPLAY-2'
             ? { ...m, activeSource: { kind: 'none' }, activeWallpaperId: null }
             : m),
         }));
       });
       await waitFor(() => expect((screen.getByRole('button', { name: /Lock Screen Still/ }) as HTMLButtonElement).disabled).toBe(true));
     } finally {
+      invokeSpy.mockRestore();
       await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-1', before1); });
+      await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-2', before2); });
     }
   });
 });
@@ -1349,12 +1440,31 @@ describe('Tray popover', () => {
     const themeCss = readThemeCss();
     // Declaration-level (whitespace-tolerant) pins, not exact one-line text:
     // reformatting or reordering declarations in a rule cannot break them.
-    const ruleBody = (selector: string) => new RegExp(`${selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*\\{([^}]*)\\}`).exec(themeCss)?.[1] ?? '';
-    expect(ruleBody('.tray-wallpaper-preview')).toMatch(/flex:\s*1/);
-    expect(ruleBody('.tray-wallpaper-preview')).toMatch(/min-height:\s*0/);
-    expect(ruleBody('.tray-wallpaper-preview .thumbnail')).toMatch(/height:\s*100%\s*!important/);
-    expect(ruleBody('.tray-wallpaper-error')).toMatch(/-webkit-line-clamp:\s*3/);
-    expect(ruleBody('.tray-wallpaper-error')).toMatch(/overflow-wrap:\s*anywhere/);
+    // CASCADE-aware: `.tray-wallpaper-preview` is declared TWICE in
+    // theme.css (the second rule wins per-property, CSS cascade), so a
+    // first-match read would miss a later override entirely. Pin the
+    // WINNING (last) declaration of each property across all rules for
+    // the selector — a later `.tray-wallpaper-preview { flex: none }` or
+    // `{ min-height: 120px }` duplicate must fail here.
+    const ruleBodies = (selector: string) => {
+      const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return [...themeCss.matchAll(new RegExp(`${escaped}\\s*\\{([^}]*)\\}`, 'g'))].map((m) => m[1]);
+    };
+    const winningDecl = (selector: string, prop: string) => {
+      let value = '';
+      for (const body of ruleBodies(selector)) {
+        for (const m of body.matchAll(new RegExp(`${prop.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}:\\s*([^;]+)`, 'g'))) {
+          value = m[1].trim();
+        }
+      }
+      return value;
+    };
+    expect(ruleBodies('.tray-wallpaper-preview').length).toBeGreaterThanOrEqual(1);
+    expect(winningDecl('.tray-wallpaper-preview', 'flex')).toBe('1');
+    expect(winningDecl('.tray-wallpaper-preview', 'min-height')).toBe('0');
+    expect(ruleBodies('.tray-wallpaper-preview .thumbnail').at(-1) ?? '').toMatch(/height:\s*100%\s*!important/);
+    expect(winningDecl('.tray-wallpaper-error', '-webkit-line-clamp')).toBe('3');
+    expect(winningDecl('.tray-wallpaper-error', 'overflow-wrap')).toBe('anywhere');
     const retry = vi.fn(async () => {});
     await act(async () => { useAppStore.setState({ retryPhotoNow: retry, photoStatus: { ...useAppStore.getState().photoStatus!, offline: true } }); });
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Retry now' })); });

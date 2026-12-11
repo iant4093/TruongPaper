@@ -7,13 +7,44 @@ use crate::state::{merge_settings_patch, overlay_photo_keys, persist_settings, s
 use tauri::{AppHandle, Emitter, Manager, State};
 use truongpaper_core::AppSettings;
 
+/// Whether the live settings still match this update's `after` values for the
+/// fields `matches` selects. Post-lock effects in `settings_update` capture
+/// `after` values: a concurrent update that completed first (e.g. a backup
+/// import's settings apply) must not be overwritten by a stale first call
+/// applying its captured values afterwards, so each effect rechecks currency
+/// under the settings lock and is skipped when a newer update superseded the
+/// fields it would apply (the newer update applies its own effects).
+fn settings_still_matching(
+    state: &AppState,
+    after: &AppSettings,
+    matches: impl Fn(&AppSettings, &AppSettings) -> bool,
+) -> bool {
+    let current = state.settings.lock();
+    matches(&current, after)
+}
+
+/// Whether the live settings are still exactly this update's `after` snapshot
+/// (serialized equality avoids field-by-field `f32`/`Value` comparison).
+fn settings_wholly_current(state: &AppState, after: &AppSettings) -> bool {
+    let current = state.settings.lock();
+    let current_value = serde_json::to_value(&*current).ok();
+    current_value.is_some() && current_value == serde_json::to_value(after).ok()
+}
+
 #[tauri::command]
 pub async fn settings_get(state: State<'_, AppState>) -> Result<AppSettings, String> {
-    let mut s = state.settings.lock().clone();
+    // Hold the settings lock across the DB overlay (settings → DB, the same
+    // order `settings_update`/`photo_set_cache_limit` use): cloning first and
+    // overlaying after releasing let a concurrent `settings_update` land in
+    // between, yielding a torn snapshot (old in-memory keys with new photo
+    // keys, or vice versa).
+    let guard = state.settings.lock();
+    let mut s = guard.clone();
     {
         let conn = state.db.lock();
         overlay_photo_keys(&conn, &mut s);
     }
+    drop(guard);
     Ok(s)
 }
 
@@ -112,10 +143,23 @@ pub async fn settings_update(
     // lock-screen sync) the installer is tearing down. The settings themselves are
     // already persisted above, so skipping an effect only defers it to the next
     // launch's restore.
+    //
+    // Each effect is also rechecked for currency (`settings_still_matching`):
+    // this call released the settings lock above, so a concurrent update
+    // (e.g. a backup import's settings apply) may have completed first and
+    // applied its own effects. Applying this call's captured `after` values
+    // afterwards would silently overwrite the newer choice with stale ones.
+    // A superseded effect is skipped; the newer update already applied its
+    // own. (Effects are not all held under the settings lock because some —
+    // `accent::refresh` — themselves read settings and would deadlock.)
     let updater_shutdown = crate::commands::updater::updater_shutdown_requested;
     if (before.default_fit_mode != after.default_fit_mode
         || before.transition_type != after.transition_type)
         && !updater_shutdown()
+        && settings_still_matching(&state, &after, |current, after| {
+            current.default_fit_mode == after.default_fit_mode
+                && current.transition_type == after.transition_type
+        })
     {
         state.host.update_photo_defaults(
             crate::models::IpcFitMode::from_setting(&after.default_fit_mode),
@@ -123,13 +167,21 @@ pub async fn settings_update(
         );
     }
 
-    if before.render_gpu != after.render_gpu && !updater_shutdown() {
+    if before.render_gpu != after.render_gpu
+        && !updater_shutdown()
+        && settings_still_matching(&state, &after, |current, after| {
+            current.render_gpu == after.render_gpu
+        })
+    {
         state.host.request_renderer_restart();
     }
 
     let overlay = crate::photo_caption::CaptionSettings::from_settings(&after);
     if crate::photo_caption::CaptionSettings::from_settings(&before) != overlay
         && !updater_shutdown()
+        && settings_still_matching(&state, &after, |current, _after| {
+            crate::photo_caption::CaptionSettings::from_settings(current) == overlay
+        })
     {
         state.host.set_overlay_prefs(overlay);
         crate::commands::photo::refresh_photo_captions(&app);
@@ -138,12 +190,20 @@ pub async fn settings_update(
     if (before.adjust_windows_color != after.adjust_windows_color
         || before.photo_scheme_color != after.photo_scheme_color)
         && !updater_shutdown()
+        && settings_still_matching(&state, &after, |current, after| {
+            current.adjust_windows_color == after.adjust_windows_color
+                && current.photo_scheme_color == after.photo_scheme_color
+        })
     {
         crate::accent::refresh(&app);
     }
 
-    if before.photo_downloads_per_day != after.photo_downloads_per_day
-        || before.exhaustion_auto_reset != after.exhaustion_auto_reset
+    if (before.photo_downloads_per_day != after.photo_downloads_per_day
+        || before.exhaustion_auto_reset != after.exhaustion_auto_reset)
+        && settings_still_matching(&state, &after, |current, after| {
+            current.photo_downloads_per_day == after.photo_downloads_per_day
+                && current.exhaustion_auto_reset == after.exhaustion_auto_reset
+        })
     {
         if let Some(photo) = app.try_state::<PhotoServiceState>() {
             photo.quiet_filters.lock().clear();
@@ -151,10 +211,20 @@ pub async fn settings_update(
     }
 
     #[cfg(target_os = "windows")]
-    if before.sync_lock_screen != after.sync_lock_screen && !updater_shutdown() {
+    if before.sync_lock_screen != after.sync_lock_screen
+        && !updater_shutdown()
+        && settings_still_matching(&state, &after, |current, after| {
+            current.sync_lock_screen == after.sync_lock_screen
+        })
+    {
         super::lock_screen::request_sync(&app);
     }
-    let _ = app.emit(crate::models::EVENT_SETTINGS_CHANGED, after);
+    // Emit only while this update is still the current settings snapshot: a
+    // stale emit would revert the frontend to this call's superseded values
+    // (the newer update emits its own snapshot).
+    if settings_wholly_current(&state, &after) {
+        let _ = app.emit(crate::models::EVENT_SETTINGS_CHANGED, after);
+    }
     Ok(())
 }
 

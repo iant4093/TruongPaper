@@ -152,6 +152,56 @@ describe('GpuPicker', () => {
     }
   });
 
+  it('adapter backoff GROWS 500→1000→2000→4000 and CAPS at 8000 (the 2500ms post-change reload resets the chain)', async () => {
+    // Every load answers [] (never lands), so only the retry schedule is
+    // observable, via invoke counts at exact fake-time boundaries.
+    // Schedule, with the 2500ms post-change reload load(0) accounted for
+    // (its scheduleRetry(0) CLEARS the pending 2000ms retry and restarts
+    // the growth): invokes at t=0(#1), 500(#2, +500), 1500(#3, +1000),
+    // 2500(#4 reload), 3000(#5, +500 — the cleared 2000ms retry due at
+    // 3500 must NOT fire), 4000(#6, +1000), 6000(#7, +2000),
+    // 10000(#8, +4000), 18000(#9, +8000), 26000(#10, capped +8000 —
+    // uncapped 500·2^5=16000 would land at 34000).
+    vi.useFakeTimers();
+    try {
+      invokeMock.mockResolvedValue([]);
+      await act(async () => { render(<GpuPicker value="adapter:Old GPU" onChange={vi.fn()} />); });
+      await act(async () => {});
+      const combo = screen.getByRole('combobox', { name: 'Graphics card' });
+      const gpuCalls = () => invokeMock.mock.calls.filter(([cmd]) => cmd === 'gpu_list_adapters').length;
+      const advanceTo = async (ms: number, expected: number, label: string) => {
+        await act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+        await act(async () => {});
+        expect(gpuCalls(), label).toBe(expected);
+      };
+      expect(gpuCalls()).toBe(1);
+      expect(combo.textContent).toContain('Old GPU (loading…)');
+      await advanceTo(499, 1, 'no retry before 500ms');
+      await advanceTo(1, 2, 'retry 1 at 500ms');
+      await advanceTo(999, 2, 'no retry before +1000ms');
+      await advanceTo(1, 3, 'retry 2 at +1000ms (t=1500)');
+      await advanceTo(999, 3, 'no reload before 2500ms');
+      await advanceTo(1, 4, 'post-change reload at 2500ms resets the chain');
+      await advanceTo(499, 4, 'no retry before the restarted 500ms');
+      await advanceTo(1, 5, 'restarted retry at t=3000');
+      await advanceTo(500, 5, 'cleared 2000ms retry does not fire at t=3500');
+      await advanceTo(500, 6, 'growth resumes: +1000ms at t=4000');
+      await advanceTo(1999, 6, 'no retry before +2000ms');
+      await advanceTo(1, 7, 'retry at t=6000 (+2000ms)');
+      await advanceTo(3999, 7, 'no retry before +4000ms');
+      await advanceTo(1, 8, 'retry at t=10000 (+4000ms)');
+      await advanceTo(7999, 8, 'no retry before the 8000ms cap');
+      await advanceTo(1, 9, 'retry at t=18000 (+8000ms cap)');
+      await advanceTo(7999, 9, 'capped again: nothing at the uncapped-16000 boundary minus 1');
+      await advanceTo(1, 10, 'retry at t=26000 (cap 8000, not 16000)');
+      // Still never landed: the saved name keeps its loading suffix.
+      expect(combo.textContent).toContain('Old GPU (loading…)');
+      expect(combo.textContent).not.toContain('(not found)');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('post-success 2500ms reload FAILURE keeps the landed adapters and In-use line (never blanks a good list)', async () => {
     vi.useFakeTimers();
     try {
@@ -1037,6 +1087,14 @@ describe('GpuPicker', () => {
     await scrollPass();
     await expectClosed();
     wrap.removeAttribute('inert');
+    await openMenu();
+
+    // Inert on the trigger ITSELF closes (the placement pass checks the
+    // trigger's own inert flag/attribute, not only ancestors').
+    combo.setAttribute('inert', '');
+    await scrollPass();
+    await expectClosed();
+    combo.removeAttribute('inert');
     await openMenu();
 
     // Zero-size AFTER a real measurement closes (the trigger collapsed

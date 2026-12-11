@@ -2288,15 +2288,17 @@ pub async fn photo_add_album(
         .ok()
         .and_then(|items| items.into_iter().find(|a| a.slug == slug));
 
-    let title = display_name
+    let explicit_title = display_name
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty());
+    let mut title = explicit_title
+        .clone()
         .or_else(|| catalog_entry.as_ref().map(|c| c.title.clone()))
         .unwrap_or_else(|| slug.replace('-', " "));
     // A disallowed (or empty) catalog cover falls back to the sample image;
     // a disallowed fallback yields `None` (the UI's own fallback), never
     // `Some("")` stored/returned as a broken cover URL.
-    let cover_thumb = catalog_entry
+    let mut cover_thumb = catalog_entry
         .as_ref()
         .map(|c| c.cover_thumbnail_url.clone())
         .filter(|s| truongpaper_photo_api::is_allowed_image_url(s))
@@ -2305,26 +2307,86 @@ pub async fn photo_add_album(
     // The stored album URL is canonicalized to the slug: a server-supplied album_url is never
     // trusted verbatim for a later shell-open.
     let album_url = format!("https://iantruongphotography.com/album/{slug}");
-    let image_count = catalog_entry.as_ref().map(|c| c.image_count);
-    let added_at = now_ms();
+    let mut description = catalog_entry.as_ref().map(|c| c.description.clone());
+    let mut category = catalog_entry.as_ref().map(|c| c.category.clone());
+    let mut cover_blurhash = catalog_entry.as_ref().map(|c| c.cover_blurhash.clone());
+    let mut image_count = catalog_entry.as_ref().map(|c| c.image_count);
+    let mut added_at = now_ms();
 
     {
         let conn = state.db.lock();
+        // Re-adding an existing album while the catalog fetch failed (or the
+        // album is absent from it) must not overwrite the stored metadata
+        // with slug/sample/`NULL` fallbacks: the `.ok()` above discards the
+        // failure, so preserve the stored fields on a catalog miss (an
+        // explicit `display_name` still wins for the title). Resolution by
+        // canonical equivalence also finds legacy non-canonical rows.
+        let existing = list_saved_albums(&conn).ok().and_then(|rows| {
+            rows.into_iter().find(|row| {
+                row.album_slug == slug
+                    || parse_album_slug(&row.album_slug).as_deref() == Some(slug.as_str())
+            })
+        });
+        if let Some(existing) = &existing {
+            if catalog_entry.is_none() {
+                if explicit_title.is_none() && !existing.title.trim().is_empty() {
+                    title = existing.title.clone();
+                }
+                if description.is_none() {
+                    description = existing.description.clone();
+                }
+                if category.is_none() {
+                    category = existing.category.clone();
+                }
+                // Preserve the stored cover (and its blurhash, which belongs
+                // to that cover) over the sample-image fallback; pairing the
+                // stored blurhash with the sample would be wrong.
+                if let Some(stored_cover) = existing
+                    .cover_thumbnail_url
+                    .clone()
+                    .filter(|s| truongpaper_photo_api::is_allowed_image_url(s))
+                {
+                    cover_thumb = Some(stored_cover);
+                    if cover_blurhash.is_none() {
+                        cover_blurhash = existing.cover_blurhash.clone();
+                    }
+                }
+                if image_count.is_none() {
+                    image_count = existing.image_count;
+                }
+            }
+            // The upsert's conflict path preserves the stored `added_at`;
+            // returning a fresh timestamp would misplace the album in the
+            // frontend's sorted-by-addedAt order until reload.
+            added_at = existing.added_at;
+        }
         upsert_saved_album(
             &conn,
             &SavedAlbumUpsert {
                 album_slug: slug.clone(),
                 title: title.clone(),
-                description: catalog_entry.as_ref().map(|c| c.description.clone()),
-                category: catalog_entry.as_ref().map(|c| c.category.clone()),
+                description,
+                category,
                 album_url: album_url.clone(),
                 cover_thumbnail_url: cover_thumb.clone(),
-                cover_blurhash: catalog_entry.as_ref().map(|c| c.cover_blurhash.clone()),
+                cover_blurhash,
                 image_count,
                 added_at,
             },
         )
         .map_err(e)?;
+        // Return the authoritative stored values (also covers a legacy row
+        // merged onto the canonical slug by the upsert): fresh catalog
+        // counts were just stored, preserved ones stayed stored.
+        if let Ok(rows) = list_saved_albums(&conn) {
+            if let Some(stored) = rows.into_iter().find(|row| {
+                row.album_slug == slug
+                    || parse_album_slug(&row.album_slug).as_deref() == Some(slug.as_str())
+            }) {
+                added_at = stored.added_at;
+                image_count = stored.image_count;
+            }
+        }
     }
 
     state.emit_status(&app);
@@ -2912,21 +2974,20 @@ pub async fn photo_blacklist_and_skip(
                         .or_else(|| photo_paths_at_entry.get(&routed));
                     let routed_shows = expected_path.is_some_and(|want| shows(&routed, want));
                     // Routed-aware own-entry check: the target's own entry
-                    // only counts as what's displayed when there is no
-                    // routed photo runtime in front of it (routing lands
-                    // on the target itself, or the routed entry is
-                    // entryless / holds no photo path). A stale own entry
-                    // still naming the blacklisted file while the routed
-                    // entry shows a replacement must not trigger a clear
-                    // that `set_runtime(&mid, ..)` would land on — and
-                    // wipe — that replacement.
-                    let routed_entryless = routed == mid
-                        || app_state.host.monitor(&routed).is_none_or(|rt| {
-                            !matches!(
-                                rt.active,
-                                crate::host::ActiveRuntime::Photo { path: Some(_) }
-                            )
-                        });
+                    // only counts as what's displayed when it is the entry
+                    // actually drawn. `routed_entry_id` decides that from
+                    // the installed runtimes (span source drawn only when
+                    // span-eligible Photo/Scene and the target is not pinned
+                    // per-display): a routed *Scene* (or Photo) entry is
+                    // what's on screen, so a stale own entry still naming
+                    // the blacklisted file must not trigger a clear that
+                    // `set_runtime(&mid, ..)` would land on the routed entry
+                    // — and wipe the displayed Scene. The own entry counts
+                    // only when routing lands on the target itself or the
+                    // routed entry draws nothing (missing / `None`-active),
+                    // which is exactly when `routed_entry_id` falls back to
+                    // the target.
+                    let routed_entryless = app_state.host.routed_entry_id(&mid) == mid;
                     let own_shows = routed_entryless
                         && (blacklisted_path
                             .as_ref()

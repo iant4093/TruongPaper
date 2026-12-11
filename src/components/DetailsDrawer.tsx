@@ -256,7 +256,7 @@ export const DetailsDrawer: React.FC<{
       : monitor.sourceKind === 'workshop' && monitor.sourceWallpaperId === selected!.wallpaperId;
 
   const apply = async () => {
-    if (!monitor.id || current || applying) return;
+    if (!monitor.id || current || applying || removingRef.current) return;
     applyContextRef.current = { key: selectionKey, monitorId: monitor.id };
     setApplying(true);
     try {
@@ -264,13 +264,16 @@ export const DetailsDrawer: React.FC<{
         toast.info(`“${selected.title}” was not run — it needs your trust first.`);
         return;
       }
+      // A removal may have started while the trust prompt was up: never
+      // apply a wallpaper that is being removed (contradictory toasts).
+      if (removingRef.current) return;
       await applyMonitorSource(monitor.id, source);
       toast.success(`Now showing ${title}`);
     } catch (err) { toast.error(err, `Could not set ${title}`); }
     finally { setApplying(false); }
   };
   const remove = async () => {
-    if (!selected || removingRef.current || favPendingRenderRef.current) return;
+    if (!selected || removingRef.current || favPendingRenderRef.current || applyingRenderRef.current) return;
     const capturedWallpaperId = selected.wallpaperId;
     // Shared removing registry: this card's star (and any other surface's
     // remove for the same wallpaper) must see the removal in flight.
@@ -285,6 +288,9 @@ export const DetailsDrawer: React.FC<{
       if (!ok) return;
       // A favorite write may have started (card star) while the confirm was open.
       if (favPendingRenderRef.current) { removeOutcomeRef.current = 'cancel'; return; }
+      // An apply may have started while the confirm was open: removing then
+      // would race it and produce contradictory Removed/Now-showing toasts.
+      if (applyingRenderRef.current) { removeOutcomeRef.current = 'cancel'; return; }
       removeOutcomeRef.current = 'failure';
       await deleteWallpaper(selected.wallpaperId);
       removeOutcomeRef.current = 'success';
@@ -319,7 +325,7 @@ export const DetailsDrawer: React.FC<{
           {current ? (
             <span className="inspector-current"><Check size={14} /> Current on this display</span>
           ) : (
-            <button type="button" ref={applyBtnRef} className="button button-primary" disabled={!monitor.id || applying}
+            <button type="button" ref={applyBtnRef} className="button button-primary" disabled={!monitor.id || applying || removing}
               onFocus={() => { applyHadFocusRef.current = true; favHadFocusRef.current = false; removeHadFocusRef.current = false; }}
               onBlur={(event) => {
                 if (applyingRenderRef.current) return;
@@ -367,7 +373,7 @@ export const DetailsDrawer: React.FC<{
             onPropertyChange={(k, v) => setLocalWallpaperProperty(selected.wallpaperId, k, v)}
             onAdjustmentChange={(next) => setLocalWallpaperAdjustments(selected.wallpaperId, next)} />
           <div className="inspector-danger">
-            <button type="button" ref={removeBtnRef} className="button button-danger-quiet" disabled={removing || favPending} aria-busy={removing}
+            <button type="button" ref={removeBtnRef} className="button button-danger-quiet" disabled={removing || favPending || applying} aria-busy={removing}
               onFocus={() => { removeHadFocusRef.current = true; applyHadFocusRef.current = false; favHadFocusRef.current = false; }}
               onBlur={(event) => {
                 if (removingRenderRef.current) return;

@@ -66,12 +66,33 @@ pub fn select_sound_path<'a, R: Rng + ?Sized>(
     }
 }
 
+/// Caps bounding plan-time sound reads and decode-time retained size,
+/// so a crafted scene (the same large file repeated across layers, or
+/// hundreds of candidates) cannot OOM/hang the host: at most
+/// [`MAX_SOUND_CANDIDATES_PER_LAYER`] distinct candidates per layer,
+/// each encoded file at most [`MAX_SOUND_FILE_BYTES`], a layer's
+/// distinct candidates totalling at most [`MAX_SOUND_LAYER_BYTES`]
+/// encoded bytes, one plan call caching at most
+/// [`MAX_SOUND_PLAN_BYTES`] distinct encoded bytes (identical paths
+/// share one read/`Arc`), and one decoded sound retained at most
+/// [`MAX_DECODED_SOUND_BYTES`] bytes of frames.
+pub const MAX_SOUND_CANDIDATES_PER_LAYER: usize = 16;
+pub const MAX_SOUND_FILE_BYTES: u64 = 32 * 1024 * 1024;
+pub const MAX_SOUND_LAYER_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_SOUND_PLAN_BYTES: u64 = 128 * 1024 * 1024;
+pub const MAX_DECODED_SOUND_BYTES: u64 = 256 * 1024 * 1024;
+
 /// A resolved, ready-to-decode sound layer. Candidate bytes are shared `Arc`s so
 /// advancing a layer (or cloning a plan) never deep-copies the audio data on the
 /// caller's thread.
 #[derive(Debug, Clone)]
 pub struct SoundLayerPlan {
     pub object_name: String,
+    /// Stable scene-object id (`SceneObject::id`) when the scene carries
+    /// one: the layer's identity across replans, independent of its
+    /// same-name slot. `None` for plans built without one (legacy
+    /// constructor), where the object name is the identity.
+    pub object_id: Option<i32>,
     /// VFS path of the initially selected file (first readable candidate in play order).
     pub path: String,
     /// Encoded bytes of the initially selected file.
@@ -110,6 +131,7 @@ impl SoundLayerPlan {
     ) -> Self {
         Self {
             object_name,
+            object_id: None,
             path,
             bytes: std::sync::Arc::from(bytes),
             candidates: candidates
@@ -138,6 +160,11 @@ pub fn plan_scene_sounds<R: Rng + ?Sized>(
     rng: &mut R,
 ) -> Vec<SoundLayerPlan> {
     let mut plans = Vec::new();
+    // One read cache for the whole call: identical paths across layers
+    // (or repeated within a layer) share a single `Arc`, and the
+    // distinct cached bytes are budgeted by [`MAX_SOUND_PLAN_BYTES`].
+    let mut sound_cache: HashMap<String, std::sync::Arc<[u8]>> = HashMap::new();
+    let mut sound_cache_bytes: u64 = 0;
     for obj in objects {
         let Some(sound_paths) = &obj.sound else {
             continue;
@@ -148,18 +175,77 @@ pub fn plan_scene_sounds<R: Rng + ?Sized>(
         let mode = SoundPlaybackMode::parse(obj.playbackmode.as_deref());
         // Read every readable candidate (skipping missing/undecodable-by-read files with a
         // warning): one bad file must not silence the whole layer when alternatives exist.
+        // Bounded by the `MAX_SOUND_*` caps above: the encoded size is
+        // gated on the asset's declared size BEFORE any byte is read,
+        // identical paths are deduped (within the layer) and shared
+        // (across layers, via `sound_cache`).
         let mut ordered: Vec<&String> = sound_paths.iter().collect();
         if mode == SoundPlaybackMode::Random {
             ordered.shuffle(rng);
         }
         let mut candidates: Vec<(String, std::sync::Arc<[u8]>)> = Vec::new();
+        let mut layer_bytes: u64 = 0;
         for rel in ordered {
-            match vfs.read_bytes(rel) {
-                Ok(b) => candidates.push((rel.clone(), std::sync::Arc::from(b))),
-                Err(e) => {
-                    tracing::warn!("Sound layer '{}': cannot read {rel}: {e}", obj.name);
-                }
+            if candidates.iter().any(|(p, _)| p == rel) {
+                continue;
             }
+            if candidates.len() >= MAX_SOUND_CANDIDATES_PER_LAYER {
+                tracing::warn!(
+                    "Sound layer '{}': candidate cap ({MAX_SOUND_CANDIDATES_PER_LAYER}) reached; skipping {rel}",
+                    obj.name
+                );
+                break;
+            }
+            let bytes_arc: std::sync::Arc<[u8]> = match sound_cache.get(rel) {
+                Some(cached) => cached.clone(),
+                None => match vfs.open_asset(rel) {
+                    Ok(asset) => {
+                        let size = asset.size() as u64;
+                        if size > MAX_SOUND_FILE_BYTES {
+                            tracing::warn!(
+                                "Sound layer '{}': {rel} is {size} bytes, over the {MAX_SOUND_FILE_BYTES}-byte per-file cap; skipping",
+                                obj.name
+                            );
+                            continue;
+                        }
+                        if sound_cache_bytes.saturating_add(size) > MAX_SOUND_PLAN_BYTES {
+                            tracing::warn!(
+                                "Sound layer '{}': plan sound budget ({MAX_SOUND_PLAN_BYTES} bytes) reached; skipping {rel}",
+                                obj.name
+                            );
+                            continue;
+                        }
+                        match asset.read(0..size as usize) {
+                            Ok(b) => {
+                                let arc: std::sync::Arc<[u8]> = std::sync::Arc::from(b);
+                                sound_cache_bytes = sound_cache_bytes.saturating_add(size);
+                                sound_cache.insert(rel.clone(), arc.clone());
+                                arc
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    "Sound layer '{}': cannot read {rel}: {e}",
+                                    obj.name
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!("Sound layer '{}': cannot read {rel}: {e}", obj.name);
+                        continue;
+                    }
+                },
+            };
+            if layer_bytes.saturating_add(bytes_arc.len() as u64) > MAX_SOUND_LAYER_BYTES {
+                tracing::warn!(
+                    "Sound layer '{}': layer sound budget ({MAX_SOUND_LAYER_BYTES} bytes) reached; skipping {rel}",
+                    obj.name
+                );
+                continue;
+            }
+            layer_bytes = layer_bytes.saturating_add(bytes_arc.len() as u64);
+            candidates.push((rel.clone(), bytes_arc));
         }
         let Some((path, bytes)) = candidates.first().cloned() else {
             continue;
@@ -175,6 +261,7 @@ pub fn plan_scene_sounds<R: Rng + ?Sized>(
         let max_delay_s = sanitize_delay(obj.maxtime).max(min_delay_s);
         plans.push(SoundLayerPlan {
             object_name: obj.name.clone(),
+            object_id: obj.id,
             path,
             bytes,
             candidates,
@@ -190,14 +277,29 @@ pub fn plan_scene_sounds<R: Rng + ?Sized>(
 }
 
 /// A `Single` layer that finished playing naturally (its tick/pause prune
-/// removed it): its plan identity (name + same-name occurrence index +
-/// candidate list). A later replan with the same identity must not replay
-/// it (see `play_plans`); a changed identity (or a fresh start of that
-/// same occurrence) supersedes only that occurrence's record.
+/// removed it): its stable layer identity ([`finished_identity_key`]) +
+/// candidate list. A later replan of the SAME layer (same identity and
+/// candidates) must not replay it (see `play_plans`); a changed identity
+/// (or a fresh start of that layer) supersedes only that layer's record.
+/// The identity is deliberately NOT the same-name slot: when an earlier
+/// same-name layer leaves the plan, later layers shift slots, and a
+/// slot-keyed record would suppress (and stop) a different, still-live
+/// layer forever.
 struct FinishedSingle {
-    object_name: String,
-    occurrence: usize,
+    key: String,
     candidates: Vec<(String, std::sync::Arc<[u8]>)>,
+}
+
+/// Stable identity of a sound layer across replans: the scene object's
+/// stable `id` when it carries one, else its name. Two distinct layers
+/// sharing a name (and no id) remain indistinguishable — content (the
+/// candidate list, compared alongside the key) is then all that
+/// separates them, exactly as before this keying existed.
+fn finished_identity_key(plan: &SoundLayerPlan) -> String {
+    match plan.object_id {
+        Some(id) => format!("id:{id}"),
+        None => format!("name:{}", plan.object_name),
+    }
 }
 
 /// One playing layer: its handle plus everything needed to advance to the next file.
@@ -207,8 +309,9 @@ struct ActiveLayer {
     /// Index into `plan.candidates` of the file currently playing.
     index: usize,
     /// Same-name occurrence index this layer occupies (its slot among the
-    /// same-name plans of the last `play_plans` call); a natural finish
-    /// records the finished-Single under this occurrence.
+    /// same-name plans of the last `play_plans` call), used only to match
+    /// LIVE layers to replans. Finished-Single suppression is keyed by
+    /// the stable layer identity instead (see [`FinishedSingle`]).
     occurrence: usize,
     /// When the next file should start (set once the current handle stops).
     next_at: Option<std::time::Instant>,
@@ -288,11 +391,14 @@ impl<B: Backend> SceneSoundPlayer<B> {
     /// changed sound is retuned (the new candidate starts, then the old handle
     /// stops), layers absent from `plans` are stopped, and new layers start —
     /// except a naturally finished `Single` layer, which is not replayed on a
-    /// later replan with the same identity (name + same-name occurrence +
-    /// candidates): suppression is by occurrence index regardless of any
-    /// same-name live match, it is tracked in `finished_singles` when
-    /// tick/pause prunes it, and only a changed identity (or a fresh start
-    /// of that same occurrence) clears that occurrence's record.
+    /// later replan with the same stable layer identity (scene-object id,
+    /// else name) and candidates: suppression is by that identity
+    /// regardless of any same-name live match, it is tracked in
+    /// `finished_singles` when tick/pause prunes it, and only a changed
+    /// identity (or a fresh start of that layer) clears that layer's
+    /// record. Keying by identity rather than same-name slot keeps a
+    /// shifted later layer (an earlier same-name layer left the plan)
+    /// from matching a stale record and being silenced forever.
     /// Returns the number of active layers afterwards.
     pub fn play_plans(&mut self, plans: Vec<SoundLayerPlan>) -> usize {
         if let Some(first) = plans.first() {
@@ -302,7 +408,7 @@ impl<B: Backend> SceneSoundPlayer<B> {
             .into_iter()
             .map(Some)
             .collect();
-        let plan_names: Vec<String> = plans.iter().map(|p| p.object_name.clone()).collect();
+        let plan_keys: Vec<String> = plans.iter().map(|p| finished_identity_key(p)).collect();
         // Same-name occurrence lists on both sides: old index lists (in
         // `old_layers` order) let a plan claim the old layer at its own
         // same-name occurrence index instead of the first unconsumed name.
@@ -326,16 +432,15 @@ impl<B: Backend> SceneSoundPlayer<B> {
                 *n += 1;
                 v
             };
-            // Finished-Single suppression by occurrence index: a finished
-            // record for THIS same-name occurrence (name + occurrence +
-            // candidates) suppresses this plan regardless of any same-name
-            // match below — a live layer belonging to another occurrence
-            // must not be consumed to replay this finished occurrence.
+            // Finished-Single suppression by stable layer identity: a
+            // finished record for THIS layer (identity + candidates)
+            // suppresses this plan regardless of any same-name live
+            // match below — a live layer belonging to another layer
+            // must not be consumed to replay this finished one, and a
+            // shifted slot must not suppress a different live layer.
             if plan.mode == SoundPlaybackMode::Single
                 && self.finished_singles.iter().any(|f| {
-                    f.object_name == plan.object_name
-                        && f.occurrence == occurrence
-                        && f.candidates == plan.candidates
+                    f.key == finished_identity_key(&plan) && f.candidates == plan.candidates
                 })
             {
                 continue;
@@ -418,12 +523,10 @@ impl<B: Backend> SceneSoundPlayer<B> {
                             match played {
                                 Some((handle, index)) => {
                                     // A fresh Single start supersedes only
-                                    // this occurrence's finished record.
+                                    // this layer's finished record.
                                     if plan.mode == SoundPlaybackMode::Single {
-                                        let name = plan.object_name.clone();
-                                        self.finished_singles.retain(|f| {
-                                            !(f.object_name == name && f.occurrence == occurrence)
-                                        });
+                                        let key = finished_identity_key(&plan);
+                                        self.finished_singles.retain(|f| f.key != key);
                                     }
                                     old.handle = handle;
                                     old.index = index;
@@ -451,10 +554,8 @@ impl<B: Backend> SceneSoundPlayer<B> {
                     match played {
                         Some((handle, index)) => {
                             if plan.mode == SoundPlaybackMode::Single {
-                                let name = plan.object_name.clone();
-                                self.finished_singles.retain(|f| {
-                                    !(f.object_name == name && f.occurrence == occurrence)
-                                });
+                                let key = finished_identity_key(&plan);
+                                self.finished_singles.retain(|f| f.key != key);
                             }
                             result.push(ActiveLayer {
                                 handle,
@@ -472,19 +573,12 @@ impl<B: Backend> SceneSoundPlayer<B> {
                 }
             }
         }
-        // Finished records for names absent from this plan set lapse, as do
-        // records whose same-name occurrence is beyond this plan set: a name
-        // (or occurrence) that disappears and later reappears is a fresh
-        // request.
-        let mut plan_counts: HashMap<String, usize> = HashMap::new();
-        for n in &plan_names {
-            *plan_counts.entry(n.clone()).or_insert(0) += 1;
-        }
-        self.finished_singles.retain(|f| {
-            plan_counts
-                .get(&f.object_name)
-                .is_some_and(|count| f.occurrence < *count)
-        });
+        // Finished records whose layer identity is absent from this plan
+        // set lapse: a layer that disappears and later reappears is a
+        // fresh request. (Keyed by identity, not slot: record for layer
+        // B survives a replan containing only B even though B shifted
+        // into slot 0, and record for a departed layer A lapses there.)
+        self.finished_singles.retain(|f| plan_keys.contains(&f.key));
         for mut slot in old_layers.into_iter().flatten() {
             slot.handle.stop(Tween::default());
         }
@@ -494,17 +588,11 @@ impl<B: Backend> SceneSoundPlayer<B> {
     }
 
     /// Records a naturally finished `Single` layer so later replans with
-    /// the same identity do not replay it (see [`Self::play_plans`]).
-    #[cfg(test)]
+    /// the same stable identity do not replay it (see [`Self::play_plans`]).
     fn record_finished_single(&mut self, plan: &SoundLayerPlan) {
-        self.record_finished_single_at(plan, 0);
-    }
-
-    fn record_finished_single_at(&mut self, plan: &SoundLayerPlan, occurrence: usize) {
         debug_assert_eq!(plan.mode, SoundPlaybackMode::Single);
         self.finished_singles.push(FinishedSingle {
-            object_name: plan.object_name.clone(),
-            occurrence,
+            key: finished_identity_key(plan),
             candidates: plan.candidates.clone(),
         });
     }
@@ -538,6 +626,17 @@ impl<B: Backend> SceneSoundPlayer<B> {
                 return None;
             }
         };
+        // Charge the decoded size: the retained frames are the real
+        // memory cost (a highly-compressed stream can expand far past
+        // its encoded size), so a decode past the cap is dropped
+        // instead of retained and played.
+        let decoded_bytes = std::mem::size_of_val(&*sound_data.frames) as u64;
+        if decoded_bytes > MAX_DECODED_SOUND_BYTES {
+            tracing::warn!(
+                "Sound layer '{object_name}': {path} decodes to {decoded_bytes} bytes, over the {MAX_DECODED_SOUND_BYTES}-byte decoded cap; skipping"
+            );
+            return None;
+        }
         // No loop_region: advancement (Loop/Random) is driven by `tick` so every file in
         // the list actually plays, with the mintime/maxtime delay in between.
         let target_volume = effective_volume(layer_volume, master_volume);
@@ -612,8 +711,7 @@ impl<B: Backend> SceneSoundPlayer<B> {
                 // Natural finish: remember the identity so a replan with
                 // the same candidates does not replay this Single.
                 let finished_plan = self.layers[i].plan.clone();
-                let occurrence = self.layers[i].occurrence;
-                self.record_finished_single_at(&finished_plan, occurrence);
+                self.record_finished_single(&finished_plan);
                 self.layers.remove(i);
                 continue;
             }
@@ -713,17 +811,17 @@ impl<B: Backend> SceneSoundPlayer<B> {
         // that should resume, so they are kept (tick advances them when due).
         // The prune is a natural finish too: record each pruned Single so a
         // later replan does not replay it (tick would have recorded it).
-        let finished_singles: Vec<(SoundLayerPlan, usize)> = self
+        let finished_singles: Vec<SoundLayerPlan> = self
             .layers
             .iter()
             .filter(|l| {
                 l.plan.mode == SoundPlaybackMode::Single
                     && l.handle.state() == kira::sound::PlaybackState::Stopped
             })
-            .map(|l| (l.plan.clone(), l.occurrence))
+            .map(|l| l.plan.clone())
             .collect();
-        for (plan, occurrence) in &finished_singles {
-            self.record_finished_single_at(plan, *occurrence);
+        for plan in &finished_singles {
+            self.record_finished_single(plan);
         }
         self.layers.retain(|l| {
             l.plan.mode != SoundPlaybackMode::Single
@@ -1183,7 +1281,7 @@ mod tests {
         assert!(player.paused, "suspend marks the player paused");
         player.set_paused(false);
         let finished_plan = player.layers[0].plan.clone();
-        player.record_finished_single_at(&finished_plan, player.layers[0].occurrence);
+        player.record_finished_single(&finished_plan);
         player.layers.remove(0);
         player.suspend_all_preserving();
         assert_eq!(
@@ -1197,5 +1295,127 @@ mod tests {
             "finished record survives suspend and still suppresses its occurrence"
         );
         player.stop_all();
+    }
+
+    #[test]
+    fn finished_single_suppression_is_by_layer_identity_not_slot() {
+        let make_plan = |name: &str, id: i32, mode: SoundPlaybackMode| -> SoundLayerPlan {
+            let candidates: Vec<(String, Vec<u8>)> = vec![("s.wav".to_string(), wav_bytes(64))];
+            let (path, bytes) = candidates.first().cloned().unwrap();
+            let mut plan = SoundLayerPlan::new(
+                name.into(),
+                path,
+                bytes,
+                candidates,
+                mode,
+                1.0,
+                1.0,
+                1.0,
+                0.0,
+                0.0,
+            );
+            plan.object_id = Some(id);
+            plan
+        };
+        let manager = AudioManager::<MockBackend>::new(AudioManagerSettings::default()).unwrap();
+        let mut player = SceneSoundPlayer::from_manager(manager);
+        // Two same-name Single layers with identical candidates, told
+        // apart only by their stable scene-object ids.
+        assert_eq!(
+            player.play_plans(vec![
+                make_plan("Dup", 1, SoundPlaybackMode::Single),
+                make_plan("Dup", 2, SoundPlaybackMode::Single),
+            ]),
+            2
+        );
+        // Layer 1 finishes naturally and leaves the plan.
+        let finished_plan = player.layers[0].plan.clone();
+        assert_eq!(finished_plan.object_id, Some(1));
+        player.record_finished_single(&finished_plan);
+        player.layers.remove(0);
+        // A replan with only layer 2: it shifts into slot 0 with the
+        // same candidates, but it is a DIFFERENT layer — the stale
+        // slot-keyed record must not suppress (and stop) it forever.
+        assert_eq!(
+            player.play_plans(vec![make_plan("Dup", 2, SoundPlaybackMode::Single)]),
+            1,
+            "shifted layer must not match the earlier layer's finished record"
+        );
+        assert_eq!(player.active_sound_count(), 1);
+        assert_eq!(player.layers[0].plan.object_id, Some(2));
+        // The finished layer itself, replanned with its identity and
+        // candidates unchanged while still in the plan set, IS
+        // suppressed.
+        player.stop_all();
+        assert_eq!(
+            player.play_plans(vec![make_plan("Dup", 1, SoundPlaybackMode::Single)]),
+            1
+        );
+        let finished_plan = player.layers[0].plan.clone();
+        player.record_finished_single(&finished_plan);
+        player.layers.remove(0);
+        assert_eq!(
+            player.play_plans(vec![make_plan("Dup", 1, SoundPlaybackMode::Single)]),
+            0,
+            "same-identity replan of the finished layer stays suppressed"
+        );
+        player.stop_all();
+    }
+
+    #[test]
+    fn plan_caps_candidates_and_dedups_repeated_paths() {
+        let tmp = TempDir::new("caps");
+        let sounds = tmp.0.join("wall").join("sounds");
+        fs::create_dir_all(&sounds).unwrap();
+        for i in 0..20 {
+            fs::write(sounds.join(format!("c{i}.wav")), wav_bytes(16)).unwrap();
+        }
+        // Over-cap encoded file: sparse, so the test stays cheap — the
+        // size gate must reject it from its metadata without reading.
+        let big = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .open(sounds.join("big.wav"))
+            .unwrap();
+        big.set_len(MAX_SOUND_FILE_BYTES + 1).unwrap();
+
+        let mut list: Vec<String> = vec!["sounds/c0.wav".to_string(); 5];
+        for i in 1..20 {
+            list.push(format!("sounds/c{i}.wav"));
+        }
+        let list_json = list
+            .iter()
+            .map(|p| format!("\"{p}\""))
+            .collect::<Vec<_>>()
+            .join(",");
+        let scene_json = format!(
+            r#"{{ "general": {{}}, "objects": [
+                {{ "name": "Many", "sound": [{list_json}] }},
+                {{ "name": "Big", "sound": ["sounds/big.wav", "sounds/c0.wav"] }}
+            ] }}"#
+        );
+        let vfs = WeVirtualFileSystem::mount(tmp.0.join("wall"), tmp.0.join("core"));
+        let scene = parse_scene_json(&scene_json).unwrap();
+        let mut rng = StdRng::seed_from_u64(0);
+        let plans = plan_scene_sounds(&vfs, &scene.objects, &UserPropertyMap::new(), 1.0, &mut rng);
+        assert_eq!(plans.len(), 2);
+        // Candidate count capped, repeats of c0 deduped in-layer.
+        assert_eq!(plans[0].candidates.len(), MAX_SOUND_CANDIDATES_PER_LAYER);
+        assert_eq!(plans[0].candidates[0].0, "sounds/c0.wav");
+        let mut paths: Vec<&str> = plans[0]
+            .candidates
+            .iter()
+            .map(|(p, _)| p.as_str())
+            .collect();
+        let unique: std::collections::HashSet<&str> = paths.drain(..).collect();
+        assert_eq!(unique.len(), MAX_SOUND_CANDIDATES_PER_LAYER);
+        // The over-cap file is skipped without a read; the cached c0
+        // read is shared across layers (one read, one Arc).
+        assert_eq!(plans[1].candidates.len(), 1);
+        assert_eq!(plans[1].candidates[0].0, "sounds/c0.wav");
+        assert!(std::sync::Arc::ptr_eq(
+            &plans[0].candidates[0].1,
+            &plans[1].candidates[0].1
+        ));
     }
 }

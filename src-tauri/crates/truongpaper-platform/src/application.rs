@@ -34,6 +34,28 @@ pub fn application_launch_args(width: i32, height: i32) -> Vec<String> {
     ]
 }
 
+/// One edge (`right`/`bottom`) of a monitor `RECT` built from an OS-reported
+/// origin and size: `origin + size` saturating at the `i32` bounds instead of
+/// the unchecked `i32` add, which panics in debug builds and wraps to a
+/// bogus (possibly negative-size) rect in release builds when a foreign
+/// monitor origin/size pair overflows. In-range values are unchanged.
+pub(crate) fn monitor_rect_edge(origin: i32, size: i32) -> i32 {
+    origin.saturating_add(size)
+}
+
+/// Area of a foreign window `RECT`, computed without `i32` subtraction: the
+/// edges are widened to `i64` *before* subtracting (an extreme rect such as
+/// `left == i32::MIN, right == i32::MAX` overflows `i32`, panicking in debug
+/// inside the `EnumWindows` callback — an abort — and wrapping the area in
+/// release), and the product is taken in `i128` (two maximal `i64` spans
+/// overflow `i64` when multiplied). Ordering by this area is exact for every
+/// representable rect.
+pub(crate) fn window_rect_area(left: i32, right: i32, top: i32, bottom: i32) -> i128 {
+    let width = i64::from(right) - i64::from(left);
+    let height = i64::from(bottom) - i64::from(top);
+    i128::from(width) * i128::from(height)
+}
+
 #[cfg(target_os = "windows")]
 pub use imp::{ApplicationWallpaperProcess, MonitorRect, WINDOW_SEARCH_TIMEOUT};
 
@@ -52,7 +74,7 @@ mod imp {
     //!
     //! Pause: `NtSuspendProcess` / `NtResumeProcess` (ntdll) on every process of the job.
 
-    use super::application_launch_args;
+    use super::{application_launch_args, monitor_rect_edge, window_rect_area};
     use parking_lot::Mutex;
     use std::os::windows::io::AsRawHandle;
     use std::os::windows::process::CommandExt;
@@ -98,8 +120,8 @@ mod imp {
             RECT {
                 left: self.x,
                 top: self.y,
-                right: self.x + self.width,
-                bottom: self.y + self.height,
+                right: monitor_rect_edge(self.x, self.width),
+                bottom: monitor_rect_edge(self.y, self.height),
             }
         }
     }
@@ -357,7 +379,9 @@ mod imp {
     fn find_window_of(pids: &[u32]) -> Option<HWND> {
         struct Ctx<'a> {
             pids: &'a [u32],
-            best: Option<(HWND, i64)>,
+            // `i128`: see `window_rect_area` — an extreme foreign rect's area
+            // exceeds `i64` when its two maximal spans are multiplied.
+            best: Option<(HWND, i128)>,
         }
         unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
             let ctx = &mut *(lparam.0 as *mut Ctx);
@@ -378,7 +402,7 @@ mod imp {
             }
             let mut r = RECT::default();
             let _ = GetWindowRect(hwnd, &mut r);
-            let area = i64::from(r.right - r.left) * i64::from(r.bottom - r.top);
+            let area = window_rect_area(r.left, r.right, r.top, r.bottom);
             if ctx.best.is_none_or(|(_, a)| area > a) {
                 ctx.best = Some((hwnd, area));
             }
@@ -1437,6 +1461,27 @@ mod tests {
                 "-screen-height",
                 "1440"
             ]
+        );
+    }
+
+    #[test]
+    fn monitor_edges_saturate_and_window_area_widens_before_subtracting() {
+        // In-range edges are unchanged.
+        assert_eq!(monitor_rect_edge(0, 1920), 1920);
+        assert_eq!(monitor_rect_edge(-1920, 1920), 0);
+        // Overflow saturates instead of panicking (debug) / wrapping (release).
+        assert_eq!(monitor_rect_edge(i32::MAX, 1), i32::MAX);
+        assert_eq!(monitor_rect_edge(i32::MAX - 5, 100), i32::MAX);
+        assert_eq!(monitor_rect_edge(i32::MIN, -1), i32::MIN);
+
+        assert_eq!(window_rect_area(0, 10, 0, 10), 100);
+        assert_eq!(window_rect_area(10, 0, 0, 10), -100);
+        // Extreme foreign rect: the `i32` subtractions would overflow; the
+        // widened spans and their `i128` product are exact.
+        let span = i128::from(i64::from(i32::MAX) - i64::from(i32::MIN));
+        assert_eq!(
+            window_rect_area(i32::MIN, i32::MAX, i32::MIN, i32::MAX),
+            span * span
         );
     }
 

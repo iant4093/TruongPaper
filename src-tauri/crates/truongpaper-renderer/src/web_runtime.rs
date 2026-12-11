@@ -128,11 +128,14 @@ fn fold_supplement_char(c: char) -> Option<char> {
             return char::from_u32(base as u32 + (cp - start));
         }
     }
-    // Two-dot leader: the shared fold expands it to `..` (correct for
-    // traversal detection in paths), but as the separator in
-    // `__video_host__‥html` it must match the single dot of the reserved
-    // name — restore that locally (fail-closed: claim the reserved page).
-    if cp == 0x2025 {
+    // Multi-dot leaders: the shared fold expands them to `..`/`...`
+    // (correct for traversal detection in paths), but as the separator in
+    // `__video_host__‥html` / `__video_host__…html` they must match the
+    // single dot of the reserved name — restore that locally
+    // (fail-closed: claim the reserved page), mirroring the VFS
+    // `open_asset` reserved-compare variant (U+2025/U+FE30/U+2026/
+    // U+FE19/U+22EF all fold to a single dot there).
+    if matches!(cp, 0x2025 | 0x2026 | 0xFE19 | 0xFE30 | 0x22EF) {
         return Some('.');
     }
     // Letterlike symbols (the BMP counterparts the math blocks leave
@@ -236,7 +239,23 @@ pub fn is_reserved_video_host_path(request_path: &str) -> bool {
     // Leading DOS junk includes folded separators (fullwidth/small-form
     // backslash folds to `\` only now): a `\__video…` spelling must trim
     // the backslash exactly like a leading `/`.
-    let folded = no_ads
+    // Collapse every literal dot RUN (`..`, `...`, folded fullwidth
+    // dots) to one dot, mirroring the VFS reserved-compare: a
+    // `__video_host__..html` / `...html` spelling is the reserved page.
+    let mut collapsed = String::with_capacity(no_ads.len());
+    let mut prev_dot = false;
+    for ch in no_ads.chars() {
+        if ch == '.' {
+            if prev_dot {
+                continue;
+            }
+            prev_dot = true;
+        } else {
+            prev_dot = false;
+        }
+        collapsed.push(ch);
+    }
+    let folded = collapsed
         .trim_start_matches(['.', ',', ' ', '\t', '/', '\\'])
         .trim_end_matches(['.', ' ', '\t', ','])
         .to_string();
@@ -670,6 +689,25 @@ mod tests {
         // covers any remaining forms.
         assert_eq!(truongpaper_we_formats::fold_case("\u{1D42F}"), "v");
         assert_eq!(truongpaper_we_formats::fold_case("\u{1F165}"), "v");
+    }
+
+    #[test]
+    fn round18_reserved_host_dot_leaders_and_dot_runs() {
+        // Every multi-dot leader folds to the reserved name's single dot
+        // (mirroring the VFS open_asset reserved-compare).
+        for leader in ['\u{2025}', '\u{2026}', '\u{FE19}', '\u{FE30}', '\u{22EF}'] {
+            assert!(
+                is_reserved_video_host_path(&format!("__video_host__{leader}html")),
+                "{leader:?}"
+            );
+        }
+        // Literal dot runs collapse to one dot.
+        assert!(is_reserved_video_host_path("__video_host__..html"));
+        assert!(is_reserved_video_host_path("__video_host__...html"));
+        assert!(is_reserved_video_host_path("__video_host__....html"));
+        // A longer extension after the collapsed dot is not the page.
+        assert!(!is_reserved_video_host_path("__video_host__..htmll"));
+        assert!(!is_reserved_video_host_path("__video_host__..png"));
     }
 
     #[test]

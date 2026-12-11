@@ -3,7 +3,7 @@ import React, { useRef, useState } from 'react';
 
 type PlaylistItem = Playlist['items'][number];
 import { Check } from 'lucide-react';
-import { ROTATION_INTERVALS, TRANSITION_LABEL, WALLPAPER_TYPE_LABEL, wallpaperPreviewSrc } from '../lib/format';
+import { ROTATION_INTERVALS, TRANSITION_LABEL, WALLPAPER_TYPE_LABEL, rustTrim, wallpaperPreviewSrc } from '../lib/format';
 import { useAppStore } from '../store/useAppStore';
 import type { Playlist, TransitionType } from '../types/ipc';
 import { Dropdown } from './Dropdown';
@@ -372,9 +372,7 @@ export const PlaylistEditor: React.FC<{
 };
 
 /** Rust `str::trim` set (Pattern_White_Space), as the backend trims ids. */
-const trimRustWs = (s: string): string =>
-  s.replace(/^[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+/, '')
-    .replace(/[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/, '');
+const trimRustWs = rustTrim;
 
 /** True when the playlist can be saved. Mirrors the backend (`save_playlist`):
  *  at least one item the mode actually allows — photos_only needs a photo

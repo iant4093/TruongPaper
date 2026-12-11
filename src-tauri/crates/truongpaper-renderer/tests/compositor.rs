@@ -511,6 +511,55 @@ fn load_rgba_image_rejects_oversized_png_headers() {
 }
 
 #[test]
+fn load_rgba_image_charges_webp_retained_peak_before_decode() {
+    // Animated VP8X WebP header at 8000x8000: RGBA alone is 256 MiB,
+    // and the shared retained-peak probe charges animated retention
+    // (2x RGBA) on top, so the pre-decode peak (256 MiB + 512 MiB)
+    // exceeds the 512 MiB decode cap and the file is refused before
+    // any frame decode is attempted.
+    let dir = PhotoDir::new("webppeak");
+    let path = dir.0.join("anim.webp");
+    let mut webp = Vec::new();
+    webp.extend(b"RIFF");
+    webp.extend(0u32.to_le_bytes());
+    webp.extend(b"WEBP");
+    webp.extend(b"VP8X");
+    webp.extend(10u32.to_le_bytes());
+    webp.extend([0x02, 0, 0, 0]); // animated flag
+    webp.extend(&7999u32.to_le_bytes()[..3]);
+    webp.extend(&7999u32.to_le_bytes()[..3]);
+    // ANIM chunk (background color + loop count), then one ANMF
+    // frame carrying a VP8L subchunk with an 8000x8000 header, so
+    // decoder creation succeeds and the retained-peak charge is
+    // what refuses the file.
+    webp.extend(b"ANIM");
+    webp.extend(6u32.to_le_bytes());
+    webp.extend([0xFF, 0, 0, 0, 0, 0]);
+    let mut vp8l = vec![0x2f];
+    let dims_word: u32 = 7999 | (7999 << 14);
+    vp8l.extend(dims_word.to_le_bytes());
+    let mut anmf_payload = Vec::new();
+    for field in [0u32, 0, 7999, 7999, 100] {
+        anmf_payload.extend_from_slice(&field.to_le_bytes()[..3]);
+    }
+    anmf_payload.push(0); // frame flags
+    anmf_payload.extend_from_slice(b"VP8L");
+    anmf_payload.extend_from_slice(&(vp8l.len() as u32).to_le_bytes());
+    anmf_payload.extend_from_slice(&vp8l);
+    if vp8l.len() % 2 == 1 {
+        anmf_payload.push(0);
+    }
+    webp.extend(b"ANMF");
+    webp.extend((anmf_payload.len() as u32).to_le_bytes());
+    webp.extend(&anmf_payload);
+    let riff_size = (webp.len() - 8) as u32;
+    webp[4..8].copy_from_slice(&riff_size.to_le_bytes());
+    std::fs::write(&path, &webp).unwrap();
+    let err = load_rgba_image(&path, MAX_PHOTO_TEXTURE_DIMENSION).unwrap_err();
+    assert!(err.to_string().contains("would peak"), "{err}");
+}
+
+#[test]
 fn photo_decode_target_covers_the_display_with_headroom() {
     // 6000x4000 on a 3840x2160 display: scale to cover 4800x2700 -> 4800x3200.
     assert_eq!(

@@ -867,3 +867,27 @@ it('goes straight to a typed page number, kept within the page count', async () 
   fireEvent.blur(box);
   expect(box.value).toBe('3');
 });
+
+it('Next/Prev step from the FLUSHED typed page draft, not the stale displayed page (paginationBasePage)', async () => {
+  render(<WorkshopBrowser />);
+  await screen.findByRole('button', { name: 'Preview Test mountain' });
+  const box = screen.getByRole('textbox', { name: 'Workshop page number' }) as HTMLInputElement;
+  expect(box.value).toBe('1');
+  const browseCount = () => invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_browse_workshop').length;
+  expect(browseCount()).toBe(1);
+  // Type 2 (uncommitted — no submit/blur), then Next: the step must flush
+  // the draft first and step FROM 2 → page 3. Stepping from the stale
+  // displayed page (1) would land on 2 instead.
+  fireEvent.change(box, { target: { value: '2' } });
+  await act(async () => { fireEvent.click(screen.getByLabelText('Next Workshop page')); });
+  expectLastBrowse({ query: expect.objectContaining({ page: 3 }) });
+  expect(browseCount()).toBe(2);
+  // Now displayed on page 3: type 2 again (uncommitted), then Prev must
+  // step FROM the flushed 2 → page 1. From the stale displayed 3 it
+  // would land on 2.
+  expect(box.value).toBe('3');
+  fireEvent.change(box, { target: { value: '2' } });
+  await act(async () => { fireEvent.click(screen.getByLabelText('Previous Workshop page')); });
+  expectLastBrowse({ query: expect.objectContaining({ page: 1 }) });
+  expect(browseCount()).toBe(3);
+});

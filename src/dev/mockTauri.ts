@@ -753,22 +753,29 @@ export function createMockBackend(
     drawOnEmptyPhotoDisplays();
   };
 
-  const rotate = (monitorId: string, fromPlaylistAdvance = false): PhotoItem => {
-    // Existence + source matter: rotating a photo onto a Workshop/none display (or a
-    // monitor that is not connected) must fail like the backend, not silently show.
+  const rotate = (monitorId: string, fromPlaylistAdvance = false, allowUnconnected = false): PhotoItem => {
+    // Source matters: rotating a photo onto a Workshop/none display must fail
+    // like the backend, not silently show. An UNCONNECTED monitor also fails
+    // for internal paths — but the explicit `photo_rotate_next` command
+    // accepts a format-valid unconnected id like Rust (`select_rotation_targets`
+    // returns the requested id, orientation landscape, source defaulting to
+    // PhotoApi, and the draw persists an assignment): the handler passes
+    // `allowUnconnected` for that path only (blank/>256 ids still reject in
+    // the handler's `validate_monitor_id` mirror).
     // A playlist display may rotate only while its runtime is actually a photo
     // (backend `photo_rotation_allowed`): a playlist showing a Workshop item has no
     // photo runtime to advance. The locked playlist-advance path passes
     // `fromPlaylistAdvance`, switching that display to a photo item deliberately.
     const monitor = monitors.find((m) => m.monitorId === monitorId);
-    if (!monitor) throw new Error(`Monitor '${monitorId}' is not connected`);
-    if (monitor.activeSource.kind === 'workshop') {
+    if (!monitor && !allowUnconnected) throw new Error(`Monitor '${monitorId}' is not connected`);
+    const isPortrait = monitor?.isPortrait ?? false;
+    if (monitor?.activeSource.kind === 'workshop') {
       throw new Error('This display shows a single wallpaper: nothing to advance');
     }
-    if (monitor.activeSource.kind === 'none') {
+    if (monitor?.activeSource.kind === 'none') {
       throw new Error('This display has no wallpaper: nothing to advance');
     }
-    if (monitor.activeSource.kind === 'playlist' && !fromPlaylistAdvance) {
+    if (monitor && monitor.activeSource.kind === 'playlist' && !fromPlaylistAdvance) {
       // Backend `photo_rotation_allowed`: explicit + Photo runtime (path Some
       // OR None) allows. An empty Photo{None} runtime (e.g. after a blacklist
       // with no replacement) has activeWallpaperId null and no current photo,
@@ -790,7 +797,7 @@ export function createMockBackend(
         if (!enabledSlugs.includes(photo.albumSlug)) return false;
       }
       if (settings.skipMismatchedOrientation && photo.width !== null && photo.height !== null
-        && (photo.height > photo.width) !== monitor.isPortrait) return false;
+        && (photo.height > photo.width) !== isPortrait) return false;
       return true;
     };
     const displayedIds = new Set(
@@ -810,8 +817,8 @@ export function createMockBackend(
         overrides.albumUrl = `https://iantruongphotography.com/album/${enabledSlugs[0]}`;
       }
       if (settings.skipMismatchedOrientation) {
-        overrides.width = monitor.isPortrait ? 4000 : 6000;
-        overrides.height = monitor.isPortrait ? 6000 : 4000;
+        overrides.width = isPortrait ? 4000 : 6000;
+        overrides.height = isPortrait ? 6000 : 4000;
       }
       return overrides;
     };
@@ -1315,15 +1322,30 @@ export function createMockBackend(
       if (monitorId === undefined || monitorId === null) {
         const targets = monitors.filter((m) => m.activeSource.kind === 'photo_api');
         if (targets.length === 0) throw new Error('No monitor is showing the Photos API source');
+        // Rust `rotate_photo_targets` collects per-monitor failures: rotate
+        // the rest, and succeed with the LAST applied photo when at least
+        // one target applied; only when none applied does the first
+        // collected failure surface.
         let shown: PhotoItem | undefined;
-        for (const target of targets) shown = rotate(target.monitorId);
+        let firstError: unknown;
+        let hasError = false;
+        for (const target of targets) {
+          try {
+            shown = rotate(target.monitorId);
+          } catch (error) {
+            if (!hasError) { firstError = error; hasError = true; }
+          }
+        }
+        if (!shown) throw firstError;
         return shown;
       }
       if (typeof monitorId !== 'string') throw new Error('photo_rotate_next: monitorId must be a string');
       if (!rustTrim(monitorId) || new TextEncoder().encode(monitorId).length > 256) {
         throw new Error('Invalid monitor id');
       }
-      return rotate(monitorId);
+      // Explicit format-valid ids are accepted even when unconnected (Rust
+      // draws onto the requested id and persists the assignment).
+      return rotate(monitorId, false, true);
     },
     photo_trigger_refill: () => scheduleActiveFilterRefill(),
     photo_add_album: (args) => {
@@ -1352,7 +1374,15 @@ export function createMockBackend(
         imageCount: known?.imageCount,
         addedAt: Date.now(),
       };
-      savedAlbums = [...savedAlbums.filter((a) => a.albumSlug !== slug), created];
+      // Backend upsert `ON CONFLICT(album_slug) DO UPDATE` never touches
+      // `added_at`: the stored row keeps its original time (and therefore
+      // its position in the added_at-ordered list) on re-add; only the
+      // immediate return value carries the fresh time above.
+      const existingAlbum = savedAlbums.find((a) => a.albumSlug === slug);
+      const stored: SavedAlbum = existingAlbum ? { ...created, addedAt: existingAlbum.addedAt } : created;
+      savedAlbums = existingAlbum
+        ? savedAlbums.map((a) => (a.albumSlug === slug ? stored : a))
+        : [...savedAlbums, stored];
       // Backend `photo_add_album` ends with `emit_status` (album titles ride along).
       emitEvent('photo-queue://updated', photoStatus());
       return created;
@@ -1426,11 +1456,15 @@ export function createMockBackend(
       ensureNotUpdaterShutdown();
       if (typeof args.photoId !== 'string') throw new Error('photo_apply_favorite: photoId must be a string');
       if (typeof args.monitorId !== 'string') throw new Error('photo_apply_favorite: monitorId must be a string');
-      const photo = favorites.get(args.photoId);
       const monitorId = args.monitorId;
-      if (!monitors.some((m) => m.monitorId === monitorId)) {
-        throw new Error(`Monitor '${monitorId}' is not connected`);
+      // Backend `validate_monitor_id` first (blank/>256 still reject), then
+      // the favorite lookup — a format-valid UNCONNECTED id is accepted
+      // like Rust (it applies the favorite and persists the assignment
+      // INSERT), so there is no connected-display check here.
+      if (!rustTrim(monitorId) || new TextEncoder().encode(monitorId).length > 256) {
+        throw new Error('Invalid monitor id');
       }
+      const photo = favorites.get(args.photoId);
       if (!photo) throw new Error('This favorite is no longer available on disk');
       // Pinned-target check (backend `photo_apply_favorite`): a target showing
       // its own Web/Video/Application runtime draws that per-display runtime
@@ -2706,15 +2740,54 @@ export function createMockBackend(
       ensureNotUpdaterShutdown();
       // Backend db::delete_playlist: deleting an unknown id is a success no-op
       // (zero rows), except displays still sourced to that id fall back to Photos.
+      // Capture each affected display's pre-delete state first: Rust's
+      // `apply_source(PhotoApi)` -> `show_photo` rollback restores the
+      // previous source when no replacement photo can be drawn AND the
+      // display was showing a Workshop item (a non-Photo runtime), and
+      // `playlist_delete` then surfaces
+      // `Playlist deleted, but a display could not switch to photos: …`
+      // (the playlist ROW stays deleted; the monitor source is restored).
+      const affectedMonitors = monitors
+        .filter((m) => m.activeSource.kind === 'playlist' && m.activeSource.playlistId === args.playlistId);
+      const affectedMonitorIds = affectedMonitors.map((m) => m.monitorId);
+      const previousByMonitor = new Map(affectedMonitors.map((m) => [m.monitorId, m]));
+      const wasShowingWorkshop = new Map(affectedMonitors.map((m) => [m.monitorId, m.activeWallpaperId !== null]));
       playlists = playlists.filter((p) => p.playlistId !== args.playlistId);
       // Displays that played it go back to photos — applied for real like the
       // backend (`apply_source` -> `show_photo`): draw + emit, not just a rewrite.
-      const affectedMonitorIds = monitors
-        .filter((m) => m.activeSource.kind === 'playlist' && m.activeSource.playlistId === args.playlistId)
-        .map((m) => m.monitorId);
       monitors = monitors.map((m) => m.activeSource.kind === 'playlist' && m.activeSource.playlistId === args.playlistId
         ? { ...m, activeSource: { kind: 'photo_api' }, activeWallpaperId: null } : m);
-      for (const monitorId of affectedMonitorIds) drawPhotoForMonitor(monitorId);
+      let firstError: string | null = null;
+      for (const monitorId of affectedMonitorIds) {
+        const current = currentByMonitor[monitorId] ?? null;
+        if (photoMatchesMonitorOrientation(current, monitorId)) {
+          drawPhotoForMonitor(monitorId);
+          continue;
+        }
+        try {
+          rotate(monitorId, true);
+        } catch (error) {
+          if (wasShowingWorkshop.get(monitorId)) {
+            // No replacement and the deleted playlist was showing a
+            // Workshop item: restore the previous monitor source (Rust
+            // persists it back) and record the refresh failure instead of
+            // swallowing it into a success that leaves PhotoApi behind.
+            const previous = previousByMonitor.get(monitorId);
+            if (previous) monitors = monitors.map((m) => (m.monitorId === monitorId ? previous : m));
+            if (!firstError) {
+              firstError = `a display could not switch to photos: ${error instanceof Error ? error.message : String(error)}`;
+            }
+            continue;
+          }
+          // Photo/empty runtime: Rust falls back to the current photo (any
+          // orientation) or an empty Photo runtime and succeeds — emit
+          // that change like `drawPhotoForMonitor`'s failure path does.
+          const source = monitors.find((m) => m.monitorId === monitorId)?.activeSource ?? ({ kind: 'photo_api' } as WallpaperSource);
+          emitEvent('wallpaper://changed', { monitorId, source, currentItem: current, transitionUsed: settings.transitionType });
+          emitEvent('wallpaper://loaded', { monitorId, wallpaperId: null });
+        }
+      }
+      if (firstError) throw new Error(`Playlist deleted, but ${firstError}`);
       return null;
     },
     backup_export: (args): BackupImportSummary => {
@@ -2741,7 +2814,10 @@ export function createMockBackend(
         hotkeysSkipped: false,
         refreshFailures: [],
         playlists: playlists.length,
-        favorites: wallpapers.filter((w) => w.isFavorite).length + favorites.size,
+        // Rust counts only successfully starred WALLPAPER ids from the
+        // backup's `favorites` — photo favorites are a separate restore
+        // pass that never adds to this summary count.
+        favorites: wallpapers.filter((w) => w.isFavorite).length,
         wallpapers: wallpapers.length,
         missingWorkshopIds: args.path.includes('complete') ? [] : ['3800000001', '3800000002'],
       };

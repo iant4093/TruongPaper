@@ -109,9 +109,53 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
   const recoverRef = useRef(onRecoverFocus);
   recoverRef.current = onRecoverFocus;
   // Dismiss/Cancel/Retry unmount or disable their focused button: when focus is
-  // lost to <body> on settle, mirror the Library and land on the search box.
-  const recoverFocus = useCallback(() => {
+  // lost to <body> on settle, mirror the Library and land on the search box —
+  // but only when focus was actually inside a download card at initiation
+  // (captured by the caller) and the user did not move away during the flight
+  // (away tracker below, mirroring AllWallpapersView's download recovery).
+  // A background settle after the user scrolled away (focus on <body>) must
+  // never yank focus to search.
+  const downloadHadFocusRef = useRef(false);
+  const downloadAwayRef = useRef(false);
+  useEffect(() => {
+    const insideCard = (target: EventTarget | null) =>
+      target instanceof Element && !!target.closest?.('.download-card');
+    const clearIfOutside = (event: Event) => {
+      if (!insideCard(event.target)) downloadHadFocusRef.current = false;
+    };
+    const awayIfOutside = (event: Event) => {
+      if (!insideCard(event.target)) downloadAwayRef.current = true;
+    };
+    const onFocusIn = (event: Event) => {
+      downloadHadFocusRef.current = insideCard(event.target);
+    };
+    const onScrollKey = (event: Event) => {
+      const key = (event as KeyboardEvent).key;
+      if (key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== 'ArrowUp' && key !== 'ArrowDown'
+        && key !== 'PageDown' && key !== 'PageUp' && key !== 'Home' && key !== 'End' && key !== ' ' && key !== 'Spacebar') return;
+      if (document.activeElement !== document.body && event.target !== document.body) return;
+      clearIfOutside(event);
+      awayIfOutside(event);
+    };
+    document.addEventListener('pointerdown', clearIfOutside, true);
+    document.addEventListener('pointerdown', awayIfOutside, true);
+    document.addEventListener('wheel', clearIfOutside, true);
+    document.addEventListener('wheel', awayIfOutside, true);
+    document.addEventListener('keydown', onScrollKey, true);
+    document.addEventListener('focusin', onFocusIn, true);
+    return () => {
+      document.removeEventListener('pointerdown', clearIfOutside, true);
+      document.removeEventListener('pointerdown', awayIfOutside, true);
+      document.removeEventListener('wheel', clearIfOutside, true);
+      document.removeEventListener('wheel', awayIfOutside, true);
+      document.removeEventListener('keydown', onScrollKey, true);
+      document.removeEventListener('focusin', onFocusIn, true);
+    };
+  }, []);
+  const recoverFocus = useCallback((hadFocusAtInitiation?: boolean) => {
+    if (hadFocusAtInitiation !== undefined && !hadFocusAtInitiation) return;
     requestAnimationFrame(() => {
+      if (downloadAwayRef.current) return;
       if (document.activeElement === document.body) {
         if (recoverRef.current) recoverRef.current();
         else document.querySelector<HTMLInputElement>('[aria-label="Search Workshop library"]')?.focus();
@@ -132,13 +176,19 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
     const prev = prevDownloadsRef.current;
     const changed = Object.keys(prev).some((id) => !downloadsById[id] || downloadsById[id].state !== prev[id].state);
     prevDownloadsRef.current = downloadsById;
-    if (changed && document.activeElement === document.body) {
+    // Only reclaim focus lost FROM a download card (had-focus record above,
+    // cleared on any move away): a background settle while the user keyboard-
+    // scrolls (focus on <body>) must not yank focus to search.
+    if (changed && downloadHadFocusRef.current && document.activeElement === document.body) {
+      downloadHadFocusRef.current = false;
       if (recoverRef.current) recoverRef.current();
       else document.querySelector<HTMLInputElement>('[aria-label="Search Workshop library"]')?.focus();
     }
   }, [downloadsById]);
   const active = Object.values(downloadsById).filter((d) => d.state !== 'completed');
   const cancel = (workshopId: string) => {
+    const hadFocusAtInitiation = downloadHadFocusRef.current;
+    downloadAwayRef.current = false;
     setCancelling((set) => new Set(set).add(workshopId));
     const clear = () => setCancelling((set) => { const next = new Set(set); next.delete(workshopId); return next; });
     cancelWorkshopDownload(workshopId)
@@ -146,13 +196,15 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
         if (found) return;
         clear();
         toast.info('That download is not running yet. Try again in a moment.');
-        recoverFocus();
+        recoverFocus(hadFocusAtInitiation);
       })
-      .catch((e) => { clear(); toast.error(e, 'Could not cancel the download'); recoverFocus(); });
+      .catch((e) => { clear(); toast.error(e, 'Could not cancel the download'); recoverFocus(hadFocusAtInitiation); });
   };
   const dismiss = (workshopId: string) => {
+    const hadFocusAtInitiation = downloadHadFocusRef.current;
+    downloadAwayRef.current = false;
     dismissDownload(workshopId);
-    recoverFocus();
+    recoverFocus(hadFocusAtInitiation);
   };
   if (active.length === 0) return null;
   return (
@@ -170,6 +222,8 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
               <div className="download-actions">
                 <button type="button" className="button" disabled={retrying.has(d.workshopId)} aria-label={`Retry download: ${d.title}`} aria-busy={retrying.has(d.workshopId)} onClick={() => {
                   if (isDownloadRetrying(d.workshopId)) return;
+                  const hadFocusAtInitiation = downloadHadFocusRef.current;
+                  downloadAwayRef.current = false;
                   markDownloadRetrying(d.workshopId);
                   // Keep the failed card until the retry makes progress (or fails again):
                   // the store replaces it with the downloading state on the first progress event.
@@ -177,7 +231,7 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
                     .catch((e) => { if (!isCancelMessage(e)) toast.error(e, 'Download failed'); })
                     .finally(() => {
                       clearDownloadRetrying(d.workshopId);
-                      recoverFocus();
+                      recoverFocus(hadFocusAtInitiation);
                     });
                 }}>{retrying.has(d.workshopId) ? 'Retrying…' : 'Retry'}</button>
                 <button type="button" className="button" disabled={retrying.has(d.workshopId)} aria-label={`Dismiss download: ${d.title}`} onClick={() => dismiss(d.workshopId)}>Dismiss</button>
@@ -187,7 +241,7 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
             <>
               <div className="progress"><div style={{ width: `${Math.min(100, d.progressPercent)}%` }} /></div>
               <div className="download-actions">
-                <button type="button" className="button" disabled={cancelling.has(d.workshopId)} onClick={() => cancel(d.workshopId)}>{cancelling.has(d.workshopId) ? 'Cancelling…' : 'Cancel'}</button>
+                <button type="button" className="button" disabled={cancelling.has(d.workshopId)} aria-label={`Cancel download: ${d.title}`} onClick={() => cancel(d.workshopId)}>{cancelling.has(d.workshopId) ? 'Cancelling…' : 'Cancel'}</button>
               </div>
             </>
           )}
@@ -225,14 +279,56 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
   const activeMonitorId = activeMonitor?.monitorId ?? null;
   const activeSource = activeMonitor?.activeSource;
 
+  const syncBtnRef = useRef<HTMLButtonElement>(null);
+  const syncHadFocusRef = useRef(false);
+  const syncAwayRef = useRef(false);
+  const syncInFlightRef = useRef(false);
+  const loadRetryHadFocusRef = useRef(false);
+  // Away tracking for the load-retry / refresh recoveries below (mirroring
+  // AllWallpapersView): a pointer/wheel/focus/keyboard-scroll move outside
+  // the owning control during the flight (or before a background settle)
+  // ends its right to reclaim focus to search.
+  useEffect(() => {
+    const insideRetryBlock = (target: EventTarget | null) =>
+      target instanceof Element && !!target.closest?.('[data-focus-block="load-retry"]');
+    const insideSyncBtn = (target: EventTarget | null) =>
+      !!syncBtnRef.current && target instanceof Node && syncBtnRef.current.contains(target);
+    const onAway = (event: Event) => {
+      if (!insideRetryBlock(event.target)) loadRetryHadFocusRef.current = false;
+      if (syncInFlightRef.current && !insideSyncBtn(event.target)) syncAwayRef.current = true;
+    };
+    const onScrollKey = (event: Event) => {
+      const key = (event as KeyboardEvent).key;
+      if (key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== 'ArrowUp' && key !== 'ArrowDown'
+        && key !== 'PageDown' && key !== 'PageUp' && key !== 'Home' && key !== 'End' && key !== ' ' && key !== 'Spacebar') return;
+      if (document.activeElement !== document.body && event.target !== document.body) return;
+      loadRetryHadFocusRef.current = false;
+      if (syncInFlightRef.current) syncAwayRef.current = true;
+    };
+    document.addEventListener('pointerdown', onAway, true);
+    document.addEventListener('wheel', onAway, true);
+    document.addEventListener('keydown', onScrollKey, true);
+    document.addEventListener('focusin', onAway, true);
+    return () => {
+      document.removeEventListener('pointerdown', onAway, true);
+      document.removeEventListener('wheel', onAway, true);
+      document.removeEventListener('keydown', onScrollKey, true);
+      document.removeEventListener('focusin', onAway, true);
+    };
+  }, []);
   const runSync = async () => {
+    // Had-focus at initiation: only a refresh started from its own focused
+    // button may reclaim focus on settle (the disable drops it to <body>).
+    syncHadFocusRef.current = !!syncBtnRef.current && document.activeElement === syncBtnRef.current;
+    syncAwayRef.current = false;
+    syncInFlightRef.current = true;
     setSyncing(true);
     try {
       await syncLocalSteamFolders();
       toast.success('Library refreshed from the Steam app');
     } catch (err) {
       toast.error(err, 'Could not refresh');
-    } finally { setSyncing(false); }
+    } finally { syncInFlightRef.current = false; setSyncing(false); }
   };
   const apply = useCallback((id: string) => {
     if (!activeMonitorId || applyingId) return;
@@ -261,14 +357,22 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
   // search box must not steal focus from the Discover tab.
   const wasLoadFailed = useRef(false);
   useEffect(() => {
-    if (wasLoadFailed.current && !loadFailed && active && document.activeElement === document.body) searchRef.current?.focus();
+    if (wasLoadFailed.current && !loadFailed) {
+      if (loadRetryHadFocusRef.current && active && document.activeElement === document.body) searchRef.current?.focus();
+      loadRetryHadFocusRef.current = false;
+    }
     wasLoadFailed.current = loadFailed;
   }, [loadFailed, active]);
   // Refresh library is disabled while syncing, which drops its focus to
-  // <body>: on settle, mirror the Retry recovery above and land on search.
+  // <body>: on settle, mirror the Retry recovery above and land on search —
+  // only when the flight started from the focused button and the user did
+  // not move away during it.
   const wasSyncing = useRef(false);
   useEffect(() => {
-    if (wasSyncing.current && !syncing && active && document.activeElement === document.body) searchRef.current?.focus();
+    if (wasSyncing.current && !syncing) {
+      if (syncHadFocusRef.current && !syncAwayRef.current && active && document.activeElement === document.body) searchRef.current?.focus();
+      syncHadFocusRef.current = false;
+    }
     wasSyncing.current = syncing;
   }, [syncing, active]);
 
@@ -285,13 +389,13 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
           <input ref={searchRef} type="search" aria-label="Search Workshop library" value={query}
             onChange={(e) => setQuery(e.target.value)} placeholder="Search title, tags or Workshop ID…" />
         </label>
-        <button type="button" className="button" disabled={syncing} onClick={() => void runSync()}>
+        <button type="button" ref={syncBtnRef} className="button" disabled={syncing} onClick={() => void runSync()}>
           <RefreshCw size={14} /> {syncing ? 'Refreshing…' : 'Refresh library'}
         </button>
       </div>
 
       {loadFailed && workshopCount > 0 && (
-        <div role="alert" className="offline-notice" style={{ marginBottom: 12 }}>
+        <div role="alert" className="offline-notice" style={{ marginBottom: 12 }} data-focus-block="load-retry" onFocusCapture={() => { loadRetryHadFocusRef.current = true; }}>
           <span>Could not refresh your installed wallpapers — showing the last loaded list.</span>
           <button type="button" className="button" onClick={() => void refreshAll().catch(() => {})}>Retry</button>
         </div>
@@ -310,7 +414,7 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
         <div className="view-loading" role="status">Loading…</div>
       )}
       {items.length === 0 && (loaded || loadFailed) && (
-        <div className="empty-state" role="alert">
+        <div className="empty-state" role="alert" data-focus-block="load-retry" onFocusCapture={() => { loadRetryHadFocusRef.current = true; }}>
           {/* Key off the unfiltered count: a stale list exists but the
               filter/search excludes all of it — that is a no-match state,
               not a load failure (the banner above carries the refresh

@@ -2,7 +2,7 @@
 // changed right there instead of on another page.
 import React, { useEffect, useRef, useState } from 'react';
 import { SkipForward, Trash2 } from 'lucide-react';
-import { FIT_MODE_HINT, FIT_MODE_LABEL, PHOTO_POOL_OPTIONS, PHOTO_ROTATION_INTERVALS, TRANSITION_LABEL, plural } from '../lib/format';
+import { FIT_MODE_HINT, FIT_MODE_LABEL, PHOTO_POOL_OPTIONS, PHOTO_ROTATION_INTERVALS, TRANSITION_LABEL, plural, rustTrim } from '../lib/format';
 import { useAppStore } from '../store/useAppStore';
 import { confirmAction, toast } from '../store/feedback';
 import type { AppSettings, FilterMode, FitMode, Playlist, TransitionType } from '../types/ipc';
@@ -155,6 +155,11 @@ export const PhotoSourceSettings: React.FC<{ onMore: () => void }> = ({ onMore }
     prevModeRef.current = mode;
   }, [mode, featuredOnly, persistedFeaturedOnly]);
   const saveSettings = (patch: Partial<AppSettings>): Promise<void> => gatedSettingsSave(updateSettings, patch);
+  // Settings not loaded yet: show loading placeholders (values absent from
+  // the options) and disable, instead of posing as the defaults — like
+  // PhotoTransitionControls above. Fake defaults (1800s, Fill + hint,
+  // orientation checked) must not be editable while settings are null.
+  const loading = settings === null;
   const fit = settings?.defaultFitMode && FIT_MODE_LABEL[settings.defaultFitMode] ? settings.defaultFitMode : 'fill';
   const rotationSeconds = settings?.rotationIntervalSeconds ?? 1800;
   const rotationOptions = PHOTO_ROTATION_INTERVALS.some((r) => r.seconds === rotationSeconds)
@@ -173,21 +178,24 @@ export const PhotoSourceSettings: React.FC<{ onMore: () => void }> = ({ onMore }
       </div>
       <div className="settings-field">
         <span>Change photo every</span>
-        <Dropdown<number> label="Change photo every" value={rotationSeconds}
+        <Dropdown<number> label="Change photo every" value={loading ? -1 : rotationSeconds}
+          placeholder={loading ? 'Loading settings…' : undefined} disabled={loading}
           options={rotationOptions.map((r) => [r.seconds, r.label] as const)}
-          onChange={(rotationIntervalSeconds) => void saved(saveSettings({ rotationIntervalSeconds }))} />
+          onChange={(rotationIntervalSeconds) => { if (!loading) void saved(saveSettings({ rotationIntervalSeconds })); }} />
       </div>
       <div className="settings-field">
         <span>Photo fit</span>
-        <Dropdown<FitMode> label="Photo fit" value={fit}
+        <Dropdown<FitMode> label="Photo fit" value={loading ? '__loading_settings__' as FitMode : fit}
+          placeholder={loading ? 'Loading settings…' : undefined} disabled={loading}
           options={(Object.keys(FIT_MODE_LABEL) as FitMode[]).map((k) => [k, FIT_MODE_LABEL[k]] as const)}
-          onChange={(defaultFitMode) => void saved(saveSettings({ defaultFitMode }))} />
-        <span className="view-subtitle">{FIT_MODE_HINT[fit]}</span>
+          onChange={(defaultFitMode) => { if (!loading) void saved(saveSettings({ defaultFitMode })); }} />
+        <span className="view-subtitle">{loading ? 'Loading settings…' : FIT_MODE_HINT[fit]}</span>
       </div>
       <PhotoTransitionControls />
       <ToggleRow label="Match photo orientation to display"
         checked={settings?.skipMismatchedOrientation ?? true}
-        onChange={(skipMismatchedOrientation) => void saved(saveSettings({ skipMismatchedOrientation }))} />
+        disabled={loading}
+        onChange={(skipMismatchedOrientation) => { if (!loading) void saved(saveSettings({ skipMismatchedOrientation })); }} />
       <button type="button" className="button" onClick={onMore}>Albums, storage and history…</button>
     </div>
   );
@@ -431,7 +439,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
       if (isAnyPlaylistsBusy()) throw new Error('Saving, importing or deleting is in progress — undo is not available yet. Try again in a moment.');
       setPlaylistsBusy({ deletingPlaylist: true });
       try {
-        if (useAppStore.getState().playlists.some((existing) => existing.playlistId.trim() === playlist.playlistId.trim())) {
+        if (useAppStore.getState().playlists.some((existing) => rustTrim(existing.playlistId) === rustTrim(playlist.playlistId))) {
           throw new Error(`“${playlist.name}” already exists again, so undo did not overwrite it.`);
         }
         await savePlaylist(playlist);
@@ -451,7 +459,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
       // the playlist WAS deleted, so close and offer Undo like the success
       // path instead of a plain "Could not delete" error.
       const message = err instanceof Error ? err.message : String(err);
-      const rowGone = !useAppStore.getState().playlists.some((existing) => existing.playlistId.trim() === playlist.playlistId.trim());
+      const rowGone = !useAppStore.getState().playlists.some((existing) => rustTrim(existing.playlistId) === rustTrim(playlist.playlistId));
       if (message.startsWith('Playlist deleted, but') && rowGone) {
         deletedOk = true;
         onPlaylistDeleted?.(playlist.playlistId);

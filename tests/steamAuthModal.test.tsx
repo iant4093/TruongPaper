@@ -86,6 +86,177 @@ describe('<SteamAuthModal />', () => {
     expect(useAppStore.getState().authModalOpen).toBe(false);
   });
 
+  it('backdrop: mouseDown on the backdrop itself closes; on the panel or a bare click does not', async () => {
+    await act(async () => {
+      useAppStore.setState({ authModalOpen: true });
+      render(<SteamAuthModal />);
+    });
+    const dialog = screen.getByRole('dialog', { name: 'Sign in to Steam' });
+    const backdrop = dialog.parentElement!;
+    expect(backdrop.className).toContain('modal-backdrop');
+    // Panel mousedown: target !== currentTarget (the panel is a child of
+    // the backdrop), so the backdrop handler must not close.
+    fireEvent.mouseDown(dialog);
+    expect(useAppStore.getState().authModalOpen).toBe(true);
+    // A click (not mousedown) on the backdrop: the handler is wired to
+    // onMouseDown only (SteamAuthModal.tsx:163) — a bare click must not close.
+    fireEvent.click(backdrop);
+    expect(useAppStore.getState().authModalOpen).toBe(true);
+    // Mousedown landing exactly on the backdrop closes.
+    fireEvent.mouseDown(backdrop);
+    expect(useAppStore.getState().authModalOpen).toBe(false);
+  });
+
+  it('tabsDisabled: steamSigningIn alone disables both tabs (startingAttempt not started)', async () => {
+    await act(async () => {
+      useAppStore.setState({ authModalOpen: true });
+      render(<SteamAuthModal />);
+    });
+    expect(screen.getByRole('button', { name: 'Steam app (QR)' })).toHaveProperty('disabled', false);
+    expect(screen.getByRole('button', { name: 'Username and code' })).toHaveProperty('disabled', false);
+    // No attempt was started from this modal (startingAttempt=false), so
+    // this pins the steamSigningIn half of tabsDisabled specifically — the
+    // cancel-window test pins the startingAttempt half while signing-in
+    // reads false. Deleting either operand fails one of the two.
+    await act(async () => { useAppStore.setState({ steamSigningIn: true }); });
+    expect(screen.getByRole('button', { name: 'Steam app (QR)' })).toHaveProperty('disabled', true);
+    expect(screen.getByRole('button', { name: 'Username and code' })).toHaveProperty('disabled', true);
+    await act(async () => { useAppStore.setState({ steamSigningIn: false }); });
+    expect(screen.getByRole('button', { name: 'Steam app (QR)' })).toHaveProperty('disabled', false);
+    expect(screen.getByRole('button', { name: 'Username and code' })).toHaveProperty('disabled', false);
+  });
+
+  it('QR focus: focused QR button unmounts mid-flight landing on the heading; the settle refocuses the remounted QR button FROM the heading', async () => {
+    let rejectLogin!: (err: Error) => void;
+    invokeMock.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectLogin = reject; }));
+    await act(async () => {
+      useAppStore.setState({ authModalOpen: true });
+      render(<SteamAuthModal />);
+    });
+    const qrButton = screen.getByRole('button', { name: 'Show QR code' });
+    // Focus the QR button BEFORE submit so qrButtonHadFocusRef is recorded
+    // (onFocus, SteamAuthModal.tsx:230) — the heading fallback at :109-114
+    // is gated on exactly that record.
+    await act(async () => { qrButton.focus(); });
+    expect(document.activeElement).toBe(qrButton);
+    await act(async () => { fireEvent.click(qrButton); });
+    expect(useAppStore.getState().steamSigningIn).toBe(true);
+    // Mid-flight: the focused button unmounted (generating message shown),
+    // focus dropped to <body>, and the effect landed it on the heading.
+    const heading = screen.getByRole('heading', { name: 'Sign in to Steam' });
+    expect(screen.queryByRole('button', { name: 'Show QR code' })).toBeNull();
+    expect(document.activeElement).toBe(heading);
+    // Tabs stay disabled mid-flight via steamSigningIn (the startingAttempt
+    // latch is cleared by the :104 effect once signing-in publishes).
+    expect(screen.getByRole('button', { name: 'Steam app (QR)' })).toHaveProperty('disabled', true);
+    expect(screen.getByRole('button', { name: 'Username and code' })).toHaveProperty('disabled', true);
+    // Settle by rejection: the QR button remounts as "New QR code" and the
+    // settle refocus (39-56) must fire FROM the heading (headingLanded)
+    // to it — without the heading record, activeElement===heading is
+    // neither <body> nor headingLanded and focus would stay stranded.
+    await act(async () => { rejectLogin(new Error('QR session expired')); });
+    await vi.waitFor(() => expect(document.activeElement).toBe(screen.getByRole('button', { name: 'New QR code' })));
+    expect(screen.getByRole('button', { name: 'Steam app (QR)' })).toHaveProperty('disabled', false);
+  });
+
+  it('password focus: focused password input is heading-parked at signing-in start; the settle refocuses the password input from the heading', async () => {
+    let rejectCreds!: (err: Error) => void;
+    let passwordEl: HTMLElement | null = null;
+    invokeMock.mockImplementationOnce(() => {
+      // jsdom does NOT drop focus when an input becomes disabled (a browser
+      // does, to <body>, in the same commit that disables it). The store
+      // publishes steamSigningIn=true BEFORE invoking, so blur here
+      // simulates that browser drop at exactly the pre-commit moment; the
+      // synthetic focus then re-records the pre-submit focus via the form's
+      // onFocusCapture WITHOUT moving jsdom focus off <body> (the native
+      // blur's handler ran with the pre-commit closure and cleared it).
+      // At effect time the state matches a browser: record set, focus on
+      // <body>, signing in — so the real heading fallback must fire.
+      (document.activeElement as HTMLElement | null)?.blur();
+      if (passwordEl) fireEvent.focus(passwordEl);
+      return new Promise((_resolve, reject) => { rejectCreds = reject; });
+    });
+    await act(async () => {
+      useAppStore.setState({ authModalOpen: true });
+      render(<SteamAuthModal />);
+    });
+    fireEvent.click(screen.getByText('Username and code'));
+    fireEvent.change(screen.getByPlaceholderText('Steam Username'), { target: { value: 'ian' } });
+    fireEvent.change(screen.getByPlaceholderText('Steam Password'), { target: { value: 'pw' } });
+    const passwordInput = screen.getByPlaceholderText('Steam Password');
+    passwordEl = passwordInput as HTMLElement;
+    // Focus password pre-submit: the form's onFocusCapture records it
+    // (passwordHadFocusRef), which the mid-flight heading fallback at
+    // :120-126 is gated on.
+    await act(async () => { passwordInput.focus(); });
+    expect(document.activeElement).toBe(passwordInput);
+    await act(async () => { fireEvent.click(screen.getByText('Sign In')); });
+    expect(useAppStore.getState().steamSigningIn).toBe(true);
+    // Mid-flight: inputs disabled, focus dropped to <body> at start and
+    // parked on the heading for the whole flight (not only at settle).
+    const heading = screen.getByRole('heading', { name: 'Sign in to Steam' });
+    expect((screen.getByPlaceholderText('Steam Password') as HTMLInputElement).disabled).toBe(true);
+    expect(document.activeElement).toBe(heading);
+    // Settle by rejection: settle refocus (:39-56, headingLanded path)
+    // hands focus back to the password input — disabled-fallback to the
+    // heading would show here if this only fired from <body>.
+    await act(async () => { rejectCreds(new Error('bad password')); });
+    await vi.waitFor(() => expect(document.activeElement).toBe(screen.getByPlaceholderText('Steam Password')));
+    expect((screen.getByPlaceholderText('Steam Password') as HTMLInputElement).disabled).toBe(false);
+  });
+
+  it('2FA focus: a failed verify settling with focus on <body> refocuses the code input; settling with focus on a real control does not steal it', async () => {
+    const unlisten = await initStoreListeners();
+    try {
+      await act(async () => {
+        useAppStore.setState({ authModalOpen: true });
+        render(<SteamAuthModal />);
+      });
+      fireEvent.click(screen.getByText('Username and code'));
+      fireEvent.change(screen.getByPlaceholderText('Steam Username'), { target: { value: 'ian' } });
+      fireEvent.change(screen.getByPlaceholderText('Steam Password'), { target: { value: 'pw' } });
+      await act(async () => { fireEvent.click(screen.getByText('Sign In')); });
+      await act(async () => {
+        listeners.get('steam-auth://need-2fa')!({ payload: { kind: 'totp', prompt: 'Enter the code' } } as never);
+      });
+      const codeInput = screen.getByPlaceholderText('Authenticator 2FA Code');
+      fireEvent.change(codeInput, { target: { value: 'WRONG1' } });
+      // Focus the code input as a typing user would (fireEvent.click does
+      // not move focus in jsdom, and the :303 guard keys off <body>).
+      await act(async () => { codeInput.focus(); });
+      expect(document.activeElement).toBe(codeInput);
+      let rejectSubmit!: (err: Error) => void;
+      invokeMock.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectSubmit = reject; }));
+      await act(async () => { fireEvent.click(screen.getByText('Verify code')); });
+      expect(screen.getByRole('button', { name: 'Verifying…' })).toBeTruthy();
+      // Focus stranded on <body> before the settle (the :297-305 refocus
+      // fires only from <body>): the failed verify must land focus back
+      // on the code input and release verifying.
+      await act(async () => { (document.activeElement as HTMLElement | null)?.blur(); });
+      expect(document.activeElement).toBe(document.body);
+      await act(async () => { rejectSubmit(new Error('Incorrect code')); });
+      await vi.waitFor(() => expect(document.activeElement).toBe(screen.getByPlaceholderText('Authenticator 2FA Code')));
+      expect(screen.getByRole('button', { name: 'Verify code' })).toBeTruthy();
+      // Second failed verify, but this time the user has deliberately put
+      // focus on the Close button before settle: the refocus must NOT
+      // steal it (guard `activeElement !== body` at :303).
+      fireEvent.change(screen.getByPlaceholderText('Authenticator 2FA Code'), { target: { value: 'WRONG2' } });
+      let rejectSubmit2!: (err: Error) => void;
+      invokeMock.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectSubmit2 = reject; }));
+      await act(async () => { fireEvent.click(screen.getByText('Verify code')); });
+      const closeButton = screen.getByRole('button', { name: 'Close' });
+      await act(async () => { closeButton.focus(); });
+      expect(document.activeElement).toBe(closeButton);
+      await act(async () => { rejectSubmit2(new Error('Incorrect code again')); });
+      // Give the 0ms settle refocus timer its chance to (not) fire.
+      await act(async () => { await new Promise((r) => setTimeout(r, 30)); });
+      expect(document.activeElement).toBe(closeButton);
+      expect(screen.getByRole('button', { name: 'Verify code' })).toBeTruthy();
+    } finally {
+      unlisten();
+    }
+  });
+
   it('waits for "Show QR code" before starting a QR login session', async () => {
     await act(async () => {
       useAppStore.setState({ authModalOpen: true });

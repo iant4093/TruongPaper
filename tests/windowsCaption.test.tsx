@@ -47,6 +47,62 @@ describe('WindowsCaptionButtons', () => {
     expect(await screen.findByRole('button', { name: 'Maximize window' })).toBeTruthy();
   });
 
+  it('pending isMaximized (pre-flush): label is "Toggle window size" with the unknown dashed glyph until the sync lands', async () => {
+    // Gate the mount sync: maximized stays null, so BOTH variants must
+    // show the unknown state — 'Toggle window size' / 'Window size' with
+    // the dashed-rect glyph — never a guessed Maximize/Restore.
+    let resolveMax!: (v: boolean) => void;
+    win.isMaximized.mockImplementationOnce(() => new Promise<boolean>((resolve) => { resolveMax = resolve; }));
+    await act(async () => { render(<WindowsCaptionButtons />); });
+    const pendingBtn = screen.getByRole('button', { name: 'Toggle window size' });
+    expect(pendingBtn.getAttribute('title')).toBe('Window size');
+    expect(screen.queryByRole('button', { name: 'Maximize window' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Restore window' })).toBeNull();
+    const pendingRect = pendingBtn.querySelector('svg rect');
+    expect(pendingRect?.getAttribute('stroke-dasharray')).toBe('2 2');
+    // The sync lands false: flips to Maximize with the plain rect glyph.
+    await act(async () => { resolveMax(false); });
+    const maxBtn = await screen.findByRole('button', { name: 'Maximize window' });
+    expect(maxBtn.getAttribute('title')).toBe('Maximize');
+    expect(maxBtn.querySelector('svg rect')?.getAttribute('stroke-dasharray')).toBeNull();
+
+    // Traffic-light copy: same pending unknown state, then Restore on true.
+    cleanup();
+    let resolveMax2!: (v: boolean) => void;
+    win.isMaximized.mockImplementationOnce(() => new Promise<boolean>((resolve) => { resolveMax2 = resolve; }));
+    await act(async () => { render(<WindowControls />); });
+    const pendingDot = screen.getByRole('button', { name: 'Toggle window size' });
+    expect(pendingDot.getAttribute('title')).toBe('Window size');
+    // The traffic-light dot carries no glyph svg (its unknown state is
+    // the label/title only, unlike the Windows caption glyph above).
+    expect(pendingDot.querySelector('svg')).toBeNull();
+    await act(async () => { resolveMax2(true); });
+    expect(await screen.findByRole('button', { name: 'Restore window' })).toBeTruthy();
+  });
+
+  it('sync REJECTION keeps the unknown state (mount) / previous state (resize), and a later successful sync recovers', async () => {
+    // Mount sync rejects: maximized stays null (Toggle + dashed glyph) —
+    // a missing .catch on the sync promise would surface as an unhandled
+    // rejection and/or a guessed label.
+    win.isMaximized.mockRejectedValueOnce(new Error('window gone'));
+    await act(async () => { render(<WindowsCaptionButtons />); });
+    await act(async () => {});
+    const toggleBtn = screen.getByRole('button', { name: 'Toggle window size' });
+    expect(toggleBtn.querySelector('svg rect')?.getAttribute('stroke-dasharray')).toBe('2 2');
+    // A later resize sync succeeds (win.max=false): recovers to Maximize.
+    win.max = false;
+    await act(async () => { await resizeHandler!(); });
+    expect(screen.getByRole('button', { name: 'Maximize window' })).toBeTruthy();
+    // A resize sync that REJECTS keeps the previous known state (no flip
+    // to Toggle/unknown, no flip to the unconfirmed maximized=true).
+    win.isMaximized.mockRejectedValueOnce(new Error('window gone again'));
+    win.max = true;
+    await act(async () => { await resizeHandler!(); });
+    expect(screen.getByRole('button', { name: 'Maximize window' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Toggle window size' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Restore window' })).toBeNull();
+  });
+
   it('flips Maximize to Restore when a window resize reports the window maximized', async () => {
     await act(async () => { render(<WindowsCaptionButtons />); });
     expect(screen.getByRole('button', { name: 'Maximize window' })).toBeTruthy();
@@ -180,6 +236,40 @@ describe('WindowsCaptionButtons', () => {
       const callsAfterFocusSuccess = invokeMock.mock.calls.length;
       await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
       expect(invokeMock.mock.calls.length).toBe(callsAfterFocusSuccess);
+    } finally {
+      invokeMock.mockReset();
+      vi.useRealTimers();
+    }
+  });
+
+  it('a SYNCHRONOUSLY-throwing tray_is_reopenable invoke fails closed into the backoff retry (mount) and swallows at the click', async () => {
+    vi.useFakeTimers();
+    try {
+      // Mount query: invoke throws SYNCHRONOUSLY (not a rejected promise).
+      // The query wrapper (Promise.resolve().then(() => invoke(...)))
+      // converts it to a rejection, so the label fails closed to Close
+      // and the bounded backoff retry is armed — without the wrapper the
+      // throw would escape the effect and no retry would ever fire.
+      invokeMock.mockImplementationOnce(() => { throw new Error('sync ipc throw'); });
+      invokeMock.mockResolvedValue(true);
+      await act(async () => { render(<WindowsCaptionButtons />); });
+      await act(async () => {});
+      expect(invokeMock.mock.calls.length).toBe(1);
+      expect(screen.getByRole('button', { name: 'Close window' })).toBeTruthy();
+      await act(async () => { await vi.advanceTimersByTimeAsync(499); });
+      expect(invokeMock.mock.calls.length).toBe(1);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      expect(invokeMock.mock.calls.length).toBe(2);
+      expect(screen.getByRole('button', { name: 'Hide window' })).toBeTruthy();
+      // Click path: a synchronous throw from invoke inside closeStudio
+      // rejects before .catch can attach, so neither hide nor close runs
+      // (the run() wrapper swallows the rejection — no crash, no action).
+      invokeMock.mockClear();
+      invokeMock.mockImplementationOnce(() => { throw new Error('sync ipc throw at click'); });
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Hide window' })); });
+      expect(invokeMock.mock.calls).toEqual([['tray_is_reopenable']]);
+      expect(win.hide).not.toHaveBeenCalled();
+      expect(win.close).not.toHaveBeenCalled();
     } finally {
       invokeMock.mockReset();
       vi.useRealTimers();

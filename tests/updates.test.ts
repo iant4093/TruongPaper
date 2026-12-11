@@ -81,7 +81,8 @@ describe('services/updates', () => {
 
   it('summarizes an available update and lets listeners unsubscribe', async () => {
     const m = await freshModule();
-    checkMock.mockResolvedValue(fakeUpdate());
+    const update = fakeUpdate();
+    checkMock.mockResolvedValue(update);
     const listener = vi.fn();
     const off = m.onUpdateChange(listener);
     const info = await m.checkForUpdate();
@@ -95,6 +96,9 @@ describe('services/updates', () => {
     off();
     await m.checkForUpdate();
     expect(listener).toHaveBeenCalledTimes(1);
+    // Same-object recheck (check resolves the identical Update): replacing
+    // nothing must not close it — previous === pending is not a replacement.
+    expect(update.close).not.toHaveBeenCalled();
   });
 
   it('retries once after a transient failure', async () => {
@@ -291,6 +295,9 @@ describe('services/updates', () => {
     expect(update.download).toHaveBeenCalledTimes(2);
     expect(update.install).toHaveBeenCalledTimes(2);
     expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'restart_app_after_update')).toHaveLength(2);
+    // A failed (then retried) install of the still-pending update must
+    // never close it: close is only for replaced updates.
+    expect(update.close).not.toHaveBeenCalled();
   });
 
   it('shares a single in-flight check instead of racing two checks', async () => {
@@ -314,6 +321,9 @@ describe('services/updates', () => {
     await expect(m.checkForUpdate()).resolves.toBeNull();
     expect(checkMock).toHaveBeenCalledTimes(2);
     expect(m.availableUpdate()).toBeNull();
+    // Recheck-to-null replaces the pending update with nothing: the
+    // previous Update's resources must be released exactly once.
+    expect(update.close).toHaveBeenCalledTimes(1);
   });
 
   it('clears the single-flight after a rejected check so the next call re-checks', async () => {
@@ -603,6 +613,98 @@ describe('services/updates', () => {
     await expect(m.installUpdate(() => {})).rejects.toThrow('restore the previous app');
     expect(messageMock).toHaveBeenCalledWith(expect.stringContaining('/tmp/x'), expect.anything());
     expect(invokeMock).not.toHaveBeenCalledWith('restart_app_after_update');
+  });
+
+  it('a STRING restore-branch rejection hits the restore regex via String(error), not "undefined" (.message)' , async () => {
+    const m = await freshModule();
+    const update = fakeUpdate();
+    checkMock.mockResolvedValue(update);
+    await m.checkForUpdate();
+    // Non-Error string rejection: `error.message` would be undefined and the
+    // restore regex could never match. String(error) (updates.ts:137) must
+    // be what the branch tests, so this takes the NO-relaunch restore path.
+    const rejection = 'failed to restore the previous app, left at /tmp/str-restore';
+    update.install.mockRejectedValueOnce(rejection);
+    let caught: unknown;
+    try { await m.installUpdate(() => {}); } catch (e) { caught = e; }
+    expect(caught).toBe(rejection);
+    expect(messageMock).toHaveBeenCalledWith(expect.stringContaining('/tmp/str-restore'), expect.anything());
+    const shown = messageMock.mock.calls[0][0] as string;
+    expect(shown).not.toContain('undefined');
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'restart_app_after_update')).toBe(false);
+  });
+
+  it('an OBJECT restore-branch rejection (custom toString) hits the restore regex via String(error)', async () => {
+    const m = await freshModule();
+    const update = fakeUpdate();
+    checkMock.mockResolvedValue(update);
+    await m.checkForUpdate();
+    const rejection = { toString: () => 'could not restore the previous app (/tmp/obj-restore)' };
+    update.install.mockRejectedValueOnce(rejection);
+    let caught: unknown;
+    try { await m.installUpdate(() => {}); } catch (e) { caught = e; }
+    expect(caught).toBe(rejection);
+    expect(messageMock).toHaveBeenCalledWith(expect.stringContaining('/tmp/obj-restore'), expect.anything());
+    expect((messageMock.mock.calls[0][0] as string)).not.toContain('undefined');
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'restart_app_after_update')).toBe(false);
+  });
+
+  it('a STRING generic-failure rejection shows the string (String conversion) and relaunches', async () => {
+    const m = await freshModule();
+    const update = fakeUpdate();
+    checkMock.mockResolvedValue(update);
+    await m.checkForUpdate();
+    const rejection = 'plain string admin cancelled';
+    update.install.mockRejectedValueOnce(rejection);
+    let caught: unknown;
+    try { await m.installUpdate(() => {}); } catch (e) { caught = e; }
+    expect(caught).toBe(rejection);
+    const shown = messageMock.mock.calls[0][0] as string;
+    expect(shown).toContain('plain string admin cancelled');
+    expect(shown).not.toContain('undefined');
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'restart_app_after_update')).toHaveLength(1);
+  });
+
+  it('an OBJECT generic-failure rejection shows String(error) ("[object Object]"), never "undefined", and relaunches', async () => {
+    const m = await freshModule();
+    const update = fakeUpdate();
+    checkMock.mockResolvedValue(update);
+    await m.checkForUpdate();
+    // Plain object without message/toString override: String() conversion
+    // (not `.message` access, which would render "undefined") is pinned —
+    // the dialog must show "[object Object]" and take the generic path.
+    const rejection = { code: 42 };
+    update.install.mockRejectedValueOnce(rejection);
+    let caught: unknown;
+    try { await m.installUpdate(() => {}); } catch (e) { caught = e; }
+    expect(caught).toBe(rejection);
+    const shown = messageMock.mock.calls[0][0] as string;
+    expect(shown).toContain('[object Object]');
+    expect(shown).not.toContain('undefined');
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'restart_app_after_update')).toHaveLength(1);
+  });
+
+  it('a failing recheck after a successful check retains the pending update (not cleared, not notified-null)', async () => {
+    vi.useFakeTimers();
+    const m = await freshModule();
+    const update = fakeUpdate();
+    checkMock.mockResolvedValueOnce(update);
+    const seen: unknown[] = [];
+    m.onUpdateChange((u) => seen.push(u));
+    await expect(m.checkForUpdate()).resolves.toMatchObject({ version: '1.1.0' });
+    expect(seen).toEqual([expect.objectContaining({ version: '1.1.0' })]);
+    // Recheck fails on BOTH attempts (feed healthy): the rejection must not
+    // clear the previously-found pending update nor notify listeners null.
+    checkMock.mockRejectedValue(new Error('recheck boom'));
+    invokeMock.mockResolvedValue('ok');
+    const failed = m.checkForUpdate();
+    const assertion = expect(failed).rejects.toThrow('recheck boom');
+    await vi.advanceTimersByTimeAsync(1500);
+    await assertion;
+    expect(checkMock).toHaveBeenCalledTimes(3);
+    expect(m.availableUpdate()).toMatchObject({ version: '1.1.0' });
+    expect(seen).toEqual([expect.objectContaining({ version: '1.1.0' })]);
+    expect(update.close).not.toHaveBeenCalled();
   });
 
   it('still installs if runtime_shutdown_for_update fails', async () => {

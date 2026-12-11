@@ -3563,7 +3563,28 @@ pub async fn monitors_list(
         if host_entry.is_none() || recreated {
             seeded.push((m.id.clone(), persisted_paused, persisted_volume));
         }
-        let volume = if recreated {
+        // Report the volume of the entry actually drawn: a spanned secondary
+        // draws (and sounds) via the span source entry, so its own entry's
+        // volume is stale/unheard. Resolve the routed entry the same way
+        // `monitor_set_volume` does and report its volume (host value for an
+        // installed entry, persisted value for a generation-0/missing one in
+        // the snapshot), falling back to this monitor's own persisted value.
+        let routed_id = state.host.routed_entry_id(&m.id);
+        let routed_volume = if routed_id != m.id {
+            let routed_persisted = persisted_volumes
+                .get(&routed_id)
+                .copied()
+                .filter(|v| v.is_finite() && (0.0..=1.0).contains(v));
+            match host_snapshot.get(&routed_id) {
+                Some(rt) if rt.generation != 0 => Some(rt.monitor_volume),
+                _ => routed_persisted.or(persisted_volume),
+            }
+        } else {
+            None
+        };
+        let volume = if let Some(routed_volume) = routed_volume {
+            routed_volume
+        } else if recreated {
             persisted_volume.unwrap_or(1.0)
         } else {
             match host_entry {
@@ -3828,8 +3849,24 @@ pub async fn monitor_set_volume(
     // diverged by interleaving their persist and setter steps.
     {
         let conn = state.db.lock();
+        // Route to the entry actually drawn: on a spanned secondary the
+        // audible runtime lives on the span source, whose `monitor_volume`
+        // governs playback — setting only the secondary's own entry would
+        // leave the slider lying (persisted, but never heard). Resolve the
+        // routed entry (the span source when this display draws via span,
+        // the monitor itself otherwise) and persist/set both entries so the
+        // persisted values, the host entries, and `monitors_list` reporting
+        // (which resolves the same routed entry) stay consistent, including
+        // after a later un-span.
+        let routed = state.host.routed_entry_id(&monitor_id);
         crate::controls::persist_monitor_volume(&conn, &monitor_id, volume)?;
+        if routed != monitor_id {
+            crate::controls::persist_monitor_volume(&conn, &routed, volume)?;
+        }
         state.host.set_monitor_volume(&monitor_id, volume);
+        if routed != monitor_id {
+            state.host.set_monitor_volume(&routed, volume);
+        }
     }
     Ok(())
 }

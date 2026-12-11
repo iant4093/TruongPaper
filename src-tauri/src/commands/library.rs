@@ -1237,14 +1237,18 @@ fn is_preview_image_path(path: &Path) -> bool {
         })
 }
 
-#[tauri::command]
-pub async fn library_list_wallpapers(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<Vec<WallpaperItem>, String> {
-    let items = list_items(&state).await?;
+/// Grants the asset-protocol scope for every listed item's preview image.
+/// Shared by `library_list_wallpapers` and the Steam local-folder sync path
+/// (`steam_sync_local_folders`): newly discovered wallpapers returned by a
+/// sync must have their previews granted too, or they show broken thumbnails
+/// until a later list/restart grants them.
+pub(crate) fn grant_preview_asset_scope(
+    app: &AppHandle,
+    state: &AppState,
+    items: &[WallpaperItem],
+) {
     let scope = app.asset_protocol_scope();
-    for item in &items {
+    for item in items {
         let preview = Path::new(&item.preview_path);
         // Local Steam installs live outside app data. Grant only a real preview image
         // within its wallpaper directory, never the whole Steam library or a symlink escape.
@@ -1266,6 +1270,15 @@ pub async fn library_list_wallpapers(
             );
         }
     }
+}
+
+#[tauri::command]
+pub async fn library_list_wallpapers(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<WallpaperItem>, String> {
+    let items = list_items(&state).await?;
+    grant_preview_asset_scope(&app, &state, &items);
     Ok(items)
 }
 
@@ -1547,8 +1560,17 @@ pub async fn library_import_local(
                         if let Ok(entries) = std::fs::read_dir(&root) {
                             for entry in entries.flatten() {
                                 let name = entry.file_name().to_string_lossy().into_owned();
-                                if name.starts_with(".truongpaper-backup-")
-                                    || name.starts_with(".import-")
+                                // Every dot-prefixed child is a recovery/temp
+                                // aside, never a swapped-in library folder
+                                // (local discovery excludes dot folders):
+                                // `.truongpaper-backup-*` import asides,
+                                // `.import-*` staging, and Steam's
+                                // `.<folder>.previous` install asides. The
+                                // `.previous` aside must never be attributed
+                                // here — it can be the sole "changed" child
+                                // after an aside move, and deleting it would
+                                // destroy the recovery copy.
+                                if name.starts_with('.')
                                     || !entry.file_type().is_ok_and(|kind| kind.is_dir())
                                 {
                                     continue;
@@ -2657,6 +2679,20 @@ pub(crate) async fn reapply_wallpaper(
         if !still_released {
             continue;
         }
+        // Recheck the persisted source identity too: the release switch persisted
+        // PhotoApi for this monitor, so a DB source that is no longer PhotoApi
+        // means a newer choice landed meanwhile (even if the host runtime has
+        // not caught up) and must not be overwritten with the stale saved
+        // source. A DB read failure fails closed (no restore).
+        let db_still_released = db::monitor_sources(&state.db.lock())
+            .map(|sources| {
+                sources.get(monitor_id).cloned().unwrap_or_default()
+                    == crate::models::WallpaperSource::PhotoApi
+            })
+            .unwrap_or(false);
+        if !db_still_released {
+            continue;
+        }
         if let Err(err) =
             crate::commands::monitor::apply_source(app, state, &photo, monitor_id, source).await
         {
@@ -2736,9 +2772,11 @@ where
 }
 
 /// Moves every monitor showing `wallpaper_id` so nothing holds its files open. Returns
-/// whether any monitor was switched, plus — per monitor switched (or found already moved)
+/// whether any monitor was switched, plus — per monitor this call actually switched,
 /// under its apply lock — the `(generation, ticket)` pair captured *at that moment*, right
-/// after its switch. Callers restoring later ([`release_wallpaper_files`]) compare against
+/// after its switch. A monitor found already moved when its turn comes gets *no*
+/// captured pair (its newer apply must never become the release baseline; see the
+/// in-loop comment). Callers restoring later ([`release_wallpaper_files`]) compare against
 /// these to tell "still in the state the release left behind" from a manual apply made
 /// during the settle/reinstall that followed; capturing the pair after the whole loop
 /// would lose exactly that distinction. Failures are logged: the delete still goes ahead.
@@ -2786,7 +2824,14 @@ async fn switch_monitors_off(
             .monitor(&monitor_id)
             .is_some_and(|rt| rt.wallpaper_id.as_deref() == Some(wallpaper_id));
         if !still_showing {
-            captured.insert(monitor_id.clone(), current_pair(&monitor_id));
+            // Already moved (by a newer user apply that landed while this
+            // monitor waited on its apply lock, or disconnected): capture
+            // *no* baseline. Recording the pair now would adopt that newer
+            // apply — including an intervening PhotoApi switch — as the
+            // release baseline, and `reapply_wallpaper` would restore the
+            // stale saved source over the user's newer choice. Leaving the
+            // monitor out of `captured` gives it the `(u64::MAX, u64::MAX)`
+            // sentinel in `release_wallpaper_files`, which never restores.
             continue;
         }
         let playlist_source = match saved_sources.get(&monitor_id) {

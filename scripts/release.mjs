@@ -1092,6 +1092,9 @@ function resolveVersionValue(rawVersion) {
   } catch (err) {
     fail(`Config version path "${rawVersion}" (resolved to ${versionPath}, relative to src-tauri/) could not be read as JSON: ${err instanceof Error ? err.message : String(err)}`);
   }
+  if (parsed === null || typeof parsed !== 'object') {
+    fail(`Config version path "${rawVersion}" (${versionPath}) does not carry a string "version" field.`);
+  }
   const fromFile = /** @type {{ version?: unknown }} */ (parsed).version;
   if (typeof fromFile !== 'string' || !fromFile) {
     fail(`Config version path "${rawVersion}" (${versionPath}) does not carry a string "version" field.`);
@@ -1355,6 +1358,9 @@ if (!archives.length) {
 const preferredDirSuffix = isWindowsTarget ? 'nsis' : 'macos';
 const archiveFileVersion = (/** @type {string} */ file) => basename(file).match(/(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)/)?.[1];
 const pickCandidates = archives
+  // An orphan .sig whose archive was deleted must not abort the release:
+  // filter it out before statSync, so a fresh valid archive can still win.
+  .filter((a) => existsSync(join(a.dir, a.file)))
   .map((a) => ({ ...a, mtimeMs: statSync(join(a.dir, a.file)).mtimeMs }))
   .filter((a) => a.dir.endsWith(preferredDirSuffix)
     && (!archiveFileVersion(a.file) || archiveFileVersion(a.file) === String(version))

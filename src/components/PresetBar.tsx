@@ -6,6 +6,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Save } from 'lucide-react';
 import { errorMessage, useAppStore } from '../store/useAppStore';
 import { toast } from '../store/feedback';
+import { rustTrim } from '../lib/format';
 import { isAnyPlaylistsBusy, setPlaylistsBusy, usePlaylistsBusy } from './playlistsBusy';
 
 /** Save/apply REGISTER in the shared playlists-busy registry (not only
@@ -147,7 +148,7 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
 
   const onSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    const submittedName = nameRef.current.trim();
+    const submittedName = rustTrim(nameRef.current);
     // Busy by OTHERS only: our own preset claims holding the registry must
     // not block a further preset write queuing behind them in the chain.
     if (!submittedName || saving || (ownPresetClaims() === 0 && isAnyPlaylistsBusy())) return;
@@ -165,7 +166,7 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
       if (ownPresetClaims() === 0 && isAnyPlaylistsBusy()) { setMsg('Saving, importing or deleting is in progress — try again in a moment.'); setMsgError(true); return; }
       const preset = await savePreset(wallpaperId, submittedName);
       // Apply the completion only to fields the user has not touched during the flight.
-      if (nameRef.current.trim() === submittedName) setName('');
+      if (rustTrim(nameRef.current) === submittedName) setName('');
       appliedIdRef.current = preset.presetId;
       if (selectedRef.current === selectedAtStart) setSelected(preset.presetId);
       setMsg(`Saved "${preset.name}"`);
@@ -256,7 +257,7 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
           aria-label="Preset name"
           className="button"
         />
-        <button type="submit" ref={saveBtnRef} className="button" aria-label="Save preset" disabled={!name.trim() || controlsDisabled}
+        <button type="submit" ref={saveBtnRef} className="button" aria-label="Save preset" disabled={!rustTrim(name) || controlsDisabled}
           onFocus={() => { focusedControlRef.current = 'save'; }}
           onBlur={controlBlur}>
           <Save size={12} />

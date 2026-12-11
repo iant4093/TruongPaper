@@ -801,8 +801,16 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
             // below: with nothing unused, eligible photos excluded only by
             // history (and this refill's skip set), and auto-reset on, the
             // reset runs instead of reporting the deferred outcome.
-            let reset_pending =
-                unused == 0 && filter.auto_reset_history_on_exhaustion && !did_reset;
+            // A retry-cap outcome (rejections/local failures exhausted
+            // the deck, possibly below the caps) is NOT filter
+            // exhaustion: resetting history for it would reshuffle shown
+            // photos on a transient link failure, so it outranks the
+            // reset exactly like it outranks the small-pool verdicts
+            // below.
+            let reset_pending = unused == 0
+                && filter.auto_reset_history_on_exhaustion
+                && !did_reset
+                && !pending_retry_cap;
             if !reset_pending {
                 // A deferred fresh-download outcome (budget spent /
                 // throttled / offline) is reported once the scan is
@@ -1000,6 +1008,14 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
                     }
                     skipped_ids.insert(meta.id.clone());
                     api_rejections += 1;
+                    // Even below the cap, this rejection may exhaust a
+                    // finite deck: arm the deferred retry-cap outcome so
+                    // exhaustion reports `RetryCapReached` (short
+                    // re-ask delay) instead of `SmallPoolFullyQueued`
+                    // (the 6h quiet period) or a spurious history reset.
+                    // It only surfaces if the scan ends below target —
+                    // kept promotions that fill the queue outrank it.
+                    pending_retry_cap = true;
                     all_ready = false;
                     progressed = true;
                     break;
@@ -1030,6 +1046,11 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
                         "skipping photo after local promotion failure; continuing refill"
                     );
                     skipped_ids.insert(meta.id.clone());
+                    // Same below-cap exhaustion reasoning as the
+                    // rejection arm: a local failure that exhausts the
+                    // deck reports the retry cap, not the small-pool
+                    // verdict or a history reset.
+                    pending_retry_cap = true;
                     all_ready = false;
                     progressed = true;
                 }

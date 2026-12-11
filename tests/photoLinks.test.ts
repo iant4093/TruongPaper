@@ -1,6 +1,7 @@
 // tests/photoLinks.test.ts — album names and album links shown for photos.
 import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { photoAlbumTitle, safeAlbumUrl } from '../src/lib/format';
 import { CancelledError, toast, useFeedback } from '../src/store/feedback';
@@ -83,7 +84,10 @@ describe('photo album helpers', () => {
     // which leaves ! ' ( ) * ~ unescaped — the conf charset must cover the
     // whole emitted set (incl. those sub-delims) or "visit album" silently
     // fails for such slugs. Pin the two sides together from the actual files.
-    const conf = JSON.parse(readFileSync(join(process.cwd(), 'src-tauri/tauri.conf.json'), 'utf8')) as {
+    // Read tauri.conf.json relative to THIS test file (never process.cwd()),
+    // so the pin passes regardless of the directory vitest runs from
+    // (the uiFeatures.test.tsx readThemeCss pattern).
+    const conf = JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), '../src-tauri/tauri.conf.json'), 'utf8')) as {
       plugins: { shell: { open: string } };
     };
     const shellOpen = new RegExp(conf.plugins.shell.open);

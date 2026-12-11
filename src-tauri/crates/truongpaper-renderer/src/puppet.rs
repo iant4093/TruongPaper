@@ -345,6 +345,13 @@ fn parse_mdla(
 
     let mut out = Vec::with_capacity(anim_num);
     let mut frames_left = MAX_TOTAL_FRAMES;
+    // `find_next_header` is a pure function of (`bytes`, `from`):
+    // memoise resync scans by their exact start offset so a clip
+    // whose trailer resync lands on a previously scanned offset
+    // (zero-frame clips, repeated bad trailers) never re-pays the
+    // full window scan. Different offsets always rescan.
+    let mut resync_memo: std::collections::HashMap<usize, Option<usize>> =
+        std::collections::HashMap::new();
     for a in 0..anim_num {
         let mut id = 0i32;
         while id == 0 {
@@ -407,7 +414,10 @@ fn parse_mdla(
             if standard.is_err() || !exact_header(bytes, r.pos) {
                 // Newer exports append extra per-clip blocks (e.g. float tracks); resync on the
                 // next valid clip header instead of trusting a fixed trailer size.
-                match find_next_header(bytes, tracks_end) {
+                let next = *resync_memo
+                    .entry(tracks_end)
+                    .or_insert_with(|| find_next_header(bytes, tracks_end));
+                match next {
                     Some(pos) => r.pos = pos,
                     None => {
                         return Err(PuppetError::Truncated {
@@ -1086,90 +1096,116 @@ fn find_next_header(bytes: &[u8], from: usize) -> Option<usize> {
     // Anchored scan first: a real clip header's mode string (`loop\0`/`single\0`/
     // `mirror\0`, case-insensitive) sits a name-length after the id+unk pair, so the
     // candidate starts are a few bytes before each anchor — no per-byte cstr scans.
-    const MODE_ANCHORS: &[&[u8]] = &[b"loop\0", b"single\0", b"mirror\0"];
+    // Single pass over the window with anchors in increasing order:
+    // the preceding-NUL search and the printable-run walkback are
+    // both monotonic in the anchor position, so forward cursors
+    // maintain them in overall linear time (the old three-pass scan
+    // rescanned the whole prefix per anchor — superlinear on
+    // anchor-dense windows). Candidate generation is bounded: past
+    // the cap the earliest candidates collected stand (and the
+    // fallback scan below still runs when nothing anchored scores).
+    const MAX_CANDIDATES: usize = 1 << 18;
     let mut candidates: Vec<usize> = Vec::new();
+    let push_candidate = |candidates: &mut Vec<usize>, p: usize| {
+        if candidates.len() < MAX_CANDIDATES {
+            candidates.push(p);
+        }
+    };
     let anchor_end = end.min(bytes.len().saturating_sub(1));
-    for anchor in MODE_ANCHORS {
-        let mut i = from;
-        while i + anchor.len() <= bytes.len() && i <= anchor_end {
-            if bytes[i..i + anchor.len()].eq_ignore_ascii_case(anchor) {
-                // The name cstr ends just before the mode; walk back to its preceding
-                // NUL (or `from`) for the name start, then the header is 8 bytes
-                // (id + unk) before it — plus the empty-name second read (9) and any
-                // zero-id padding the parser skips (multiples of 4).
-                let name_end = i;
-                // Walk back past the name's *own* terminating NUL (at `name_end - 1`)
-                // to the NUL before the name: searching the whole prefix found the
-                // terminator itself, so `name_start` landed on the mode string and
-                // names of 17+ bytes produced no candidate at the true header (the
-                // fixed back-offsets only reach 8 + 16-byte names).
-                let search_end = if name_end > 0 && bytes[name_end - 1] == 0 {
-                    name_end - 1
-                } else {
-                    name_end
-                };
-                let name_start = bytes[..search_end]
-                    .iter()
-                    .rposition(|&b| b == 0)
-                    .map(|z| z + 1)
-                    .unwrap_or(0)
-                    .max(from);
-                for back in [8usize, 9, 12, 13, 16, 17, 20, 21, 24, 25] {
-                    if name_start >= back {
-                        let p = name_start - back;
-                        if p >= from && p < end {
-                            candidates.push(p);
-                        }
-                    }
-                }
-                // The walkback above assumes the byte before the name (the
-                // last `unk` byte) is zero: when it is not, the preceding
-                // NUL lies further back and the derived name start (and
-                // every backoff from it) is wrong. (Checking the derived
-                // name start's preceding byte cannot detect this — that
-                // byte is the NUL the walkback found, by construction.)
-                // So scan-back candidates are ALWAYS generated: walk back
-                // over printable name bytes from the terminator (bounded —
-                // long clip names exceed 256 bytes, so the run is capped at
-                // 4096, still bounded by `from`) and try the header starts
-                // 8 (and 9, for the empty-name second read) bytes before
-                // each possible name start in that run. Scoring below picks
-                // the verbatim header among them.
-                {
-                    let term = if name_end > 0 && bytes[name_end - 1] == 0 {
-                        name_end - 1
-                    } else {
-                        name_end
-                    };
-                    let mut run_start = term;
-                    while run_start > from && term - run_start < 4096 {
-                        let b = bytes[run_start - 1];
-                        if b < 0x20 || b == 0x7f {
-                            break;
-                        }
-                        run_start -= 1;
-                    }
-                    let mut ns = run_start;
-                    loop {
-                        for back in [8usize, 9] {
-                            if ns >= back {
-                                let p = ns - back;
-                                if p >= from && p < end {
-                                    candidates.push(p);
-                                }
-                            }
-                        }
-                        if ns >= term {
-                            break;
-                        }
-                        ns += 1;
-                    }
-                }
-                i += anchor.len();
-            } else {
+    let mut nul_searched_to = 0usize;
+    let mut last_nul: Option<usize> = None;
+    let mut control_searched_to = from;
+    let mut last_control: Option<usize> = None;
+    let mut i = from;
+    'anchors: while i <= anchor_end {
+        let anchor_len = match bytes[i].to_ascii_lowercase() {
+            b'l' if i + 5 <= bytes.len() && bytes[i..i + 5].eq_ignore_ascii_case(b"loop\0") => 5,
+            b's' if i + 7 <= bytes.len() && bytes[i..i + 7].eq_ignore_ascii_case(b"single\0") => 7,
+            b'm' if i + 7 <= bytes.len() && bytes[i..i + 7].eq_ignore_ascii_case(b"mirror\0") => 7,
+            _ => {
                 i += 1;
+                continue;
+            }
+        };
+        // The name cstr ends just before the mode; walk back to its preceding
+        // NUL (or `from`) for the name start, then the header is 8 bytes
+        // (id + unk) before it — plus the empty-name second read (9) and any
+        // zero-id padding the parser skips (multiples of 4).
+        let name_end = i;
+        // Walk back past the name's *own* terminating NUL (at `name_end - 1`)
+        // to the NUL before the name: searching the whole prefix found the
+        // terminator itself, so `name_start` landed on the mode string and
+        // names of 17+ bytes produced no candidate at the true header (the
+        // fixed back-offsets only reach 8 + 16-byte names). The monotonic
+        // cursor makes this search amortized: `last_nul` only moves
+        // forward as anchors advance.
+        let search_end = if name_end > 0 && bytes[name_end - 1] == 0 {
+            name_end - 1
+        } else {
+            name_end
+        };
+        if nul_searched_to < search_end {
+            if let Some(z) = bytes[nul_searched_to..search_end]
+                .iter()
+                .rposition(|&b| b == 0)
+            {
+                last_nul = Some(nul_searched_to + z);
+            }
+            nul_searched_to = search_end;
+        }
+        let name_start = last_nul.map(|z| z + 1).unwrap_or(0).max(from);
+        for back in [8usize, 9, 12, 13, 16, 17, 20, 21, 24, 25] {
+            if name_start >= back {
+                let p = name_start - back;
+                if p >= from && p < end {
+                    push_candidate(&mut candidates, p);
+                }
             }
         }
+        // The walkback above assumes the byte before the name (the
+        // last `unk` byte) is zero: when it is not, the preceding
+        // NUL lies further back and the derived name start (and
+        // every backoff from it) is wrong. (Checking the derived
+        // name start's preceding byte cannot detect this — that
+        // byte is the NUL the walkback found, by construction.)
+        // So scan-back candidates are ALWAYS generated: the printable
+        // run before the terminator (run start maintained by the
+        // monotonic control-byte cursor, capped at 4096 like the old
+        // walkback) gives every possible name start, and the header
+        // starts 8 (and 9, for the empty-name second read) bytes
+        // before each. Scoring below picks the verbatim header.
+        if control_searched_to < search_end {
+            for j in control_searched_to..search_end {
+                let b = bytes[j];
+                if b < 0x20 || b == 0x7f {
+                    last_control = Some(j);
+                }
+            }
+            control_searched_to = search_end;
+        }
+        let mut run_start = last_control.map(|c| c + 1).unwrap_or(from).max(from);
+        if search_end > run_start && search_end - run_start > 4096 {
+            run_start = search_end - 4096;
+        }
+        let mut ns = run_start;
+        loop {
+            for back in [8usize, 9] {
+                if ns >= back {
+                    let p = ns - back;
+                    if p >= from && p < end {
+                        push_candidate(&mut candidates, p);
+                    }
+                }
+            }
+            if ns >= search_end || candidates.len() >= MAX_CANDIDATES {
+                break;
+            }
+            ns += 1;
+        }
+        if candidates.len() >= MAX_CANDIDATES {
+            break 'anchors;
+        }
+        i += anchor_len;
     }
     candidates.sort_unstable();
     candidates.dedup();
@@ -1199,6 +1235,14 @@ fn find_next_header(bytes: &[u8], from: usize) -> Option<usize> {
     };
     let mut best_exact: Option<usize> = None;
     for &p in &candidates {
+        // Candidates are in offset order: once past the ±2 cluster
+        // of the best exact candidate, no later candidate can
+        // replace it — stop paying `exact_header` per candidate.
+        if let Some(b) = best_exact {
+            if p > b + 2 {
+                break;
+            }
+        }
         if !exact_header(bytes, p) {
             continue;
         }
@@ -1230,54 +1274,6 @@ fn find_next_header(bytes: &[u8], from: usize) -> Option<usize> {
     // byte scan with a cheap bounded prefilter (id > 0 and short name/mode cstrings)
     // before the full plausible check, so the scan never does unbounded cstr work
     // per byte.
-    let prefilter = |p: usize| -> bool {
-        let Some(id_bytes) = bytes.get(p..p + 4) else {
-            return false;
-        };
-        if i32::from_le_bytes([id_bytes[0], id_bytes[1], id_bytes[2], id_bytes[3]]) <= 0 {
-            return false;
-        }
-        let mut pos = p + 8;
-        // Name cstr within 256 bytes (empty name reads a second cstr, like
-        // the parser). The search is window-bounded: scanning to EOF for a
-        // terminator that may not exist within the window made the
-        // fallback quadratic on terminator-free tails.
-        let name_scan = |pos: &mut usize| -> bool {
-            let end = pos.saturating_add(257).min(bytes.len());
-            match bytes
-                .get(*pos..end)
-                .and_then(|w| w.iter().position(|&b| b == 0))
-            {
-                Some(len) if len <= 256 => {
-                    *pos += len + 1;
-                    true
-                }
-                _ => false,
-            }
-        };
-        if !name_scan(&mut pos) {
-            return false;
-        }
-        // Empty first name: the terminator the scan just consumed sits at
-        // the name start (`pos - 1 == p + 8`). Test that terminator byte —
-        // not `unk`'s last byte (`bytes[pos - 2]`), which is an unrelated
-        // field byte and rejected empty-name headers with a nonzero one.
-        if pos == p + 9 && bytes.get(pos - 1) == Some(&0) {
-            // The parser reads a second cstr as the name.
-            if !name_scan(&mut pos) {
-                return false;
-            }
-        }
-        // Mode cstr within 64 bytes (window-bounded like the name scan).
-        let mode_end = pos.saturating_add(65).min(bytes.len());
-        match bytes
-            .get(pos..mode_end)
-            .and_then(|w| w.iter().position(|&b| b == 0))
-        {
-            Some(len) => len <= 64,
-            None => false,
-        }
-    };
     // Score fallback candidates too (anchored ones bonus in `header_score`)
     // and take the best near the first plausible hit, instead of returning
     // the first merely-plausible byte position: a shifted parse can precede
@@ -1287,13 +1283,82 @@ fn find_next_header(bytes: &[u8], from: usize) -> Option<usize> {
     // candidate inside it must not extend the window (and thereby pull in
     // ever-later spurious hits) — the window was resetting on each best.
     let mut window_end: Option<usize> = None;
+    // Monotonic next-NUL tracker for the prefilter's name/mode scans:
+    // `p` (and every scan start derived from it) only moves forward,
+    // so the first NUL at/after each start is found by advancing one
+    // cursor over the window instead of rescanning a 257-byte window
+    // at every byte (quadratic on terminator-free tails).
+    let mut nul_cursor = from;
+    let mut nul_at: Option<usize> = None;
+    let mut nul_done = false;
     for p in from..end {
         if let Some(we) = window_end {
             if p > we {
                 break;
             }
         }
-        if prefilter(p) {
+        // Cheap bounded prefilter (id > 0 and short name/mode
+        // cstrings) before the full plausible check. Name cstr
+        // within 256 bytes (empty name reads a second cstr, like the
+        // parser); mode cstr within 64 bytes.
+        let prefilter_ok = (|| -> Option<bool> {
+            let id_bytes = bytes.get(p..p + 4)?;
+            if i32::from_le_bytes([id_bytes[0], id_bytes[1], id_bytes[2], id_bytes[3]]) <= 0 {
+                return Some(false);
+            }
+            // First NUL at or after `start`, via the tracker.
+            let mut find_nul = |start: usize,
+                                nul_cursor: &mut usize,
+                                nul_at: &mut Option<usize>,
+                                nul_done: &mut bool|
+             -> Option<usize> {
+                loop {
+                    if let Some(z) = *nul_at {
+                        if z >= start {
+                            return Some(z);
+                        }
+                        *nul_at = None;
+                    }
+                    if *nul_done {
+                        return None;
+                    }
+                    match bytes[*nul_cursor..].iter().position(|&b| b == 0) {
+                        Some(rel) => {
+                            let z = *nul_cursor + rel;
+                            *nul_at = Some(z);
+                            *nul_cursor = z + 1;
+                        }
+                        None => {
+                            *nul_done = true;
+                            return None;
+                        }
+                    }
+                }
+            };
+            let mut pos = p + 8;
+            let name_end = find_nul(pos, &mut nul_cursor, &mut nul_at, &mut nul_done)?;
+            if name_end - pos > 256 {
+                return Some(false);
+            }
+            pos = name_end + 1;
+            // Empty first name: the terminator just consumed sits at
+            // the name start (`pos - 1 == p + 8`). Test that
+            // terminator byte — not `unk`'s last byte (`bytes[pos - 2]`),
+            // which is an unrelated field byte and rejected
+            // empty-name headers with a nonzero one. The parser reads
+            // a second cstr as the name.
+            if pos == p + 9 {
+                let second_end = find_nul(pos, &mut nul_cursor, &mut nul_at, &mut nul_done)?;
+                if second_end - pos > 256 {
+                    return Some(false);
+                }
+                pos = second_end + 1;
+            }
+            let mode_end = find_nul(pos, &mut nul_cursor, &mut nul_at, &mut nul_done)?;
+            Some(mode_end - pos <= 64)
+        })()
+        .unwrap_or(false);
+        if prefilter_ok {
             if let Some(score) = header_score(bytes, p, false) {
                 if best.is_none() {
                     window_end = Some(p.saturating_add(4096));
@@ -1875,6 +1940,37 @@ mod resync_tests {
         let at = bytes.len();
         bytes.extend(header_custom(9, [0x41, 0, 0, 1], &vec![b'a'; 300]));
         assert_eq!(find_next_header(&bytes, 0), Some(at));
+    }
+
+    #[test]
+    fn round18_anchor_dense_and_terminator_free_scans_terminate() {
+        // Anchor-dense junk (500 mode anchors in printable runs)
+        // before a real header: the single-pass anchored scan with
+        // monotonic NUL/control cursors finds the verbatim header
+        // without the old per-anchor prefix rescans.
+        let mut bytes = vec![0u8; 32];
+        for _ in 0..500 {
+            bytes.extend(vec![b'a'; 100]);
+            bytes.extend(b"loop\0");
+        }
+        let at = bytes.len();
+        bytes.extend(header_custom(7, [0, 0, 0, 0], b"wave"));
+        assert_eq!(find_next_header(&bytes, 0), Some(at));
+        // Terminator-free tails: no NUL anywhere — anchored scan
+        // finds no anchors and the fallback's next-NUL tracker
+        // searches the window once instead of per byte.
+        let bytes = vec![b'A'; 1 << 20];
+        assert_eq!(find_next_header(&bytes, 0), None);
+        let bytes = vec![b'l'; 1 << 20];
+        assert_eq!(find_next_header(&bytes, 0), None);
+        // Anchor-dense terminator-free-ish tail: repeated anchors
+        // with no real header behind them still terminate (None or
+        // an early junk candidate, never a hang).
+        let mut bytes = Vec::new();
+        for _ in 0..20_000 {
+            bytes.extend(b"loop\0");
+        }
+        let _ = find_next_header(&bytes, 0);
     }
 
     #[test]

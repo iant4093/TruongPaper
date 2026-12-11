@@ -165,6 +165,11 @@ export const MonitorsView: React.FC = () => {
   const wallpapers = useAppStore((s) => s.wallpapers);
   const photoStatus = useAppStore((s) => s.photoStatus);
   const playlists = useAppStore((s) => s.playlists);
+  // Trust-relevant changes beyond the wallpaper list: confirming the global
+  // untrusted-application prompt (elsewhere) clears this slot, and that must
+  // refresh the "(Application — not trusted)" labels/badges below instead of
+  // leaving them stale until the wallpaper list next changes.
+  const pendingUntrustedApplication = useAppStore((s) => s.pendingUntrustedApplication);
   const selectMonitor = useAppStore((s) => s.selectMonitor);
   const updateSettings = useAppStore((s) => s.updateSettings);
   const applyMonitorSource = useAppStore((s) => s.applyMonitorSource);
@@ -196,7 +201,7 @@ export const MonitorsView: React.FC = () => {
       }).map((w) => w.wallpaperId)));
     });
     return () => { alive = false; };
-  }, [wallpapers]);
+  }, [wallpapers, pendingUntrustedApplication]);
   const showsOptions = useMemo(() => [
     ['photo_api', 'Photos'] as const,
     ...wallpapers.filter((w) => w.type !== 'photo').map((w) =>
@@ -206,9 +211,14 @@ export const MonitorsView: React.FC = () => {
   ], [wallpapers, playlists, untrustedApps]);
   // A newer picker change supersedes an older one's toasts: only the latest may speak.
   const showsSeq = useRef(0);
-  // The in-flight picker apply, so clone-to-all can wait it out (serialized
-  // behind it) instead of racing the same displays from a captured snapshot.
+  // The in-flight picker applies, so clone-to-all can wait ALL of them out
+  // (serialized behind them) instead of racing the same displays from a
+  // captured snapshot. A single latest-ref is not enough: an earlier flight
+  // overwritten by a later picker change can still land after the clone on
+  // the origin (never applied-to, so not seq-superseded there) and overwrite
+  // the cloned source after the success toast.
   const pickerInFlightRef = useRef<Promise<void> | null>(null);
+  const pickerFlightsRef = useRef<Set<Promise<void>>>(new Set());
   const setShows = (monitor: MonitorInfo, key: string): Promise<void> => {
     const run = (async (): Promise<void> => {
     const seq = ++showsSeq.current;
@@ -243,7 +253,11 @@ export const MonitorsView: React.FC = () => {
     }
     })();
     pickerInFlightRef.current = run;
-    void run.finally(() => { if (pickerInFlightRef.current === run) pickerInFlightRef.current = null; });
+    pickerFlightsRef.current.add(run);
+    void run.finally(() => {
+      pickerFlightsRef.current.delete(run);
+      if (pickerInFlightRef.current === run) pickerInFlightRef.current = null;
+    });
     return run;
   };
   const [lockScreenPending, setLockScreenPending] = useState(false);
@@ -319,7 +333,14 @@ export const MonitorsView: React.FC = () => {
     // not race it on the same displays from a stale snapshot.
     const seq = ++showsSeq.current;
     try {
-      await pickerInFlightRef.current?.catch(() => {});
+      // Wait ALL picker flights (not only the latest ref): loop until the
+      // flight set quiesces, so flights started while waiting are waited too.
+      for (;;) {
+        const flights = [...pickerFlightsRef.current];
+        if (flights.length === 0) break;
+        await Promise.allSettled(flights);
+        if (seq !== showsSeq.current) return;
+      }
       if (seq !== showsSeq.current) return;
       // Read the source at apply time, not from the click-time render
       // snapshot: the picker/trust awaits above can outlive a source change

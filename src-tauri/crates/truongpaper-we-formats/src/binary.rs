@@ -695,6 +695,13 @@ struct WebpRetained {
     /// is present): the decoder retains its 4B/px data buffer (while it is
     /// collected into the 2B/px `Vec<u16>`), charged 6B/entropy-px there.
     entropy_px: u64,
+    /// The consumed animated VP8 stream's header dims exceed the ANMF
+    /// frame dims, or are zero against a nonzero frame: the decoder's
+    /// frame path assumes the frame buffer holds the inner frame
+    /// (`fill_rgba` panics otherwise), so the probe fails closed
+    /// (`webp_retained_peak` returns `None`) instead of charging the
+    /// caller's canvas dims for a mismatched inner frame.
+    vp8_dims_mismatch: bool,
 }
 
 /// Width/height from a VP8 keyframe header at `payload` (frame tag 3 bytes,
@@ -712,6 +719,30 @@ fn vp8_header_dims(bytes: &[u8], payload: usize, size: usize) -> Option<(u32, u3
     let le16 = |at: usize| u32::from(u16::from_le_bytes([bytes[at], bytes[at + 1]])) & 0x3fff;
     let (w, h) = (le16(payload + 6), le16(payload + 8));
     (w > 0 && h > 0).then_some((w, h))
+}
+
+/// Like [`vp8_header_dims`] but INCLUDING zero dims: a zero-dimension
+/// VP8 header against a nonzero ANMF frame is a mismatch to fail
+/// closed on, not an absent header to charge at the caller's dims.
+fn vp8_header_dims_raw(bytes: &[u8], payload: usize, size: usize) -> Option<(u32, u32)> {
+    if size < 10 || payload.checked_add(10)? > bytes.len() {
+        return None;
+    }
+    if bytes.get(payload + 3..payload + 6)? != [0x9d, 0x01, 0x2a] {
+        return None;
+    }
+    let le16 = |at: usize| u32::from(u16::from_le_bytes([bytes[at], bytes[at + 1]])) & 0x3fff;
+    Some((le16(payload + 6), le16(payload + 8)))
+}
+
+/// Animated inner-VP8 mismatch: header dims exceeding the ANMF frame
+/// dims, or a zero inner dimension (any parseable ANMF frame is
+/// nonzero, its fields being stored as `dim - 1`).
+fn vp8_dims_mismatch(bytes: &[u8], payload: usize, size: usize, frame: Option<(u32, u32)>) -> bool {
+    let Some((w, h)) = vp8_header_dims_raw(bytes, payload, size) else {
+        return false;
+    };
+    w == 0 || h == 0 || frame.is_some_and(|(fw, fh)| w > fw || h > fh)
 }
 
 /// Bounded VP8 boolean-decoder probe mirroring image-webp's header parse
@@ -1137,6 +1168,12 @@ fn sniff_webp_retained(bytes: &[u8]) -> WebpRetained {
                 out.vp8_payload_bytes = clamped_len(*payload, *size);
                 out.vp8_partition_claimed_bytes =
                     vp8_partition_claimed_bytes(bytes, *payload, *size);
+                // Inner dims must fit the ANMF frame (see the field doc):
+                // a mismatch fails closed at the probe instead of being
+                // charged at the caller's dims.
+                if vp8_dims_mismatch(bytes, *payload, *size, anmf_frame_dims) {
+                    out.vp8_dims_mismatch = true;
+                }
             }
             Some((fc, _, payload, size)) if fc == b"VP8L" => {
                 out.vp8l = true;
@@ -1159,6 +1196,13 @@ fn sniff_webp_retained(bytes: &[u8]) -> WebpRetained {
                     out.vp8_payload_bytes = clamped_len(*next_payload, *next_size);
                     out.vp8_partition_claimed_bytes =
                         vp8_partition_claimed_bytes(bytes, *next_payload, *next_size);
+                    // The ALPH branch's inner VP8 must fit the ANMF
+                    // frame: exceeding (or zero-vs-nonzero) dims panic
+                    // the decoder's `fill_rgba`, and previously fell
+                    // back to caller dims here — fail closed instead.
+                    if vp8_dims_mismatch(bytes, *next_payload, *next_size, anmf_frame_dims) {
+                        out.vp8_dims_mismatch = true;
+                    }
                 }
                 out.alph_lossless = *alph_lossless;
                 out.alph_raw = !*alph_lossless;
@@ -1304,7 +1348,7 @@ pub fn webp_retained_peak(bytes: &[u8], w: u32, h: u32) -> Option<u64> {
     const MAX_VP8L_META_GROUPS: u32 = 2_048;
     const VP8L_META_GROUP_BYTES: u64 = 118 * 1024;
     let retained = sniff_webp_retained(bytes);
-    if retained.meta_groups > MAX_VP8L_META_GROUPS {
+    if retained.meta_groups > MAX_VP8L_META_GROUPS || retained.vp8_dims_mismatch {
         return None;
     }
     let px = u64::from(w).saturating_mul(u64::from(h));
@@ -2858,5 +2902,66 @@ mod tests {
             .unwrap();
         let out = decode_tex_mipmap_to_rgba8(TexFormat::RGBA8888, 13, &mip(2, 1, png)).unwrap();
         assert_eq!(out, vec![1, 2, 3, 255, 1, 2, 3, 255]);
+    }
+
+    #[test]
+    fn animated_alph_vp8_dims_mismatch_fails_closed() {
+        // Animated WebP whose first ANMF frame is 100x100, carrying an
+        // ALPH subchunk then a VP8 stream: inner VP8 dims exceeding the
+        // frame (or zero) must fail the retained-peak probe closed —
+        // the decoder's frame path would panic filling the frame
+        // buffer, and charging caller dims hid the mismatch.
+        let build = |vp8_w: u16, vp8_h: u16| {
+            let mut vp8 = vec![0u8; 10];
+            vp8[3..6].copy_from_slice(&[0x9d, 0x01, 0x2a]);
+            vp8[6..8].copy_from_slice(&vp8_w.to_le_bytes());
+            vp8[8..10].copy_from_slice(&vp8_h.to_le_bytes());
+            let mut anmf_payload = vec![0u8; 16];
+            // Frame width/height are 24-bit LE (dim - 1) at +6/+9: 100x100.
+            anmf_payload[6..9].copy_from_slice(&99u32.to_le_bytes()[..3]);
+            anmf_payload[9..12].copy_from_slice(&99u32.to_le_bytes()[..3]);
+            let mut anmf = Vec::new();
+            anmf.extend_from_slice(b"ANMF");
+            let alph = [0u8; 1]; // raw ALPH: info byte 0
+            let anmf_size =
+                16 + 8 + alph.len() + (alph.len() & 1) + 8 + vp8.len() + (vp8.len() & 1);
+            anmf.extend_from_slice(&(anmf_size as u32).to_le_bytes());
+            anmf.extend_from_slice(&anmf_payload);
+            anmf.extend_from_slice(b"ALPH");
+            anmf.extend_from_slice(&(alph.len() as u32).to_le_bytes());
+            anmf.extend_from_slice(&alph);
+            if alph.len() & 1 == 1 {
+                anmf.push(0);
+            }
+            anmf.extend_from_slice(b"VP8 ");
+            anmf.extend_from_slice(&(vp8.len() as u32).to_le_bytes());
+            anmf.extend_from_slice(&vp8);
+            if vp8.len() & 1 == 1 {
+                anmf.push(0);
+            }
+            let mut vp8x_payload = vec![0u8; 10];
+            vp8x_payload[0] = 0x02; // animation flag
+            let mut vp8x = Vec::new();
+            vp8x.extend_from_slice(b"VP8X");
+            vp8x.extend_from_slice(&10u32.to_le_bytes());
+            vp8x.extend_from_slice(&vp8x_payload);
+            let riff_size = 4 + vp8x.len() + anmf.len();
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(b"RIFF");
+            bytes.extend_from_slice(&(riff_size as u32).to_le_bytes());
+            bytes.extend_from_slice(b"WEBP");
+            bytes.extend_from_slice(&vp8x);
+            bytes.extend_from_slice(&anmf);
+            bytes
+        };
+        // Matching inner dims probe to a charge like any animated VP8.
+        assert!(webp_retained_peak(&build(100, 100), 100, 100).is_some());
+        // Exceeding the ANMF frame fails closed.
+        assert_eq!(webp_retained_peak(&build(200, 100), 100, 100), None);
+        assert_eq!(webp_retained_peak(&build(100, 200), 100, 100), None);
+        // Zero inner dims against the nonzero frame fail closed too
+        // (previously charged at the caller's dims).
+        assert_eq!(webp_retained_peak(&build(0, 100), 100, 100), None);
+        assert_eq!(webp_retained_peak(&build(100, 0), 100, 100), None);
     }
 }

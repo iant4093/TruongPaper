@@ -36,7 +36,8 @@ use crate::json::Value;
 use crate::particles::{ParticleFile, ParticleOverrides, ParticleSystemInstance};
 use crate::scene_assets::{material_texture_path, MaterialFile, ModelJsonFile};
 use crate::scene_camera::{
-    active_camera_with_attachments_and_current, collect_camera_objects, CameraObjectRef,
+    active_camera_with_attachments_and_current, collect_camera_objects, resolve_bound_number,
+    resolve_bound_string, CameraObjectRef,
 };
 use crate::scene_math::{
     alignment_offset, build_pass_matrices, layer_model_matrix, layer_pivot_matrix, mat4_mul_sane,
@@ -1065,25 +1066,15 @@ fn finite_inverse(m: &Mat4) -> Mat4 {
 /// back to the binding's `value` default — the old object arm unwrapped
 /// `value` only, freezing bound fovs at their editor defaults.
 fn raw_number(v: &Value, key: &str, props: &UserPropertyMap) -> Option<f32> {
-    let mut current: serde_json::Value =
-        serde_json::from_str(&v.get(key)?.to_json_string()).ok()?;
-    for _ in 0..32 {
-        let resolved = resolve_json_binding(&current, props);
-        match resolved {
-            serde_json::Value::Number(n) => {
-                return n.as_f64().map(|x| x as f32).filter(|x| x.is_finite());
-            }
-            serde_json::Value::String(s) => {
-                return s.trim().parse::<f32>().ok().filter(|n: &f32| n.is_finite());
-            }
-            serde_json::Value::Object(obj) => match obj.get("value").cloned() {
-                Some(inner) if inner != current => current = inner,
-                _ => return None,
-            },
-            _ => return None,
-        }
-    }
-    None
+    let raw: serde_json::Value = serde_json::from_str(&v.get(key)?.to_json_string()).ok()?;
+    // Mirror `scene_camera::fov_value`/`resolve_bound_value`: user
+    // bindings resolve first every round (a nested binding's live
+    // property beats its stale `value` shrink-wrap), plain wrapper
+    // objects unwrap `value`, and every non-numeric/overflow/
+    // wrong-typed resolution carries the innermost authored default
+    // through instead of losing it to the caller's hard-coded
+    // 50 / 0.01 / farz fallbacks.
+    resolve_bound_number(&raw, props)
 }
 
 fn value_to_bool(v: &Value) -> Option<bool> {
@@ -3313,24 +3304,23 @@ impl SceneGraph {
             let obj = &self.scene.objects[self.layers[*li].object_index];
             let mut ov = ParticleOverrides::default();
             for (key, raw) in obj.instanceoverride.iter().flatten() {
-                let v = resolve_json_binding(raw, &self.user_props);
-                let num = |v: &serde_json::Value| {
-                    v.as_f64()
-                        .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
-                        .map(|n| n as f32)
-                        .filter(|n| n.is_finite())
-                };
+                // `resolve_bound_*` semantics (like `raw_number`/
+                // `fov_value`): nested bindings re-resolve as a whole
+                // and wrong-typed/overflow resolutions carry the
+                // innermost authored `value` default through, instead
+                // of one resolve pass discarding it for 1.0/ONE.
+                let num = resolve_bound_number(raw, &self.user_props);
                 match key.as_str() {
-                    "count" => ov.count = num(&v).unwrap_or(1.0),
-                    "rate" => ov.rate = num(&v).unwrap_or(1.0),
-                    "size" => ov.size = num(&v).unwrap_or(1.0),
-                    "alpha" => ov.alpha = num(&v).unwrap_or(1.0),
-                    "lifetime" => ov.lifetime = num(&v).unwrap_or(1.0),
-                    "speed" => ov.speed = num(&v).unwrap_or(1.0),
-                    "brightness" => ov.brightness = num(&v).unwrap_or(1.0),
+                    "count" => ov.count = num.unwrap_or(1.0),
+                    "rate" => ov.rate = num.unwrap_or(1.0),
+                    "size" => ov.size = num.unwrap_or(1.0),
+                    "alpha" => ov.alpha = num.unwrap_or(1.0),
+                    "lifetime" => ov.lifetime = num.unwrap_or(1.0),
+                    "speed" => ov.speed = num.unwrap_or(1.0),
+                    "brightness" => ov.brightness = num.unwrap_or(1.0),
                     "colorn" => {
-                        if let serde_json::Value::String(s) = &v {
-                            ov.color = parse_vec3_or(s, Vec3::ONE);
+                        if let Some(s) = resolve_bound_string(raw, &self.user_props) {
+                            ov.color = parse_vec3_or(&s, Vec3::ONE);
                         }
                     }
                     _ => {}
@@ -3429,6 +3419,27 @@ mod round2_tests {
         // Ordinary view keeps the given up.
         let up = sane_up(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, Vec3::Y);
         assert_eq!(up, Vec3::Y);
+    }
+
+    #[test]
+    fn round18_raw_number_carries_authored_default_through_nesting() {
+        // Nested binding whose outer live property is wrong-typed
+        // (Bool): the inner binding's default (33) must survive,
+        // not the hard-coded caller fallbacks.
+        let v = Value::parse(r#"{"nearz":{"user":"flag","value":{"user":"missing","value":33}}}"#)
+            .unwrap();
+        let mut props = UserPropertyMap::new();
+        props.insert("flag".into(), serde_json::json!(true));
+        assert_eq!(raw_number(&v, "nearz", &props), Some(33.0));
+        // Wrong-typed (array) live property takes the binding default.
+        let v = Value::parse(r#"{"farz":{"user":"arr","value":1234}}"#).unwrap();
+        props.insert("arr".into(), serde_json::json!([1, 2]));
+        assert_eq!(raw_number(&v, "farz", &props), Some(1234.0));
+        // Nested binding's live property beats its stale default.
+        let v = Value::parse(r#"{"fov":{"user":"missing","value":{"user":"cam","value":50}}}"#)
+            .unwrap();
+        props.insert("cam".into(), serde_json::json!(70));
+        assert_eq!(raw_number(&v, "fov", &props), Some(70.0));
     }
 
     #[test]

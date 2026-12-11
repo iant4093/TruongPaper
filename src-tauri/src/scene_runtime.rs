@@ -1803,6 +1803,15 @@ impl SceneRuntime {
                 return Err(err);
             }
         };
+        // A successful collect can still disable a collect-wedged owner
+        // inside the engine (per-layer isolation: the other layers come
+        // back Ok). Drain those slots now, with layer-exchange attribution
+        // (their timers keep running engine-side, so they stay
+        // timer-active): deferring the drain to the next frame-step drain
+        // would stamp them `DisableContext::Frame`, and a sole such slot
+        // would then stop stepping entirely (`wants_script_frames` false)
+        // with its timers never firing again.
+        self.drop_disabled_slots(DisableContext::LayerExchange);
         Ok(self.apply_pulled(changed))
     }
 
@@ -2694,6 +2703,50 @@ mod tests {
             .diagnostics()
             .iter()
             .any(|d| d.contains("threw on every frame")));
+    }
+
+    #[test]
+    fn collect_wedged_sole_slot_drains_timer_active_on_pull_success() {
+        let t = TempDir::new("collectwedged");
+        t.write(
+            "models/solid.json",
+            br#"{ "solidlayer": true, "width": 100, "height": 50 }"#,
+        );
+        t.write(
+            "scene.json",
+            br#"{
+            "general": { "orthogonalprojection": { "width": 1920, "height": 1080 } },
+            "objects": [
+              { "name": "Bad", "image": "models/solid.json", "origin": "0 0 0",
+                "alpha": { "script": "export function update(v) { thisLayer.origin = new Proxy({}, { getOwnPropertyDescriptor() { throw new Error('wedge'); } }); return v; }", "value": 1 } } ]
+        }"#,
+        );
+        let mut rt = SceneRuntime::load(&t.vfs(), "scene.json", None, MONITOR).unwrap();
+        assert_eq!(rt.script_slots().len(), 1, "{:?}", rt.script_slots());
+        // Each successful pull collects past the wedged layer (per-layer
+        // isolation) and strikes its owner; at the threshold the engine
+        // disables it while still returning Ok.
+        for _ in 0..16 {
+            rt.pull_layers().expect("wedged collect isolates per layer");
+            if rt.script_slots().is_empty() {
+                break;
+            }
+        }
+        assert!(
+            rt.script_slots().is_empty(),
+            "the wedged sole slot must be drained by the pull itself: {:?}",
+            rt.script_slots()
+        );
+        assert!(
+            rt.timer_active_slots.iter().any(|s| s == "Bad/alpha"),
+            "pull-drained slot stays timer-active so its timers keep stepping: {:?}",
+            rt.timer_active_slots
+        );
+        assert!(rt.wants_script_frames());
+        assert!(rt
+            .diagnostics()
+            .iter()
+            .any(|d| d.contains("layer read/sync trapped")));
     }
 
     #[test]

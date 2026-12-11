@@ -21,7 +21,7 @@ import { confirmAction, toast } from '../../store/feedback';
 import { parseImportLink } from '../../lib/importLinks';
 import { ALL_DISPLAYS, captionFor, captionOverrides, captionPatch, followDefaultCaptionPatch, hasOwnCaption } from '../../lib/photoCaption';
 import { FIT_MODE_HINT, FIT_MODE_LABEL, GB, MB, OFFLINE_NOTICE, PHOTO_POOL_OPTIONS, PHOTO_ROTATION_INTERVALS, formatBytes, formatOfflinePhotoCount, offlinePhotosForDisplay, photoAlbumTitle, photoPreviewSrc, plural, safeAlbumUrl } from '../../lib/format';
-import type { AppSettings, FitMode, MonitorInfo, PhotoCaptionParts, PhotoItem, SavedAlbum } from '../../types/ipc';
+import type { AppSettings, FitMode, MonitorInfo, PhotoCaptionParts, PhotoItem, PhotoStatus, SavedAlbum } from '../../types/ipc';
 import { Badge, SectionTitle, SegmentedControl, Thumb, ToggleRow, ViewHeader, cardGrid } from '../ui';
 import { Dropdown } from '../Dropdown';
 import { ColorPicker, normalizeHex } from '../ColorPicker';
@@ -236,6 +236,7 @@ export const PhotosApiView: React.FC = () => {
   const updateSettings = useAppStore((s) => s.updateSettings);
   const applyMonitorSource = useAppStore((s) => s.applyMonitorSource);
   const retryPhotoNow = useAppStore((s) => s.retryPhotoNow);
+  const refreshLive = useAppStore((s) => s.refreshLive);
 
   const [catalogOpen, setCatalogOpen] = useState(false);
   const [catalogError, setCatalogError] = useState<string | null>(null);
@@ -361,6 +362,15 @@ export const PhotosApiView: React.FC = () => {
     pendingActionsRef.current += 1;
     setPendingActions((n) => n + 1);
     try {
+      // Backup-restore gate for ALL photo mutations (filter, albums,
+      // favorites, cache/history writes, applies): a restore replaces
+      // settings/albums wholesale, so a mutation landing mid-restore would
+      // be silently overwritten (and a remove would falsely toast Removed
+      // when the restore re-inserts the album). Throwing here routes the
+      // reason through this action's error toast, like saveSettings.
+      if (isBackupImporting()) {
+        throw new Error('A backup is being restored — wait for it to finish before changing photos');
+      }
       await action();
       if (done) toast.success(done);
       return true;
@@ -407,6 +417,28 @@ export const PhotosApiView: React.FC = () => {
     }
   };
 
+  // Cache-limit writes go through the SAME pending counter as every other
+  // photo action: without it, a long eviction write left Get-new/clear/
+  // album controls ungated, and a further slider drag started a second,
+  // uncounted concurrent write.
+  const writeCacheLimit = async (value: number): Promise<void> => {
+    pendingActionsRef.current += 1;
+    setPendingActions((n) => n + 1);
+    try {
+      if (isBackupImporting()) {
+        throw new Error('A backup is being restored — wait for it to finish before changing photos');
+      }
+      await setCacheLimit(value);
+    } catch (error) {
+      toast.error(error, 'Could not change the storage limit');
+    } finally {
+      pendingActionsRef.current = Math.max(0, pendingActionsRef.current - 1);
+      setPendingActions((n) => n - 1);
+      // A newer drag position may be waiting: only clear the draft this write sent.
+      setCacheDraft((draft) => (draft === value ? null : draft));
+    }
+  };
+
   // Debounce cache-limit slider commits so we don't spam the backend while dragging.
   useEffect(() => {
     if (cacheDraft === null) return;
@@ -422,12 +454,10 @@ export const PhotosApiView: React.FC = () => {
         setCacheDraft((draft) => (draft === value ? null : draft));
         return;
       }
-      setCacheLimit(value)
-        .catch((error) => toast.error(error, 'Could not change the storage limit'))
-        // A newer drag position may be waiting: only clear the draft this write sent.
-        .finally(() => setCacheDraft((draft) => (draft === value ? null : draft)));
+      void writeCacheLimit(value);
     }, 400);
     return () => window.clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cacheDraft, setCacheLimit]);
 
   // A drag still inside its debounce window when the view unmounts must not be discarded.
@@ -435,7 +465,7 @@ export const PhotosApiView: React.FC = () => {
     catalogSeq.current += 1;
     const pending = pendingCacheWrite.current;
     pendingCacheWrite.current = null;
-    if (pending !== null && !useAppStore.getState().photoStatus?.isRefilling && pendingActionsRef.current === 0) {
+    if (pending !== null && !isBackupImporting() && !useAppStore.getState().photoStatus?.isRefilling && pendingActionsRef.current === 0) {
       void setCacheLimit(pending).catch((error) => toast.error(error, 'Could not change the storage limit'));
     }
   }, [setCacheLimit]);
@@ -469,7 +499,18 @@ export const PhotosApiView: React.FC = () => {
 
   const useHere = () => {
     if (!activeMonitorId) return;
-    void runPhotoAction(() => applyMonitorSource(activeMonitorId, { kind: 'photo_api' }), `Photos are now on ${activeMonitor?.name ?? 'this display'}`);
+    const monitorId = activeMonitorId;
+    const displayName = activeMonitor?.name ?? 'this display';
+    void (async () => {
+      const ok = await runPhotoAction(() => applyMonitorSource(monitorId, { kind: 'photo_api' }));
+      if (!ok) return;
+      // Only claim success when the landing actually applied: the store
+      // discards a superseded apply's list landing silently, and a resolved
+      // promise over a discarded landing must not toast "now on" over a
+      // display showing something else.
+      const landed = useAppStore.getState().monitors.find((m) => m.monitorId === monitorId);
+      if (landed?.activeSource.kind === 'photo_api') toast.success(`Photos are now on ${displayName}`);
+    })();
   };
   const onPhotos = activeMonitor?.activeSource.kind === 'photo_api';
   const hide = (photo: PhotoItem) =>
@@ -521,6 +562,12 @@ export const PhotosApiView: React.FC = () => {
   const submitAlbum = async (e: React.FormEvent) => {
     e.preventDefault();
     if (albumSubmitting || photoActionPending || pendingActionsRef.current > 0 || photoStatus?.isRefilling || useAppStore.getState().photoStatus?.isRefilling) return;
+    // Backup-restore gate (this path bypasses runPhotoAction): an add landing
+    // mid-restore would be overwritten by the restored album list.
+    if (isBackupImporting()) {
+      setAlbumMsg('A backup is being restored — wait for it to finish before changing photos');
+      return;
+    }
     const submittedInput = albumInput;
     const parsed = parseImportLink(submittedInput);
     if (!parsed || parsed.kind !== 'photo_album') {
@@ -948,7 +995,7 @@ export const PhotosApiView: React.FC = () => {
         <div className="settings-field" style={{ marginTop: 14 }}>
           <span>New photos</span>
           <Dropdown<number> label="New photos" value={settings === null ? -1 : downloadsPerDay}
-            placeholder={settings === null ? 'Loading settings…' : undefined} disabled={settings === null}
+            placeholder={settings === null ? 'Loading settings…' : undefined} disabled={settings === null || photoStatus?.isRefilling}
             options={downloadsOptions}
             onChange={(photoDownloadsPerDay) => void runPhotoAction(() => saveSettings({ photoDownloadsPerDay }), 'Saved')} />
           <span className="view-subtitle">
@@ -979,9 +1026,50 @@ export const PhotosApiView: React.FC = () => {
 
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
           <button type="button" className="button button-primary" disabled={photoStatus?.isRefilling || photoActionPending} onClick={() => void runPhotoAction(async () => {
-            const before = useAppStore.getState().photoStatus?.downloadsToday ?? 0;
+            const beforeStatus = useAppStore.getState().photoStatus;
+            const before = beforeStatus?.downloadsToday ?? 0;
             await triggerPhotoRefill();
-            const after = useAppStore.getState().photoStatus;
+            // triggerPhotoRefill does not refresh status itself (unlike the
+            // other photo actions): the updated downloadsToday lands via a
+            // later status event / refresh. Wait for a settled landing (or
+            // a fresh refresh) before giving the verdict, instead of racing
+            // the event and reporting the pre-refill count.
+            const settledStatus = await (async (): Promise<PhotoStatus | null> => {
+              const isSettledLanding = (st: PhotoStatus | null | undefined): boolean =>
+                !!st && !st.isRefilling && (st !== beforeStatus || (st.downloadsToday ?? 0) !== before);
+              const immediate = useAppStore.getState().photoStatus;
+              if (isSettledLanding(immediate)) return immediate;
+              const subRef: { fn: (() => void) | null } = { fn: null };
+              let timer: number | undefined;
+              const waited = new Promise<PhotoStatus | null>((resolve) => {
+                let done = false;
+                const finish = (st: PhotoStatus | null) => {
+                  if (done) return;
+                  done = true;
+                  if (timer !== undefined) window.clearTimeout(timer);
+                  try { subRef.fn?.(); } catch { /* already gone */ }
+                  resolve(st);
+                };
+                try {
+                  subRef.fn = useAppStore.subscribe((state) => {
+                    if (isSettledLanding(state.photoStatus)) finish(state.photoStatus);
+                  });
+                } catch { /* fall through to the refresh/timeout below */ }
+                timer = window.setTimeout(() => finish(useAppStore.getState().photoStatus), 15000);
+              });
+              // Kick a fresh status fetch through the store and re-check:
+              // a settled refreshed status resolves the wait immediately,
+              // while a still-refilling one keeps waiting for the event.
+              try { await refreshLive(); } catch { /* the wait below still applies */ }
+              const refreshed = useAppStore.getState().photoStatus;
+              if (isSettledLanding(refreshed) || (refreshed && !refreshed.isRefilling)) {
+                if (timer !== undefined) window.clearTimeout(timer);
+                try { subRef.fn?.(); } catch { /* already gone */ }
+                return refreshed;
+              }
+              return waited;
+            })();
+            const after = settledStatus ?? useAppStore.getState().photoStatus;
             if ((after?.downloadsToday ?? 0) > before) return;
             toast.info(after?.downloadsPerDay && (after.downloadsToday ?? 0) >= after.downloadsPerDay
               ? 'Today’s new photos are downloaded. More tomorrow, or raise “New photos”.'

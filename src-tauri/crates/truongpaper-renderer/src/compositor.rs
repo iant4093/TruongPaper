@@ -733,20 +733,78 @@ pub fn load_rgba_image(
     path: &std::path::Path,
     max_dimension: u32,
 ) -> anyhow::Result<RgbaImageData> {
-    let mut reader = image::ImageReader::open(path)?.with_guessed_format()?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_PHOTO_DECODE_DIMENSION);
-    limits.max_image_height = Some(MAX_PHOTO_DECODE_DIMENSION);
-    limits.max_alloc = Some(MAX_PHOTO_DECODE_ALLOC);
-    reader.limits(limits);
-    let img = reader.decode()?;
+    use image::ImageDecoder as _;
+    use std::io::Read as _;
+    // Read the (bounded) file bytes up front so the WebP retained-peak
+    // probe below charges the same shared formula the scene container
+    // decoder uses; a file larger than the decode cap is refused
+    // rather than read unboundedly.
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(MAX_PHOTO_DECODE_ALLOC + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_PHOTO_DECODE_ALLOC {
+        anyhow::bail!(
+            "photo {} exceeds the {MAX_PHOTO_DECODE_ALLOC} byte decode cap",
+            path.display()
+        );
+    }
+    let make_reader = || -> anyhow::Result<image::ImageReader<std::io::Cursor<&[u8]>>> {
+        let mut reader =
+            image::ImageReader::new(std::io::Cursor::new(&bytes[..])).with_guessed_format()?;
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(MAX_PHOTO_DECODE_DIMENSION);
+        limits.max_image_height = Some(MAX_PHOTO_DECODE_DIMENSION);
+        limits.max_alloc = Some(MAX_PHOTO_DECODE_ALLOC);
+        reader.limits(limits);
+        Ok(reader)
+    };
+    // Bound the peak before decoding: `max_alloc` caps the decoder's
+    // native-format buffer, but `to_rgba8()` (and the downscale below)
+    // keep that buffer alive while allocating their copies, and a
+    // WebP decoder additionally retains VP8L meta-Huffman tables /
+    // VP8 YUV planes the alloc limit never sees. Charge native + RGBA
+    // (RGBA8 inputs convert in place) plus the shared WebP retained
+    // allowance — over the meta-group cap maps to `u64::MAX`, so the
+    // peak check rejects outright like the scene path.
+    let decoder = make_reader()?.into_decoder()?;
+    let (w, h) = decoder.dimensions();
+    if w > MAX_PHOTO_DECODE_DIMENSION || h > MAX_PHOTO_DECODE_DIMENSION {
+        anyhow::bail!("photo {w}x{h} exceeds the {MAX_PHOTO_DECODE_DIMENSION}px side cap");
+    }
     let max = max_dimension.max(1);
-    let img = if img.width() > max || img.height() > max {
+    let needs_resize = w > max || h > max;
+    let native_bpp = (decoder.color_type().bytes_per_pixel() as u64).max(1);
+    let px = u64::from(w).saturating_mul(u64::from(h));
+    let rgba_bytes = px.saturating_mul(4);
+    let native_bytes = px.saturating_mul(native_bpp);
+    let mut peak_bytes = if decoder.color_type() == image::ColorType::Rgba8 {
+        rgba_bytes
+    } else {
+        native_bytes.saturating_add(rgba_bytes)
+    };
+    if needs_resize {
+        // `resize` allocates its output while the decoded image lives.
+        peak_bytes = peak_bytes.saturating_add(native_bytes);
+    }
+    let webp_retained =
+        truongpaper_we_formats::binary::webp_retained_peak(&bytes, w, h).unwrap_or(u64::MAX);
+    peak_bytes = peak_bytes.saturating_add(webp_retained);
+    if peak_bytes > MAX_PHOTO_DECODE_ALLOC {
+        anyhow::bail!(
+            "photo {w}x{h} would peak at {peak_bytes} bytes (native {native_bpp}bpp + RGBA + WebP retained), over the {MAX_PHOTO_DECODE_ALLOC} byte cap"
+        );
+    }
+    let img = make_reader()?.decode()?;
+    let img = if needs_resize {
         img.resize(max, max, image::imageops::FilterType::Triangle)
     } else {
         img
     };
-    let rgba = img.to_rgba8();
+    let rgba = match img {
+        image::DynamicImage::ImageRgba8(buf) => buf,
+        other => other.to_rgba8(),
+    };
     let (width, height) = rgba.dimensions();
     Ok(RgbaImageData {
         width,

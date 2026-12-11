@@ -406,11 +406,15 @@ function tokenizeCondition(condition: string): ConditionToken[] | null {
     const num = /^(?:0[xX][0-9a-fA-F](?:_?[0-9a-fA-F])*|0[bB][01](?:_?[01])*|0[oO][0-7](?:_?[0-7])*|(?:\d(?:_?\d)*(?:\.(?:\d(?:_?\d)*)?)?|\.\d(?:_?\d)*)(?:[eE][+-]?\d(?:_?\d)*)?)(?![A-Za-z0-9_])/.exec(condition.slice(i));
     if (num) {
       let numText = num[0];
-      // A trailing dot is not consumed when followed by space+`value`:
+      // A trailing dot is not consumed when followed by space+member/`value`:
       // `1. value` is the spaced form of the `1.value` property reference
-      // below, not the number `1.` followed by a stray word.
-      if (numText.endsWith('.') && /^\d+$/.test(numText.slice(0, -1))
-        && /^\s*value(?![A-Za-z0-9_])/.test(condition.slice(i + numText.length))) {
+      // below, and `42. length` the spaced form of `42.length` — neither is
+      // the number `42.` followed by a stray word (which used to fail the
+      // whole condition open). The strip-back applies to every numeric form
+      // (underscored `1_0. value` too, not only all-digit prefixes): leaving
+      // the dot to the next iteration tokenizes the member / `.value` suffix.
+      if (numText.endsWith('.')
+        && /^\s*(?:value|length|startsWith|endsWith|includes|indexOf|split|toLowerCase|toUpperCase|trim|replace|join)(?![A-Za-z0-9_])/.test(condition.slice(i + numText.length))) {
         numText = numText.slice(0, -1);
       }
       // Digit-led literal-shaped property names referenced as `<name>.value`
@@ -1050,12 +1054,38 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
       // visibility conditions judge the value the user actually sees.
       // Own-property check: an inherited Object.prototype member under the
       // prop key must not pose as a stored value and block the default.
-      if ((!Object.hasOwn(out, prop.key) || out[prop.key] === undefined || (out[prop.key] as unknown) === null) && prop.value !== undefined) {
-        // defineProperty (not assignment): a literal `__proto__` key must
-        // become an own entry, not invoke the prototype setter (round-10 pin).
-        Object.defineProperty(out, prop.key, {
-          value: prop.value, enumerable: true, configurable: true, writable: true,
-        });
+      if (!Object.hasOwn(out, prop.key) || out[prop.key] === undefined || (out[prop.key] as unknown) === null) {
+        // Explicit default first; otherwise the implicit default the control
+        // itself displays (bool unchecked, slider at its min, text/file/
+        // combo empty) — conditions must judge that displayed value, not a
+        // missing prop. A stored null with no default and no implicit form
+        // drops to missing (undefined), mirroring `currentVal`'s `??` below.
+        let substitute: string | number | boolean | undefined;
+        let hasSubstitute = false;
+        if (prop.value !== undefined) {
+          substitute = prop.value;
+          hasSubstitute = true;
+        } else if (prop.type === 'bool') {
+          substitute = false;
+          hasSubstitute = true;
+        } else if (prop.type === 'slider') {
+          const min = Number(prop.min);
+          substitute = Number.isFinite(min) ? min : 0;
+          hasSubstitute = true;
+        } else if (prop.type === 'text' || prop.type === 'textinput' || prop.type === 'file'
+          || prop.type === 'scenetexture' || prop.type === 'directory' || prop.type === 'combo') {
+          substitute = '';
+          hasSubstitute = true;
+        }
+        if (hasSubstitute) {
+          // defineProperty (not assignment): a literal `__proto__` key must
+          // become an own entry, not invoke the prototype setter (round-10 pin).
+          Object.defineProperty(out, prop.key, {
+            value: substitute, enumerable: true, configurable: true, writable: true,
+          });
+        } else if ((out[prop.key] as unknown) === null) {
+          delete out[prop.key];
+        }
       }
     }
     return out;

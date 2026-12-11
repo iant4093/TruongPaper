@@ -227,6 +227,100 @@ fn camera_basis_from_axes(
     (origin, center, up)
 }
 
+/// Resolves a raw JSON binding against live user properties for a
+/// target-typed conversion (`convert`): nested `user` bindings
+/// re-resolve as a whole each round (extracting a resolved object's
+/// stale `value` directly would shrink-wrap an inner binding's
+/// default and ignore the live property), and every non-convertible
+/// resolution (Bool/Array/null/overflow/wrong-typed object) takes the
+/// *innermost* binding default seen so far — the carried default is
+/// updated every round, not only at the outermost binding, so a
+/// doubly-nested binding whose resolutions ping-pong between the
+/// outer and inner shapes still lands on the authored inner default
+/// instead of spinning to the round cap. A repeated `current` value
+/// proves a cycle (resolution is deterministic for fixed props):
+/// the innermost convertible default recorded along the way wins.
+/// Mirrors `resolve_bound_value` semantics.
+pub(crate) fn resolve_bound_with<T: Clone>(
+    raw: &serde_json::Value,
+    props: &UserPropertyMap,
+    convert: impl Fn(&serde_json::Value) -> Option<T>,
+) -> Option<T> {
+    let mut current = raw.clone();
+    let mut carried_default: Option<serde_json::Value> = None;
+    let mut innermost_default: Option<T> = None;
+    let mut seen: Vec<serde_json::Value> = Vec::new();
+    for _ in 0..32 {
+        if seen.contains(&current) {
+            return innermost_default;
+        }
+        seen.push(current.clone());
+        let had_user = current.as_object().is_some_and(|o| o.contains_key("user"));
+        let binding_default = current
+            .as_object()
+            .and_then(|o| o.get("value"))
+            .filter(|v| !v.is_null())
+            .cloned();
+        if let Some(default) = &binding_default {
+            carried_default = Some(default.clone());
+            if let Some(converted) = convert(default) {
+                innermost_default = Some(converted);
+            }
+        }
+        // Next-round candidate for every non-convertible resolution:
+        // this round's binding default, then the carried innermost
+        // default from an earlier round.
+        let fallback = binding_default.clone().or_else(|| carried_default.clone());
+        let resolved = resolve_json_binding(&current, props);
+        if let Some(converted) = convert(&resolved) {
+            return Some(converted);
+        }
+        let next = match &resolved {
+            serde_json::Value::Object(obj) if had_user => resolved.clone(),
+            serde_json::Value::Object(obj) => match obj.get("value") {
+                Some(inner) => inner.clone(),
+                None => match fallback {
+                    Some(inner) if inner != current => inner,
+                    _ => return innermost_default,
+                },
+            },
+            _ => match fallback {
+                Some(inner) if inner != current => inner,
+                _ => return innermost_default,
+            },
+        };
+        current = next;
+    }
+    innermost_default
+}
+
+/// Numeric (`f32`) form of [`resolve_bound_with`]: finite numbers and
+/// numeric strings convert (overflow to non-finite f32 fails, taking
+/// the binding default like `resolve_bound_value`'s poison guard).
+pub(crate) fn resolve_bound_number(
+    raw: &serde_json::Value,
+    props: &UserPropertyMap,
+) -> Option<f32> {
+    resolve_bound_with(raw, props, |v| match v {
+        serde_json::Value::Number(n) => n.as_f64().map(|x| x as f32).filter(|x| x.is_finite()),
+        serde_json::Value::String(s) => s.trim().parse::<f32>().ok().filter(|x| x.is_finite()),
+        _ => None,
+    })
+}
+
+/// String form of [`resolve_bound_with`] (particle `colorn` overrides):
+/// only a JSON string converts; nested/wrong-typed resolutions take
+/// the innermost authored string default.
+pub(crate) fn resolve_bound_string(
+    raw: &serde_json::Value,
+    props: &UserPropertyMap,
+) -> Option<String> {
+    resolve_bound_with(raw, props, |v| match v {
+        serde_json::Value::String(s) => Some(s.clone()),
+        _ => None,
+    })
+}
+
 fn fov_value(v: &Value, props: &UserPropertyMap) -> Option<f32> {
     let raw: serde_json::Value = serde_json::from_str(&v.to_json_string()).ok()?;
     // Mirror the general binding unwrap (`raw_number` in scene_graph): a
@@ -234,93 +328,7 @@ fn fov_value(v: &Value, props: &UserPropertyMap) -> Option<f32> {
     // under `value`, and `resolve_json_binding` only unwraps `user` objects,
     // so unwrap `value` objects here (recursively, for nested bindings, with
     // a bounded number of unwrap rounds so a cyclic nesting cannot spin).
-    let mut current = raw;
-    // Outermost binding default, carried across unwrap rounds: a user
-    // binding resolving to a non-numeric object (`{"script": …}` stored
-    // property) reaches the Object arm rounds later, where the
-    // then-current object has no `value` of its own — the original
-    // binding's default must still win over giving up.
-    let mut carried_default: Option<serde_json::Value> = None;
-    for _ in 0..32 {
-        // User bindings resolve FIRST, every round: when a `user` binding's
-        // default (or a user property's stored value) is itself a nested
-        // binding object, the *resolved* object must be re-resolved as a
-        // whole next round — extracting its stale `value` directly would
-        // shrink-wrap the inner binding's default and ignore the live
-        // user property. Only a plain (non-`user`) wrapper object's
-        // `value` is unwrapped here.
-        let had_user = current.as_object().is_some_and(|o| o.contains_key("user"));
-        // Binding default for the non-numeric fallbacks below: a Bool
-        // resolution (conditional binding, or a bool user property) and a
-        // non-numeric string both fail f32 conversion, so
-        // `resolve_bound_value` semantics take the binding's `value`
-        // default instead — re-resolved next round (it may itself be a
-        // nested binding).
-        let binding_default = current
-            .as_object()
-            .and_then(|o| o.get("value"))
-            .filter(|v| !v.is_null())
-            .cloned();
-        if carried_default.is_none() {
-            carried_default = binding_default.clone();
-        }
-        match resolve_json_binding(&current, props) {
-            // Finite-only: a numeric resolution that overflows f32
-            // (`1e39` → ∞) is a failed conversion, so it takes the
-            // binding default like every other non-numeric kind below
-            // (mirroring `resolve_bound_value`'s poison guard) instead
-            // of returning Some(∞) for the caller's range filter.
-            serde_json::Value::Number(n) => {
-                match n.as_f64().map(|v| v as f32).filter(|v| v.is_finite()) {
-                    Some(f) => return Some(f),
-                    None => match binding_default {
-                        Some(inner) => current = inner,
-                        None => return None,
-                    },
-                }
-            }
-            serde_json::Value::String(s) => {
-                match s.trim().parse::<f32>().ok().filter(|v| v.is_finite()) {
-                    Some(n) => return Some(n),
-                    None => match binding_default {
-                        Some(inner) => current = inner,
-                        None => return None,
-                    },
-                }
-            }
-            serde_json::Value::Bool(_) => match binding_default {
-                Some(inner) => current = inner,
-                None => return None,
-            },
-            serde_json::Value::Object(obj) => {
-                if had_user {
-                    current = serde_json::Value::Object(obj);
-                } else {
-                    match obj.get("value") {
-                        Some(inner) => current = inner.clone(),
-                        // No `value` on the resolved object: fall back to
-                        // this round's binding default, then the carried
-                        // outermost default, like every other
-                        // non-numeric kind above (instead of failing).
-                        None => match binding_default.or_else(|| carried_default.clone()) {
-                            Some(inner) if inner != current => current = inner,
-                            _ => return None,
-                        },
-                    }
-                }
-            }
-            // Every remaining resolution kind (array/vector-string
-            // misresolution, null, …) is non-numeric for an f32 target:
-            // mirror `resolve_bound_value` and take the binding default
-            // (re-resolved next round), or fail to the caller's default
-            // when the binding carries none.
-            _ => match binding_default {
-                Some(inner) => current = inner,
-                None => return None,
-            },
-        }
-    }
-    None
+    resolve_bound_number(&raw, props)
 }
 
 /// The camera Wallpaper Engine uses: the last (bottom-most) visible camera object.
@@ -904,6 +912,35 @@ mod tests {
         assert_eq!(fov_value(&v, &props), Some(50.0));
         let v = Value::parse(r#"1e39"#).unwrap();
         assert_eq!(fov_value(&v, &props), None);
+    }
+
+    #[test]
+    fn round18_fov_doubly_nested_ping_pong_takes_innermost_default() {
+        // Outer binding A (default B) and inner binding B (default 50)
+        // whose live properties are wrapper objects pointing at each
+        // other's binding shape: resolution ping-pongs A -> {value:B}
+        // -> B -> {value:A} -> A … The innermost authored default (50)
+        // must win instead of spinning to the round cap → None.
+        let a = r#"{"user":"a","value":{"user":"b","value":50}}"#;
+        let b = r#"{"user":"b","value":50}"#;
+        let mut props = UserPropertyMap::new();
+        props.insert(
+            "a".into(),
+            serde_json::json!({"value": serde_json::from_str::<serde_json::Value>(b).unwrap()}),
+        );
+        props.insert(
+            "b".into(),
+            serde_json::json!({"value": serde_json::from_str::<serde_json::Value>(a).unwrap()}),
+        );
+        let v = Value::parse(a).unwrap();
+        assert_eq!(fov_value(&v, &props), Some(50.0));
+        // Wrong-typed outer resolution still lands on the nested
+        // binding's live property, not its stale default.
+        let v = Value::parse(r#"{"user":"flag","value":{"user":"camfov","value":50}}"#).unwrap();
+        let mut props = UserPropertyMap::new();
+        props.insert("flag".into(), serde_json::json!(true));
+        props.insert("camfov".into(), serde_json::json!(60));
+        assert_eq!(fov_value(&v, &props), Some(60.0));
     }
 
     #[test]

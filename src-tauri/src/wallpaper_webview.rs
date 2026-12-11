@@ -526,12 +526,20 @@ fn resume_allowed(label: &str) -> bool {
     suspend_gate_open(gate.get(label).and_then(|g| g.4), Instant::now())
 }
 
-/// Clears both suspend-gate backoffs (unconfirmed-suspend retry and
-/// failed-resume backoff) for `label`: a fresh page load starts with a clean
-/// gate, so neither stale timestamp delays its first suspend/resume.
+/// Resets the suspend gate for `label` at a fresh page load: clears both
+/// backoffs (unconfirmed-suspend retry and failed-resume backoff) *and*
+/// invalidates every pre-reload request — the sequence advances (so a late
+/// `TrySuspend` completion for the old page fails `is_latest_suspend` and
+/// cannot flip the new page's `os_suspended`) and the outcome atomic is
+/// replaced with a fresh pending one (so a pre-reload failed-resume outcome
+/// cannot be consumed by `sync_suspend_outcomes` and re-arm its backoff
+/// against the fresh page, delaying its first resume).
 fn clear_suspend_backoff(label: &str) {
     if let Some(entry) = SUSPEND_GATE.lock().get_mut(label) {
+        entry.0 = entry.0.wrapping_add(1);
         entry.1 = None;
+        entry.2 = Arc::new(AtomicU8::new(SUSPEND_PENDING));
+        entry.3 = false;
         entry.4 = None;
     }
 }
@@ -569,13 +577,15 @@ fn next_suspend_request(label: &str, suspend: bool) -> (u64, Arc<AtomicU8>) {
 /// the suspended state as before.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn sync_suspend_outcomes() -> bool {
-    let snapshot: Vec<(String, Arc<AtomicU8>, bool)> = SUSPEND_GATE
+    let snapshot: Vec<(String, Arc<AtomicU8>, bool, u64)> = SUSPEND_GATE
         .lock()
         .iter()
-        .map(|(label, (_, _, outcome, suspend, _))| (label.clone(), Arc::clone(outcome), *suspend))
+        .map(|(label, (seq, _, outcome, suspend, _))| {
+            (label.clone(), Arc::clone(outcome), *suspend, *seq)
+        })
         .collect();
     let mut dirty = false;
-    for (label, outcome, suspend) in snapshot {
+    for (label, outcome, suspend, seq) in snapshot {
         let result = outcome.load(Ordering::Acquire);
         match result {
             SUSPEND_OK if !suspend => {
@@ -589,17 +599,21 @@ fn sync_suspend_outcomes() -> bool {
         // Clear every consumed outcome: a FAILED (or OK) left in the gate
         // re-dirtied every subsequent pass forever, and re-applied a stale
         // resume. A failed *resume* also arms its backoff timestamp, so the
-        // retry is rate-limited instead of firing on every pass.
+        // retry is rate-limited instead of firing on every pass. Only the
+        // still-latest request generation may do any of this: a load-finish
+        // reset (or a newer request) advancing the sequence makes this
+        // snapshot's outcome stale, and consuming it would re-arm the
+        // failed-resume backoff against the fresh page.
         if result != SUSPEND_PENDING {
             let mut gate = SUSPEND_GATE.lock();
             if let Some(entry) = gate.get_mut(&label) {
-                if Arc::ptr_eq(&entry.2, &outcome) {
+                if entry.0 == seq && Arc::ptr_eq(&entry.2, &outcome) {
                     entry.2.store(SUSPEND_PENDING, Ordering::Release);
-                }
-                if result == SUSPEND_FAILED && !suspend {
-                    entry.4 = Some(Instant::now() + SUSPEND_RETRY);
-                } else if result == SUSPEND_OK && !suspend {
-                    entry.4 = None;
+                    if result == SUSPEND_FAILED && !suspend {
+                        entry.4 = Some(Instant::now() + SUSPEND_RETRY);
+                    } else if result == SUSPEND_OK && !suspend {
+                        entry.4 = None;
+                    }
                 }
             }
         }
@@ -1959,6 +1973,17 @@ pub fn can_show_preview(label: &str) -> bool {
         .lock()
         .values()
         .any(|window| window.label == label && Instant::now() >= window.preview_ready_at)
+}
+
+/// Whether `label`'s reveal window is still closed (the window exists but its
+/// `preview_ready_at` is in the future) — as opposed to no such window at
+/// all, where waiting cannot help. The desktop renderer retries a deferred
+/// preview only while this holds, so a vanished label cannot spin its loop.
+pub fn preview_reveal_pending(label: &str) -> bool {
+    WINDOWS
+        .lock()
+        .values()
+        .any(|window| window.label == label && Instant::now() < window.preview_ready_at)
 }
 
 /// Moves the window behind the desktop icons (main thread). Returns whether the
@@ -3596,6 +3621,32 @@ mod tests {
         assert!(suspend_gate_open(None, now));
         assert!(!suspend_gate_open(Some(now + SUSPEND_RETRY), now));
         assert!(suspend_gate_open(Some(now), now + SUSPEND_RETRY));
+    }
+
+    #[test]
+    fn load_finish_reset_invalidates_stale_suspend_outcomes() {
+        let label = "load-reset-test-window";
+        let (seq, outcome) = next_suspend_request(label, false);
+        outcome.store(SUSPEND_FAILED, Ordering::Release);
+        // Load finish for a fresh page.
+        clear_suspend_backoff(label);
+        assert!(
+            !is_latest_suspend(label, seq),
+            "a late pre-reload completion must not flip the fresh page"
+        );
+        assert!(resume_allowed(label), "fresh page gate starts open");
+        // Consuming outcomes after the reset must not re-arm the stale
+        // failed-resume backoff against the fresh page.
+        let _ = sync_suspend_outcomes();
+        assert!(
+            resume_allowed(label),
+            "stale failed outcome must not re-arm the resume backoff"
+        );
+        // Even a late store into the pre-reload outcome atomic is inert:
+        // the gate now holds a fresh pending atomic.
+        outcome.store(SUSPEND_FAILED, Ordering::Release);
+        let _ = sync_suspend_outcomes();
+        assert!(resume_allowed(label));
     }
 
     #[test]

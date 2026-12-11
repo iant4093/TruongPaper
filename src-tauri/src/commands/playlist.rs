@@ -67,7 +67,12 @@ pub async fn playlist_delete(
             // this delete waited on the lock) must not be clobbered with the Photo API.
             let current = {
                 let conn = state.db.lock();
-                db::monitor_sources(&conn).map(|mut s| s.remove(&monitor_id))
+                db::monitor_sources(&conn).and_then(|mut s| {
+                    Ok((
+                        s.remove(&monitor_id),
+                        db::get_playlist(&conn, &playlist_id)?.is_some(),
+                    ))
+                })
             };
             // A DB read failure must surface like any other refresh failure, not be
             // swallowed as "not the fallback" and silently skipped.
@@ -76,15 +81,45 @@ pub async fn playlist_delete(
                     .get_or_insert_with(|| format!("could not read the display sources: {err}"));
                 continue;
             }
-            let still_fallback = matches!(
-                current,
-                Ok(ref cur)
-                    if crate::scheduler::planned_source_is_current(
-                        cur.as_ref(),
-                        &WallpaperSource::PhotoApi,
-                    )
-            );
-            if !still_fallback {
+            let still_fallback = match &current {
+                Ok((cur, _playlist_exists)) => crate::scheduler::planned_source_is_current(
+                    cur.as_ref(),
+                    &WallpaperSource::PhotoApi,
+                ),
+                Err(_) => false,
+            };
+            // An in-flight apply of the playlist being deleted can land after
+            // the DB rewrite above (it read the playlist before the delete and
+            // persisted/installed `Playlist{deleted}` while this delete waited
+            // on the apply lock), resurrecting a dangling source. That is not a
+            // newer user choice: the playlist row is gone (a recreated playlist
+            // reusing the id is the only legitimate `Playlist{deleted}` source,
+            // hence the existence check), so fall back to photos for it exactly
+            // as for the still-fallback case. The host runtime is checked too
+            // (own and routed entries) in case the resurrecting apply installed
+            // its runtime without the DB source surviving the rewrite.
+            let deleted_source = WallpaperSource::Playlist {
+                playlist_id: playlist_id.clone(),
+            };
+            let resurrects_deleted = match &current {
+                Ok((cur, playlist_exists)) if !playlist_exists => {
+                    cur.as_ref() == Some(&deleted_source)
+                        || state
+                            .host
+                            .monitor(&monitor_id)
+                            .is_some_and(|rt| rt.source == deleted_source)
+                        || {
+                            let routed = state.host.route_apply(&monitor_id, true);
+                            routed != monitor_id
+                                && state
+                                    .host
+                                    .monitor(&routed)
+                                    .is_some_and(|rt| rt.source == deleted_source)
+                        }
+                }
+                _ => false,
+            };
+            if !still_fallback && !resurrects_deleted {
                 continue;
             }
             let res = apply_source(

@@ -310,6 +310,38 @@ it('surfaces import failures as an error toast through the production WorkshopIm
   expect(toasts.some((t) => t.tone === 'error' && t.message.includes('That folder has no project.json.'))).toBe(true);
 });
 
+it('WKWebView sequence: pointerdown on a menu item then a null-relatedTarget focusout keeps the menu for the click; the same focusout without the pointerdown closes it', async () => {
+  openMock.mockResolvedValue('/Users/me/clip.mp4');
+  render(<LocalImport />);
+  const trigger = screen.getByRole('button', { name: /Import from computer/ }) as HTMLButtonElement;
+  fireEvent.click(trigger);
+  expect(screen.queryByRole('menu')).toBeTruthy();
+  expect(trigger.getAttribute('aria-expanded')).toBe('true');
+  const videoItem = screen.getAllByRole('menuitem')[1];
+  // The WKWebView/WebKit sequence: pointerdown on the item FIRST (the
+  // document capture handler records menuPointerDownRef), THEN the
+  // previously focused control blurs with relatedTarget null — before
+  // any click. The focusOut guard (LocalImport.tsx:200) must treat that
+  // blur as internal and keep the menu mounted for the click.
+  fireEvent.pointerDown(videoItem);
+  fireEvent.focusOut(videoItem, { relatedTarget: null });
+  expect(screen.queryByRole('menu')).toBeTruthy();
+  expect(trigger.getAttribute('aria-expanded')).toBe('true');
+  // The click the sequence was protecting lands the pick normally.
+  await act(async () => { fireEvent.pointerUp(videoItem); fireEvent.click(videoItem); });
+  expect(invokeMock).toHaveBeenCalledWith('library_import_local', { path: '/Users/me/clip.mp4' });
+  expect(screen.queryByRole('menu')).toBeNull();
+  // Contrast: reopen and fire the SAME null-relatedTarget focusout with
+  // NO preceding pointerdown inside the root — the guard is off, so
+  // focus leaving closes the menu (aria-expanded must not lie).
+  fireEvent.click(trigger);
+  expect(screen.queryByRole('menu')).toBeTruthy();
+  const firstItem = screen.getAllByRole('menuitem')[0];
+  fireEvent.focusOut(firstItem, { relatedTarget: null });
+  expect(screen.queryByRole('menu')).toBeNull();
+  expect(trigger.getAttribute('aria-expanded')).toBe('false');
+});
+
 it('shows the two choices in a menu that closes on Escape', () => {
   render(<LocalImport />);
   const trigger = screen.getByRole('button', { name: /Import from computer/ });

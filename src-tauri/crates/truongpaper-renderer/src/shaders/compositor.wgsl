@@ -169,7 +169,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     } else {
         // Mode 2: Liquid Glass Morph / Refractive Distortion
         let envelope = sin(t * 3.14159265);
-        let scaled_uv = vec2<f32>(in.uv.x * u.monitor_aspect, in.uv.y) * 3.5;
+        // Noise/sweep live in canvas space (like every other mode's
+        // sampling): monitor-local uv would seam across span boundaries.
+        let cuv = canvas_uv(in.uv);
+        let scaled_uv = vec2<f32>(cuv.x * u.monitor_aspect, cuv.y) * 3.5;
         let n1 = gradient_noise(scaled_uv + vec2<f32>(t * 1.4, -t * 0.9));
         let n2 = gradient_noise(scaled_uv * 2.1 - vec2<f32>(t * 1.1, t * 1.6));
         let displacement = vec2<f32>(n1, n2) * 0.045 * envelope;
@@ -190,7 +193,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let refracted_mix = mix(vec3<f32>(from_r, from_g, from_b), vec3<f32>(to_r, to_g, to_b), t);
 
         // Specular diagonal glass sweep highlight
-        let sweep_pos = (in.uv.x * 0.75 + in.uv.y * 0.25) - (t * 1.4 - 0.2);
+        let sweep_pos = (cuv.x * 0.75 + cuv.y * 0.25) - (t * 1.4 - 0.2);
         let specular = exp(-sweep_pos * sweep_pos * 60.0) * 0.14 * envelope;
         final_rgb = clamp(refracted_mix + vec3<f32>(specular), vec3<f32>(0.0), vec3<f32>(1.0));
     }

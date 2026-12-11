@@ -316,8 +316,9 @@ fn copy_tree(
 /// destination moved aside, the marker written, the staged copy not yet
 /// renamed in) would "restore" the aside copy over the in-flight install
 /// and remove the marker out from under it. `install` holds it from the
-/// marker write through the finish/restore decision (released only before
-/// deleting the superseded copy, which a scan may then also retry);
+/// marker write through the finish/restore decision AND the deletion of
+/// the superseded `.previous` copy (a concurrent same-folder install
+/// reuses that aside path, so the deletion must stay serialized too);
 /// `scan_local_root` holds it for its whole recovery pass.
 fn install_lock() -> &'static parking_lot::Mutex<()> {
     static LOCK: std::sync::OnceLock<parking_lot::Mutex<()>> = std::sync::OnceLock::new();
@@ -355,11 +356,12 @@ fn write_marker_no_follow(marker: &Path) -> Result<()> {
 /// read/parse failure while reporting failure. On a `finish` failure the
 /// broken new copy is removed and the previous copy restored (the marker
 /// is cleared only after a successful restore). The whole swap — marker,
-/// renames, finish/restore — runs under [`install_lock`] so a concurrent
-/// `scan_local_root` recovery cannot race it; the lock is released before
-/// the superseded copy is deleted.
+/// renames, finish/restore, and the superseded-copy deletion — runs under
+/// [`install_lock`] so a concurrent `scan_local_root` recovery (or a
+/// concurrent same-folder install reusing the `.previous` path) cannot
+/// race it.
 fn install(staging: &Path, local_root: &Path, folder: &str) -> Result<DiscoveredWorkshopWallpaper> {
-    let mut guard = Some(install_lock().lock());
+    let _guard = install_lock().lock();
     let dest = local_root.join(folder);
     // Crash marker written BEFORE the destination is moved aside: `scan_local_root`
     // may only restore a stranded `.previous` when the marker proves the delete was
@@ -420,10 +422,13 @@ fn install(staging: &Path, local_root: &Path, folder: &str) -> Result<Discovered
             if marker_written {
                 let _ = fs::remove_file(&marker);
             }
-            // Release the lock before deleting the superseded copy: the
-            // destination is in place and validated, so a scan may now
-            // safely retry the aside cleanup concurrently.
-            drop(guard.take());
+            // Hold the lock THROUGH the superseded-copy deletion below:
+            // releasing it first lets a concurrent same-folder install
+            // reuse the `.previous` path (`remove_dir_all` + `rename`
+            // onto it) while this deletion is still racing it, and the
+            // second install's rename then fails spuriously (or deletes
+            // the wrong aside copy). The guard drops at return, after
+            // the deletion has finished.
             if let Some(aside) = previous {
                 // A failed cleanup leaves a hidden `.previous` folder
                 // that the next scan retries (discarding it, since the
@@ -490,7 +495,14 @@ fn install(staging: &Path, local_root: &Path, folder: &str) -> Result<Discovered
 fn video_header_matches(path: &Path, ext: &str) -> Result<bool> {
     use std::io::Read as _;
     let mut head = [0u8; 12];
-    let mut f = fs::File::open(path)?;
+    // Non-blocking, no-follow open via the shared regular-file pattern:
+    // a FIFO swapped in after the caller's `is_file` check would hang a
+    // plain blocking `File::open` forever, and a swapped-in symlink
+    // would redirect the sniff outside the staged tree. A non-regular
+    // or swapped path simply does not match (callers fail closed).
+    let Some(mut f) = open_regular_file(path) else {
+        return Ok(false);
+    };
     let n = f.read(&mut head)?;
     let is_bmff = n >= 8
         && [
@@ -622,7 +634,11 @@ pub fn import_local(source: &Path, local_root: &Path) -> Result<DiscoveredWorksh
         // document would otherwise replace the previous copy and only then be rejected.
         ensure!(parsed.is_object(), "project.json must be a JSON object.");
         measure(&canonical, 0, &mut 0)?;
-        copy_tree(&canonical, &staged, &mut 0, &mut 0, 0, None)?;
+        // Root copy must re-validate against the canonical parent captured
+        // above: an ancestor swapped to a symlink between the canonicalize
+        // and the copy (the measure window) would otherwise redirect the
+        // copy outside the captured source.
+        copy_tree(&canonical, &staged, &mut 0, &mut 0, 0, canonical.parent())?;
     } else if meta.is_file() {
         ensure!(
             is_video(&canonical),
@@ -642,7 +658,14 @@ pub fn import_local(source: &Path, local_root: &Path) -> Result<DiscoveredWorksh
         fs::create_dir_all(&staged)?;
         // Counted during the copy too: the pre-check measured the old size, a video
         // growing mid-copy must abort over the cap rather than land whole.
-        copy_file_counted(&canonical, &staged.join(&file_name), &mut 0, None)?;
+        // The canonical captured parent is passed as `expected_parent` for
+        // the same ancestor-swap reason as the folder root copy above.
+        copy_file_counted(
+            &canonical,
+            &staged.join(&file_name),
+            &mut 0,
+            canonical.parent(),
+        )?;
         let project = serde_json::json!({ "type": "video", "file": file_name, "title": name });
         fs::write(
             staged.join("project.json"),

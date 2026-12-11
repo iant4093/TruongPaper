@@ -191,6 +191,23 @@ pub fn hotplug_restore_ids(old: &[String], new: &[String]) -> Vec<String> {
     out
 }
 
+/// Size of the union of `geoms` in logical points (one consistent space on every
+/// platform: macOS lays displays out in points, so a per-monitor-scaled physical
+/// rect mixes spaces — each origin is points × its own scale — and unions wrongly).
+fn logical_union_size(geoms: &[MonitorGeometry]) -> (f64, f64) {
+    let min_x = geoms.iter().map(|g| g.logical.x).fold(f64::MAX, f64::min);
+    let min_y = geoms.iter().map(|g| g.logical.y).fold(f64::MAX, f64::min);
+    let max_x = geoms
+        .iter()
+        .map(|g| g.logical.x + g.logical.width)
+        .fold(f64::MIN, f64::max);
+    let max_y = geoms
+        .iter()
+        .map(|g| g.logical.y + g.logical.height)
+        .fold(f64::MIN, f64::max);
+    ((max_x - min_x).max(0.0), (max_y - min_y).max(0.0))
+}
+
 /// Largest pixel size a photo may be displayed at: the biggest display, or the union canvas
 /// in span mode. Photos are decoded no larger than this (plus headroom).
 pub fn photo_display_cap(geoms: &[MonitorGeometry], span: bool) -> (u32, u32) {
@@ -198,34 +215,85 @@ pub fn photo_display_cap(geoms: &[MonitorGeometry], span: bool) -> (u32, u32) {
         return (1920, 1080);
     }
     if span && geoms.len() > 1 {
-        let min_x = geoms
+        if cfg!(target_os = "windows") {
+            // Windows lays displays out in physical pixels (one virtual-screen
+            // space), so the physical union is already one consistent space.
+            let min_x = geoms
+                .iter()
+                .map(|g| i64::from(g.physical.0))
+                .min()
+                .unwrap_or(0);
+            let min_y = geoms
+                .iter()
+                .map(|g| i64::from(g.physical.1))
+                .min()
+                .unwrap_or(0);
+            let max_x = geoms
+                .iter()
+                .map(|g| i64::from(g.physical.0) + i64::from(g.physical.2))
+                .max()
+                .unwrap_or(0);
+            let max_y = geoms
+                .iter()
+                .map(|g| i64::from(g.physical.1) + i64::from(g.physical.3))
+                .max()
+                .unwrap_or(0);
+            return (
+                u32::try_from(max_x - min_x).unwrap_or(u32::MAX).max(1),
+                u32::try_from(max_y - min_y).unwrap_or(u32::MAX).max(1),
+            );
+        }
+        // Everywhere else (macOS in particular) the span canvas lives in logical
+        // points (see `span_transform`): union those rects, then scale the canvas
+        // by the sharpest display's own scale so no spanned slice is decoded
+        // below its native resolution. Unioning the per-monitor-scaled physical
+        // rects instead mixed spaces and under-capped the decode.
+        let (w, h) = logical_union_size(geoms);
+        let scale_of = |physical: u32, logical: f64| {
+            if logical > 0.0 {
+                let s = f64::from(physical) / logical;
+                if s.is_finite() && s > 0.0 {
+                    return s;
+                }
+            }
+            1.0
+        };
+        let sx = geoms
             .iter()
-            .map(|g| i64::from(g.physical.0))
-            .min()
-            .unwrap_or(0);
-        let min_y = geoms
+            .map(|g| scale_of(g.physical.2, g.logical.width))
+            .fold(1.0f64, f64::max);
+        let sy = geoms
             .iter()
-            .map(|g| i64::from(g.physical.1))
-            .min()
-            .unwrap_or(0);
-        let max_x = geoms
-            .iter()
-            .map(|g| i64::from(g.physical.0) + i64::from(g.physical.2))
-            .max()
-            .unwrap_or(0);
-        let max_y = geoms
-            .iter()
-            .map(|g| i64::from(g.physical.1) + i64::from(g.physical.3))
-            .max()
-            .unwrap_or(0);
-        return (
-            u32::try_from(max_x - min_x).unwrap_or(u32::MAX).max(1),
-            u32::try_from(max_y - min_y).unwrap_or(u32::MAX).max(1),
-        );
+            .map(|g| scale_of(g.physical.3, g.logical.height))
+            .fold(1.0f64, f64::max);
+        let cap = |v: f64| (v.round().clamp(1.0, f64::from(u32::MAX)) as u32).max(1);
+        return (cap(w * sx), cap(h * sy));
     }
     geoms.iter().fold((1, 1), |acc, g| {
         (acc.0.max(g.physical.2), acc.1.max(g.physical.3))
     })
+}
+
+/// The span canvas size scenes see as `engine.screenResolution`: the union of the
+/// displays in the one consistent span space (logical points off Windows, where
+/// the physical union is divided by the span source's scale as before).
+pub fn span_canvas_size(geoms: &[MonitorGeometry]) -> Option<[f32; 2]> {
+    if geoms.len() <= 1 {
+        return None;
+    }
+    if cfg!(target_os = "windows") {
+        let (w, h) = photo_display_cap(geoms, true);
+        let scale = span_source_monitor(geoms)
+            .and_then(|id| geoms.iter().find(|g| g.id == id))
+            .and_then(|g| {
+                (g.logical.width > 0.0)
+                    .then_some((f64::from(g.physical.2) / g.logical.width) as f32)
+            })
+            .unwrap_or(1.0);
+        return Some(scene_monitor_size(w, h, scale));
+    }
+    let (w, h) = logical_union_size(geoms);
+    Some([w.round() as f32, h.round() as f32])
 }
 
 /// What the render loop has seen since its last full pass, to decide whether it can go back to
@@ -251,6 +319,11 @@ pub struct IdleState {
     /// skipping would strand the blocked scene (its `fail_scene` never runs)
     /// until the next unrelated host change.
     pub fault_blocked: bool,
+    /// A webview preview decode is deferred until its reveal window opens
+    /// (`sync_content` saw `can_show_preview` false and did not submit):
+    /// skipping would strand it — the reveal expiry is wall-clock only, no
+    /// host change ever reopens the gate for it.
+    pub preview_retry_pending: bool,
 }
 
 /// `true` when the pass can be skipped entirely (no snapshot clone, no settings lookups).
@@ -264,6 +337,7 @@ pub fn can_skip_idle_pass(s: IdleState) -> bool {
         && !s.clock_ticked
         && !s.diagnostics_pending
         && !s.fault_blocked
+        && !s.preview_retry_pending
 }
 
 /// The current minute while some display's caption shows the clock (`None` otherwise); the
@@ -3534,6 +3608,10 @@ struct MonitorRenderer {
     overlay: Option<truongpaper_renderer::PhotoOverlay>,
     /// Caption text wanted for the next photo frame.
     overlay_text: Option<truongpaper_renderer::OverlayText>,
+    /// A webview-preview generation whose decode was deferred by the reveal
+    /// window (see `IdleState::preview_retry_pending`): keeps the loop
+    /// retrying until `sync_content` can submit it.
+    preview_retry_pending: bool,
 }
 
 /// Renderer state that survives a surface rebuild of an unchanged display.
@@ -3554,6 +3632,9 @@ struct Carry {
     /// The carried content is a failed scene load: keep showing the failure state instead
     /// of retrying the load on the rebuilt surface.
     load_failed: bool,
+    /// A deferred webview-preview decode (see `MonitorRenderer`): a surface
+    /// rebuild must not drop the retry or the preview strands idle-skipped.
+    preview_retry_pending: bool,
 }
 
 /// Prefers an sRGB swapchain format (photos are uploaded as `Rgba8UnormSrgb`).
@@ -3669,6 +3750,7 @@ impl MonitorRenderer {
             hidden: false,
             overlay: None,
             overlay_text: None,
+            preview_retry_pending: false,
         })
     }
 
@@ -3687,6 +3769,7 @@ impl MonitorRenderer {
             diag_clear,
             hidden,
             load_failed,
+            preview_retry_pending,
             ..
         } = self;
         Carry {
@@ -3701,6 +3784,7 @@ impl MonitorRenderer {
             diag_clear,
             hidden,
             load_failed,
+            preview_retry_pending,
         }
     }
 
@@ -3716,6 +3800,7 @@ impl MonitorRenderer {
         self.diag_clear = carry.diag_clear;
         self.hidden = carry.hidden;
         self.load_failed = carry.load_failed;
+        self.preview_retry_pending = carry.preview_retry_pending;
         self.dirty = true;
     }
 
@@ -3978,9 +4063,18 @@ impl MonitorRenderer {
         }) = rt.map(|runtime| &runtime.active)
         {
             if !crate::wallpaper_webview::can_show_preview(label) {
+                // Deferred until the reveal window opens: flag it so the loop
+                // retries in a retry wait instead of idle-skipping (the reveal
+                // expiry posts no host change, so an idle skip here would
+                // strand the preview until some unrelated change). Only while
+                // the reveal is actually pending — a vanished label can never
+                // become ready, and retrying for it would spin the loop.
+                self.preview_retry_pending =
+                    crate::wallpaper_webview::preview_reveal_pending(label);
                 return;
             }
         }
+        self.preview_retry_pending = false;
         self.generation = Some(generation);
         self.dirty = true;
         self.load_failed = false;
@@ -4317,6 +4411,36 @@ impl MonitorRenderer {
             // photo with the same text still refreshes (and scenes never draw it).
             self.overlay_text = None;
             self.dirty = true;
+        }
+        // Paused photo/preview: the same uniforms-change dirty the scene branch
+        // above sets, but on the frame uniforms this pass would draw. The
+        // paused early return below precedes the photo branch's own check, so
+        // without this a brightness/fit/zoom edit on a paused still (or a
+        // paused webview preview) would never repaint until resume.
+        if matches!(self.content, Content::Photo | Content::WebviewPreview) {
+            if let Some(to) = &self.to {
+                let progress = match (should_render, self.transition_started) {
+                    (true, Some(t)) => transition_progress(
+                        t.elapsed().as_secs_f32(),
+                        clamp_transition_duration(transition_secs),
+                    ),
+                    _ => 1.0,
+                };
+                let monitor_aspect = span.map_or_else(|| self.monitor_aspect(), |s| s.aspect);
+                let from_aspect = self.from.as_ref().map_or(to.aspect, |f| f.aspect);
+                let uniforms = frame_uniforms(
+                    &base,
+                    progress,
+                    monitor_aspect,
+                    from_aspect,
+                    to.aspect,
+                    self.started.elapsed().as_secs_f32(),
+                );
+                self.dirty |= self
+                    .last_uniforms
+                    .as_ref()
+                    .is_none_or(|u| !same_uniforms(u, &uniforms));
+            }
         }
         let needs_still = self.dirty
             && !matches!(self.content, Content::None)
@@ -5166,7 +5290,6 @@ fn run_renderer(
         if host.take_renderer_restart() {
             break RunEnd::GpuChanged;
         }
-        let loop_start = Instant::now();
         desktop.pump();
         let mut platform_event = false;
         // Geometry to consider rebuilding for: a platform display event, or the periodic
@@ -5614,6 +5737,10 @@ fn run_renderer(
                     || matches!(&m.content, Content::Scene(scene) if scene.diag.stage < 2)
             }),
             fault_blocked: !newly_blocked.is_empty() || !newly_unblocked.is_empty(),
+            // A deferred webview preview (reveal window still closed when
+            // `sync_content` last ran) retries here: its expiry is wall-clock
+            // only, so nothing else would ever reopen the gate for it.
+            preview_retry_pending: monitors.iter().any(|m| m.preview_retry_pending),
         }) {
             host.wait_for_change(epoch, IDLE_WAIT);
             continue;
@@ -5674,20 +5801,13 @@ fn run_renderer(
                 span_rt,
             )
         };
-        // Scene jobs in span mode load against the union canvas (in the span source's
-        // logical points), not the submitting display's own size: scripts sizing from the
-        // screen resolution must see the whole spanned scene, whose slice each display draws.
-        let span_size = (span_on && geoms.len() > 1).then(|| {
-            let (w, h) = photo_display_cap(&geoms, true);
-            let scale = span_source_monitor(&geoms)
-                .and_then(|id| geoms.iter().find(|g| g.id == id))
-                .and_then(|g| {
-                    (g.logical.width > 0.0)
-                        .then_some((f64::from(g.physical.2) / g.logical.width) as f32)
-                })
-                .unwrap_or(1.0);
-            scene_monitor_size(w, h, scale)
-        });
+        // Scene jobs in span mode load against the union canvas (in logical
+        // points off Windows), not the submitting display's own size: scripts
+        // sizing from the screen resolution must see the whole spanned scene,
+        // whose slice each display draws.
+        let span_size = (span_on && geoms.len() > 1)
+            .then(|| span_canvas_size(&geoms))
+            .flatten();
         let playing = |id: &str| !suspended && host.monitor_should_render(id);
         // `newly_blocked` was taken before the idle gate above.
         // One monitor per scene plays its sounds. Computed before the per-monitor
@@ -5976,11 +6096,20 @@ fn run_renderer(
         }
 
         let stalled = monitors.iter().any(|m| m.stalled);
-        was_idle = !animating && !stalled;
-        match loop_wait(animating, stalled) {
+        // A deferred webview preview retries soon like a stall: neither idle
+        // (its gate term above would reopen anyway, but the long idle wait
+        // would delay the submit past the reveal window) nor frame-paced.
+        let preview_pending = monitors.iter().any(|m| m.preview_retry_pending);
+        let retry = stalled || preview_pending;
+        was_idle = !animating && !retry;
+        // Pass-end, not `loop_start`: a hitch inside the pass must re-anchor
+        // against when the pass actually finished, or the grid deadline is
+        // already past and the loop bursts catch-up frames to reach it.
+        let pass_end = Instant::now();
+        match loop_wait(animating, retry) {
             LoopWait::Frame => {
                 // Monotonic frame grid: no drift, and no display's vsync paces the others.
-                next_frame_at = next_frame_deadline(next_frame_at, loop_start, interval);
+                next_frame_at = next_frame_deadline(next_frame_at, pass_end, interval);
                 if let Some(rest) = next_frame_at.checked_duration_since(Instant::now()) {
                     std::thread::sleep(rest);
                 }
@@ -6783,8 +6912,38 @@ mod tests {
         b.physical = (1920, 0, 3840, 2160);
         let geoms = [a, b];
         assert_eq!(photo_display_cap(&geoms, false), (3840, 2160));
-        assert_eq!(photo_display_cap(&geoms, true), (5760, 2160));
+        // Windows unions physical pixels; elsewhere the logical union (3840 wide)
+        // scaled by the sharpest display (2x) is the decode cap.
+        let span_cap = if cfg!(target_os = "windows") {
+            (5760, 2160)
+        } else {
+            (7680, 2160)
+        };
+        assert_eq!(photo_display_cap(&geoms, true), span_cap);
         assert_eq!(photo_display_cap(&[], false), (1920, 1080));
+    }
+
+    #[test]
+    fn span_canvas_is_one_logical_space_on_mixed_scale_displays() {
+        // macOS mixed scale as `geom` builds it: each physical rect is its logical
+        // rect times its *own* scale (Retina 2x beside a 1x panel).
+        let geoms = [
+            geom("A", 0.0, 0.0, 1716.0, 982.0, 2.0),
+            geom("B", 1716.0, 0.0, 1716.0, 1080.0, 1.0),
+        ];
+        if cfg!(target_os = "windows") {
+            // Windows keeps the physical-union canvas divided by the source scale.
+            assert_eq!(span_canvas_size(&geoms), Some([1716.0, 982.0]));
+        } else {
+            // Logical union is 3432x1080 (not the 1716x982 the mixed physical
+            // union divided by the source scale produced), and the photo decode
+            // cap covers it at the sharpest (2x) display's resolution.
+            assert_eq!(span_canvas_size(&geoms), Some([3432.0, 1080.0]));
+            assert_eq!(photo_display_cap(&geoms, true), (6864, 2160));
+        }
+        // Single-monitor paths are unchanged on every platform.
+        assert_eq!(photo_display_cap(&geoms[..1], true), (3432, 1964));
+        assert_eq!(span_canvas_size(&geoms[..1]), None);
     }
 
     #[test]
@@ -6799,6 +6958,7 @@ mod tests {
             clock_ticked: false,
             diagnostics_pending: false,
             fault_blocked: false,
+            preview_retry_pending: false,
         };
         assert!(can_skip_idle_pass(idle));
         for changed in [
@@ -6836,6 +6996,10 @@ mod tests {
             },
             IdleState {
                 fault_blocked: true,
+                ..idle
+            },
+            IdleState {
+                preview_retry_pending: true,
                 ..idle
             },
         ] {

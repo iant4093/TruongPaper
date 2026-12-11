@@ -5,6 +5,15 @@ import type { FilterMode, MonitorInfo, PhotoItem, PhotoStatus, WallpaperItem, Wa
 export const MB = 1024 * 1024;
 export const GB = 1024 * MB;
 
+/** Rust `str::trim` set (Unicode Pattern_White_Space), as the backend trims
+ *  ids/names/keys. NOT JS `trim()`: Rust trims NEL (U+0085) but not FEFF
+ *  (U+FEFF), and JS does the opposite — a JS-trimmed comparison lets a
+ *  crafted `"\u0085<id>\u0085"` evade dedupe/overwrite checks the backend
+ *  then applies. Use for every backend-bound validation/normalization. */
+export const rustTrim = (s: string): string =>
+  s.replace(/^[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+/, '')
+    .replace(/[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/, '');
+
 /** Album name for a photo: the real title when known, else the slug made readable. */
 export const photoAlbumTitle = (photo: { albumSlug: string }, titles?: Record<string, string>) =>
   // hasOwn: an absent slug like "toString" must not resolve through Object.prototype.

@@ -182,17 +182,22 @@ if (typeof document !== 'undefined' && typeof document.addEventListener === 'fun
   };
   document.addEventListener('click', (event) => {
     try {
-      const path: Array<EventTarget | null> = typeof event.composedPath === 'function' && event.composedPath.length > 0
-        ? event.composedPath() : [event.target];
+      // composedPath is a FUNCTION: its `.length` is its arity (0), never the
+      // path length — calling it (guarded) is the only way to see the actual
+      // path, so contents/shadow clicks cache the real invoker instead of
+      // only ever examining the retargeted target.
+      let path: Array<EventTarget | null>;
+      try {
+        path = typeof event.composedPath === 'function' ? event.composedPath() : [event.target];
+      } catch { path = [event.target]; }
+      if (!Array.isArray(path) || path.length === 0) path = [event.target];
       for (const node of path) {
         if (!node || typeof node !== 'object' || !('getAttribute' in node)) continue;
         const candidate = node as HTMLElement;
         let popover: Element | null = popoverTargetElementOf(candidate);
         if (!popover) {
           const targetId = candidate.getAttribute?.('popovertarget');
-          if (targetId) {
-            try { popover = candidate.ownerDocument?.getElementById(targetId) ?? null; } catch { popover = null; }
-          }
+          if (targetId) popover = elementByIdInTreeRoot(candidate, targetId);
         }
         if (popover) { rememberPopoverInvoker(candidate, popover); break; }
       }
@@ -201,10 +206,148 @@ if (typeof document !== 'undefined' && typeof document.addEventListener === 'fun
   document.addEventListener('toggle', (event) => {
     try {
       const popover = event.target as Element | null;
-      const invoker = popover ? popoverTargetElementOf(popover) : null;
-      if (popover && invoker) rememberPopoverInvoker(invoker, popover);
+      if (!popover) return;
+      // Clear the cached invoker on close: a detached/repointed trigger from
+      // a previous open must never preempt the next open's scan.
+      const newState = (event as unknown as { newState?: unknown }).newState;
+      if (newState === 'closed') {
+        try { popoverInvokerCache.delete(popover); } catch { /* gone */ }
+        return;
+      }
+      const invoker = popoverTargetElementOf(popover);
+      if (invoker) rememberPopoverInvoker(invoker, popover);
     } catch { /* invoker tracking is best-effort */ }
   }, true);
+}
+
+/** Every element in the composed tree under `root`, PLUS light-DOM children
+ *  a shadow host short-circuits in the flat tree (unassigned light children,
+ *  e.g. an unassigned popover) — deduped, shadow subtree first. */
+function allTreeElements(root: Element): Element[] {
+  const out: Element[] = [];
+  const seen = new Set<Element>();
+  const visit = (node: Element): void => {
+    if (seen.has(node)) return;
+    seen.add(node);
+    out.push(node);
+    const el = node as HTMLElement;
+    if (el.tagName === 'SLOT') {
+      let assigned: Node[] = [];
+      try {
+        const slot = el as unknown as HTMLSlotElement;
+        if (typeof slot.assignedNodes === 'function') assigned = slot.assignedNodes({ flatten: true });
+      } catch { assigned = []; }
+      for (const child of assigned) {
+        if (child.nodeType === 1) visit(child as Element);
+      }
+    }
+    let shadow: ShadowRoot | null = null;
+    try { shadow = el.shadowRoot ?? null; } catch { shadow = null; }
+    if (shadow) {
+      for (const child of [...shadow.children]) visit(child);
+    }
+    for (const child of [...el.children]) visit(child);
+  };
+  visit(root);
+  return out;
+}
+
+/** Resolve `id` in the tree root `el` actually lives in (its document or
+ *  shadow root), never the bare ownerDocument: duplicate ids across shadow
+ *  roots must resolve to the candidate's own tree, first-in-tree there. */
+function elementByIdInTreeRoot(el: Element, id: string): Element | null {
+  if (!id) return null;
+  try {
+    const root = el.getRootNode?.() as (Node & { getElementById?: unknown }) | null;
+    if (root && typeof root.getElementById === 'function') {
+      const hit = (root.getElementById as (id: string) => unknown)(id);
+      return hit && typeof hit === 'object' ? hit as Element : null;
+    }
+    const searchRoot: Element = root && typeof root === 'object' && 'tagName' in (root as object)
+      ? root as unknown as Element : el;
+    for (const candidate of allTreeElements(searchRoot)) {
+      if ((candidate as HTMLElement).id === id) return candidate;
+    }
+    return null;
+  } catch { return null; }
+}
+
+/** Whether a cached invoker still targets `popover`: still connected, and
+ *  its declared target (native back-pointer, its popover's own
+ *  popoverTargetElement, or its tree-root-resolved `popovertarget`) still
+ *  names this popover. A detached or repointed trigger fails here so the
+ *  caller rescans instead of splicing after a stale invoker. */
+function cachedInvokerStillTargets(cached: Element, popover: Element): boolean {
+  try {
+    if ((cached as HTMLElement).isConnected === false) return false;
+  } catch { return false; }
+  try {
+    if (popoverTargetElementOf(popover) === cached) return true;
+    const direct = popoverTargetElementOf(cached);
+    if (direct) return direct === popover;
+    const attr = (cached as HTMLElement).getAttribute?.('popovertarget');
+    if (attr) {
+      const resolved = elementByIdInTreeRoot(cached, attr);
+      if (resolved) return resolved === popover;
+      return attr === (popover as HTMLElement).id && !!(popover as HTMLElement).id;
+    }
+    return false;
+  } catch { return false; }
+}
+
+/** The actual invoker for `popover`, in authority order: its own
+ *  `popoverTargetElement`, a still-valid toggle-time cached invoker, then
+ *  (preferred candidates first, then the whole document) an element whose
+ *  `popoverTargetElement` is this popover, then a `popovertarget` match
+ *  resolved in the CANDIDATE's tree root (duplicate ids across shadow
+ *  roots never misresolve to this popover). */
+function findPopoverTrigger(popover: Element, preferredCandidates: Iterable<Element> = []): HTMLElement | null {
+  try {
+    const direct = popoverTargetElementOf(popover);
+    if (direct) return direct as HTMLElement;
+    const cached = popoverInvokerCache.get(popover);
+    if (cached) {
+      if (cachedInvokerStillTargets(cached, popover)) return cached as HTMLElement;
+      try { popoverInvokerCache.delete(popover); } catch { /* gone */ }
+    }
+    const id = (popover as HTMLElement).id;
+    const seen = new Set<Element>();
+    const scan = (candidates: Iterable<Element>): HTMLElement | null => {
+      const list = [...candidates].filter((c) => {
+        if (seen.has(c)) return false;
+        seen.add(c);
+        return true;
+      });
+      for (const candidate of list) {
+        try { if (popoverTargetElementOf(candidate) === popover) return candidate as HTMLElement; } catch { /* keep scanning */ }
+      }
+      if (id) {
+        for (const candidate of list) {
+          try {
+            if ((candidate as HTMLElement).getAttribute?.('popovertarget') !== id) continue;
+            const resolved = elementByIdInTreeRoot(candidate, id);
+            if (resolved === popover) return candidate as HTMLElement;
+            // Cross-tree/portaled: no resolution in the candidate's tree at
+            // all, but the attribute still names this popover's id.
+            if (!resolved) return candidate as HTMLElement;
+          } catch { /* keep scanning */ }
+        }
+      }
+      return null;
+    };
+    const fromPreferred = scan(preferredCandidates);
+    if (fromPreferred) return fromPreferred;
+    const docRoot = popover.ownerDocument?.documentElement;
+    if (docRoot) {
+      const fromDoc = scan(allTreeElements(docRoot));
+      if (fromDoc) return fromDoc;
+    }
+    try {
+      const fromTree = scan(allTreeElements(topmostComposedAncestor(popover)));
+      if (fromTree) return fromTree;
+    } catch { /* no detached-tree candidates */ }
+    return null;
+  } catch { return null; }
 }
 
 /** Focus-navigation scope owner: the innermost scope boundary met walking the
@@ -682,8 +825,74 @@ function collectFocusable(root: HTMLElement): HTMLElement[] {
 /** Tabbable elements in tab order: positive tabIndex first (ascending) WITHIN each
  *  focus-navigation scope (shadow-root/slot scope owner), scopes in flat-tree
  *  order, then document order within the scope. */
+/** Re-entrancy guard for the portaled-popover gathering below: collecting a
+ *  popover's items runs isTabbable, which can re-enter tabbableIn (scroll-
+ *  container descendant tests); nested calls must not re-gather popovers. */
+let gatheringPortaledPopovers = false;
+
 function tabbableIn(root: HTMLElement, includeForOrder?: HTMLElement | null): HTMLElement[] {
-  const items = collectFocusable(root).filter(isTabbable);
+  let items = collectFocusable(root).filter(isTabbable);
+  // Collect portaled/top-layer popovers whose invoker is in scope: an open
+  // popover moved to <body> (or an unassigned light-DOM popover child of a
+  // shadow host inside the dialog) is outside the flat walk above, so
+  // without this its sequence is skipped/wrapped around. Follow the same
+  // trigger authority as popoverTriggerFor below; nested popovers iterate
+  // to a fixpoint (a popover whose invoker sits in an included popover).
+  if (!gatheringPortaledPopovers) {
+    gatheringPortaledPopovers = true;
+    try {
+      const scanRoots: Element[] = [];
+      try { scanRoots.push(topmostComposedAncestor(root)); } catch { /* detached root */ }
+      try {
+        const docEl = root.ownerDocument?.documentElement;
+        if (docEl && !scanRoots.includes(docEl)) scanRoots.push(docEl);
+      } catch { /* no document */ }
+      const seenElements = new Set<Element>();
+      const candidatePopovers: Element[] = [];
+      for (const scanRoot of scanRoots) {
+        for (const el of allTreeElements(scanRoot)) {
+          if (seenElements.has(el)) continue;
+          seenElements.add(el);
+          if (isPopoverElement(el)) candidatePopovers.push(el);
+        }
+      }
+      const preferredTriggers = [...seenElements];
+      const includedPopovers: Element[] = [];
+      const inScope = (el: Element | null | undefined): boolean => {
+        if (!el) return false;
+        try {
+          if (el === (root as Element) || composedContains(root, el)) return true;
+        } catch { /* keep checking */ }
+        return includedPopovers.some((p) => {
+          try { return p === el || composedContains(p, el); } catch { return false; }
+        });
+      };
+      let progressed = true;
+      while (progressed) {
+        progressed = false;
+        for (const popoverEl of candidatePopovers) {
+          if (includedPopovers.includes(popoverEl)) continue;
+          let include = false;
+          try {
+            if (popoverEl === (root as Element) || composedContains(root, popoverEl)
+              || includedPopovers.some((p) => composedContains(p, popoverEl))) include = true;
+          } catch { /* fall through to the trigger check */ }
+          if (!include) {
+            const trigger = findPopoverTrigger(popoverEl, preferredTriggers);
+            if (trigger && inScope(trigger)) include = true;
+          }
+          if (include) { includedPopovers.push(popoverEl); progressed = true; }
+        }
+      }
+      for (const popoverEl of includedPopovers) {
+        if (popoverEl === (root as Element)) continue;
+        for (const extra of collectFocusable(popoverEl as HTMLElement).filter(isTabbable)) {
+          if (!items.includes(extra)) items.push(extra);
+        }
+      }
+    } catch { /* popover gathering is best-effort: the flat walk above stands */ }
+    gatheringPortaledPopovers = false;
+  }
   // Radio groups (same tree root + same name + same form owner): only the checked
   // radio — or, when none is checked, the first enabled one — is a tab stop; every
   // other member is reachable with arrow keys once the group has focus. Unnamed
@@ -784,41 +993,8 @@ function tabbableIn(root: HTMLElement, includeForOrder?: HTMLElement | null): HT
   // as its `popoverTargetElement`, then the first `popovertarget` match —
   // the scans cover the whole document, not just this root, so a trigger
   // outside the dialog is still found.
-  const popoverTriggerFor = (popover: HTMLElement): HTMLElement | null => {
-    try {
-      const direct = popoverTargetElementOf(popover);
-      if (direct) return direct as HTMLElement;
-      const cached = popoverInvokerCache.get(popover);
-      if (cached) return cached as HTMLElement;
-      const id = popover.id;
-      const rootCandidates = [...flatPosByElement.keys()];
-      for (const candidate of rootCandidates) {
-        try { if (popoverTargetElementOf(candidate) === popover) return candidate as HTMLElement; } catch { /* keep scanning */ }
-      }
-      if (id) {
-        for (const candidate of rootCandidates) {
-          try {
-            if ((candidate as HTMLElement).getAttribute?.('popovertarget') === id) return candidate as HTMLElement;
-          } catch { /* keep scanning */ }
-        }
-      }
-      const docRoot = popover.ownerDocument?.documentElement;
-      if (docRoot) {
-        const allCandidates = flatElements(docRoot);
-        for (const candidate of allCandidates) {
-          try { if (popoverTargetElementOf(candidate) === popover) return candidate as HTMLElement; } catch { /* keep scanning */ }
-        }
-        if (id) {
-          for (const candidate of allCandidates) {
-            try {
-              if ((candidate as HTMLElement).getAttribute?.('popovertarget') === id) return candidate as HTMLElement;
-            } catch { /* keep scanning */ }
-          }
-        }
-      }
-    } catch { /* no trigger */ }
-    return null;
-  };
+  const popoverTriggerFor = (popover: HTMLElement): HTMLElement | null =>
+    findPopoverTrigger(popover, flatPosByElement.keys());
   // Where a child scope splices in its containing scope: after its owner
   // element — except a popover scope, which splices after its TRIGGER.
   const anchorForScope = (scope: object): HTMLElement | null => {
@@ -842,8 +1018,26 @@ function tabbableIn(root: HTMLElement, includeForOrder?: HTMLElement | null): HT
     if (isPopoverElement(owner)) {
       const trigger = popoverTriggerFor(owner);
       if (trigger) {
-        const triggerScope = containingScopeOf(trigger);
-        if (triggerScope !== scopeKey) return triggerScope;
+        // Break the cycle at ANY ancestor depth: the trigger may sit inside
+        // a reading-flow / slot / shadow scope nested in this very popover
+        // (popover → nested scope → popover). Walking the trigger's whole
+        // DOM scope-parent chain and finding this popover anywhere on it
+        // means splicing after the trigger would loop — fall back to the
+        // popover element's own containing scope instead of stranding its
+        // contents in the safety tail.
+        let curScope: object = containingScopeOf(trigger);
+        const seenScopes = new Set<object>();
+        let cycles = false;
+        while (curScope && !seenScopes.has(curScope)) {
+          seenScopes.add(curScope);
+          if (curScope === scopeKey) { cycles = true; break; }
+          const curOwner = scopeOwnerElement(curScope);
+          if (!curOwner) break;
+          const nextScope = containingScopeOf(curOwner);
+          if (nextScope === curScope) break;
+          curScope = nextScope;
+        }
+        if (!cycles) return containingScopeOf(trigger);
       }
     }
     return containingScopeOf(owner);
@@ -972,22 +1166,46 @@ function tabbableIn(root: HTMLElement, includeForOrder?: HTMLElement | null): HT
       return !anchor || !entryEls.has(anchor as HTMLElement);
     });
     type ScopeEvent =
-      | { kind: 'item'; rank: number; pos: number; entry: ScopedEntry }
-      | { kind: 'scope'; rank: number; pos: number; key: object };
+      | { kind: 'item'; rank: number; pos: number; seq: number; entry: ScopedEntry }
+      | { kind: 'scope'; rank: number; pos: number; seq: number; key: object };
     const positiveScopeEvents = unanchored
       .filter((key) => ownerRankOf(anchorByChildScope.get(key) ?? null) !== Number.POSITIVE_INFINITY)
-      .map((key): ScopeEvent => ({ kind: 'scope', rank: ownerRankOf(anchorByChildScope.get(key) ?? null), pos: anchorPosOf(key), key }));
+      .map((key): ScopeEvent => ({ kind: 'scope', rank: ownerRankOf(anchorByChildScope.get(key) ?? null), pos: anchorPosOf(key), seq: 0, key }));
     const zeroScopeEvents = unanchored
       .filter((key) => ownerRankOf(anchorByChildScope.get(key) ?? null) === Number.POSITIVE_INFINITY)
-      .map((key): ScopeEvent => ({ kind: 'scope', rank: Number.POSITIVE_INFINITY, pos: anchorPosOf(key), key }));
+      .map((key): ScopeEvent => ({ kind: 'scope', rank: Number.POSITIVE_INFINITY, pos: anchorPosOf(key), seq: 0, key }));
+    // Reading-flow order must survive the event re-sort: sorting purely by
+    // flat DOM position discards byReadingOrder (tab order ≠ rect reading
+    // order, positive-tie ranks included). Compare events by their rects
+    // in a reading-flow scope (anchor element for scope events), falling
+    // back to flat position / construction sequence.
+    const eventEl = (event: ScopeEvent): Element | null =>
+      event.kind === 'item' ? event.entry.el : (anchorByChildScope.get(event.key) ?? scopeOwnerElement(event.key));
+    const compareByReading = (a: ScopeEvent, b: ScopeEvent): number => {
+      if (readingFlow) {
+        try {
+          const ea = eventEl(a);
+          const eb = eventEl(b);
+          const ra = ea?.getBoundingClientRect?.();
+          const rb = eb?.getBoundingClientRect?.();
+          if (ra && rb) {
+            if (ra.top !== rb.top) return ra.top - rb.top;
+            if (ra.left !== rb.left) return ra.left - rb.left;
+          }
+        } catch { /* fall through to flat order */ }
+      }
+      return (a.pos - b.pos) || (a.seq - b.seq);
+    };
     const positiveEvents: ScopeEvent[] = [
-      ...positiveEntries.map((entry): ScopeEvent => ({ kind: 'item', rank: entry.rank, pos: entry.flatPos, entry })),
+      ...positiveEntries.map((entry): ScopeEvent => ({ kind: 'item', rank: entry.rank, pos: entry.flatPos, seq: 0, entry })),
       ...positiveScopeEvents,
-    ].sort((a, b) => (a.rank - b.rank) || (a.pos - b.pos));
+    ].map((event, seq) => ({ ...event, seq }))
+      .sort((a, b) => (a.rank - b.rank) || compareByReading(a, b));
     const zeroEvents: ScopeEvent[] = [
-      ...zeroEntries.map((entry): ScopeEvent => ({ kind: 'item', rank: Number.POSITIVE_INFINITY, pos: entry.flatPos, entry })),
+      ...zeroEntries.map((entry): ScopeEvent => ({ kind: 'item', rank: Number.POSITIVE_INFINITY, pos: entry.flatPos, seq: 0, entry })),
       ...zeroScopeEvents,
-    ].sort((a, b) => (a.pos - b.pos));
+    ].map((event, seq) => ({ ...event, seq }))
+      .sort(compareByReading);
     for (const event of [...positiveEvents, ...zeroEvents]) {
       if (event.kind === 'item') emitEntry(event.entry);
       else emitScope(event.key);

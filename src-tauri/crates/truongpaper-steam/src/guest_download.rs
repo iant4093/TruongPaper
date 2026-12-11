@@ -386,6 +386,10 @@ pub async fn download_guest_workshop(
         .map_err(|_| anyhow::anyhow!("GGNetwork's response was interrupted."))?
     {
         ensure!(
+            !cancelled.load(std::sync::atomic::Ordering::Relaxed),
+            "Download cancelled."
+        );
+        ensure!(
             json.len() + chunk.len() <= 64 * 1024,
             "GGNetwork returned an oversized response."
         );
@@ -1052,6 +1056,16 @@ fn zip_entry_count_eocd(
     // different offset.
     let mut walk_cache: HashMap<(u64, u64, u64, u64), Option<u64>> = HashMap::new();
     let mut zip64_walk_cache: HashMap<(u64, u64, u64), Option<u64>> = HashMap::new();
+    // Plain-path CDFH density verdicts keyed by (cd_off, eocd_abs): zip's
+    // `first_in_range` collects EVERY CDFH signature in `[cd_off, eocd)`
+    // into a `Vec<u64>` before answering, so a dense-signature archive
+    // (declared CD offset near the file start, `PK\x01\x02` filler
+    // throughout) would force a multi-gigabyte, uncancellable position
+    // list inside `ZipArchive::new` even though this prescan stops at
+    // the first signature. The prescan therefore counts signatures in
+    // the non-abutting range itself first (bounded + cancellable) and
+    // fails closed when the count exceeds the entry budget.
+    let mut cdfh_density_cache: HashMap<(u64, u64), bool> = HashMap::new();
     // ZIP64 record-scan work budget, GLOBAL across every EOCD candidate
     // (planted signatures must not reset it per candidate and re-scan
     // the same range unboundedly in aggregate).
@@ -1062,7 +1076,8 @@ fn zip_entry_count_eocd(
                               walk_cache: &mut HashMap<(u64, u64, u64, u64), Option<u64>>,
                               zip64_walk_cache: &mut HashMap<(u64, u64, u64), Option<u64>>,
                               zip64_scan_work: &mut u64,
-                              plain_work: &mut u64|
+                              plain_work: &mut u64,
+                              cdfh_density_cache: &mut HashMap<(u64, u64), bool>|
      -> Option<(u64, u64)> {
         let eocd_abs = tail_start + i as u64;
         let comment_len = u64::from(u16::from_le_bytes([tail[i + 20], tail[i + 21]]));
@@ -1101,14 +1116,19 @@ fn zip_entry_count_eocd(
                 // work is budgeted below). The FIRST candidate passing the
                 // zip checks (record size abutting the locator, single-disk
                 // + locator/record disk agreement, on-disk == total,
-                // CD-fit, declared total within the cap) AND a bounded CD
-                // count-walk from its declared CD start (walked to EOF,
-                // like zip's own walk) is the one zip would select: return
-                // its declared total only after that walk, so an over-cap
-                // total is rejected by the callers before `ZipArchive::new`
-                // walks anything. A walk failure on the selected record
-                // stops the scan — zip's fallback there is the next EOCD
-                // candidate (the outer loop), not a later record.
+                // CD-fit) is stage-A selected. An over-cap declared total
+                // is returned IMMEDIATELY (before any CD walk): zip's
+                // `read_central_header` preallocates capacity for the
+                // declared count before walking, so surfacing the over-cap
+                // verdict only after a successful walk would let a
+                // walk-failing over-cap candidate fall back to an earlier
+                // EOCD and still force `ZipArchive::new` to preallocate /
+                // re-walk it first. Under-cap totals still require a
+                // bounded CD count-walk from the declared CD start
+                // (walked to EOF, like zip's own walk) before selection;
+                // a walk failure on a selected under-cap record stops the
+                // scan — zip's fallback there is the next EOCD candidate
+                // (the outer loop), not a later record.
                 // Walks are memoised per (cd_start, record pos, total): a
                 // planted-signature range can present several candidates
                 // resolving to the same walk. Candidate reads use offset
@@ -1272,11 +1292,16 @@ fn zip_entry_count_eocd(
                             stage_a_disk_failed = Some(abuts);
                             return false;
                         }
-                        // (The over-cap declared-total check runs AFTER
-                        // the CD walk below — zip selection order is
-                        // fit -> walk -> cap: an over-cap record whose CD
-                        // does not walk is a walk failure (scan stops, next
-                        // EOCD candidate), never a returned total.)
+                        // Over-cap declared total, surfaced BEFORE the
+                        // walk (see the stage-A note above): zip
+                        // preallocates `min(total, cd_size / 46)` entry
+                        // capacity before its walk fails, so a known
+                        // over-cap candidate must never fall back to an
+                        // earlier EOCD and reach `ZipArchive::new`.
+                        if num_total > MAX_ENTRIES as u64 {
+                            selected = Some((num_total, archive_off));
+                            return false;
+                        }
                         // Bounded CD walk validation (memoised), mirroring
                         // zip's walk bounds: records are walked to EOF
                         // (`len`), not merely to this record's position,
@@ -1333,17 +1358,10 @@ fn zip_entry_count_eocd(
                             walk_failed = true;
                             return false;
                         }
-                        // Over-cap declared total, AFTER fit + walk (zip
-                        // selection order): RETURN it as the selected total
-                        // (don't skip to a later record), so the caller's
-                        // prescan rejects the archive on the cap exactly
-                        // like zip's selection would — skipping would let a
-                        // later, smaller planted record shadow the record
-                        // zip selects.
-                        if num_total > MAX_ENTRIES as u64 {
-                            selected = Some((num_total, archive_off));
-                            return false;
-                        }
+                        // Under-cap (over-cap returned above, before the
+                        // walk): RETURN the selected total (don't skip to
+                        // a later record) — skipping would let a later,
+                        // planted record shadow the record zip selects.
                         selected = Some((num_total, archive_off));
                         false
                     },
@@ -1452,7 +1470,67 @@ fn zip_entry_count_eocd(
                         f
                     }
                 };
-                found?
+                let found = found?;
+                // CDFH density pre-validation (non-abutting candidates
+                // only — zip's abutting probe reads a single signature
+                // and never scans): without it, `ZipArchive::new`'s
+                // `first_in_range` would collect EVERY CDFH signature in
+                // `[cd_off, eocd_abs)` into one uncancellable `Vec<u64>`
+                // (dense `PK\x01\x02` filler over a ≤2 GiB range ⇒ a
+                // multi-gigabyte allocation in `spawn_blocking`). Count
+                // the signatures here instead: cancellable, early
+                // stopping past the entry budget, and charged to the
+                // global plain-work budget at cache insertion (cached
+                // verdicts are free). Past the budget the candidate
+                // fails closed with the sentinel so neither caller
+                // reaches `ZipArchive::new`.
+                let density_key = (cd_off, eocd_abs);
+                let exceeded_density = match cdfh_density_cache.get(&density_key).copied() {
+                    Some(v) => v,
+                    None => {
+                        let remaining = MAX_PLAIN_WORK_BYTES.saturating_sub(*plain_work);
+                        let scan_end = eocd_abs.min(cd_off.saturating_add(remaining));
+                        let mut count = 0u64;
+                        let mut last_hit = cd_off;
+                        scan_sigs_in_range(
+                            file,
+                            cd_off,
+                            scan_end,
+                            b"PK\x01\x02",
+                            cancelled,
+                            &mut |pos| {
+                                count += 1;
+                                last_hit = pos;
+                                count <= MAX_ENTRIES as u64
+                            },
+                        );
+                        let exceeded = count > MAX_ENTRIES as u64;
+                        if !exceeded && cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                            return None;
+                        }
+                        if !exceeded && scan_end < eocd_abs {
+                            // The budget cap stopped the count before the
+                            // range zip would scan: density is unproven,
+                            // so fail closed like the first-CDFH cap.
+                            return Some((u64::MAX, 0));
+                        }
+                        // Charge the scan bytes actually read (to the
+                        // last hit when the count tripped early, else
+                        // the whole range) once, here at insertion.
+                        let scanned = if exceeded {
+                            last_hit.saturating_add(4).saturating_sub(cd_off)
+                        } else {
+                            scan_end.saturating_sub(cd_off)
+                        };
+                        *plain_work = plain_work.saturating_add(scanned);
+                        cdfh_density_cache.insert(density_key, exceeded);
+                        exceeded
+                    }
+                };
+                if exceeded_density {
+                    return Some((u64::MAX, 0));
+                }
+                found
             }
         };
         // CD count-walk: `total` CDFH records from `cd_start`, bounded by
@@ -1545,6 +1623,7 @@ fn zip_entry_count_eocd(
             &mut zip64_walk_cache,
             &mut zip64_scan_work,
             &mut plain_work,
+            &mut cdfh_density_cache,
         ) {
             return Some(found);
         }
@@ -2183,5 +2262,91 @@ mod tests {
         // Cancellation is honoured even before the CRC pass gets going.
         let cancelled = std::sync::atomic::AtomicBool::new(true);
         assert!(validate_archive(&good, &cancelled).is_err());
+    }
+
+    #[test]
+    fn dense_cdfh_filler_fails_closed_before_ziparchive() {
+        // Non-abutting plain EOCD (cd_size 0, so zip would fall back to
+        // collecting EVERY `PK\x01\x02` in `[cd_off, eocd)`) over dense
+        // signature filler: the prescan's own bounded count trips the
+        // entry budget and rejects as over-cap instead of letting
+        // `ZipArchive::new` build the position list.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dense.zip");
+        let mut bytes = Vec::new();
+        for _ in 0..(MAX_ENTRIES + 100) {
+            bytes.extend_from_slice(b"PK\x01\x02");
+        }
+        let mut eocd = b"PK\x05\x06".to_vec();
+        eocd.extend([0u8; 4]);
+        eocd.extend(1u16.to_le_bytes());
+        eocd.extend(1u16.to_le_bytes());
+        eocd.extend(0u32.to_le_bytes()); // cd_size: deliberately non-abutting
+        eocd.extend(0u32.to_le_bytes()); // cd_off at the filler start
+        eocd.extend(0u16.to_le_bytes());
+        bytes.extend_from_slice(&eocd);
+        fs::write(&path, &bytes).unwrap();
+        let err = validate_archive(&path, &std::sync::atomic::AtomicBool::new(false))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("too many files"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn zip64_over_cap_total_surfaces_before_walk_fallback() {
+        // A ZIP64 candidate declaring 13_000 entries whose CD does not
+        // walk (zero filler), ahead of a small valid plain archive: the
+        // old walk-first order fell back to the plain EOCD and let
+        // `ZipArchive::new` preallocate for the over-cap candidate; the
+        // over-cap verdict must now surface from the prescan itself.
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("small.zip");
+        let mut writer = ZipWriter::new(File::create(&plain).unwrap());
+        writer
+            .start_file("wrapper/project.json", SimpleFileOptions::default())
+            .unwrap();
+        writer
+            .write_all(br#"{"type":"video","file":"w.mp4"}"#)
+            .unwrap();
+        writer.finish().unwrap();
+        let small = fs::read(&plain).unwrap();
+        let total: u64 = 13_000;
+        let fit_end = total * 46;
+        let mut bytes = vec![0u8; fit_end as usize];
+        bytes.extend_from_slice(&small);
+        let record_offset = bytes.len() as u64;
+        assert!(record_offset >= fit_end);
+        let mut record = vec![0u8; 56];
+        record[..4].copy_from_slice(b"PK\x06\x06");
+        record[4..12].copy_from_slice(&44u64.to_le_bytes());
+        record[24..32].copy_from_slice(&total.to_le_bytes());
+        record[32..40].copy_from_slice(&total.to_le_bytes());
+        record[40..48].copy_from_slice(&(total * 46).to_le_bytes());
+        record[48..56].copy_from_slice(&0u64.to_le_bytes());
+        bytes.extend_from_slice(&record);
+        let mut locator = Vec::new();
+        locator.extend_from_slice(b"PK\x06\x07");
+        locator.extend(0u32.to_le_bytes());
+        locator.extend(record_offset.to_le_bytes());
+        locator.extend(1u32.to_le_bytes());
+        bytes.extend_from_slice(&locator);
+        let mut eocd = b"PK\x05\x06".to_vec();
+        eocd.extend([0u8; 4]);
+        eocd.extend(0xFFFFu16.to_le_bytes());
+        eocd.extend(0xFFFFu16.to_le_bytes());
+        eocd.extend(u32::MAX.to_le_bytes());
+        eocd.extend(u32::MAX.to_le_bytes());
+        eocd.extend(0u16.to_le_bytes());
+        bytes.extend_from_slice(&eocd);
+        let path = dir.path().join("zip64-overcap.zip");
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(
+            zip_entry_count_eocd(&path, &std::sync::atomic::AtomicBool::new(false)),
+            Some((total, 0))
+        );
+        let err = validate_archive(&path, &std::sync::atomic::AtomicBool::new(false))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("too many files"), "unexpected error: {err}");
     }
 }

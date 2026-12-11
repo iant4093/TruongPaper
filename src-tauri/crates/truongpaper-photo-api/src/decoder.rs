@@ -75,6 +75,26 @@ struct WebpPrescan {
     meta_groups: u32,
     /// Entropy-image pixel count of that stream (`0` = no meta image).
     entropy_px: u64,
+    /// Total encoded input length (bytes, relative to the reader start;
+    /// `0` when the seek-derived length was unavailable). The JPEG
+    /// decoder retains the whole encoded stream (`read_to_end` at
+    /// construction) for the entire `from_decoder` call, so this is
+    /// charged into the retained peak for JPEG inputs.
+    input_bytes: u64,
+    /// Whether the input starts with the JPEG SOI magic.
+    is_jpeg: bool,
+    /// Conservative upper bound on decompressed PNG ancillary text
+    /// (`iCCP`/`zTXt`/`iTXt`) buffers the PNG decoder materializes while
+    /// reading its header: each such chunk's compressed length times
+    /// the maximum deflate expansion (~1032x), capped at
+    /// [`MAX_DECODE_BYTES`] (the decoder `max_alloc`). `0` for non-PNG
+    /// inputs (and PNGs without compressed ancillary chunks).
+    png_ancillary_bound: u64,
+    /// Extra retained frame buffer for a GIF whose first frame does not
+    /// take the decoder's direct-write path (subframe buffer at
+    /// 4 B/frame-px, retained while the canvas output fills). `0` for
+    /// non-GIF inputs and direct-write first frames.
+    gif_subframe_bytes: u64,
 }
 
 /// Whether the seekable input is a WebP whose `EXIF` RIFF chunk exceeds
@@ -82,6 +102,154 @@ struct WebpPrescan {
 /// payloads); the reader position is restored before returning.
 fn webp_exif_chunk_over_limit<R: BufRead + Seek>(reader: &mut R) -> bool {
     webp_prescan(reader).over_exif_limit
+}
+
+/// Conservative upper bound on the PNG decoder's decompressed ancillary
+/// buffers: `iCCP` profiles and compressed text chunks (`zTXt`, and
+/// `iTXt` which may carry a compressed payload) are inflated while the
+/// PNG header is read, under the decoder's `max_alloc`, and the ICC
+/// profile stays retained in the decoder for the whole decode. A zlib
+/// stream expands by at most ~1032x, so `compressed_len * 1032`
+/// (capped at [`MAX_DECODE_BYTES`]) bounds the decompressed buffer of
+/// every such chunk without reading any payload. The chunk walk is
+/// seek-only and iteration-bounded; running out of budget without
+/// reaching `IEND` fails closed at the cap (chunks past the budget are
+/// assumed present, mirroring the WebP walk).
+fn png_ancillary_decompressed_bound<R: BufRead + Seek>(
+    reader: &mut R,
+    start: u64,
+    stream_len_rel: Option<u64>,
+) -> u64 {
+    const MAX_EXPANSION: u64 = 1032;
+    let mut rel = 8u64; // PNG signature length
+    let mut bound = 0u64;
+    for _ in 0..(1 << 20) {
+        if stream_len_rel.is_some_and(|len| rel.saturating_add(8) > len) {
+            return bound.min(MAX_DECODE_BYTES);
+        }
+        if reader
+            .seek(SeekFrom::Start(start.saturating_add(rel)))
+            .is_err()
+        {
+            return bound.min(MAX_DECODE_BYTES);
+        }
+        let mut header = [0u8; 8];
+        if reader.read_exact(&mut header).is_err() {
+            return bound.min(MAX_DECODE_BYTES);
+        }
+        let chunk_len = u64::from(u32::from_be_bytes([
+            header[0], header[1], header[2], header[3],
+        ]));
+        let ty = &header[4..8];
+        if ty == b"IEND" {
+            return bound.min(MAX_DECODE_BYTES);
+        }
+        if ty == b"iCCP" || ty == b"zTXt" || ty == b"iTXt" {
+            bound = bound.saturating_add(
+                chunk_len
+                    .min(MAX_DECODE_BYTES)
+                    .saturating_mul(MAX_EXPANSION),
+            );
+            if bound >= MAX_DECODE_BYTES {
+                return MAX_DECODE_BYTES;
+            }
+        }
+        rel = rel
+            .saturating_add(8)
+            .saturating_add(chunk_len)
+            .saturating_add(4); // CRC
+    }
+    MAX_DECODE_BYTES
+}
+
+/// Extra retained bytes for a GIF first frame the image decoder cannot
+/// write directly into the canvas output buffer: mirroring
+/// `GifDecoder::read_image`, a frame with `left == 0`, the canvas width,
+/// and `top + height <= canvas height` writes in place (no extra
+/// buffer); any other first frame is decoded into a temporary
+/// 4 B/frame-px buffer retained while the canvas fills. The walk is
+/// seek-only over block headers/sub-block lengths and iteration
+/// bounded; budget exhaustion fails closed at the decode cap.
+fn gif_subframe_retained_bytes<R: BufRead + Seek>(
+    reader: &mut R,
+    start: u64,
+    stream_len_rel: Option<u64>,
+) -> u64 {
+    let at = |reader: &mut R, rel: u64, buf: &mut [u8]| -> bool {
+        stream_len_rel.is_none_or(|len| rel.saturating_add(buf.len() as u64) <= len)
+            && reader
+                .seek(SeekFrom::Start(start.saturating_add(rel)))
+                .is_ok()
+            && reader.read_exact(buf).is_ok()
+    };
+    // Logical screen descriptor at rel 6: width(2) height(2) packed(1)…
+    let mut lsd = [0u8; 5];
+    if !at(reader, 6, &mut lsd) {
+        return 0;
+    }
+    let canvas_w = u64::from(u16::from_le_bytes([lsd[0], lsd[1]]));
+    let canvas_h = u64::from(u16::from_le_bytes([lsd[2], lsd[3]]));
+    let mut rel = 13u64;
+    if lsd[4] & 0x80 != 0 {
+        // Global color table: 3 * 2^(size+1) bytes.
+        rel = rel.saturating_add(3 * (1u64 << ((lsd[4] & 0x07) + 1)));
+    }
+    let mut budget = 1usize << 20;
+    loop {
+        if budget == 0 {
+            return MAX_DECODE_BYTES;
+        }
+        budget -= 1;
+        let mut sep = [0u8; 1];
+        if !at(reader, rel, &mut sep) {
+            return 0;
+        }
+        rel = rel.saturating_add(1);
+        match sep[0] {
+            0x3B => return 0, // trailer: no frame decoded
+            0x21 => {
+                // Extension: label byte, then data sub-blocks.
+                rel = rel.saturating_add(1);
+                loop {
+                    if budget == 0 {
+                        return MAX_DECODE_BYTES;
+                    }
+                    budget -= 1;
+                    let mut sz = [0u8; 1];
+                    if !at(reader, rel, &mut sz) {
+                        return 0;
+                    }
+                    rel = rel.saturating_add(1);
+                    if sz[0] == 0 {
+                        break;
+                    }
+                    rel = rel.saturating_add(u64::from(sz[0]));
+                }
+            }
+            0x2C => {
+                // Image descriptor: left(2) top(2) width(2) height(2) packed(1).
+                let mut desc = [0u8; 9];
+                if !at(reader, rel, &mut desc) {
+                    return 0;
+                }
+                let left = u64::from(u16::from_le_bytes([desc[0], desc[1]]));
+                let top = u64::from(u16::from_le_bytes([desc[2], desc[3]]));
+                let w = u64::from(u16::from_le_bytes([desc[4], desc[5]]));
+                let h = u64::from(u16::from_le_bytes([desc[6], desc[7]]));
+                let direct = left == 0 && w == canvas_w && top.saturating_add(h) <= canvas_h;
+                return if direct {
+                    0
+                } else {
+                    // The temporary frame buffer (and, for a frame
+                    // larger than the canvas, the allocation the
+                    // decoder attempts from those dims before any
+                    // bounds rejection) at 4 B/px, capped fail-closed.
+                    w.saturating_mul(h).saturating_mul(4).min(MAX_DECODE_BYTES)
+                };
+            }
+            _ => return 0,
+        }
+    }
 }
 
 fn webp_prescan<R: BufRead + Seek>(reader: &mut R) -> WebpPrescan {
@@ -115,6 +283,7 @@ fn webp_prescan<R: BufRead + Seek>(reader: &mut R) -> WebpPrescan {
             1 << 20
         }
     };
+    out.input_bytes = stream_len_rel.unwrap_or(0);
     // All offsets below are RELATIVE to the saved start position: the reader may be
     // positioned mid-stream (embedded image), and absolute offsets would scan the
     // wrong bytes (and restore to the wrong place only by luck).
@@ -124,6 +293,18 @@ fn webp_prescan<R: BufRead + Seek>(reader: &mut R) -> WebpPrescan {
         return out;
     }
     if &header[0..4] != b"RIFF" || &header[8..12] != b"WEBP" {
+        // Non-WebP retained-input features (see the fields on
+        // `WebpPrescan`): sniffed from the same 12-byte header, with
+        // seek-only bounded walks for PNG ancillary chunks and the GIF
+        // first frame. The reader position is restored either way.
+        if &header[..8] == b"\x89PNG\r\n\x1a\n" {
+            out.png_ancillary_bound =
+                png_ancillary_decompressed_bound(reader, start, stream_len_rel);
+        } else if &header[..6] == b"GIF87a" || &header[..6] == b"GIF89a" {
+            out.gif_subframe_bytes = gif_subframe_retained_bytes(reader, start, stream_len_rel);
+        } else if &header[..2] == b"\xFF\xD8" {
+            out.is_jpeg = true;
+        }
         restore(reader);
         return out;
     }
@@ -160,16 +341,30 @@ fn webp_prescan<R: BufRead + Seek>(reader: &mut R) -> WebpPrescan {
         Some(buf)
     };
     // Inner VP8 dims from a frame header at payload rel `payload_rel`
-    // (frame tag 3 B, `9D 01 2A` start code, then 14-bit LE dims): returns
-    // the macroblock-padded pixel count the YUV planes are allocated at.
-    let vp8_dims_at = |reader: &mut R, payload_rel: u64| -> Option<(u32, u32)> {
+    // (frame tag 3 B, `9D 01 2A` start code, then 14-bit LE dims),
+    // INCLUDING zero dims — a zero-dimension VP8 header is a mismatch
+    // against any real ANMF frame, not an absent header.
+    let vp8_raw_dims_at = |reader: &mut R, payload_rel: u64| -> Option<(u32, u32)> {
         let hdr = read_span_at(reader, payload_rel, 10)?;
         if hdr[3..6] != [0x9d, 0x01, 0x2a] {
             return None;
         }
         let le14 = |at: usize| u32::from(u16::from_le_bytes([hdr[at], hdr[at + 1]])) & 0x3fff;
-        let (w, h) = (le14(6), le14(8));
+        Some((le14(6), le14(8)))
+    };
+    let vp8_dims_at = |reader: &mut R, payload_rel: u64| -> Option<(u32, u32)> {
+        let (w, h) = vp8_raw_dims_at(reader, payload_rel)?;
         (w > 0 && h > 0).then_some((w, h))
+    };
+    // Animated VP8-vs-ANMF-frame mismatch: inner dims exceeding the
+    // frame, or a zero inner dimension against a nonzero frame (the
+    // decoder's ALPH/VP8 frame path assumes the frame buffer holds the
+    // inner frame). The limit check rejects these fail-closed.
+    let vp8_mismatch_at = |reader: &mut R, payload_rel: u64, frame: Option<(u32, u32)>| -> bool {
+        let Some((w, h)) = vp8_raw_dims_at(reader, payload_rel) else {
+            return false;
+        };
+        w == 0 || h == 0 || frame.is_some_and(|(fw, fh)| w > fw || h > fh)
     };
     let vp8_padded_px_at = |reader: &mut R, payload_rel: u64| -> Option<u64> {
         let (w, h) = vp8_dims_at(reader, payload_rel)?;
@@ -517,15 +712,12 @@ fn webp_prescan<R: BufRead + Seek>(reader: &mut R) -> WebpPrescan {
         match frame_real.first() {
             Some((fc, payload, size, _)) if fc == b"VP8 " => {
                 set_vp8(reader, &mut out, *payload, *size);
-                // Inner VP8 dims must fit the ANMF frame dims: a mismatch
-                // is rejected by the limit check, never charged (or worse,
-                // trusted for plane allocation) as-is.
-                if let (Some(frame), Some(inner)) =
-                    (first_frame_dims, vp8_dims_at(reader, *payload))
-                {
-                    if inner.0 > frame.0 || inner.1 > frame.1 {
-                        out.vp8_dims_mismatch = true;
-                    }
+                // Inner VP8 dims must fit the ANMF frame dims (and be
+                // nonzero): a mismatch is rejected by the limit check,
+                // never charged (or worse, trusted for plane allocation)
+                // as-is.
+                if vp8_mismatch_at(reader, *payload, first_frame_dims) {
+                    out.vp8_dims_mismatch = true;
                 }
             }
             Some((fc, payload, size, _)) if fc == b"VP8L" => {
@@ -543,11 +735,8 @@ fn webp_prescan<R: BufRead + Seek>(reader: &mut R) -> WebpPrescan {
                 // at the real assumed position.
                 if let Some((_, p2, s2, _)) = frame_real.get(1) {
                     set_vp8(reader, &mut out, *p2, *s2);
-                    if let (Some(frame), Some(inner)) = (first_frame_dims, vp8_dims_at(reader, *p2))
-                    {
-                        if inner.0 > frame.0 || inner.1 > frame.1 {
-                            out.vp8_dims_mismatch = true;
-                        }
+                    if vp8_mismatch_at(reader, *p2, first_frame_dims) {
+                        out.vp8_dims_mismatch = true;
                     }
                 }
                 if *lossless == Some(true) {
@@ -875,6 +1064,25 @@ fn check_decoder_limits<D: ImageDecoder>(decoder: &D, prescan: &WebpPrescan) -> 
         }
         retained_peak = retained_peak.saturating_add(prescan.entropy_px.saturating_mul(6));
     }
+    if !prescan.is_webp {
+        // Non-WebP decoders also retain buffers alongside the output
+        // buffer `total_bytes` charges — at decode peak `from_decoder`
+        // holds all of these simultaneously:
+        // - JPEG: the whole encoded stream (the decoder `read_to_end`s
+        //   it at construction, capped by the caller's `take`), charged
+        //   at its measured input length;
+        // - PNG: decompressed `iCCP`/compressed-text chunks inflated
+        //   under `max_alloc` while the header is read (upper bound
+        //   from the prescan's chunk walk);
+        // - GIF: the temporary subframe buffer for a first frame that
+        //   cannot be written directly into the canvas output.
+        if prescan.is_jpeg {
+            retained_peak = retained_peak.saturating_add(prescan.input_bytes.min(MAX_DECODE_BYTES));
+        }
+        retained_peak = retained_peak
+            .saturating_add(prescan.png_ancillary_bound)
+            .saturating_add(prescan.gif_subframe_bytes);
+    }
     if retained_peak > MAX_DECODE_BYTES {
         return Err(PhotoApiError::Rejected(format!(
             "image decodes to {retained_peak} retained bytes, over the {MAX_DECODE_BYTES}-byte limit"
@@ -984,7 +1192,11 @@ pub fn effective_max_dimension(device_max_texture_dim_2d: u32) -> u32 {
     }
 }
 
-fn decode_oriented<R: BufRead + Seek>(mut reader: R) -> PhotoApiResult<DynamicImage> {
+/// Decodes WITHOUT applying EXIF orientation: the caller shrinks to the
+/// texture box first and rotates after (the box is square, so the order
+/// does not change the result), keeping the rotation's double-buffer
+/// peak at the shrunken size instead of the full sensor size.
+fn decode_raw<R: BufRead + Seek>(mut reader: R) -> PhotoApiResult<(DynamicImage, Orientation)> {
     let prescan = webp_prescan(&mut reader);
     if prescan.over_exif_limit {
         return Err(PhotoApiError::Rejected(format!(
@@ -1003,10 +1215,9 @@ fn decode_oriented<R: BufRead + Seek>(mut reader: R) -> PhotoApiResult<DynamicIm
         .map_err(|e| PhotoApiError::Decode(e.to_string()))?;
     check_decoder_limits(&decoder, &prescan)?;
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
-    let mut dyn_img =
+    let dyn_img =
         DynamicImage::from_decoder(decoder).map_err(|e| PhotoApiError::Decode(e.to_string()))?;
-    dyn_img.apply_orientation(orientation);
-    Ok(dyn_img)
+    Ok((dyn_img, orientation))
 }
 
 fn decode_from_reader<R: BufRead + Seek>(
@@ -1014,11 +1225,15 @@ fn decode_from_reader<R: BufRead + Seek>(
     device_max_texture_dim_2d: u32,
 ) -> PhotoApiResult<DecodedGpuPhoto> {
     let max_dim = effective_max_dimension(device_max_texture_dim_2d);
-    let mut dyn_img = decode_oriented(reader)?;
+    let (mut dyn_img, orientation) = decode_raw(reader)?;
     let (w, h) = (dyn_img.width(), dyn_img.height());
+    // Shrink BEFORE rotating (square box: orientation only swaps the
+    // axes), so an EXIF-rotated large photo never allocates a second
+    // full-size buffer for the rotation on top of the decoded one.
     if w > max_dim || h > max_dim {
         dyn_img = dyn_img.resize(max_dim, max_dim, image::imageops::FilterType::Lanczos3);
     }
+    dyn_img.apply_orientation(orientation);
 
     let rgba = dyn_img.into_rgba8();
     let (width, height) = (rgba.width(), rgba.height());

@@ -800,7 +800,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // select NaN components to 0 instead of storing inf/NaN into the target.
     let product = textureSample(src_tex, src_sampler, in.uv) * u.color;
     let rgb_clamped = clamp(product.rgb, vec3<f32>(TP_BLEND_SRC_MIN), vec3<f32>(TP_BLEND_SRC_MAX));
-    let rgb = select(vec3<f32>(0.0), rgb_clamped, rgb_clamped == rgb_clamped);
+    let rgb = select(vec3<f32>(0.0), rgb_clamped, product.rgb == product.rgb);
     // Output clamp: the fragment result itself (pre-blend) is bounded too,
     // per blend mode (`blend_bounded_wgsl`).
     let rgb_out = clamp(rgb, vec3<f32>(TP_BLEND_OUT_MIN), vec3<f32>(TP_BLEND_OUT_MAX));
@@ -818,12 +818,12 @@ fn fs_layer_color(in: VsOut) -> @location(0) vec4<f32> {
     // backdrop pixel (inf/NaN in the half-float scene) would poison every
     // mode branch and the final mix even at alpha 0.
     let b_clamped = clamp(dst.rgb, vec3<f32>(-65504.0), vec3<f32>(65504.0));
-    let b = select(vec3<f32>(0.0), b_clamped, b_clamped == b_clamped);
+    let b = select(vec3<f32>(0.0), b_clamped, dst.rgb == dst.rgb);
     // The source layer colour is sanitised exactly like the backdrop: an
     // inf/NaN source pixel would otherwise poison every blend mode (and a
     // huge finite source overflows the f16 store on the modes below).
     let l_clamped = clamp(src.rgb, vec3<f32>(-65504.0), vec3<f32>(65504.0));
-    let l = select(vec3<f32>(0.0), l_clamped, l_clamped == l_clamped);
+    let l = select(vec3<f32>(0.0), l_clamped, src.rgb == src.rgb);
     let mode = i32(u.color.x + 0.5);
     var rgb = l;
     switch mode {
@@ -852,7 +852,7 @@ fn fs_layer_color(in: VsOut) -> @location(0) vec4<f32> {
     // intermediates (e.g. burn's division by ~0, overlay's 2*b*l) and would
     // store infinity into the half-float scene target.
     let rgb_clamped = clamp(rgb, vec3<f32>(-65504.0), vec3<f32>(65504.0));
-    let rgb_safe = select(vec3<f32>(0.0), rgb_clamped, rgb_clamped == rgb_clamped);
+    let rgb_safe = select(vec3<f32>(0.0), rgb_clamped, rgb == rgb);
     let dst_a = select(clamp(dst.a, 0.0, 1.0), 0.0, dst.a != dst.a);
     // Half-range output clamp (the additive destination invariant, see
     // `blend_bounded_wgsl`): this pipeline *replaces* the destination
@@ -864,7 +864,7 @@ fn fs_layer_color(in: VsOut) -> @location(0) vec4<f32> {
     // documented trade-off particle/model writes already make).
     let mixed = mix(b, rgb_safe, alpha);
     let out_clamped = clamp(mixed, vec3<f32>(-32752.0), vec3<f32>(32752.0));
-    let out_rgb = select(vec3<f32>(0.0), out_clamped, out_clamped == out_clamped);
+    let out_rgb = select(vec3<f32>(0.0), out_clamped, mixed == mixed);
     return vec4(out_rgb, dst_a);
 }
 "#;
@@ -919,7 +919,7 @@ fn vs_main(v: VsIn) -> VsOut {
     // whole quad before the fragment stage ever runs.
     let product = v.color * u.color;
     let clamped = clamp(product, vec4<f32>(-65504.0), vec4<f32>(65504.0));
-    out.color = select(vec4<f32>(0.0), clamped, clamped == clamped);
+    out.color = select(vec4<f32>(0.0), clamped, product == product);
     return out;
 }
 
@@ -935,7 +935,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // Output clamp: the fragment result itself (pre-blend) is bounded too,
     // per blend mode (`blend_bounded_wgsl`).
     let rgb_out = clamp(
-        select(rgb, vec3<f32>(0.0), rgb != rgb),
+        select(rgb, vec3<f32>(0.0), product.rgb != product.rgb),
         vec3<f32>(TP_BLEND_OUT_MIN),
         vec3<f32>(TP_BLEND_OUT_MAX),
     );
@@ -979,13 +979,24 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 ///   does not reach the display, but it can enter the HDR scene and
 ///   bloom before that. Tradeoff: HDR highlights above 32752 written
 ///   by replace/translucent draws are clipped at write time.
-fn blend_bounded_wgsl(base: &str, blend: BlendMode) -> String {
-    let (min, max) = match blend {
+/// Per-blend-mode fragment source clamp bounds (the hardware blend
+/// unit computes `src*dst`/`src + dst`-style terms with no
+/// saturation): multiply `[-1, 1]` and screen `[0, 1]` bound their
+/// results by the destination magnitude, additive keeps half-range
+/// headroom, normal/translucent store/mix within `±32752`. Shared by
+/// [`blend_bounded_wgsl`] and the custom-WE-shader wrapper in
+/// `compile_we_shader_pair` (which takes the bounds per pass).
+fn blend_src_bounds(blend: BlendMode) -> (f32, f32) {
+    match blend {
         BlendMode::Additive => (-32752.0f32, 32752.0f32),
         BlendMode::Multiply => (-1.0, 1.0),
         BlendMode::Screen => (0.0, 1.0),
         BlendMode::Normal | BlendMode::Translucent => (-32752.0f32, 32752.0f32),
-    };
+    }
+}
+
+fn blend_bounded_wgsl(base: &str, blend: BlendMode) -> String {
+    let (min, max) = blend_src_bounds(blend);
     let (out_min, out_max) = match blend {
         BlendMode::Additive | BlendMode::Normal | BlendMode::Translucent => {
             (-32752.0f32, 32752.0f32)
@@ -4486,8 +4497,9 @@ impl SceneRenderer {
         let (vert, frag) =
             preprocess_we_shader_pair(vfs, &vpath, &fpath, combos, tex0_format, &bound)
                 .map_err(|e| format!("{vpath}, {fpath}: {e}"))?;
+        let (blend_src_min, blend_src_max) = blend_src_bounds(blending);
         let compiled = with_validation(device, || {
-            compile_we_shader_pair(device, shader, &vert, &frag)
+            compile_we_shader_pair(device, shader, &vert, &frag, blend_src_min, blend_src_max)
         })??;
         let slots = reflect_texture_slots(&[&vert, &frag]);
         let metadata = parse_uniform_comment_metadata(&format!("{vert}\n{frag}"));

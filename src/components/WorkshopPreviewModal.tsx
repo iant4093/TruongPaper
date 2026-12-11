@@ -186,6 +186,11 @@ const probeInFlightCounts = new Map<string, number>();
  *  never overwrite that verdict, even in the window before the latest
  *  probe's finally decrements the in-flight count. */
 const latestProbeByWorkshop = new Map<string, { token: number; settled: boolean }>();
+/** Last download source this modal started per workshop id (module-level):
+ *  a pre-progress external retry (e.g. from the Library card) carries no
+ *  source in the retrying registry or the progress entry, so label it by
+ *  the source its previous attempt actually used instead of assuming Steam. */
+const lastStartSourceByWorkshop = new Map<string, WorkshopDownloadSource>();
 
 /** Cancelling marks clear on a downloading→finished transition derived from
  *  the app store itself (module subscriber), not from a per-instance
@@ -335,7 +340,20 @@ export const WorkshopPreviewModal: React.FC = () => {
       setDownloadErrorEntry(pid, null);
       setCancellingEntry(pid, false);
     }
-    if (pid && !probeInFlightCounts.has(pid)) setStaleGuestEntry(pid, null);
+    // Preserve a settled probe result across unmount: a failed probe drops
+    // the cached store entry at probe start and restores only the retained
+    // stale status here, so clearing that stale on unmount would forget a
+    // known "unavailable" — on reopen the GGNetwork button would re-enable
+    // once the recheck fails again. Publish the stale result into the store
+    // (and clear the stale copy) when the store has no entry, so a remount
+    // recaptures it there; a store entry already holding the result wins.
+    if (pid && !probeInFlightCounts.has(pid)) {
+      const stale = staleGuestSnapshot.get(pid);
+      if (stale !== undefined && useAppStore.getState().guestAvailability[pid] === undefined) {
+        useAppStore.setState((state) => ({ guestAvailability: { ...state.guestAvailability, [pid]: stale } }));
+      }
+      setStaleGuestEntry(pid, null);
+    }
   }, []);
   // Keep the stale guest status on screen (and the GG download disabled) while a
   // recheck is in flight: deleting the cached entry alone re-enabled the button
@@ -443,10 +461,20 @@ export const WorkshopPreviewModal: React.FC = () => {
   // progress has not landed yet also counts as starting here: without it
   // the buttons re-enable mid-retry and a duplicate start can fire.
   const retryingDownloads = useRetryingDownloads();
+  // Actual source of an external/pre-progress attempt: the progress entry's
+  // own source when it carries one, else the last source this modal started
+  // for this item, else Steam (the store's retry default).
+  const entrySource: WorkshopDownloadSource | null = (() => {
+    const raw = (downloadsById[preview?.workshopId ?? ''] as unknown as { source?: unknown } | undefined)?.source;
+    return raw === 'ggnetwork' || raw === 'steam' ? raw : null;
+  })();
+  const externalAttemptSource: WorkshopDownloadSource = entrySource
+    ?? (preview ? lastStartSourceByWorkshop.get(preview.workshopId) : undefined)
+    ?? 'steam';
   const startingForPreview: WorkshopDownloadSource | null = preview
     ? startingById.get(preview.workshopId)
-      ?? (retryingDownloads.has(preview.workshopId) ? 'steam' : null)
-      ?? (progressState === 'downloading' ? 'steam' : null)
+      ?? (retryingDownloads.has(preview.workshopId) ? externalAttemptSource : null)
+      ?? (progressState === 'downloading' ? externalAttemptSource : null)
     : null;
   // A finished, failed or cancelled download ends the "Cancelling…" state:
   // the module store subscriber above derives that from downloadsById
@@ -506,6 +534,7 @@ export const WorkshopPreviewModal: React.FC = () => {
     const stillCurrent = () => isCurrentAttempt(startedFor, 'start', startToken)
       && useAppStore.getState().inspectedWorkshop?.workshopId === startedFor;
     setStartingEntry(startedFor, source);
+    lastStartSourceByWorkshop.set(startedFor, source);
     // Also mark the shared retrying registry, so the Library/Workshop
     // download cards show this start in flight and cannot fire a duplicate.
     markDownloadRetrying(startedFor);
@@ -673,11 +702,11 @@ export const WorkshopPreviewModal: React.FC = () => {
               {!installed && progress?.state !== 'downloading' && (
                 <div className="workshop-download-actions">
                   {workshopTypeFromTags(preview.tags) !== 'Application' && (
-                    <button className="button button-primary" disabled={!!startingForPreview || guestUnavailable || progress?.state === 'completed'} onClick={(event) => void startDownload('ggnetwork', event.currentTarget)}>
+                    <button className="button button-primary" disabled={!!startingForPreview || guestUnavailable} onClick={(event) => void startDownload('ggnetwork', event.currentTarget)}>
                       {displayedGuestStatus === 'unavailable' ? 'Not on GGNetwork' : startingForPreview === 'ggnetwork' || guestRefreshing ? 'Checking GGNetwork…' : 'Download via GGNetwork'}
                     </button>
                   )}
-                  <button className="button" disabled={!!startingForPreview || progress?.state === 'completed'} onClick={(event) => void startDownload('steam', event.currentTarget)}>
+                  <button className="button" disabled={!!startingForPreview} onClick={(event) => void startDownload('steam', event.currentTarget)}>
                     {startingForPreview === 'steam' ? 'Starting download…' : progress?.state === 'error' ? 'Retry with Steam' : 'Download with Steam'}
                   </button>
                   {startingForPreview && (

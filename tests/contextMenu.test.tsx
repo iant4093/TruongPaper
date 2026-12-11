@@ -585,6 +585,43 @@ describe('context menu', () => {
     }
   });
 
+  it('Tab under a NEWER escape layer does not close or restore focus until the layers pop (Tab is layer-gated like Escape)', async () => {
+    const opener = document.createElement('button');
+    opener.textContent = 'opener';
+    document.body.appendChild(opener);
+    opener.focus();
+    render(<ContextMenu onOpenSettings={() => {}} />);
+    try {
+      await act(async () => { fireEvent.contextMenu(opener); });
+      expect(screen.getByRole('menu')).toBeTruthy();
+      expect(document.activeElement).toBe(screen.getByRole('menu'));
+      const layer1 = pushEscapeLayer();
+      const layer2 = pushEscapeLayer();
+      try {
+        // Tab with two newer layers on top: the menu must stand down
+        // entirely — no close, no preventDefault-steal of the Tab, and
+        // focus stays in the menu (not restored to the opener beneath
+        // the newer layer).
+        await act(async () => { fireEvent.keyDown(document.activeElement!, { key: 'Tab' }); });
+        expect(screen.getByRole('menu'), 'top layer (layer2) owns Tab').toBeTruthy();
+        expect(document.activeElement, 'focus not restored under layer2').toBe(screen.getByRole('menu'));
+        popEscapeLayer(layer2);
+        await act(async () => { fireEvent.keyDown(document.activeElement!, { key: 'Tab' }); });
+        expect(screen.getByRole('menu'), 'layer1 still owns Tab').toBeTruthy();
+        expect(document.activeElement, 'focus not restored under layer1').toBe(screen.getByRole('menu'));
+        popEscapeLayer(layer1);
+        await act(async () => { fireEvent.keyDown(document.activeElement!, { key: 'Tab' }); });
+        expect(screen.queryByRole('menu'), 'menu top again: Tab closes it').toBeNull();
+        expect(document.activeElement).toBe(opener);
+      } finally {
+        popEscapeLayer(layer2);
+        popEscapeLayer(layer1);
+      }
+    } finally {
+      opener.remove();
+    }
+  });
+
   it('Escape at window capture beats a modal competitor and restores focus to the opener; Tab closes the same way', async () => {
     const opener = document.createElement('button');
     opener.textContent = 'opener';

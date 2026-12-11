@@ -230,22 +230,42 @@ mod platform {
                 msg_send![class!(NSDistributedNotificationCenter), defaultCenter];
             observe(distributed, "com.apple.screenIsLocked", "pause", "lock");
             observe(distributed, "com.apple.screenIsUnlocked", "resume", "lock");
-            // Fast-user-switching session-switch notifications, where the
-            // system posts them: resigning active hides this session's
-            // desktop (tracked as console disconnect, so an unlock cannot
-            // clear it), becoming active again returns it. The seeded
-            // `CGSSessionOnConsole` state above covers launches that start
-            // switched away; a platform posting neither name simply never
-            // fires these.
+            // Fast-user-switching session-switch notifications. The documented
+            // postings are `NSWorkspaceSessionDidResignActiveNotification` /
+            // `NSWorkspaceSessionDidBecomeActiveNotification` on the
+            // NSWorkspace notification center (AppKit's NSWorkspace.h,
+            // "Session notifications"); loginwindow additionally posts
+            // `com.apple.sessionDidMoveOffConsole` /
+            // `com.apple.sessionDidMoveOnConsole` on the distributed center.
+            // Resigning active hides this session's desktop (tracked as
+            // console disconnect, so an unlock cannot clear it), becoming
+            // active again returns it; both pairs map to the same reason,
+            // so whichever the system posts (or both) settles the flag. The
+            // seeded `CGSSessionOnConsole` state covers launches that start
+            // switched away. (The previously used distributed names
+            // `com.apple.sessionDidResignActive`/`…BecomeActive` are posted
+            // by nothing and never fired.)
+            observe(
+                center,
+                "NSWorkspaceSessionDidResignActiveNotification",
+                "pause",
+                "console_disconnect",
+            );
+            observe(
+                center,
+                "NSWorkspaceSessionDidBecomeActiveNotification",
+                "resume",
+                "console_disconnect",
+            );
             observe(
                 distributed,
-                "com.apple.sessionDidResignActive",
+                "com.apple.sessionDidMoveOffConsole",
                 "pause",
                 "console_disconnect",
             );
             observe(
                 distributed,
-                "com.apple.sessionDidBecomeActive",
+                "com.apple.sessionDidMoveOnConsole",
                 "resume",
                 "console_disconnect",
             );

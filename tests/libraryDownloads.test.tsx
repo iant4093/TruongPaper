@@ -552,7 +552,7 @@ describe('Library downloads', () => {
     // Each key gets a FRESH retry flight (focus Retry -> click -> Retrying…
     // -> disable-drop to <body> -> keydown on body -> settle): the handler
     // treats every scroll key alike, but each key is proven, not sampled.
-    for (const key of ['ArrowDown', 'ArrowUp', 'PageDown', 'PageUp', 'Home', 'End', ' ', 'Spacebar']) {
+    for (const key of ['ArrowDown', 'ArrowUp', 'ArrowLeft', 'ArrowRight', 'PageDown', 'PageUp', 'Home', 'End', ' ', 'Spacebar']) {
       let releaseRetry!: () => void;
       const retryGate = new Promise<void>((resolve) => { releaseRetry = resolve; });
       useAppStore.setState({

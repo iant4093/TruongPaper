@@ -589,6 +589,13 @@ export const useAppStore = create<AppState>((set, get) => {
    *  order must not let an older write's read overwrite a newer write's confirmed
    *  value (only `seq >= confirmedSettingsSeq` may advance it). */
   let confirmedSettingsSeq = 0;
+  /** Latest settings WRITE seq whose backend re-read (`settings_get` after the
+   *  update, or the rollback re-read) actually succeeded. Distinct from
+   *  `confirmedSettingsSeq`, which seeding a fresh write advances before any
+   *  confirmation: a write that double-failed has NOT confirmed, so it must
+   *  not supersede a queued `settings://changed` payload in the consumption
+   *  fallback (the payload is then the freshest known backend value). */
+  let settingsWriteConfirmedSeq = 0;
   /** Global chain serializing `settings_update` invokes (like the per-wallpaper
    *  favorite chain): each write's invoke waits for the previous write's invoke
    *  to settle, so backend hits land in call order even when an older invoke is
@@ -888,14 +895,17 @@ export const useAppStore = create<AppState>((set, get) => {
       p.mode === 'photos_only' ? kind !== 'workshop'
         : p.mode === 'workshop_only' ? kind === 'workshop'
           : true;
-    const playlists = state.playlists
-      .map((p) => {
-        const items = p.items ?? [];
-        return items.some((i) => i.kind === 'workshop' && i.wallpaperId === wallpaperId)
-          ? { ...p, items: items.filter((i) => !(i.kind === 'workshop' && i.wallpaperId === wallpaperId)) }
-          : p;
-      })
-      .filter((p) => (p.items ?? []).some((i) => modeAllows(p, i.kind)));
+    const playlists = state.playlists.flatMap((p) => {
+      const items = p.items ?? [];
+      const contained = items.some((i) => i.kind === 'workshop' && i.wallpaperId === wallpaperId);
+      if (!contained) return [p];
+      const nextItems = items.filter((i) => !(i.kind === 'workshop' && i.wallpaperId === wallpaperId));
+      // Only a playlist that CONTAINED the deleted wallpaper and is now left
+      // with no mode-allowed item is dropped (backend scrub invariant);
+      // an unrelated playlist that was already empty/mode-invalid locally
+      // is not this deletion's to drop or tombstone.
+      return nextItems.some((i) => modeAllows(p, i.kind)) ? [{ ...p, items: nextItems }] : [];
+    });
     const dropped = new Set(
       state.playlists.map((p) => p.playlistId).filter((id) => !playlists.some((p) => p.playlistId === id)),
     );
@@ -1758,7 +1768,11 @@ export const useAppStore = create<AppState>((set, get) => {
                 : Object.fromEntries(
                     Object.entries(state.wallpaperErrors).filter(([id]) => id !== monitorId),
                   ),
-              monitors: state.monitors.map((m) =>
+              // A tombstone-blocked stale event must not revert the monitor
+              // (or its photo half below) to the deleted wallpaper: the
+              // delete scrub already fell this display back, and this
+              // stale event carries the pre-delete source/item.
+              monitors: wallpaperBlocked ? state.monitors : state.monitors.map((m) =>
                 m.monitorId === monitorId
                   ? { ...m, activeSource: source, activeWallpaperId: wallpaper?.wallpaperId ?? null }
                   : m
@@ -1770,7 +1784,7 @@ export const useAppStore = create<AppState>((set, get) => {
                     ? state.wallpapers
                     : upsertWallpaper(state.wallpapers, wallpaper))
                 : state.wallpapers,
-              photoStatus: state.photoStatus && {
+              photoStatus: wallpaperBlocked ? state.photoStatus : state.photoStatus && {
                 ...state.photoStatus,
                 currentPhotoByMonitor: {
                   ...state.photoStatus.currentPhotoByMonitor,
@@ -1863,9 +1877,12 @@ export const useAppStore = create<AppState>((set, get) => {
           if (settingsInFlight > 0) {
             // Don't flicker the optimistic value mid-write, but don't drop the change
             // either: queue the latest one so the settling write re-reads after publish.
-            queuedSettingsChangedSeq = arrivalSeq;
-            queuedSettingsWriteSeq = seqAtArrival;
-            queuedSettingsPayload = payload;
+            // Seq-compare: never overwrite a newer queued arrival with an older one.
+            if (arrivalSeq > queuedSettingsChangedSeq) {
+              queuedSettingsChangedSeq = arrivalSeq;
+              queuedSettingsWriteSeq = seqAtArrival;
+              queuedSettingsPayload = payload;
+            }
             return;
           }
           updateDisplay(() => {
@@ -1877,9 +1894,15 @@ export const useAppStore = create<AppState>((set, get) => {
             // the payload stale — drop it (marked published so consumption
             // cannot resurrect it).
             if (settingsInFlight > 0) {
-              queuedSettingsChangedSeq = arrivalSeq;
-              queuedSettingsWriteSeq = seqAtArrival;
-              queuedSettingsPayload = payload;
+              // Seq-compare (the deferred flush may run AFTER a newer event
+              // queued directly during the write): keep the newest queued
+              // payload instead of unconditionally overwriting it with
+              // this older deferred arrival.
+              if (arrivalSeq > queuedSettingsChangedSeq) {
+                queuedSettingsChangedSeq = arrivalSeq;
+                queuedSettingsWriteSeq = seqAtArrival;
+                queuedSettingsPayload = payload;
+              }
               return;
             }
             if (settingsSeq !== seqAtArrival || confirmedSettingsSeq > seqAtArrival) {
@@ -2165,7 +2188,15 @@ export const useAppStore = create<AppState>((set, get) => {
       const retried = get().downloadsById[urlOrId]?.previewUrl;
       if (retried) downloadPreviews.set(urlOrId, retried);
       const inspected = get().inspectedWorkshop;
-      const isInspected = !!inspected && (urlOrId === inspected.workshopId || urlOrId.includes(`id=${inspected.workshopId}`));
+      // Exact `id` query-param match only: `?id=1234` must not prefix-match a
+      // preview of `123` (a substring `includes('id=123')` aliased the preview
+      // and chosen source onto the wrong download).
+      const exactIdParamMatches = typeof urlOrId === 'string' && !!inspected
+        && (() => {
+          const match = urlOrId.match(/[?&#]id=([^&#]*)/);
+          return match !== null && match[1] === inspected.workshopId;
+        })();
+      const isInspected = !!inspected && (urlOrId === inspected.workshopId || exactIdParamMatches);
       if (isInspected && inspected?.previewUrl) {
         downloadPreviews.set(inspected.workshopId, inspected.previewUrl);
       }
@@ -2664,7 +2695,7 @@ export const useAppStore = create<AppState>((set, get) => {
     selectPlaylist: (playlistId) => set({ selectedWallpaperId: null, selectedPhotoSource: false, selectedPlaylistId: playlistId }),
     playbackNext: async (monitorId) => {
       const monitor = get().monitors.find((m) => m.monitorId === monitorId);
-      if (monitor?.activeSource.kind === 'photo_api') { await get().rotateNextPhoto(monitorId); return; }
+      if (monitor?.activeSource?.kind === 'photo_api') { await get().rotateNextPhoto(monitorId); return; }
       await invoke('playback_next', { monitorId });
     },
 
@@ -3125,6 +3156,7 @@ export const useAppStore = create<AppState>((set, get) => {
         // but ordered by write seq: a stale read completing after a NEWER write's
         // read must not overwrite that newer confirmed value.
         noteConfirmedSettings(seq, settings);
+        settingsWriteConfirmedSeq = Math.max(settingsWriteConfirmedSeq, seq);
         // A newer write is still in flight and will publish the final state.
         if (seq === settingsSeq) {
           // Landed epoch bump at publish: a loadAll begun after this write started
@@ -3140,6 +3172,7 @@ export const useAppStore = create<AppState>((set, get) => {
             // Seq-ordered like the success read: this rollback read may complete
             // after a newer write's confirmed read and must not overwrite it.
             noteConfirmedSettings(seq, settings);
+            settingsWriteConfirmedSeq = Math.max(settingsWriteConfirmedSeq, seq);
             // Recheck AFTER the re-read resolves: a newer write that started while
             // this rollback read was in flight owns the settings now, and publishing
             // this stale rollback would overwrite its (newer) optimistic value.
@@ -3199,20 +3232,28 @@ export const useAppStore = create<AppState>((set, get) => {
             // Otherwise leave it queued: the write that started during the re-read
             // reconsumes it from its own finally when it settles.
           } catch {
-            if (stillCurrent() && consumedPayload && settingsSeqAtConsume === consumedWriteSeq) {
-              // No write started after the queued arrival: the payload is
-              // the freshest known value, so it is the fallback publish.
-              // (A write that started after the arrival already published
-              // its own re-read — fresher than this payload — and noting
-              // the payload under its seq would corrupt confirmedSettings.)
+            if (stillCurrent() && consumedPayload
+              && (settingsSeqAtConsume === consumedWriteSeq
+                || settingsWriteConfirmedSeq <= consumedWriteSeq)) {
+              // No write started after the queued arrival, OR the intervening
+              // write(s) started after it but never actually confirmed a
+              // re-read (double-failed/rolled back to the pre-write confirmed
+              // value): the payload is the freshest known backend value, so
+              // it is the fallback publish. Only when a superseding write
+              // truly confirmed/re-read is the payload stale vs its own
+              // published re-read (the superseded branch below) — noting it
+              // under that write's seq would corrupt confirmedSettings.
               clearIfOurs();
               settingsLandedSeq += 1;
               publishedSettingsSeq = Math.max(publishedSettingsSeq, consumedSeq);
               noteConfirmedSettings(settingsSeqAtConsume, consumedPayload);
               set({ settings: consumedPayload });
             } else if (stillCurrent() && consumedPayload) {
-              // Superseded fallback: clear without publishing the stale
-              // payload over the intervening write's confirmed value.
+              // Superseded fallback — gated on the intervening write having
+              // ACTUALLY confirmed/re-read (`settingsWriteConfirmedSeq`
+              // past the arrival's write seq) so a double-failed intervening
+              // write cannot drop this backend change: clear without
+              // publishing the stale payload over that confirmed value.
               clearIfOurs();
               publishedSettingsSeq = Math.max(publishedSettingsSeq, consumedSeq);
             } else if (publishedSettingsSeq >= consumedSeq) {

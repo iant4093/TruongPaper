@@ -676,6 +676,11 @@
     try {
       const queued = shadowObserver?.takeRecords();
       if (queued && scanForShadowRootsFn) {
+        // Batch-shared dedupe sets (as in the observer callback): a subtree
+        // reachable through several drained records — or through a record's
+        // target and its `addedNodes` — is walked once.
+        const drainQueued = new Set();
+        const drainSeen = new Set();
         for (const record of queued) {
           // Drained records run the observer callback's other per-record
           // work too, or takes through this prune would lose it: a
@@ -687,11 +692,17 @@
               if (node instanceof HTMLSourceElement) playingMedia.delete(record.target);
             }
           }
+          // Target scan too (see the observer callback): a declarative
+          // shadow root attaching to an already-scanned host queues no
+          // `addedNodes` under it, so a drain through `addedNodes` alone
+          // would lose it exactly like the callback used to.
+          try { scanForShadowRootsFn(record.target, drainQueued); } catch {}
+          try { syncInsertedSubframes(record.target, drainSeen); } catch {}
           for (const node of record.addedNodes ?? []) {
-            scanForShadowRootsFn(node);
+            scanForShadowRootsFn(node, drainQueued);
             // Subframe insertion sync (after the scan wires any shadow
             // roots in the subtree, so shadow-tree iframes are found).
-            try { syncInsertedSubframes(node); } catch {}
+            try { syncInsertedSubframes(node, drainSeen); } catch {}
           }
         }
       }
@@ -806,7 +817,94 @@
     runningAnimations.add(animation);
   }
 
+  // Inline-SVG SMIL (`<animate>`, `<animateTransform>`, `<animateMotion>`,
+  // `<set>`) is not part of `document.getAnimations()` and has no
+  // `animationstart` event, so the WAAPI/CSS sweeps below never see it: a
+  // paused wallpaper's SMIL kept pumping. SMIL timelines are per-SVG-root:
+  // `SVGSVGElement.pauseAnimations()` freezes the timeline,
+  // `unpauseAnimations()` resumes it, and `getCurrentTime()`/
+  // `setCurrentTime(t)` read/restore its clock. There is no SMIL playback-rate
+  // setter, so a host rate is applied by stepping `setCurrentTime` forward
+  // by the elapsed wall time beyond what the timeline itself advances
+  // (`dt * (rate - 1)`, `syncSmilRateStepper` below) — best-effort only.
+  // Only timelines the host itself paused are recorded (a page-paused SVG is
+  // left alone), mirroring `runningAnimations`.
+  const hostPausedSmil = new Map();
+  let smilRateHandle = null;
+  let smilRateLast = null;
+  function collectSmilSvgs() {
+    const svgs = [];
+    const usable = (svg) => svg && typeof svg.pauseAnimations === 'function';
+    try { document.querySelectorAll?.('svg')?.forEach?.((svg) => { if (usable(svg)) svgs.push(svg); }); } catch {}
+    for (const root of [...wiredShadowRoots]) {
+      try { root.querySelectorAll?.('svg')?.forEach?.((svg) => { if (usable(svg)) svgs.push(svg); }); } catch {}
+    }
+    return svgs;
+  }
+  function pauseSmilAnimations() {
+    for (const svg of collectSmilSvgs()) {
+      if (hostPausedSmil.has(svg)) continue;
+      try {
+        if (typeof svg.animationsPaused === 'function' && svg.animationsPaused()) continue;
+        let svgTime = 0;
+        try { svgTime = typeof svg.getCurrentTime === 'function' ? svg.getCurrentTime() : 0; } catch {}
+        svg.pauseAnimations();
+        hostPausedSmil.set(svg, svgTime);
+      } catch {}
+    }
+  }
+  function resumeSmilAnimations() {
+    for (const [svg, svgTime] of [...hostPausedSmil]) {
+      hostPausedSmil.delete(svg);
+      try {
+        if (typeof svg.setCurrentTime === 'function') svg.setCurrentTime(svgTime);
+        if (typeof svg.unpauseAnimations === 'function') svg.unpauseAnimations();
+      } catch {}
+    }
+    try { syncSmilRateStepper(); } catch {}
+  }
+  // Rate-stepping loop for SMIL (see above): driven by the captured native
+  // rAF (not the wrapped page clock, which freezes/scales page callbacks —
+  // the step must measure wall time), self-terminating while paused, at
+  // rate 1, or when no SMIL SVG remains. Started only when an SVG with SMIL
+  // pause support exists; re-checked from the resume path, the rate-change
+  // path in `__truongpaper_apply_web_adjustments`, and the mutation observer
+  // (a newly inserted `<svg>` while a rate is active).
+  function syncSmilRateStepper() {
+    if (paused || rate === 1) { smilRateLast = null; return; }
+    if (smilRateHandle !== null) return;
+    if (!collectSmilSvgs().length) return;
+    const step = (time) => {
+      smilRateHandle = null;
+      if (paused || rate === 1) { smilRateLast = null; return; }
+      const svgs = collectSmilSvgs().filter((svg) => {
+        try { return !(typeof svg.animationsPaused === 'function' && svg.animationsPaused()); }
+        catch { return true; }
+      });
+      if (!svgs.length) { smilRateLast = null; return; }
+      if (smilRateLast !== null && typeof time === 'number') {
+        const dt = (time - smilRateLast) / 1000;
+        // Sub-second only: a long gap (hidden tab, throttled rAF) must not
+        // teleport every SMIL timeline.
+        if (dt > 0 && dt < 1) {
+          for (const svg of svgs) {
+            try {
+              if (typeof svg.getCurrentTime === 'function' && typeof svg.setCurrentTime === 'function') {
+                svg.setCurrentTime(svg.getCurrentTime() + dt * (rate - 1));
+              }
+            } catch {}
+          }
+        }
+      }
+      smilRateLast = typeof time === 'number' ? time : null;
+      smilRateHandle = requestFrame(step);
+    };
+    smilRateHandle = requestFrame(step);
+  }
+
   function pauseAnimations() {
+    // SMIL timelines first (not in `getAnimations()`; see above).
+    try { pauseSmilAnimations(); } catch {}
     for (const animation of collectAnimations()) {
       // The host's reveal must still finish when applying a paused wallpaper.
       if (animation.playState !== 'running' || animation.id === 'truongpaper-reveal') continue;
@@ -1052,7 +1150,22 @@
       return root;
     };
   }
-  if (typeof MutationObserver === 'function' && document.documentElement) {
+  // Installs the shared shadow/subframe observer once `documentElement`
+  // exists. At document-start injection it may not yet (the parser creates
+  // `<html>` after the preload runs): the old `if (document.documentElement)`
+  // guard then skipped this block permanently — no observer, no scan, shadow
+  // media/animations/iframes escaping sync forever. `wallpaper-stage.js`
+  // already retries for exactly this; mirror it: when the first attempt
+  // finds no root element, a `MutationObserver` on `document` (plus a
+  // DOMContentLoaded backstop) retries the install as soon as the element
+  // appears, exactly once. Roots wired through the `attachShadow` wrap
+  // before install are observed by the install itself.
+  let shadowObserverInstalled = false;
+  const installShadowObserver = () => {
+    if (shadowObserverInstalled || typeof MutationObserver !== 'function') return false;
+    const rootElement = document.documentElement;
+    if (!rootElement) return false;
+    shadowObserverInstalled = true;
     // Recursive scan: `querySelectorAll` alone stays in the light DOM, so nested
     // open roots (a shadow root inside a shadow root) were never wired. Walk
     // each element's open shadow root as well; observing wired roots (above)
@@ -1127,23 +1240,73 @@
         }
       }
       const batchQueued = new Set();
+      const batchSeen = new Set();
       for (const record of records) {
+        // Scan the record TARGET (its subtree/host) — not only `addedNodes`:
+        // an open declarative shadow root can attach to an already-scanned
+        // host with no `addedNodes` under that host at all. In streamed HTML
+        // the host was scanned before its `<template shadowrootmode>` was
+        // parsed; attaching the root (at most a template-removal record
+        // targeting the host) produces no insertion record for the shadow
+        // content, and this document-level observer cannot see inside the
+        // unwired root either — so scanning only `addedNodes` never wired
+        // it, and its media/animations/iframes escaped sync permanently.
+        // The target scan checks the target's own `shadowRoot` first, and
+        // `batchQueued` bounds the walk to once per node per batch. Subframe
+        // sync runs over the target too (same reasoning for an iframe parsed
+        // into a just-attached declarative root), deduped per batch by
+        // `batchSeen`.
+        try { scanForShadowRoots(record.target, batchQueued); } catch {}
+        try { syncInsertedSubframes(record.target, batchSeen); } catch {}
         for (const node of record.addedNodes ?? []) {
           // Scan first (wires shadow roots in the subtree), then subframe
           // sync over the flat tree so shadow-tree iframes are found too.
           scanForShadowRoots(node, batchQueued);
-          syncInsertedSubframes(node);
+          syncInsertedSubframes(node, batchSeen);
         }
       }
+      // SMIL has no `animationstart` event: a newly inserted `<svg>` while
+      // paused must be paused here, and one inserted at a host rate != 1
+      // must join the `setCurrentTime` stepper.
+      try {
+        if (paused) pauseSmilAnimations();
+        else syncSmilRateStepper();
+      } catch {}
     });
-    shadowObserver.observe(document.documentElement, { childList: true, subtree: true });
+    shadowObserver.observe(rootElement, { childList: true, subtree: true });
+    // Roots wired before this install (the `attachShadow` wrap runs even
+    // while `documentElement` was still missing) were never observed:
+    // observe them now, or insertions inside them stay invisible.
+    for (const wiredRoot of [...wiredShadowRoots]) {
+      try { shadowObserver.observe(wiredRoot, { childList: true, subtree: true }); } catch {}
+    }
     // Roots that already existed when this preload ran (no insertion will fire).
-    scanForShadowRoots(document.documentElement);
+    scanForShadowRoots(rootElement);
     // Frames already present likewise get insertion sync (their load may
     // still be in flight; a completed one's state applies immediately).
     // `subframeWindows` (hoisted below) includes shadow-tree iframes from
     // the roots the scan just wired, not only the light DOM.
     try { subframeWindows().forEach(syncInsertedSubframe); } catch {}
+    return true;
+  };
+  if (!installShadowObserver()) {
+    // Deferred install (see above): retry until `documentElement` exists.
+    // A `MutationObserver` on `document` fires when the parser inserts
+    // `<html>` (the `wallpaper-stage.js` pattern); DOMContentLoaded is the
+    // backstop if the mutation path is unavailable in some engine.
+    let retryObserver = null;
+    const retryInstall = () => {
+      if (!installShadowObserver()) return;
+      try { retryObserver?.disconnect(); } catch {}
+      retryObserver = null;
+    };
+    try {
+      if (typeof MutationObserver === 'function') {
+        retryObserver = new MutationObserver(retryInstall);
+        retryObserver.observe(document, { childList: true });
+      }
+    } catch {}
+    try { document.addEventListener?.('DOMContentLoaded', retryInstall, { once: true }); } catch {}
   }
   document.addEventListener('animationstart', () => {
     if (rate !== 1) for (const a of collectAnimations()) { if (a.id !== 'truongpaper-reveal') syncAnimationRate(a); }
@@ -1318,6 +1481,9 @@
       for (const a of collectAnimations()) {
         if (a.id !== 'truongpaper-reveal') syncAnimationRate(a);
       }
+      // SMIL has no rate setter: (re)start the `setCurrentTime` stepper at
+      // the new rate (it self-terminates at rate 1 / while paused).
+      try { syncSmilRateStepper(); } catch {}
       // Pending native timers were armed with the old rate's remaining time: cancel and
       // re-arm each one so the new rate applies immediately instead of after the old
       // (already-scheduled) delay elapses.
@@ -1398,27 +1564,34 @@
     try { frameEl.addEventListener('load', () => applyStateToSubframe(frameEl)); } catch {}
     applyStateToSubframe(frameEl);
   }
-  function syncInsertedSubframes(node) {
+  function syncInsertedSubframes(node, batchSeen) {
     try {
       // Flat-tree walk: a plain `querySelectorAll('iframe')` on the inserted
       // node stays in its light DOM and misses iframes inside shadow trees
       // in the subtree. Walk the subtree (open shadow roots directly,
       // closed roots through the wired registry) and sync every iframe
-      // found; `syncedSubframes` dedupes repeat visits.
-      const seen = new Set();
+      // found by the traversal itself; `syncedSubframes` dedupes repeat
+      // visits to a frame element. The walk collects iframes directly
+      // (`tagName === 'IFRAME'`), with NO per-node `querySelectorAll`:
+      // querying every visited node's descendants re-scanned each subtree
+      // per node (quadratic), on top of the child walk that already visits
+      // them. `batchSeen`, when the observer callback passes one shared set
+      // for the whole batch, additionally dedupes whole-subtree re-walks
+      // across records (a subtree reachable from several records in one
+      // batch is walked once).
+      const seen = batchSeen ?? new Set();
       const stack = [node];
       while (stack.length) {
         const cur = stack.pop();
         if (!cur || (typeof cur !== 'object' && typeof cur !== 'function') || seen.has(cur)) continue;
         seen.add(cur);
         if (cur.tagName === 'IFRAME') syncInsertedSubframe(cur);
-        try { cur.querySelectorAll?.('iframe')?.forEach?.(syncInsertedSubframe); } catch {}
         try {
           const root = cur.shadowRoot || closedShadowRoots.get(cur);
           if (root && !seen.has(root)) stack.push(root);
         } catch {}
         try {
-          const kids = cur.children ?? cur.querySelectorAll?.('*');
+          const kids = cur.children ?? cur.childNodes;
           if (kids) for (const kid of kids) stack.push(kid);
         } catch {}
       }
@@ -1481,6 +1654,9 @@
         if (animation.playState === 'paused') animation.play();
       }
       runningAnimations.clear();
+      // SMIL timelines the host paused (not WAAPI `Animation`s): restore
+      // each timeline's frozen clock, unpause, and re-arm rate-stepping.
+      try { resumeSmilAnimations(); } catch {}
       unwrapAnimationPauses();
     }
   });

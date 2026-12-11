@@ -458,12 +458,23 @@ export const AllWallpapersView: React.FC<{
       if (!offlineRetryInFlightRef.current) return;
       if (!insideNotice(event.target)) offlineRetryAwayRef.current = true;
     };
+    // Keyboard scroll away (focus sits on <body>) during the retry flight
+    // cancels its search recovery too, like the sibling trackers above.
+    const onScrollKey = (event: Event) => {
+      const key = (event as KeyboardEvent).key;
+      if (key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== 'ArrowUp' && key !== 'ArrowDown'
+        && key !== 'PageDown' && key !== 'PageUp' && key !== 'Home' && key !== 'End' && key !== ' ' && key !== 'Spacebar') return;
+      if (document.activeElement !== document.body && event.target !== document.body) return;
+      onAway(event);
+    };
     document.addEventListener('pointerdown', onAway, true);
     document.addEventListener('wheel', onAway, true);
+    document.addEventListener('keydown', onScrollKey, true);
     document.addEventListener('focusin', onAway, true);
     return () => {
       document.removeEventListener('pointerdown', onAway, true);
       document.removeEventListener('wheel', onAway, true);
+      document.removeEventListener('keydown', onScrollKey, true);
       document.removeEventListener('focusin', onAway, true);
     };
   }, []);
@@ -496,12 +507,26 @@ export const AllWallpapersView: React.FC<{
       if (block !== 'load-failed') loadFailedHadFocusRef.current = false;
       if (block !== 'soft-failed') softFailedHadFocusRef.current = false;
     };
+    // Keyboard scroll away (focus left on <body>) fires neither pointerdown
+    // nor focusin, so without this the had-focus records stay set and the
+    // reclaim effects below steal focus back to search on a background settle.
+    const onScrollKey = (event: Event) => {
+      const key = (event as KeyboardEvent).key;
+      if (key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== 'ArrowUp' && key !== 'ArrowDown'
+        && key !== 'PageDown' && key !== 'PageUp' && key !== 'Home' && key !== 'End' && key !== ' ' && key !== 'Spacebar') return;
+      if (document.activeElement !== document.body && event.target !== document.body) return;
+      emptyHadFocusRef.current = false;
+      loadFailedHadFocusRef.current = false;
+      softFailedHadFocusRef.current = false;
+    };
     document.addEventListener('pointerdown', clearExcept, true);
     document.addEventListener('wheel', clearExcept, true);
+    document.addEventListener('keydown', onScrollKey, true);
     document.addEventListener('focusin', clearExcept, true);
     return () => {
       document.removeEventListener('pointerdown', clearExcept, true);
       document.removeEventListener('wheel', clearExcept, true);
+      document.removeEventListener('keydown', onScrollKey, true);
       document.removeEventListener('focusin', clearExcept, true);
     };
   }, []);

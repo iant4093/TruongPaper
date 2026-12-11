@@ -1945,11 +1945,26 @@ static MANUAL_GENERATIONS: Mutex<ManualGenerations> = parking_lot::const_mutex(M
     global: 0,
 });
 
+/// Advances a manual generation monotonically (wrap-safe, skipping the `0`
+/// "no entry" sentinel a stamped plan compares against). Generations are
+/// only ever compared for equality against values stamped at emission, so
+/// they must never go backwards or revisit a stamped value — reuse would
+/// resurrect a stale plan as current (see the eviction path in
+/// [`note_manual_rotation`]).
+fn bump_manual_generation(generation: &mut u64) {
+    *generation = generation.wrapping_add(1);
+    if *generation == 0 {
+        *generation = 1;
+    }
+}
+
 /// Point-in-time copy of [`MANUAL_GENERATIONS`], stamped onto a tick's plans.
 /// Taken atomically with the tick's manual-note drain (see
 /// [`take_manual_notes_with_snapshot`]): every bump included in the snapshot has
 /// its note in the drained batch, and every note in the batch has its bump in
-/// the snapshot. A bump landing after the snapshot is in neither, so the plans
+/// the snapshot (the one exception is a cap-eviction advance, whose note was
+/// dropped — generations only ever advance, so it supersedes stale plans
+/// without being reusable). A bump landing after the snapshot is in neither, so the plans
 /// stamped from it keep the pre-manual generation and `execute_plan` (and the
 /// cloned draw) drop them as superseded instead of overwriting the manual
 /// action whose note drained a tick later.
@@ -2351,24 +2366,28 @@ pub fn note_manual_rotation(monitor_id: Option<&str>, restart_playlist: bool) {
     let mut generations = MANUAL_GENERATIONS.lock();
     match monitor_id {
         Some(id) => {
-            *generations.per_monitor.entry(id.to_string()).or_insert(0) += 1;
+            bump_manual_generation(generations.per_monitor.entry(id.to_string()).or_insert(0));
         }
         None => {
-            generations.global += 1;
+            bump_manual_generation(&mut generations.global);
         }
     }
     let mut notes = MANUAL_NOTES.lock();
     if notes.len() >= MAX_PENDING_MANUAL_NOTES {
-        // Evicting an un-drained note must revert its generation bump:
-        // the bump and the note are one atomic pair (see the lock contract
-        // above), so leaving the bump behind would put it in the next
-        // tick's snapshot with no matching note in its batch — plans would
-        // stamp post-manual generations for a manual action whose timer /
-        // playlist restart the scheduler never applies. Both locks are
-        // held here, so the revert is atomic against the tick's drain.
+        // Evicting an un-drained note drops its restart/timer effect (the
+        // cap-overflow tradeoff), but its generation bump must never be
+        // reverted by decrementing: the pre-eviction value is exactly what
+        // an in-flight tick may have stamped onto its plans, so decrementing
+        // back to it would make that stale emitted plan pass
+        // `manual_generation_current_routed` again and overwrite the manual
+        // action (or a post-install confirm) it predates. Instead the
+        // evicted monitor's generation advances monotonically, so every
+        // previously stamped value stays superseded and only plans emitted
+        // after the eviction can be current. Both locks are held here, so
+        // the bump is atomic against the tick's drain.
         // Never evict a note relevant to the incoming one — same monitor,
         // or either side global (a global note overlaps every monitor):
-        // reverting that bump while the incoming bump only replaces it
+        // dropping that bump while the incoming bump only replaces it
         // for its own target would silently drop the evicted note's
         // restart/timer effect for the monitors the incoming note does
         // not cover the same way. Evict the oldest *other*-monitor note
@@ -2384,11 +2403,11 @@ pub fn note_manual_rotation(monitor_id: Option<&str>, restart_playlist: bool) {
             match &evicted.monitor_id {
                 Some(id) => {
                     if let Some(g) = generations.per_monitor.get_mut(id) {
-                        *g = g.saturating_sub(1);
+                        bump_manual_generation(g);
                     }
                 }
                 None => {
-                    generations.global = generations.global.saturating_sub(1);
+                    bump_manual_generation(&mut generations.global);
                 }
             }
         }
@@ -5638,7 +5657,7 @@ mod tests {
     }
 
     #[test]
-    fn manual_note_eviction_reverts_the_evicted_generation_bump() {
+    fn manual_note_eviction_advances_the_evicted_generation_monotonically() {
         let _guard = MANUAL_NOTES_TEST_LOCK.lock();
         let _ = take_manual_notes();
         let before = manual_generations_for("EVICT-MON").0;
@@ -5659,19 +5678,35 @@ mod tests {
             }
         }
         // One more note for a different monitor evicts the oldest
-        // other-monitor note: its bump is reverted while the new note's
-        // bump lands on its own monitor.
+        // other-monitor note: the evicted monitor's generation advances
+        // monotonically (never decremented back to a value an in-flight
+        // plan may have stamped) while the new note's bump lands on its
+        // own monitor.
+        let stamped_before_eviction = other_before + MAX_PENDING_MANUAL_NOTES as u64;
         note_manual_rotation(Some("EVICT-MON"), false);
         assert_eq!(
             manual_generations_for("EVICT-OTHER").0,
-            other_before + MAX_PENDING_MANUAL_NOTES as u64 - 1,
-            "evicted other-monitor bump reverted"
+            stamped_before_eviction + 1,
+            "evicted other-monitor generation advances, never reverts"
         );
         assert_eq!(manual_generations_for("EVICT-MON").0, before + 1);
         assert_eq!(MANUAL_NOTES.lock().len(), MAX_PENDING_MANUAL_NOTES);
-        // Snapshot and batch agree: no evicted bump lingers without its
-        // note (the drained batch holds MAX-1 other notes + the new one,
-        // and the snapshot generations match exactly those counts).
+        // A sibling plan stamped with the pre-eviction routed generation is
+        // superseded, not resurrected as current by the eviction.
+        let mut stale_plan = photo_plan("EVICT-SIBLING");
+        let (sibling_gen, sibling_global) = manual_generations_for("EVICT-SIBLING");
+        stale_plan.manual_generation = sibling_gen;
+        stale_plan.manual_global_generation = sibling_global;
+        stale_plan.manual_routed_generations = vec![
+            ("EVICT-SIBLING".to_string(), sibling_gen),
+            ("EVICT-OTHER".to_string(), stamped_before_eviction),
+        ];
+        assert!(
+            !manual_generation_current_routed(&stale_plan, Some("EVICT-SIBLING")),
+            "a plan stamped before the eviction must not become current again"
+        );
+        // The drained batch holds MAX-1 other notes + the new one; the
+        // snapshot carries the monotonic post-eviction generation.
         let (notes, snapshot) = take_manual_notes_with_snapshot();
         assert_eq!(
             notes
@@ -5682,7 +5717,7 @@ mod tests {
         );
         assert_eq!(
             snapshot.per_monitor.get("EVICT-OTHER"),
-            Some(&(other_before + MAX_PENDING_MANUAL_NOTES as u64 - 1))
+            Some(&(stamped_before_eviction + 1))
         );
         assert_eq!(snapshot.per_monitor.get("EVICT-MON"), Some(&(before + 1)));
         // A queue holding only same-monitor notes never evicts one of

@@ -5,6 +5,7 @@ import React, { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { FolderInput } from 'lucide-react';
 import { open } from '@tauri-apps/plugin-dialog';
 import { useAppStore } from '../store/useAppStore';
+import { CancelledError } from '../store/feedback';
 import type { WallpaperItem } from '../types/ipc';
 
 const VIDEO_FILTER = [{ name: 'Video', extensions: ['mp4', 'webm', 'mov', 'mkv'] }];
@@ -62,6 +63,14 @@ export const LocalImport: React.FC<{
     pressTokenRef.current += 1;
   };
 
+  // A cancellation (CancelledError from the store, e.g. a tombstone-suppressed
+  // import) must stay silent: extracting only its message destroyed the
+  // instanceof identity downstream toast.error relies on, producing a
+  // spurious red "Cancelled" toast. Check identity/name BEFORE extracting.
+  const isCancelled = (err: unknown): boolean => {
+    try { if (err instanceof CancelledError) return true; } catch { /* fall through to the name check */ }
+    try { return (err as { name?: unknown } | null)?.name === 'CancelledError'; } catch { return false; }
+  };
   // A throwing parent callback must never escape the import flow (it would
   // strand the busy mark / skip the refocus): report guarded.
   const reportError = (message: string) => {
@@ -239,7 +248,7 @@ export const LocalImport: React.FC<{
           ? await open({ directory: true, multiple: false, title: 'Choose a Wallpaper Engine item folder' })
           : await open({ directory: false, multiple: false, filters: VIDEO_FILTER, title: 'Choose a video' });
       } catch (err) {
-        reportError(err instanceof Error ? err.message : String(err));
+        if (!isCancelled(err)) reportError(err instanceof Error ? err.message : String(err));
         hadTriggerFocusAtStart = true;
         return;
       }
@@ -253,7 +262,7 @@ export const LocalImport: React.FC<{
         try { onStatus?.('Copying into your library…'); } catch { /* status only */ }
         importedItem = await importLocalWallpaper(path);
       } catch (err) {
-        reportError(err instanceof Error ? err.message : String(err));
+        if (!isCancelled(err)) reportError(err instanceof Error ? err.message : String(err));
       }
       // Success callbacks OUTSIDE the import try/catch, each in its own
       // try: the import succeeded, so a throwing onImported must not be

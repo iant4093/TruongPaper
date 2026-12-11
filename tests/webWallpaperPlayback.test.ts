@@ -4,7 +4,7 @@ import { expect, it, vi } from 'vitest';
 
 const preload = readFileSync(new URL('../src-tauri/src/web-wallpaper-playback.js', import.meta.url), 'utf8');
 
-function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boolean; withEvent?: boolean; injectedToken?: string; withPreExistingShadow?: boolean; withPreExistingClosedShadow?: boolean; withWebkitAudioContext?: boolean; audioContextState?: string } = {}) {
+function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boolean; withEvent?: boolean; injectedToken?: string; withPreExistingShadow?: boolean; withPreExistingClosedShadow?: boolean; withWebkitAudioContext?: boolean; audioContextState?: string; withPreExistingIframe?: boolean } = {}) {
   const pending = new Map<number, (time: number) => void>();
   let next = 0;
   class Media extends EventTarget {
@@ -13,7 +13,17 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
     private level = 1;
     private rateLevel = 1;
     get volume() { return this.level; }
-    set volume(value) { this.level = value; }
+    // Real HTMLMediaElement volume is a restricted double [0, 1]: assigning
+    // outside throws IndexSizeError. The preload's volume trap DELEGATES
+    // out-of-range assignments to this native setter expecting the throw —
+    // a permissive fake here would silently accept them and the delegation
+    // leg below could never prove the throw propagates.
+    set volume(value: number) {
+      if (!(value >= 0 && value <= 1)) {
+        throw new DOMException(`Failed to set the 'volume' property on 'HTMLMediaElement': The volume provided (${value}) is outside the range [0, 1].`, 'IndexSizeError');
+      }
+      this.level = value;
+    }
     // The preload reads the prototype descriptor for playbackRate, so the
     // mock must expose a real accessor (not just an own field) for the
     // native-setter branch in syncRate to be exercised.
@@ -205,9 +215,21 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
     // Native reverse() negates the playback rate (a zero rate lands at
     // -1); the preload's wrap is sign-aware about exactly this, so the
     // fake must apply the same negation or the sign pin below is vacuous.
+    // The negation writes rateLevel DIRECTLY (the native internal slot),
+    // never through the JS playbackRate setter: routing it through the
+    // setter would let the preload's rate-setter TRAP do the re-sync and
+    // the reverse-wrap sign-sync leg would pass with the wrap deleted.
     reverse() {
-      this.playbackRate = this.playbackRate === 0 ? -1 : -this.playbackRate;
+      this.rateLevel = this.rateLevel === 0 ? -1 : -this.rateLevel;
       this.playState = 'running';
+    }
+    // Native WAAPI updatePlaybackRate(rate): sets the rate directly on
+    // the internal slot, bypassing the JS playbackRate setter — exactly
+    // why the preload needs its own wrap for it (the setter trap never
+    // fires). A permissive fake routing this through the setter would
+    // let the trap pass the leg with the updatePlaybackRate wrap deleted.
+    updatePlaybackRate(value?: number) {
+      if (value !== undefined) this.rateLevel = value;
     }
   }
   // Fake shadow root with capturable listeners, so a test can dispatch a
@@ -307,6 +329,12 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
     set src(value: string) { this.srcLevel = String(value); }
     setAttribute(name: string, value: string) {
       const key = String(name).toLowerCase();
+      // String-form set REPLACES any attached Attr node for the name
+      // (detaching it), like the real DOM — afterwards the old node is
+      // ownerless and removeAttributeNode(old) must throw. Mirrors the
+      // media fake above (which already detaches).
+      const prevNode = this.attrNodes.get(key);
+      if (prevNode) { try { (prevNode as { ownerElement?: unknown }).ownerElement = null; } catch {} this.attrNodes.delete(key); }
       this.attrs.set(key, String(value));
       if (key === 'src') this.srcLevel = String(value);
     }
@@ -468,10 +496,19 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
   };
   // Captured document listeners: tests dispatch real play/animationstart/
   // transitionrun events through the handlers the preload registered.
-  const docHandlers = new Map<string, Array<(event: { target: unknown }) => void>>();
+  // The capture flag is RECORDED (the preload registers these in capture
+  // phase so a page handler cannot stopPropagation first, and prunes with
+  // the matching flag on shadow roots) — a flag-blind fake could not prove
+  // the registrations are capture-phase at all.
+  const docHandlers = new Map<string, Array<{ handler: (event: { target: unknown }) => void; capture: boolean }>>();
   const document = {
-    addEventListener: vi.fn((type: string, handler: (event: { target: unknown }) => void) => {
-      docHandlers.set(type, [...(docHandlers.get(type) ?? []), handler]);
+    addEventListener: vi.fn((type: string, handler: (event: { target: unknown }) => void, options?: boolean | { capture?: boolean }) => {
+      const capture = options === true || (typeof options === 'object' && options !== null && options.capture === true);
+      docHandlers.set(type, [...(docHandlers.get(type) ?? []), { handler, capture }]);
+    }),
+    removeEventListener: vi.fn((type: string, handler: (event: { target: unknown }) => void, options?: boolean | { capture?: boolean }) => {
+      const capture = options === true || (typeof options === 'object' && options !== null && options.capture === true);
+      docHandlers.set(type, (docHandlers.get(type) ?? []).filter((h) => !(h.handler === handler && h.capture === capture)));
     }),
     getAnimations: () => animations,
     // Selector-aware: 'video, audio' sweeps reach the media pair,
@@ -553,6 +590,15 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
     preShadow = preHost.attachShadow({ mode: 'closed' });
     rootChildren.push(preHost);
   }
+  // A frame already in the document BEFORE the preload evaluates: the
+  // install-time scan (subframeWindows().forEach(syncInsertedSubframe))
+  // must sync it without any insertion record ever firing.
+  let preIframe: ReturnType<typeof makeIframe> | undefined;
+  if (opts.withPreExistingIframe) {
+    preIframe = makeIframe();
+    documentIframes.push(preIframe);
+    rootChildren.push(preIframe);
+  }
   if (opts.injectedToken !== undefined) {
     (win as unknown as Record<string, unknown>).__truongpaper_injected_host_token = opts.injectedToken;
   }
@@ -584,7 +630,7 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
     // callback BEFORE pause cancels its handle, then deliver it stale.
     pendingFrames: pending,
     FakeElement, FakeAudioContext, FakeWebkitAudioContext, FakeAnimation, FakeDateClass, FakeEventClass,
-    FakeShadowRoot, FakeMutationObserver, mutationObservers, preHost, preShadow,
+    FakeShadowRoot, FakeMutationObserver, mutationObservers, preHost, preShadow, preIframe,
     FakeAttr, FakeSourceElement, documentIframes, makeIframe,
     latestTimer() {
       return [...timerHandles.entries()].at(-1) as [number, { cb: unknown; delay?: number; args: unknown[] }] | undefined;
@@ -597,8 +643,11 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
     },
     fire(type: string, target: unknown, path?: unknown[]) {
       const event = path ? { target, composedPath: () => path } : { target };
-      for (const handler of docHandlers.get(type) ?? []) (handler as (e: unknown) => void)(event);
+      for (const entry of docHandlers.get(type) ?? []) (entry.handler as (e: unknown) => void)(event);
     },
+    // Live document-listener registry (type -> [{handler, capture}]): lets
+    // a test assert the preload's registrations are capture-phase.
+    documentListeners: docHandlers,
     frame(time: number) {
       for (const [id, callback] of [...pending]) {
         if (pending.delete(id)) callback(time);
@@ -609,7 +658,8 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
 
 it('freezes canvas frames, animations and playing media, then resumes the same work', async () => {
   const { win, frame, playing, idle, animation } = page();
-  const draw = vi.fn();
+  const drawReceivers: unknown[] = [];
+  const draw = vi.fn(function (this: unknown) { drawReceivers.push(this); });
   const cancelled = vi.fn();
   await playing.play();
   win.requestAnimationFrame(draw);
@@ -624,6 +674,10 @@ it('freezes canvas frames, animations and playing media, then resumes the same w
   win.__truongpaper_set_paused(false);
   frame(200);
   expect(draw).toHaveBeenCalledExactlyOnceWith(200);
+  // The delivered frame callback runs with `this` === window (the spec's
+  // callback receiver), via the preload's .call(window, ...) — a plain
+  // callback(time) invocation would leave `this` undefined/global here.
+  expect(drawReceivers).toEqual([win]);
   expect(cancelled).not.toHaveBeenCalled();
   expect(animation.playState).toBe('running');
   expect(playing.paused).toBe(false);
@@ -850,6 +904,19 @@ it('Attr node fakes throw for REUSED and DETACHED nodes (real DOM attachment sem
   expect(() => idle.setAttributeNode(sourceNode)).toThrow(/already in use/);
   expect(() => source.removeAttributeNode({ name: 'src', value: 'other.mp4' })).toThrow(/not associated/);
   expect(source.removeAttributeNode(sourceNode)).toBe(sourceNode);
+  // String-form setAttribute DETACHES the previously attached Attr node
+  // (real DOM replacement): afterwards the old node is ownerless and
+  // removeAttributeNode(old) throws instead of removing the new value.
+  const source2 = new p.FakeSourceElement();
+  source2.parentNode = idle;
+  const replacedNode = { name: 'src', value: 'one.mp4' };
+  source2.setAttributeNode(replacedNode);
+  expect((replacedNode as { ownerElement?: unknown }).ownerElement).toBe(source2);
+  source2.setAttribute('src', 'two.mp4');
+  expect((replacedNode as { ownerElement?: unknown }).ownerElement).toBeNull();
+  expect(() => source2.removeAttributeNode(replacedNode)).toThrow(/not associated/);
+  expect(source2.src).toBe('two.mp4');
+  expect(source2.getAttribute('src')).toBe('two.mp4');
 });
 
 it('Attr value writes and <source> src swaps while paused discard the deferred play (Attr/HTMLSourceElement wraps)', async () => {
@@ -1214,27 +1281,49 @@ it('direct Animation play()/reverse() while paused re-pauses and rate-syncs', ()
   expect(sub).toBeInstanceOf(p.FakeAnimation);
   expect(sub.playState).toBe('paused');
   expect(sub.playbackRate).toBe(2);
-  // Zero-rate reverse at host rate 1: native reverse lands at -1, and
-  // with rate === 1 the wrap leaves the rate alone — direction kept.
+  // Native-reverse isolation: seed a NON-host raw rate directly on the
+  // native slot (rateLevel), bypassing the playbackRate setter trap.
+  // The fake reverse() negates that raw slot directly too, so the ONLY
+  // thing that can restore the host magnitude afterwards is the
+  // play/reverse WRAP's own sign sync — with the wrap deleted this
+  // would stay at the raw -5 instead of landing on -2.
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 });
+  win.__truongpaper_set_paused(true);
+  const iso = new Anim({}, undefined, { id: 'reverse-isolation-anim' });
+  // Seed AFTER the pause sweep (which would itself re-sync the rate):
+  (iso as unknown as { rateLevel: number }).rateLevel = 5; // native slot, no trap
+  iso.reverse();
+  expect(iso.playbackRate).toBe(-2); // wrap sync: magnitude 2, sign from native -5
+  expect(iso.playState).toBe('paused');
+  win.__truongpaper_set_paused(false);
+  // Zero-rate reverse at host rate 1: seed the raw slot to a genuine 0
+  // (direct write — `anim.playbackRate = 0` would route through the
+  // setter trap, which immediately re-syncs 0 back to the host rate 1
+  // and the zero sign branch would never actually execute). Native
+  // reverse lands at -1; with rate === 1 the wrap leaves the rate
+  // alone — direction kept.
   win.__truongpaper_apply_web_adjustments({ playbackSpeed: 1 });
   win.__truongpaper_set_paused(false);
   win.__truongpaper_set_paused(true);
   const zero = new Anim({}, undefined, { id: 'zero-anim' });
   expect(zero.playState).toBe('paused');
-  zero.playbackRate = 0;
+  (zero as unknown as { rateLevel: number }).rateLevel = 0;
+  expect(zero.playbackRate).toBe(0);
   zero.reverse();
   expect(zero.playbackRate).toBe(-1);
   expect(zero.playState).toBe('paused');
   win.__truongpaper_set_paused(false);
-  // Zero-rate reverse at host rate 2 (sign-sync): native reverse lands at
-  // -1, and the wrap must overwrite only the MAGNITUDE — playbackRate -2
-  // (not +2, not the leftover -1) — while re-pausing immediately.
+  // Zero-rate reverse at host rate 2 (sign-sync): starting from a
+  // genuine raw 0, native reverse lands at -1, and the wrap must
+  // overwrite only the MAGNITUDE — playbackRate -2 (not +2, not the
+  // leftover -1) — while re-pausing immediately.
   win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 });
   win.__truongpaper_set_paused(true);
   const zero2 = new Anim({}, undefined, { id: 'zero-rate2-anim' });
   expect(zero2.playState).toBe('paused');
   expect(zero2.playbackRate).toBe(2);
-  zero2.playbackRate = 0;
+  (zero2 as unknown as { rateLevel: number }).rateLevel = 0;
+  expect(zero2.playbackRate).toBe(0);
   zero2.reverse();
   expect(zero2.playbackRate).toBe(-2);
   expect(zero2.playState).toBe('paused');
@@ -1275,6 +1364,45 @@ it('playbackRate setter traps install on real prototype accessors: script assign
   expect(anim.playbackRate).toBe(5);
   idle.playbackRate = 5;
   expect(idle.playbackRate).toBe(5);
+});
+
+it('updatePlaybackRate is wrapped: host-rate escape while paused or rate≠1 re-syncs magnitude (sign preserved); unpaused rate-1 passes through; reveal exempt', () => {
+  const p = page();
+  const { win } = p;
+  // Wrap installed on the prototype (the fake now exposes a real native
+  // updatePlaybackRate, so the preload's install guard passes).
+  const proto = p.FakeAnimation.prototype as unknown as Record<string, unknown>;
+  expect(typeof proto.updatePlaybackRate).toBe('function');
+  expect((proto.updatePlaybackRate as { __truongpaperWrapped?: boolean }).__truongpaperWrapped).toBe(true);
+  const el = new p.FakeElement();
+  // Paused, host rate 1: updatePlaybackRate bypasses the setter trap, so
+  // only the wrap can pull the escaped rate back to the host magnitude.
+  win.__truongpaper_set_paused(true);
+  const anim = el.animate({}, { id: 'upd-rate-anim' });
+  expect(anim.playState).toBe('paused');
+  anim.updatePlaybackRate(7);
+  expect(anim.playbackRate).toBe(1); // wrap re-synced magnitude to host rate 1
+  anim.updatePlaybackRate(-7);
+  expect(anim.playbackRate).toBe(-1); // sign preserved, magnitude = host rate
+  // Unpaused but host rate 2: the wrap still fires (rate !== 1 branch).
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 });
+  win.__truongpaper_set_paused(false);
+  expect(anim.playbackRate).toBe(-2); // sign kept from the -7 above; magnitude re-synced to host 2
+  anim.updatePlaybackRate(7);
+  expect(anim.playbackRate).toBe(2);
+  anim.updatePlaybackRate(-7);
+  expect(anim.playbackRate).toBe(-2);
+  // Unpaused at host rate 1: pass-through, the assigned rate stands.
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 1 });
+  anim.updatePlaybackRate(7);
+  expect(anim.playbackRate).toBe(7);
+  // Reveal animation is EXEMPT from the updatePlaybackRate wrap too.
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 });
+  win.__truongpaper_set_paused(true);
+  const revealAnim = el.animate({}, { id: 'truongpaper-reveal' });
+  revealAnim.updatePlaybackRate(7);
+  expect(revealAnim.playbackRate).toBe(7);
+  win.__truongpaper_set_paused(false);
 });
 
 it('Animation constructor form (keyframes, timeline, {id}): multi-arg forwarding verbatim into the native fake, subclass new.target preserved', () => {
@@ -1421,6 +1549,37 @@ it('scales a wallpaper’s own media mix and Web Audio output without changing p
   expect(master.gain.value).toBe(0);
   node.disconnect(context.destination);
   expect(AudioNode.nativeDisconnect).toHaveBeenCalledWith(master);
+});
+
+it('media volume trap DELEGATES out-of-range assignments to the native setter, which throws IndexSizeError (project level unchanged)', async () => {
+  const { win, playing } = page();
+  win.__truongpaper_set_volume(0.25);
+  playing.volume = 0.6; // in-range: trap stores the project level
+  await playing.play();
+  expect(playing.volume).toBe(0.6);
+  expect(playing.outputLevel()).toBeCloseTo(0.15);
+  // Out-of-range HIGH: the trap delegates to the native setter, whose
+  // restricted-double range check throws — the throw must propagate to
+  // the assigning script (not be swallowed/clamped by the trap), and
+  // neither the project level nor the output changes.
+  let thrownHigh: unknown;
+  try { playing.volume = 2; } catch (e) { thrownHigh = e; }
+  expect((thrownHigh as Error).name).toBe('IndexSizeError');
+  expect((thrownHigh as Error).message).toMatch(/outside the range \[0, 1\]/);
+  expect(playing.volume).toBe(0.6);
+  expect(playing.outputLevel()).toBeCloseTo(0.15);
+  // Out-of-range LOW: same delegation throw.
+  let thrownLow: unknown;
+  try { playing.volume = -0.1; } catch (e) { thrownLow = e; }
+  expect((thrownLow as Error).name).toBe('IndexSizeError');
+  expect(playing.volume).toBe(0.6);
+  // Boundary values are in-range and store normally through the trap.
+  playing.volume = 1;
+  expect(playing.volume).toBe(1);
+  expect(playing.outputLevel()).toBeCloseTo(0.25);
+  playing.volume = 0;
+  expect(playing.volume).toBe(0);
+  expect(playing.outputLevel()).toBe(0);
 });
 
 it('connect() to a non-destination passes through, disconnect() with no args passes through, and a closed context drops its master node', () => {
@@ -3261,6 +3420,100 @@ it('iframe insertion/load sync: the RETAINED load handler re-applies paused/volu
   expect(freshWindow.__truongpaper_set_paused as ReturnType<typeof vi.fn>).toHaveBeenCalledWith('test-host-token', true);
   expect(freshWindow.__truongpaper_set_volume as ReturnType<typeof vi.fn>).toHaveBeenCalledWith('test-host-token', 0.9);
   expect(freshWindow.__truongpaper_apply_web_adjustments as ReturnType<typeof vi.fn>).toHaveBeenCalledWith('test-host-token', expect.objectContaining({ playbackSpeed: 3 }));
+  win.__truongpaper_set_paused(false);
+});
+
+it('preload registers its document play/animationstart/transitionrun listeners in CAPTURE phase', () => {
+  const p = page();
+  // The fake records the capture flag per registration: the preload must
+  // listen in capture phase so a page handler cannot stopPropagation the
+  // event before the host pause sweep sees it. A flag-blind fake (the
+  // previous harness) accepted bubble registrations indistinguishable.
+  for (const type of ['play', 'animationstart', 'transitionrun']) {
+    const entries = p.documentListeners.get(type) ?? [];
+    expect(entries.length, type).toBeGreaterThan(0);
+    expect(entries.every((e) => e.capture), `${type} registrations all capture=true`).toBe(true);
+  }
+});
+
+it('nested iframe insertion: wrapper-subtree, open-shadow and closed-shadow frames sync from the insertion walk (deduped)', () => {
+  const p = page();
+  const { win } = p;
+  win.__truongpaper_set_paused(true);
+  win.__truongpaper_set_volume(0.4);
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2, brightness: 0.5 });
+  const expectSynced = (frame: ReturnType<typeof p.makeIframe>, label: string) => {
+    expect(frame.loadHandlerCount(), label).toBe(1);
+    expect(frame.state?.paused, label).toBe(true);
+    expect(frame.state?.volume, label).toBe(0.4);
+    expect(frame.state?.adjustments, label).toMatchObject({ playbackSpeed: 2, brightness: 0.5 });
+  };
+  // Wrapper subtree: frame is a GRANDchild (wrapper > inner > frame) —
+  // only the recursive insertion walk reaches it; a querySelectorAll on
+  // the added node alone (or a direct-child check) would miss it.
+  const wrappedFrame = p.makeIframe();
+  const innerWrap = new p.FakeElement();
+  innerWrap.children.push(wrappedFrame);
+  const wrapper = new p.FakeElement();
+  wrapper.children.push(innerWrap);
+  p.mutationObservers[0].cb([{ addedNodes: [wrapper] }]);
+  expectSynced(wrappedFrame, 'wrapper-subtree frame');
+  // Open shadow subtree: host > shadow root > wrap > frame.
+  const shadowHost = new p.FakeElement();
+  const openShadow = shadowHost.attachShadow({ mode: 'open' });
+  const shadowFrame = p.makeIframe();
+  const shadowWrap = new p.FakeElement();
+  shadowWrap.children.push(shadowFrame);
+  openShadow.elements.push(shadowWrap);
+  p.mutationObservers[0].cb([{ addedNodes: [shadowHost] }]);
+  expectSynced(shadowFrame, 'open-shadow frame');
+  // Closed shadow subtree: host.shadowRoot is null, reached only through
+  // the wired closed-root registry the insertion walk consults.
+  const closedHost = new p.FakeElement();
+  const closedShadow = closedHost.attachShadow({ mode: 'closed' });
+  expect(closedHost.shadowRoot).toBeNull();
+  const closedFrame = p.makeIframe();
+  closedShadow.elements.push(closedFrame);
+  p.mutationObservers[0].cb([{ addedNodes: [closedHost] }]);
+  expectSynced(closedFrame, 'closed-shadow frame');
+  // Dedupe: re-reporting the same insertions in a later batch must not
+  // re-register the load handler or re-apply (syncedSubframes guard).
+  p.mutationObservers[0].cb([{ addedNodes: [wrapper] }, { addedNodes: [shadowHost] }]);
+  expect(wrappedFrame.loadHandlerCount()).toBe(1);
+  expect(shadowFrame.loadHandlerCount()).toBe(1);
+  win.__truongpaper_set_paused(false);
+});
+
+it('init-time sync: a frame present BEFORE the preload ran is synced at install, then follows host state and navigation', () => {
+  const p = page(true, { withPreExistingIframe: true });
+  const { win } = p;
+  const frame = p.preIframe!;
+  expect(frame).toBeTruthy();
+  // Install-time scan synced it with the preload's DEFAULTS (unpaused,
+  // master volume 0, no adjustments yet) and retained the load handler —
+  // no insertion record ever fired for this frame.
+  expect(frame.loadHandlerCount()).toBe(1);
+  expect(frame.state).toEqual({ paused: false, volume: 0, adjustments: undefined });
+  // At install the host token is not locked yet (null — the harness
+  // authenticates after the preload evaluates), so the init-time sync
+  // calls with a null token; host-state propagations after that carry
+  // the real token (asserted on the navigated window below).
+  expect(frame.contentWindow.__truongpaper_set_paused as ReturnType<typeof vi.fn>)
+    .toHaveBeenCalledWith(null, false);
+  // Host changes propagate to the init-synced frame like any synced one.
+  win.__truongpaper_set_paused(true);
+  win.__truongpaper_set_volume(0.7);
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 3 });
+  expect(frame.state?.paused).toBe(true);
+  expect(frame.state?.volume).toBe(0.7);
+  expect(frame.state?.adjustments).toMatchObject({ playbackSpeed: 3 });
+  // Navigation re-syncs via the handler retained at init.
+  const freshWindow = frame.replaceContentWindow();
+  frame.fireLoad();
+  expect(frame.state?.paused).toBe(true);
+  expect(frame.state?.volume).toBe(0.7);
+  expect(frame.state?.adjustments).toMatchObject({ playbackSpeed: 3 });
+  expect(freshWindow.__truongpaper_set_paused as ReturnType<typeof vi.fn>).toHaveBeenCalledWith('test-host-token', true);
   win.__truongpaper_set_paused(false);
 });
 

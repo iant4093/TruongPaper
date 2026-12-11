@@ -47,7 +47,8 @@ fn vs_main(v: VsIn) -> VsOut {
     // interpolated inf/NaN across the quad before the fragment stage ran.
     let product = v.color * u.color;
     let clamped = clamp(product, vec4<f32>(-65504.0), vec4<f32>(65504.0));
-    out.color = select(vec4<f32>(0.0), clamped, clamped == clamped);
+    // Pre-clamp NaN test: clamp(NaN) lowers to the low bound, never NaN.
+    out.color = select(vec4<f32>(0.0), clamped, product == product);
     out.rot = vec2<f32>(c, s);
     return out;
 }
@@ -92,6 +93,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // headroom for a following additive draw; see `blend_bounded_wgsl`),
     // NaN components to 0 (clamp alone propagates NaN, hence the select).
     let rgb_clamped = clamp(scene.rgb, vec3<f32>(-32752.0), vec3<f32>(32752.0));
-    let rgb = select(vec3<f32>(0.0), rgb_clamped, rgb_clamped == rgb_clamped);
+    let rgb = select(vec3<f32>(0.0), rgb_clamped, scene.rgb == scene.rgb);
     return vec4<f32>(rgb, strength);
 }

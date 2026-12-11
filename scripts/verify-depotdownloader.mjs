@@ -182,10 +182,12 @@ function machoThinHash(bytes) {
         copy.fill(0, offset + 24, offset + 56);
       }
     } else if (cmd === 0x1d) { // LC_CODE_SIGNATURE {dataoff, datasize}
+      if (cmdsize < 16) fail('LC_CODE_SIGNATURE is too small for its fields');
       if (signature) fail('duplicate LC_CODE_SIGNATURE');
       signature = { off: copy.readUInt32LE(offset + 8), size: copy.readUInt32LE(offset + 12) };
       copy.fill(0, offset + 8, offset + 16);
     } else if (cmd === 0x2b) { // LC_DYLIB_CODE_SIGN_DRS {dataoff, datasize}
+      if (cmdsize < 16) fail('LC_DYLIB_CODE_SIGN_DRS is too small for its fields');
       const drsOff = copy.readUInt32LE(offset + 8);
       const drsSize = copy.readUInt32LE(offset + 12);
       copy.fill(0, offset + 8, offset + 16);

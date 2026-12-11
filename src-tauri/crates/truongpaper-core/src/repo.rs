@@ -523,7 +523,12 @@ pub fn try_remove_cached_photo_files(path: &Path) -> bool {
 /// (favorites are never chosen, orphans have no candidate row), so counting
 /// them inflated `bytes_to_free` and evicted extra photos for room that
 /// freeing a candidate could never reclaim. The row set matches
-/// [`evictable_cache_bytes`]' basis.
+/// [`evictable_cache_bytes`]' basis. (A sidecar surviving a partially-failed
+/// eviction in the *same* evictor call is carried into that call's re-plans
+/// explicitly — see `unfreed_sibling_bytes` in
+/// `plan_cache_eviction_excluding` — rather than by counting rows already
+/// marked evicted here, whose long-orphaned sidecars eviction can no longer
+/// free.)
 fn preview_files_bytes(conn: &Connection, app_data_dir: &Path) -> CoreResult<u64> {
     let mut stmt = conn
         .prepare("SELECT file_path FROM photos_cache WHERE file_present = 1 AND is_favorite = 0")?;
@@ -625,6 +630,37 @@ fn kept_bytes_by_path(conn: &Connection, app_data_dir: &Path) -> CoreResult<Hash
         .query_map([], |r| r.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(kept_bytes_for_paths(&paths, app_data_dir))
+}
+
+/// Bytes of a final file's sidecars (preview + fingerprint + every kept
+/// replacement) still on disk *right now*. Used after a removal that deleted
+/// the final file but left a sibling behind: the row is marked evicted, so
+/// the sibling drops out of the `file_present = 1` budget totals on the next
+/// plan even though its bytes were credited but never freed (phantom-freed).
+/// The evictors carry this amount into their re-plans for the rest of the
+/// call so later candidates are selected to cover the still-occupied bytes.
+fn surviving_sibling_bytes(full_path: &Path) -> u64 {
+    let mut total = preview_sidecar_bytes(full_path);
+    let (Some(parent), Some(final_name)) = (
+        full_path.parent().filter(|p| !p.as_os_str().is_empty()),
+        full_path.file_name().and_then(|n| n.to_str()),
+    ) else {
+        return total;
+    };
+    if let Ok(entries) = std::fs::read_dir(parent) {
+        for entry in entries.flatten() {
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            let Some(rest) = name.strip_prefix(final_name) else {
+                continue;
+            };
+            if rest == ".kept" || rest.starts_with(".kept-") {
+                total = total.saturating_add(entry.metadata().map(|m| m.len()).unwrap_or(0));
+            }
+        }
+    }
+    total
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1504,6 +1540,7 @@ pub fn plan_cache_eviction(
         max_cache_bytes,
         currently_displayed_ids,
         &[],
+        0,
     )
 }
 
@@ -1512,7 +1549,11 @@ pub fn plan_cache_eviction(
 /// they are never chosen again). Both evictors re-plan with the ids whose
 /// removal already failed (or that turned out unclaimable) excluded, so
 /// selection continues past them within the same call instead of
-/// stopping short of the budget.
+/// stopping short of the budget. `unfreed_sibling_bytes` carries the
+/// preview/kept bytes of candidates whose final file was removed but whose
+/// sibling survived (and whose row was therefore marked evicted, dropping
+/// the sibling out of the `file_present = 1` totals): counted here so the
+/// re-plan does not phantom-free bytes that are still on disk.
 fn plan_cache_eviction_excluding(
     conn: &Connection,
     app_data_dir: &Path,
@@ -1520,6 +1561,7 @@ fn plan_cache_eviction_excluding(
     max_cache_bytes: u64,
     currently_displayed_ids: &[String],
     excluded_ids: &[String],
+    unfreed_sibling_bytes: u64,
 ) -> CoreResult<Vec<(String, PathBuf)>> {
     // Kept replacements hold real bytes no DB row accounts for: count them toward
     // the budget so they cannot squat outside it, restricted to non-favorite
@@ -1536,7 +1578,8 @@ fn plan_cache_eviction_excluding(
         .fold(0u64, |total, bytes| total.saturating_add(*bytes));
     let current_bytes = evictable_cache_bytes(conn)?
         .saturating_add(kept_total)
-        .saturating_add(preview_files_bytes(conn, app_data_dir)?);
+        .saturating_add(preview_files_bytes(conn, app_data_dir)?)
+        .saturating_add(unfreed_sibling_bytes);
     if current_bytes.saturating_add(incoming_bytes) <= max_cache_bytes {
         return Ok(Vec::new());
     }
@@ -1612,6 +1655,11 @@ pub fn evict_old_cached_files_preserving_history(
     // exactly the failed candidate's bytes.
     let mut excluded_ids: Vec<String> = Vec::new();
     let mut evicted: Vec<String> = Vec::new();
+    // Preview/kept bytes credited by a plan whose removal deleted the final
+    // file but left the sibling behind: the row is marked evicted, so the
+    // sibling leaves the present-row totals on the re-plan although its
+    // bytes were never freed. Carry them into every later plan in this call.
+    let mut unfreed_sibling_bytes: u64 = 0;
     loop {
         let plan = plan_cache_eviction_excluding(
             conn,
@@ -1620,6 +1668,7 @@ pub fn evict_old_cached_files_preserving_history(
             max_cache_bytes,
             currently_displayed_ids,
             &excluded_ids,
+            unfreed_sibling_bytes,
         )?;
         if plan.is_empty() {
             break;
@@ -1645,6 +1694,8 @@ pub fn evict_old_cached_files_preserving_history(
                     "photo cache eviction removed {} but a sibling survived; marking its row evicted",
                     path.display()
                 );
+                unfreed_sibling_bytes =
+                    unfreed_sibling_bytes.saturating_add(surviving_sibling_bytes(&path));
                 mark_file_evicted(conn, &id)?;
                 excluded_ids.push(id.clone());
                 evicted.push(id);
@@ -1673,6 +1724,10 @@ pub fn evict_old_cached_files_preserving_history_unlocked(
     // exactly the failed candidate's bytes.
     let mut excluded_ids: Vec<String> = Vec::new();
     let mut evicted: Vec<String> = Vec::new();
+    // See the locked evictor: preview/kept bytes of a final-gone/sibling-
+    // survived removal are credited but never freed, and the evicted row
+    // drops them from the present-row totals — carry them into re-plans.
+    let mut unfreed_sibling_bytes: u64 = 0;
     loop {
         let plan = {
             let conn = db.lock();
@@ -1683,6 +1738,7 @@ pub fn evict_old_cached_files_preserving_history_unlocked(
                 max_cache_bytes,
                 currently_displayed_ids,
                 &excluded_ids,
+                unfreed_sibling_bytes,
             )?
         };
         if plan.is_empty() {
@@ -1749,6 +1805,8 @@ pub fn evict_old_cached_files_preserving_history_unlocked(
                         "photo cache eviction removed {} but a sibling survived; leaving its row evicted",
                         path.display()
                     );
+                    unfreed_sibling_bytes =
+                        unfreed_sibling_bytes.saturating_add(surviving_sibling_bytes(&path));
                     excluded_ids.push(id.clone());
                     evicted.push(id);
                 }
@@ -1960,6 +2018,32 @@ pub fn list_blacklist(conn: &Connection) -> CoreResult<Vec<BlacklistEntry>> {
 // Saved albums
 // ---------------------------------------------------------------------------------------------
 
+/// Every stored saved-album slug, oldest first.
+fn all_saved_album_slugs(conn: &Connection) -> CoreResult<Vec<String>> {
+    let mut stmt =
+        conn.prepare("SELECT album_slug FROM saved_albums ORDER BY added_at, album_slug")?;
+    let slugs = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(slugs)
+}
+
+/// Stored slugs denoting the same album as `slug` under canonicalization
+/// (`parse_album_slug`): the exact slug plus every legacy non-canonical
+/// spelling that parses to the same canonical slug (e.g. `Cape-Horn` for
+/// `cape-horn`). An unparseable input matches only its exact spelling.
+fn equivalent_saved_album_slugs(conn: &Connection, slug: &str) -> CoreResult<Vec<String>> {
+    let canonical = parse_album_slug(slug);
+    Ok(all_saved_album_slugs(conn)?
+        .into_iter()
+        .filter(|stored| {
+            stored == slug
+                || (canonical.is_some()
+                    && parse_album_slug(stored).as_deref() == canonical.as_deref())
+        })
+        .collect())
+}
+
 /// Inserts or refreshes a saved album and (re-)enables it.
 pub fn upsert_saved_album(conn: &Connection, album: &SavedAlbumUpsert) -> CoreResult<()> {
     if parse_album_slug(&album.album_slug).as_deref() != Some(album.album_slug.as_str()) {
@@ -1967,6 +2051,34 @@ pub fn upsert_saved_album(conn: &Connection, album: &SavedAlbumUpsert) -> CoreRe
             "invalid album slug: {}",
             album.album_slug
         )));
+    }
+    // Legacy rows can carry a non-canonical spelling of this slug (`Cape-Horn`
+    // for `cape-horn`): the exact-primary-key upsert below would insert a
+    // second row beside it, leaving both spellings enabled (and disabling the
+    // canonical one would leave the legacy row rotating). Merge them first:
+    // rename the oldest legacy row onto the canonical slug when no canonical
+    // row exists yet (preserving its `added_at`), and delete every other
+    // equivalent spelling, so exactly one row denotes the album afterwards.
+    {
+        let canonical_exists = all_saved_album_slugs(conn)?.contains(&album.album_slug);
+        let legacy: Vec<String> = equivalent_saved_album_slugs(conn, &album.album_slug)?
+            .into_iter()
+            .filter(|stored| stored != &album.album_slug)
+            .collect();
+        for (index, legacy_slug) in legacy.iter().enumerate() {
+            let renamed = index == 0
+                && !canonical_exists
+                && conn.execute(
+                    "UPDATE saved_albums SET album_slug = ?1 WHERE album_slug = ?2",
+                    params![album.album_slug, legacy_slug],
+                )? > 0;
+            if !renamed {
+                conn.execute(
+                    "DELETE FROM saved_albums WHERE album_slug = ?1",
+                    params![legacy_slug],
+                )?;
+            }
+        }
     }
     conn.execute(
         "INSERT INTO saved_albums (
@@ -2000,25 +2112,36 @@ pub fn upsert_saved_album(conn: &Connection, album: &SavedAlbumUpsert) -> CoreRe
     Ok(())
 }
 
-/// Enables / disables an album in the rotation pool.
+/// Enables / disables an album in the rotation pool. Every row denoting the
+/// same album under canonicalization is updated, so disabling by the canonical
+/// slug cannot leave a legacy non-canonical spelling rotating (and vice versa).
 pub fn set_album_enabled(conn: &Connection, album_slug: &str, enabled: bool) -> CoreResult<()> {
-    conn.execute(
-        "UPDATE saved_albums SET is_enabled = ?1 WHERE album_slug = ?2",
-        params![i32::from(enabled), album_slug],
-    )?;
+    for stored in equivalent_saved_album_slugs(conn, album_slug)? {
+        conn.execute(
+            "UPDATE saved_albums SET is_enabled = ?1 WHERE album_slug = ?2",
+            params![i32::from(enabled), stored],
+        )?;
+    }
     Ok(())
 }
 
-/// Removes a saved album (cached photos and history are kept).
+/// Removes a saved album (cached photos and history are kept). Every row
+/// denoting the same album under canonicalization is removed, so a legacy
+/// spelling cannot resurrect the album after the canonical row is deleted.
 pub fn remove_saved_album(conn: &Connection, album_slug: &str) -> CoreResult<()> {
-    conn.execute(
-        "DELETE FROM saved_albums WHERE album_slug = ?1",
-        params![album_slug],
-    )?;
+    for stored in equivalent_saved_album_slugs(conn, album_slug)? {
+        conn.execute(
+            "DELETE FROM saved_albums WHERE album_slug = ?1",
+            params![stored],
+        )?;
+    }
     Ok(())
 }
 
-/// Slugs of albums included in the active multi-album rotation pool.
+/// Slugs of albums included in the active multi-album rotation pool. Slugs
+/// are canonicalized (`parse_album_slug`) and deduped: a legacy non-canonical
+/// row and a canonical row for the same album contribute one canonical slug
+/// (unparseable stored slugs pass through verbatim, as before).
 pub fn list_enabled_album_slugs(conn: &Connection) -> CoreResult<Vec<String>> {
     let mut stmt = conn.prepare(
         "SELECT album_slug FROM saved_albums WHERE is_enabled = 1 ORDER BY added_at, album_slug",
@@ -2026,7 +2149,14 @@ pub fn list_enabled_album_slugs(conn: &Connection) -> CoreResult<Vec<String>> {
     let slugs = stmt
         .query_map([], |r| r.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(slugs)
+    let mut out: Vec<String> = Vec::new();
+    for slug in slugs {
+        let canonical = parse_album_slug(&slug).unwrap_or(slug);
+        if !out.contains(&canonical) {
+            out.push(canonical);
+        }
+    }
+    Ok(out)
 }
 
 /// All saved albums, oldest first.
@@ -3318,5 +3448,89 @@ mod tests {
 
         remove_saved_album(&conn, "cape-horn-11-7").unwrap();
         assert!(list_saved_albums(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn saved_album_upsert_dedupes_legacy_noncanonical_spellings() {
+        let conn = db();
+        let insert_row = |slug: &str, title: &str, added_at: i64| {
+            conn.execute(
+                "INSERT INTO saved_albums (album_slug, title, description, category,
+                    album_url, cover_thumbnail_url, cover_blurhash, image_count,
+                    is_enabled, added_at)
+                 VALUES (?1, ?2, NULL, NULL, '', NULL, NULL, NULL, 1, ?3)",
+                params![slug, title, added_at],
+            )
+            .unwrap();
+        };
+        // A legacy row under a non-canonical spelling only.
+        insert_row("Cape-Horn-11-7", "Legacy", 5);
+        let album = SavedAlbumUpsert {
+            album_slug: "cape-horn-11-7".into(),
+            title: "Cape Horn 11-7".into(),
+            description: None,
+            category: None,
+            album_url: "https://iantruongphotography.com/album/cape-horn-11-7".into(),
+            cover_thumbnail_url: None,
+            cover_blurhash: None,
+            image_count: None,
+            added_at: 99,
+        };
+        upsert_saved_album(&conn, &album).unwrap();
+        let rows = list_saved_albums(&conn).unwrap();
+        assert_eq!(rows.len(), 1, "legacy spelling merged, no duplicate row");
+        assert_eq!(rows[0].album_slug, "cape-horn-11-7");
+        assert_eq!(
+            rows[0].added_at, 5,
+            "legacy added_at preserved by the rename"
+        );
+
+        // A second legacy spelling beside the canonical row: the enabled list
+        // dedupes to one canonical slug, and disabling by canonical slug
+        // disables every equivalent row.
+        insert_row("CAPE-HORN-11-7", "Legacy 2", 6);
+        assert_eq!(
+            list_enabled_album_slugs(&conn).unwrap(),
+            vec!["cape-horn-11-7".to_string()]
+        );
+        set_album_enabled(&conn, "cape-horn-11-7", false).unwrap();
+        assert!(list_enabled_album_slugs(&conn).unwrap().is_empty());
+
+        // Re-adding under the canonical slug dedupes physically to one row.
+        upsert_saved_album(&conn, &album).unwrap();
+        let rows = list_saved_albums(&conn).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].album_slug, "cape-horn-11-7");
+        assert!(rows[0].is_enabled);
+    }
+
+    #[test]
+    fn eviction_replans_past_a_surviving_preview_sibling() {
+        let mut conn = db();
+        let dir = TempDir::new();
+        add(&conn, &dir, &photo("a", "s", 4000, 3000, 10, 0));
+        add(&conn, &dir, &photo("b", "s", 4000, 3000, 100, 1));
+        for id in ["a", "b"] {
+            mark_photo_shown(&mut conn, id).unwrap();
+        }
+        for (id, shown_at) in [("a", 1), ("b", 2)] {
+            conn.execute(
+                "UPDATE photos_cache SET last_shown_at = ?1 WHERE id = ?2",
+                params![shown_at, id],
+            )
+            .unwrap();
+        }
+        // `a`'s preview is a directory: its removal fails, so evicting `a`
+        // frees the final file but leaves the preview sibling behind.
+        std::fs::create_dir(dir.0.join("wallpapers/photos/a.preview-v1.jpg")).unwrap();
+
+        // Budget 100: finals (110) + a's preview directory size exceed it by
+        // exactly a's credit (10 + preview), so the first plan selects only
+        // `a`. The re-plan must still count the surviving preview and go on
+        // to evict `b` instead of phantom-freeing the preview bytes.
+        let evicted =
+            evict_old_cached_files_preserving_history(&conn, &dir.0, 0, 100, &[]).unwrap();
+        assert_eq!(evicted, vec!["a".to_string(), "b".to_string()]);
+        assert!(dir.0.join("wallpapers/photos/a.preview-v1.jpg").exists());
     }
 }

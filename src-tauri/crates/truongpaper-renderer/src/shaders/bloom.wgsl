@@ -69,7 +69,9 @@ fn fs_threshold_downsample(in: VsOut) -> @location(0) vec4<f32> {
     // an infinite luminance) clamp to the f16 range instead of storing Inf.
     let scaled = c * knee;
     let clamped = clamp(scaled, vec3<f32>(-65504.0), vec3<f32>(65504.0));
-    let safe = select(vec3<f32>(0.0), clamped, clamped == clamped);
+    // Test the PRE-clamp value: under fmin(fmax()) lowering clamp(NaN) is
+    // the low bound (not NaN), so a post-clamp test would never fire.
+    let safe = select(vec3<f32>(0.0), clamped, scaled == scaled);
     return vec4<f32>(safe, 1.0);
 }
 
@@ -84,7 +86,7 @@ fn fs_downsample_blur(in: VsOut) -> @location(0) vec4<f32> {
     // Clamp each blur stage's sum to the f16 range (NaN -> 0): taps at the
     // f16 max summed in f32 overflow the half-float target on store.
     let clamped = clamp(c, vec3<f32>(-65504.0), vec3<f32>(65504.0));
-    let safe = select(vec3<f32>(0.0), clamped, clamped == clamped);
+    let safe = select(vec3<f32>(0.0), clamped, c == c);
     return vec4<f32>(safe, 1.0);
 }
 
@@ -101,7 +103,7 @@ fn fs_blur(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
     let clamped = clamp(c, vec3<f32>(-65504.0), vec3<f32>(65504.0));
-    let safe = select(vec3<f32>(0.0), clamped, clamped == clamped);
+    let safe = select(vec3<f32>(0.0), clamped, c == c);
     return vec4<f32>(safe, 1.0);
 }
 
@@ -110,8 +112,9 @@ fn fs_combine(in: VsOut) -> @location(0) vec4<f32> {
     let bloom = textureSample(src_tex, src_sampler, in.uv).rgb;
     // Saturate to the f16 range: a huge strength (or bloom) product would
     // otherwise store infinity into the scene target.
-    let clamped = clamp(bloom * u.strength, vec3<f32>(-65504.0), vec3<f32>(65504.0));
-    let scaled = select(vec3<f32>(0.0), clamped, clamped == clamped);
+    let bloomed = bloom * u.strength;
+    let clamped = clamp(bloomed, vec3<f32>(-65504.0), vec3<f32>(65504.0));
+    let scaled = select(vec3<f32>(0.0), clamped, bloomed == bloomed);
     // Clamp *after* the addition the additive blend performs: limit the
     // bloom contribution to the headroom left in the f16 range above (and
     // below) the pre-bloom scene, so scene + bloom saturates at ±65504
@@ -120,7 +123,7 @@ fn fs_combine(in: VsOut) -> @location(0) vec4<f32> {
     let scene_raw = textureSample(scene_tex, src_sampler, in.uv).rgb;
     let scene_clamped = clamp(scene_raw, vec3<f32>(-65504.0), vec3<f32>(65504.0));
     let scene =
-        select(vec3<f32>(0.0), scene_clamped, scene_clamped == scene_clamped);
+        select(vec3<f32>(0.0), scene_clamped, scene_raw == scene_raw);
     let headroom_scaled = clamp(
         scaled,
         vec3<f32>(-65504.0) - scene,

@@ -330,6 +330,23 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
   const playlistsBusyAny = playlistsBusyState.savingDraft || playlistsBusyState.importingPlaylists || playlistsBusyState.deletingPlaylist;
   const summary = busyState.backupSummary;
   const setSummary = (next: BackupImportSummary | null) => setSettingsBusy({ backupSummary: next });
+  // Reconcile the restore summary against the CURRENT library: a wallpaper
+  // downloaded manually since the restore (or completed by a download whose
+  // event has landed) is no longer missing, even though the summary still
+  // lists it — offering Download again would re-download (or resurrect) it.
+  const wallpapers = useAppStore((s) => s.wallpapers);
+  const downloadsById = useAppStore((s) => s.downloadsById);
+  const presentWorkshopIds = new Set<string>();
+  for (const w of wallpapers) {
+    if (w.workshopId) presentWorkshopIds.add(w.workshopId);
+    if (w.wallpaperId) presentWorkshopIds.add(w.wallpaperId);
+  }
+  for (const d of Object.values(downloadsById)) {
+    if (d.state === 'completed' && d.workshopId) presentWorkshopIds.add(d.workshopId);
+  }
+  const missingWorkshopIds = summary
+    ? summary.missingWorkshopIds.filter((id) => !presentWorkshopIds.has(id) && !presentWorkshopIds.has(`workshop:${id}`))
+    : [];
 
   const doExport = async () => {
     if (downloadingMissing || disabled || playlistsBusyAny || isAnyPlaylistsBusy()) return;
@@ -376,14 +393,14 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
     if (!summary || downloadingMissing || busy || disabled) return;
     // Each download resolves only when it is finished, so say so up front.
     setDownloadingMissing(true);
-    toast.info(`Downloading ${plural(summary.missingWorkshopIds.length, 'wallpaper')}. Progress shows in Library.`);
+    toast.info(`Downloading ${plural(missingWorkshopIds.length, 'wallpaper')}. Progress shows in Library.`);
     let done = 0;
     let failure: unknown = null;
     const downloaded = new Set<string>();
     try {
       // Start them all together: each resolves only when its download finishes, and
       // progress for every one shows in Library meanwhile.
-      await Promise.all(summary.missingWorkshopIds.map(async (id) => {
+      await Promise.all(missingWorkshopIds.map(async (id) => {
         try { await downloadWorkshopItem(id); done += 1; downloaded.add(id); }
         catch (err) { if (!isCancelMessage(err)) failure = err; }
       }));
@@ -414,11 +431,11 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
             {!summary.settings && <div>Settings were not restored from this backup.</div>}
             {(summary as BackupImportSummary & { hotkeysSkipped?: boolean }).hotkeysSkipped && <div>Keyboard shortcuts could not be registered and were skipped.</div>}
             {summary.refreshFailures?.length > 0 && <div>{plural(summary.refreshFailures.length, 'display')} could not be refreshed ({summary.refreshFailures.join(', ')}) and {summary.refreshFailures.length === 1 ? 'keeps' : 'keep'} showing the previous wallpaper.</div>}
-            {summary.missingWorkshopIds.length > 0 && (
+            {missingWorkshopIds.length > 0 && (
               <div className="backup-missing">
-                <span>{plural(summary.missingWorkshopIds.length, 'Workshop wallpaper')} {summary.missingWorkshopIds.length === 1 ? 'is' : 'are'} not on this computer.</span>
+                <span>{plural(missingWorkshopIds.length, 'Workshop wallpaper')} {missingWorkshopIds.length === 1 ? 'is' : 'are'} not on this computer.</span>
                 <button type="button" className="button button-primary" disabled={downloadingMissing || busy || disabled} onClick={() => void downloadMissing()}>
-                  {downloadingMissing ? 'Downloading…' : `Download missing (${summary.missingWorkshopIds.length})`}
+                  {downloadingMissing ? 'Downloading…' : `Download missing (${missingWorkshopIds.length})`}
                 </button>
               </div>
             )}

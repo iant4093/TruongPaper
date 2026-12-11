@@ -968,8 +968,19 @@ export function resolveLocalizedText(
  */
 function markdownLinkHref(rawUrl: string): string | null {
   const url = rawUrl.trim();
-  if (/^https?:\/\/[^\s)]+$/i.test(url)) return url;
-  if (/^www\.[^\s)]+$/i.test(url)) return `https://${url}`;
+  // Balanced parens are allowed (Wikipedia-style `Foo_(bar)` destinations,
+  // whose closer search is paren-balanced): the URL must still have no
+  // whitespace and its parens must nest without going negative.
+  const balancedParens = (s: string): boolean => {
+    let depth = 0;
+    for (const c of s) {
+      if (c === '(') depth += 1;
+      else if (c === ')') { depth -= 1; if (depth < 0) return false; }
+    }
+    return depth === 0;
+  };
+  if (/^https?:\/\/[^\s]+$/i.test(url) && balancedParens(url)) return url;
+  if (/^www\.[^\s]+$/i.test(url) && balancedParens(url)) return `https://${url}`;
   // Single recipient only, literally: no query (`?cc=`/subject headers),
   // no percent-encoded separators (`%40`/`%2C`/`%3F`… decode to a second
   // recipient or a query once opened), no separators or slashes at all.
@@ -993,6 +1004,39 @@ function renderMarkdownLite(text: string, depth = 0): React.ReactNode {
     const rel = text.slice(from, from + MARKDOWN_SCAN_WINDOW).indexOf(needle);
     return rel === -1 ? -1 : from + rel;
   };
+  // Single-`*` closer search that SKIPS `**` pairs (and the `**` span they
+  // open): the first `*` of an inner `**bold**` must not end — or, via the
+  // old not-followed-by-`*` guard, veto — the search, or `*it **bold** it*`
+  // loses its italic entirely. Later closers are tried instead.
+  const findSingleClose = (from: number): number => {
+    let pos = from;
+    const limit = Math.min(text.length, from + MARKDOWN_SCAN_WINDOW);
+    while (pos < limit) {
+      const star = text.indexOf('*', pos);
+      if (star === -1 || star >= limit) return -1;
+      if (text[star + 1] === '*') {
+        const pairClose = findClose('**', star + 2);
+        pos = pairClose === -1 ? star + 2 : pairClose + 2;
+        continue;
+      }
+      return star;
+    }
+    return -1;
+  };
+  // Balanced-paren link destination end: nested parens (Wikipedia's
+  // `Foo_(bar)`) must not terminate the destination at the first `)`,
+  // which truncated the URL and stranded the rest as stray text.
+  const findLinkDestEnd = (from: number): number => {
+    let depth = 1;
+    const limit = Math.min(text.length, from + MARKDOWN_SCAN_WINDOW);
+    for (let j = from; j < limit; j += 1) {
+      const c = text[j];
+      if (c === '\\') { j += 1; continue; }
+      if (c === '(') depth += 1;
+      else if (c === ')') { depth -= 1; if (depth === 0) return j; }
+    }
+    return -1;
+  };
   const nodes: React.ReactNode[] = [];
   let buffer = '';
   let key = 0;
@@ -1008,6 +1052,10 @@ function renderMarkdownLite(text: string, depth = 0): React.ReactNode {
       i += 1;
       continue;
     }
+    if (text.startsWith('***', i)) {
+      const close = findClose('***', i + 3);
+      if (close > i + 3) { flush(); nodes.push(<strong key={key++}><em>{renderMarkdownLite(text.slice(i + 3, close), depth + 1)}</em></strong>); i = close + 3; continue; }
+    }
     if (text.startsWith('**', i)) {
       const close = findClose('**', i + 2);
       if (close > i + 2) { flush(); nodes.push(<strong key={key++}>{renderMarkdownLite(text.slice(i + 2, close), depth + 1)}</strong>); i = close + 2; continue; }
@@ -1017,13 +1065,13 @@ function renderMarkdownLite(text: string, depth = 0): React.ReactNode {
       if (close > i + 2) { flush(); nodes.push(<del key={key++}>{renderMarkdownLite(text.slice(i + 2, close), depth + 1)}</del>); i = close + 2; continue; }
     }
     if (ch === '*') {
-      const close = findClose('*', i + 1);
-      if (close > i + 1 && text[close + 1] !== '*') { flush(); nodes.push(<em key={key++}>{renderMarkdownLite(text.slice(i + 1, close), depth + 1)}</em>); i = close + 1; continue; }
+      const close = findSingleClose(i + 1);
+      if (close > i + 1) { flush(); nodes.push(<em key={key++}>{renderMarkdownLite(text.slice(i + 1, close), depth + 1)}</em>); i = close + 1; continue; }
     }
     if (ch === '[') {
       const labelEnd = findClose(']', i + 1);
       if (labelEnd > i && text[labelEnd + 1] === '(') {
-        const urlEnd = findClose(')', labelEnd + 2);
+        const urlEnd = findLinkDestEnd(labelEnd + 2);
         if (urlEnd > labelEnd) {
           const href = markdownLinkHref(text.slice(labelEnd + 2, urlEnd));
           const inner = text.slice(i + 1, labelEnd);
@@ -1114,6 +1162,13 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
           || prop.type === 'scenetexture' || prop.type === 'directory' || prop.type === 'combo'
           || prop.type === 'usershortcut') {
           substitute = '';
+          hasSubstitute = true;
+        } else if (prop.type === 'color') {
+          // No implicit color default was substituted, so conditions
+          // judged a missing prop while the picker displays its white
+          // fallback (weColorToHex(undefined) === '#ffffff'): substitute
+          // that displayed fallback in stored WE format ('1 1 1').
+          substitute = '1 1 1';
           hasSubstitute = true;
         }
         if (hasSubstitute) {
@@ -1424,7 +1479,8 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
             return (
               <ColorPicker
                 key={prop.key}
-                label={label}
+                label={renderMarkdownLite(label)}
+                labelText={label}
                 value={weColorToHex(String(currentVal))}
                 onChange={(hex) => handleChange(prop.key, hexToWeColor(hex))}
               />

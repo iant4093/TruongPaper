@@ -19,6 +19,10 @@ export const setPlaylistsBusy = (patch: Partial<PlaylistsBusyState>): void => {
   playlistsBusyState = { ...playlistsBusyState, ...patch };
   playlistsBusyListeners.forEach((listener) => listener());
 };
+/** Synchronous snapshot for re-entry guards that must tell the individual
+ *  flags apart (e.g. PresetBar's busy-by-others recheck, where its own claim
+ *  holds `savingDraft` but never the import/delete flags). */
+export const getPlaylistsBusyState = (): PlaylistsBusyState => playlistsBusyState;
 /** Synchronous read for re-entry guards in async completions. */
 export const isAnyPlaylistsBusy = (): boolean =>
   playlistsBusyState.savingDraft || playlistsBusyState.importingPlaylists || playlistsBusyState.deletingPlaylist;

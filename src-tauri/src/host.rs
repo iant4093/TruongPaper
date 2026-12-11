@@ -102,7 +102,24 @@ pub(crate) fn scene_content_revision(roots: &[PathBuf]) -> std::io::Result<u64> 
         let link_metadata = match std::fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(err),
+            Err(err) => {
+                // A root-level failure aborts the revision (the caller cannot
+                // apply against a root it cannot even stat). A non-root entry
+                // failing mid-walk (a transient permission/transient error on
+                // one subpath) must not abort the whole revision — like the
+                // tolerated vanishing/broken-link cases above, skip it and
+                // hash an error marker carrying its path so the failure is
+                // still revision-visible.
+                if depth == 0 {
+                    return Err(err);
+                }
+                files.push((
+                    PathBuf::from(format!("<revision-error>:{}", path.display())),
+                    0,
+                    None,
+                ));
+                continue;
+            }
         };
         // Resolve symlinks (the path itself or through a symlinked parent) to the
         // canonical target the OS would open: its identity is hashed below, and a
@@ -134,17 +151,59 @@ pub(crate) fn scene_content_revision(roots: &[PathBuf]) -> std::io::Result<u64> 
             }
         };
         if metadata.is_dir() {
-            if !visited_dirs.insert(resolved) {
-                continue;
-            }
+            // Depth rejection comes *before* the visited mark: a directory
+            // first reached at (or beyond) the depth cap must not be marked
+            // visited, or a later shallow path to it would be skipped and
+            // never contribute a revision through the shallow route.
             if depth >= REVISION_MAX_DEPTH {
                 capped = true;
                 continue;
             }
-            for entry in std::fs::read_dir(&path)? {
-                let entry = entry?;
+            if !visited_dirs.insert(resolved) {
+                continue;
+            }
+            let entries = match std::fs::read_dir(&path) {
+                Ok(entries) => entries,
+                Err(err) => {
+                    // Root-level read failure aborts (see the metadata case
+                    // above); an unreadable subdir is skipped with an error
+                    // marker instead of aborting the whole revision.
+                    if depth == 0 {
+                        return Err(err);
+                    }
+                    files.push((
+                        PathBuf::from(format!("<revision-error>:{}", path.display())),
+                        0,
+                        None,
+                    ));
+                    continue;
+                }
+            };
+            for entry in entries {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(_) => {
+                        // Per-entry enumeration failure: skip the entry and
+                        // hash a marker (keyed by the parent being walked).
+                        files.push((
+                            PathBuf::from(format!("<revision-error>:{}", path.display())),
+                            0,
+                            None,
+                        ));
+                        continue;
+                    }
+                };
                 // Embedded MP4 extraction creates this runtime cache during the first load.
                 if entry.file_name() != ".cache" {
+                    // Bound the pending queue *during* enumeration: a flat
+                    // directory with more children than the cap must not push
+                    // every child onto `pending` before the pop-side cap check
+                    // ever runs (unbounded `Vec<PathBuf>`). Past the cap, stop
+                    // pushing; the capped marker below still hashes.
+                    if visited + pending.len() >= REVISION_MAX_ENTRIES {
+                        capped = true;
+                        break;
+                    }
                     pending.push((entry.path(), depth + 1));
                 }
             }
@@ -848,7 +907,16 @@ impl WallpaperHost {
                             });
                     rt.source = written.source.clone();
                     rt.wallpaper_id = written.wallpaper_id.clone();
-                    rt.runtime_wallpaper_id = written.runtime_wallpaper_id.clone();
+                    // The landed-runtime stamp only moves when the target's
+                    // generation/active move with it — here they do not (the
+                    // new source keeps its own runtime), so preserve its
+                    // stamp. Copying the old source's stamp would leave a
+                    // third id that is neither its active runtime nor its
+                    // `wallpaper_id`, failing stamp verification until its
+                    // next install.
+                    if rt.generation == written.generation && rt.active == written.active {
+                        rt.runtime_wallpaper_id = written.runtime_wallpaper_id.clone();
+                    }
                     rt.uniforms = written.uniforms;
                     rt.transition_secs = written.transition_secs;
                 }
@@ -918,7 +986,16 @@ impl WallpaperHost {
             });
         rt.source = written.source.clone();
         rt.wallpaper_id = written.wallpaper_id.clone();
-        rt.runtime_wallpaper_id = written.runtime_wallpaper_id.clone();
+        // Only copy the landed-runtime stamp when the target's
+        // generation/active actually are the snapshot's (they do not move
+        // here — materialization installs fields only, never a runtime). An
+        // already-landed deferred target keeps its own correct stamp;
+        // copying the span source's would pair its active runtime with a
+        // third id that is neither the active nor `wallpaper_id`, and stamp
+        // verification (accent) would false-negative until the next install.
+        if rt.generation == written.generation && rt.active == written.active {
+            rt.runtime_wallpaper_id = written.runtime_wallpaper_id.clone();
+        }
         rt.uniforms = written.uniforms;
         rt.transition_secs = written.transition_secs;
         true
@@ -2124,6 +2201,41 @@ impl WallpaperHost {
             }
         }
         Self::refresh_clobbered_written_locked(&mut stash, &affected);
+        // The standing-only refresh above is not enough for a property merge:
+        // every other snapshot in the routed chain referencing this same
+        // (pre-merge) live descriptor — a predecessor's `written`, a
+        // successor's `previous` — still carries the old descriptor. When
+        // the standing entry later restores, the live descriptor is the
+        // merged one but the landed predecessor's guard compares against its
+        // stale `written.active` and fails on the active alone, stranding
+        // the source at the predecessor's id/uniforms. Refresh the *active
+        // descriptor only* (other snapshot fields keep their chain values)
+        // on every snapshot that referenced the pre-merge descriptor, so
+        // guards use the merged descriptor consistently down the chain.
+        for (source_id, pre, post) in &affected {
+            let (ActiveRuntime::Scene(pre_desc), ActiveRuntime::Scene(post_desc)) =
+                (&pre.active, &post.active)
+            else {
+                continue;
+            };
+            for (key, entry) in stash.iter_mut() {
+                if key.0 != *source_id {
+                    continue;
+                }
+                if let ActiveRuntime::Scene(desc) = &mut entry.written.active {
+                    if desc == pre_desc {
+                        *desc = post_desc.clone();
+                    }
+                }
+                if let Some(previous) = &mut entry.previous {
+                    if let ActiveRuntime::Scene(desc) = &mut previous.active {
+                        if desc == pre_desc {
+                            *desc = post_desc.clone();
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Keeps the running Application wallpaper process of `monitor_id` (killed when the monitor
@@ -2852,6 +2964,117 @@ mod tests {
     }
 
     #[test]
+    fn materialize_written_preserves_the_targets_landed_stamp() {
+        // The span source's written snapshot carries its own landed stamp;
+        // the target already landed a different runtime (different
+        // generation/active), so materializing fields must not overwrite the
+        // target's stamp with the source's.
+        let mut source_rt = MonitorRuntime::default();
+        source_rt.wallpaper_id = Some("incoming".to_string());
+        source_rt.runtime_wallpaper_id = Some("src-old".to_string());
+        source_rt.generation = 3;
+        source_rt.active = ActiveRuntime::Photo {
+            path: Some(PathBuf::from("/src.jpg")),
+        };
+        let written = SpanSourceSnapshot::of(&source_rt);
+        let mut target_rt = MonitorRuntime::default();
+        target_rt.wallpaper_id = Some("own".to_string());
+        target_rt.runtime_wallpaper_id = Some("own".to_string());
+        target_rt.generation = 7;
+        target_rt.active = scene();
+        let key = ("S".to_string(), "T".to_string());
+        let mut monitors: HashMap<String, MonitorRuntime> =
+            [("T".to_string(), target_rt)].into_iter().collect();
+        assert!(WallpaperHost::materialize_written(
+            &mut monitors,
+            false,
+            &[],
+            &key,
+            &written,
+        ));
+        let target = &monitors["T"];
+        assert_eq!(target.wallpaper_id.as_deref(), Some("incoming"));
+        assert_eq!(
+            target.runtime_wallpaper_id.as_deref(),
+            Some("own"),
+            "the landed stamp names the target's own active runtime"
+        );
+        assert_eq!(target.generation, 7);
+        assert!(target.active.is_scene());
+    }
+
+    #[test]
+    fn merge_scene_properties_refreshes_chain_descriptors() {
+        let host = WallpaperHost::new();
+        host.set_source(
+            "S",
+            WallpaperSource::Workshop {
+                wallpaper_id: "scene".into(),
+            },
+            Some("scene".into()),
+            CompositorUniforms::default(),
+        );
+        host.set_runtime("S", scene(), UniversalAdjustments::default(), false);
+        let live_pre = SpanSourceSnapshot::of(&host.monitor("S").unwrap());
+        // A two-entry routed chain over S: predecessor (landed) and successor
+        // whose `previous` is the predecessor's written state. Both snapshots
+        // reference the same live descriptor as `live_pre`.
+        let mut pred_written = live_pre.clone();
+        pred_written.wallpaper_id = Some("b-wall".into());
+        let mut succ_previous = live_pre.clone();
+        succ_previous.wallpaper_id = Some("b-wall".into());
+        let mut succ_written = live_pre.clone();
+        succ_written.wallpaper_id = Some("c-wall".into());
+        {
+            let mut stash = host.clobbered_span_source.lock();
+            stash.insert(
+                ("S".to_string(), "B".to_string()),
+                ClobberedSpanSource {
+                    previous: Some(live_pre.clone()),
+                    written: pred_written,
+                    landed: true,
+                    seq: 1,
+                },
+            );
+            stash.insert(
+                ("S".to_string(), "C".to_string()),
+                ClobberedSpanSource {
+                    previous: Some(succ_previous),
+                    written: succ_written,
+                    landed: true,
+                    seq: 2,
+                },
+            );
+        }
+        let mut changed = serde_json::Map::new();
+        changed.insert("k".to_string(), serde_json::json!(1));
+        host.merge_scene_properties("scene", &changed);
+        let props = |active: &ActiveRuntime| match active {
+            ActiveRuntime::Scene(desc) => desc.user_properties_json.clone(),
+            other => panic!("expected a scene active, got {other:?}"),
+        };
+        assert!(props(&host.monitor("S").unwrap().active).contains("\"k\":1"));
+        let stash = host.clobbered_span_source.lock();
+        let pred = &stash[&("S".to_string(), "B".to_string())];
+        assert!(
+            props(&pred.written.active).contains("\"k\":1"),
+            "predecessor written must carry the merged descriptor"
+        );
+        assert_eq!(
+            pred.written.wallpaper_id.as_deref(),
+            Some("b-wall"),
+            "only the descriptor refreshes; chain fields stay put"
+        );
+        let succ = &stash[&("S".to_string(), "C".to_string())];
+        assert!(props(&succ.written.active).contains("\"k\":1"));
+        let succ_previous = succ.previous.as_ref().expect("previous snapshot");
+        assert!(
+            props(&succ_previous.active).contains("\"k\":1"),
+            "successor previous must carry the merged descriptor"
+        );
+    }
+
+    #[test]
     fn photo_defaults_do_not_rewrite_written_of_a_scene_sourced_entry() {
         use crate::models::{IpcFitMode, IpcTransitionType};
         let host = WallpaperHost::new();
@@ -2984,6 +3207,25 @@ mod tests {
         let revision = || scene_content_revision(std::slice::from_ref(&base)).unwrap();
         let initial = revision();
         assert_eq!(initial, revision(), "bounded walk is stable");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn scene_revision_flat_dir_beyond_the_entry_cap_terminates() {
+        // A flat directory with more children than the entry cap: enumeration
+        // must stop pushing past the cap (bounded pending queue) and still
+        // produce a stable, bounded revision instead of buffering every
+        // child first.
+        let base =
+            std::env::temp_dir().join(format!("truongpaper-revision-flat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        for i in 0..8300 {
+            std::fs::write(base.join(format!("f{i:05}.txt")), b"x").unwrap();
+        }
+        let revision = || scene_content_revision(std::slice::from_ref(&base)).unwrap();
+        let initial = revision();
+        assert_eq!(initial, revision(), "capped flat walk is stable");
         std::fs::remove_dir_all(&base).unwrap();
     }
 

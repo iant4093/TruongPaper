@@ -123,13 +123,41 @@ struct ChildInstance {
     _slot: BudgetSlot,
 }
 
+/// Recomputes every descendant instance's draw scale from a changed
+/// ancestor scale, top-down: each level mirrors `make_child`
+/// (`sane(parent * spec.scale.x, parent)`, f32 product), so a subtree
+/// whose root draw scale changed through a spec swap keeps its
+/// relative sizing instead of staying at birth scales (the child's
+/// own spec is unchanged, so its `reconcile_spec` early-return would
+/// otherwise never propagate the change to grandchildren).
+fn rescale_descendants(groups: &mut [ChildGroup], parent_scale: f32, depth: usize) {
+    if depth > 64 {
+        return;
+    }
+    let parent_scale = sane_draw_scale(parent_scale, 1.0);
+    for g in groups.iter_mut() {
+        for ci in &mut g.instances {
+            let prev = ci.inst.draw_scale;
+            let next = sane_draw_scale(parent_scale * g.spec.scale.x, parent_scale);
+            ci.inst.draw_scale = next;
+            if next != prev {
+                rescale_descendants(&mut ci.inst.groups, next, depth + 1);
+            }
+        }
+    }
+}
+
 impl ChildGroup {
     /// Rebuilds the groups for a swapped-in spec, preserving live
     /// child instances whose child file is unchanged (same `Arc`):
     /// a spec swap must not drop running children (and their tree
     /// budget slots) for entries that did not change, while entries
     /// pointing at a different file start fresh.
-    pub(crate) fn reconcile(mut old: Vec<ChildGroup>, spec: &ParticleFile) -> Vec<ChildGroup> {
+    pub(crate) fn reconcile(
+        mut old: Vec<ChildGroup>,
+        spec: &ParticleFile,
+        parent_draw_scale: f32,
+    ) -> Vec<ChildGroup> {
         spec.shared_child_specs()
             .iter()
             .enumerate()
@@ -162,32 +190,33 @@ impl ChildGroup {
                             }
                         } else if g.spec.scale.x != c.scale.x {
                             // Same kind, new scale: recompute the preserved
-                            // instances' draw scale the way `make_child`
-                            // would (`sane(parent * new, parent)`), with the
-                            // parent scale recovered from the preserved
-                            // draw scale (`prev / old_s`; an invalid old
-                            // scale fell back to the parent scale at birth,
-                            // hence `old_s == 1` there). `!=` (not an abs
+                            // instances' draw scale exactly as `make_child`
+                            // would (`sane(parent * new, parent)`, f32
+                            // product) from the *actual* parent draw scale
+                            // (passed in by the reconciling instance).
+                            // Recovering it by inverting the birth scale
+                            // (`prev / old_s`) understated the parent
+                            // whenever the birth product exceeded the
+                            // sane cap and fell back to the parent scale
+                            // (prev == parent there, so the ratio read
+                            // the parent as ~1). `!=` (not an abs
                             // difference) so a NaN new scale counts as
-                            // changed and lands on the make_child fallback
-                            // (the parent-relative scale) instead of
-                            // silently keeping the old multiplier; the
-                            // product runs in f64 so an overflowing ratio
-                            // falls back to the parent-relative scale, not
-                            // to the stale `prev`.
-                            let old_s = sane_draw_scale(g.spec.scale.x, 1.0);
+                            // changed and lands on the make_child
+                            // fallback instead of silently keeping the
+                            // old multiplier. Changed instances push
+                            // the rescale down their own child groups:
+                            // their specs are unchanged (their
+                            // `reconcile_spec` early-returns), so
+                            // grandchildren would otherwise keep birth
+                            // scales under a resized parent.
+                            let parent_scale = sane_draw_scale(parent_draw_scale, 1.0);
                             for ci in &mut instances {
-                                let prev = ci.inst.draw_scale as f64;
-                                let parent_est = prev / old_s as f64;
-                                let product = parent_est * c.scale.x as f64;
-                                ci.inst.draw_scale = if product.is_finite()
-                                    && product > 0.0
-                                    && product <= MAX_CHILD_DRAW_SCALE as f64
-                                {
-                                    product as f32
-                                } else {
-                                    parent_est as f32
-                                };
+                                let prev = ci.inst.draw_scale;
+                                let next = sane_draw_scale(parent_scale * c.scale.x, parent_scale);
+                                ci.inst.draw_scale = next;
+                                if next != prev {
+                                    rescale_descendants(&mut ci.inst.groups, next, 0);
+                                }
                             }
                         }
                         instances
@@ -1233,7 +1262,7 @@ mod tests {
             ..old_spec.children[0].clone()
         }];
         new_spec.child_files = vec![Some(file.clone())];
-        let groups = ChildGroup::reconcile(vec![old_group], &new_spec);
+        let groups = ChildGroup::reconcile(vec![old_group], &new_spec, 1.0);
         assert_eq!(groups[0].instances.len(), 1);
         assert!(
             groups[0].instances[0].orphan,
@@ -1256,7 +1285,7 @@ mod tests {
             ..old_spec.children[0].clone()
         }];
         new_spec.child_files = vec![Some(file.clone())];
-        let groups = ChildGroup::reconcile(vec![old_group], &new_spec);
+        let groups = ChildGroup::reconcile(vec![old_group], &new_spec, 1.0);
         assert!(!groups[0].instances[0].orphan);
         assert_eq!(groups[0].instances[0].inst.draw_scale, 3.0);
         // NaN new scale counts as changed and lands on the make_child
@@ -1273,10 +1302,10 @@ mod tests {
             ..old_spec.children[0].clone()
         }];
         new_spec.child_files = vec![Some(file.clone())];
-        let groups = ChildGroup::reconcile(vec![old_group], &new_spec);
+        let groups = ChildGroup::reconcile(vec![old_group], &new_spec, 1.0);
         assert_eq!(groups[0].instances[0].inst.draw_scale, 1.0);
         // Ratio product past the sane cap falls back to the
-        // parent-relative scale (prev 100 / old 2 = 50), not to prev.
+        // parent-relative scale (parent 50), not to prev.
         let old_group = ChildGroup {
             spec: Arc::new(old_spec.children[0].clone()),
             file: Some(file.clone()),
@@ -1288,8 +1317,69 @@ mod tests {
             ..old_spec.children[0].clone()
         }];
         new_spec.child_files = vec![Some(file.clone())];
-        let groups = ChildGroup::reconcile(vec![old_group], &new_spec);
+        let groups = ChildGroup::reconcile(vec![old_group], &new_spec, 50.0);
         assert_eq!(groups[0].instances[0].inst.draw_scale, 50.0);
+    }
+
+    #[test]
+    fn round21_rescale_uses_actual_parent_scale_and_propagates_to_grandchildren() {
+        let child_json = r#"{"maxcount":1,"operator":[{"name":"movement"}]}"#;
+        let make_instance = |file: &Arc<ParticleFile>, draw_scale: f32| {
+            let mut inst = ParticleSystemInstance::new_unwarmed(file.clone());
+            inst.draw_scale = draw_scale;
+            ChildInstance {
+                parent_id: 0,
+                inst,
+                orphan: false,
+                _slot: BudgetSlot::acquire(&new_budget()).expect("budget slot"),
+            }
+        };
+        let file: Arc<ParticleFile> = Arc::new(parse(child_json));
+        let child_spec = |scale: f32| ParticleChildSpec {
+            name: "s.json".into(),
+            kind: ParticleChildKind::Static,
+            origin: Vec3::ZERO,
+            scale: Vec3::splat(scale),
+            angles: Vec3::ZERO,
+            maxcount: 10,
+            probability: 1.0,
+        };
+        // Fallback-born child: parent 100 × old scale 100 exceeded the
+        // sane cap, so birth left draw_scale == parent (100). The old
+        // ratio inversion read the parent as 100/100 = 1; the actual
+        // parent scale gives sane(100 × 2) = 200 for the new scale.
+        let old_group = ChildGroup {
+            spec: Arc::new(child_spec(100.0)),
+            file: Some(file.clone()),
+            instances: vec![make_instance(&file, 100.0)],
+        };
+        let mut new_spec = parse(child_json);
+        new_spec.children = vec![child_spec(2.0)];
+        new_spec.child_files = vec![Some(file.clone())];
+        let groups = ChildGroup::reconcile(vec![old_group], &new_spec, 100.0);
+        assert_eq!(groups[0].instances[0].inst.draw_scale, 200.0);
+        // Grandchild propagation: parent 2, child scale 2 -> 5 rewrites
+        // the child 4 -> 10; the grandchild (scale 3, birth 12 under
+        // the old child scale) follows to 30 even though its own spec
+        // and the child's spec arc are unchanged.
+        let mut child_inst = make_instance(&file, 4.0);
+        child_inst.inst.groups = vec![ChildGroup {
+            spec: Arc::new(child_spec(3.0)),
+            file: Some(file.clone()),
+            instances: vec![make_instance(&file, 12.0)],
+        }];
+        let old_group = ChildGroup {
+            spec: Arc::new(child_spec(2.0)),
+            file: Some(file.clone()),
+            instances: vec![child_inst],
+        };
+        let mut new_spec = parse(child_json);
+        new_spec.children = vec![child_spec(5.0)];
+        new_spec.child_files = vec![Some(file.clone())];
+        let groups = ChildGroup::reconcile(vec![old_group], &new_spec, 2.0);
+        let child = &groups[0].instances[0].inst;
+        assert_eq!(child.draw_scale, 10.0);
+        assert_eq!(child.groups[0].instances[0].inst.draw_scale, 30.0);
     }
 
     #[test]

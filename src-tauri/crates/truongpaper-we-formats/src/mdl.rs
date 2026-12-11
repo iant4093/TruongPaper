@@ -124,11 +124,18 @@ fn mdls_header_at(bytes: &[u8], pos: usize) -> bool {
         && rest[8] == 0
 }
 
-/// All structured-`MDLS` candidate positions at or after `from`, ascending.
-fn mdls_candidates(bytes: &[u8], from: usize) -> Vec<usize> {
+/// Structured-`MDLS` candidate positions at or after `from`, ascending,
+/// STOPPING as soon as `limit` candidates are collected: the caller only
+/// ever tries the first few (see `MAX_MDLS_ATTEMPTS`), and a file stuffed
+/// with structured lookalikes must not force a full-scan Vec proportional
+/// to its size before the cap applies.
+fn mdls_candidates(bytes: &[u8], from: usize, limit: usize) -> Vec<usize> {
     let mut out = Vec::new();
     let mut search_from = from;
-    while let Some(pos) = find_tag(bytes, b"MDLS", search_from) {
+    while out.len() < limit {
+        let Some(pos) = find_tag(bytes, b"MDLS", search_from) else {
+            break;
+        };
         if mdls_header_at(bytes, pos) {
             out.push(pos);
         }
@@ -137,17 +144,48 @@ fn mdls_candidates(bytes: &[u8], from: usize) -> Vec<usize> {
     out
 }
 
-/// Collects `MDLS`/`MDLA` tags that are followed by four ASCII digits (e.g. `MDLS0003`).
+/// First structured section tag (`MDLS`/`MDLA` followed by four ASCII
+/// digits, e.g. `MDLS0003`) at or after `from`, as `(offset, version)`.
+/// Byte matching only — no allocation while scanning.
+fn find_section_tag(bytes: &[u8], tag: &[u8; 4], from: usize) -> Option<(usize, [u8; 8])> {
+    let mut search_from = from;
+    while let Some(pos) = find_tag(bytes, tag, search_from) {
+        if let Some(w) = bytes.get(pos..pos + 8) {
+            if w[4..8].iter().all(u8::is_ascii_digit) {
+                let mut version = [0u8; 8];
+                version.copy_from_slice(w);
+                return Some((pos, version));
+            }
+        }
+        search_from = pos + 4;
+    }
+    None
+}
+
+/// Locates the trailing sections downstream actually reads: the FIRST
+/// `MDLS` skeleton and the first `MDLA` FOLLOWING it (the animation parse
+/// requires `offset > mdls.offset`). Both are found by streaming tag
+/// searches and the scan STOPS at the second hit — a file repeating
+/// `MDLS0003`/`MDLA0004` patterns for megabytes must not collect millions
+/// of sections (two `String` allocations per match) that no caller reads
+/// past the first of each kind. Strings are built only for the (at most
+/// two) returned sections.
 fn find_sections(bytes: &[u8], from: usize) -> Vec<MdlSection> {
     let mut out = Vec::new();
-    for (i, w) in bytes.get(from..).unwrap_or(&[]).windows(8).enumerate() {
-        if (&w[..4] == b"MDLS" || &w[..4] == b"MDLA") && w[4..8].iter().all(u8::is_ascii_digit) {
-            out.push(MdlSection {
-                tag: String::from_utf8_lossy(&w[..4]).into_owned(),
-                version: String::from_utf8_lossy(w).into_owned(),
-                offset: from + i,
-            });
-        }
+    let Some((mdls_offset, mdls_version)) = find_section_tag(bytes, b"MDLS", from) else {
+        return out;
+    };
+    out.push(MdlSection {
+        tag: "MDLS".to_string(),
+        version: String::from_utf8_lossy(&mdls_version).into_owned(),
+        offset: mdls_offset,
+    });
+    if let Some((mdla_offset, mdla_version)) = find_section_tag(bytes, b"MDLA", mdls_offset + 8) {
+        out.push(MdlSection {
+            tag: "MDLA".to_string(),
+            version: String::from_utf8_lossy(&mdla_version).into_owned(),
+            offset: mdla_offset,
+        });
     }
     out
 }
@@ -184,10 +222,9 @@ pub fn parse_mdl(bytes: &[u8], layer_size: [f32; 2]) -> IoResult<ParsedMdlMesh> 
     // lookalikes cannot force a rescan per candidate; the shared index
     // budget below bounds the total index work across all attempts.
     const MAX_MDLS_ATTEMPTS: usize = 7;
-    let mut scan_limits: Vec<usize> = mdls_candidates(bytes, 9)
-        .into_iter()
-        .take(MAX_MDLS_ATTEMPTS)
-        .collect();
+    // Lazy: collection stops at the attempt cap (the full-length fallback
+    // limit is appended below), never scanning the whole file into a Vec.
+    let mut scan_limits: Vec<usize> = mdls_candidates(bytes, 9, MAX_MDLS_ATTEMPTS);
     scan_limits.push(bytes.len());
     // Indices checked across every candidate offset. Real files match on the first candidate;
     // a crafted file could make each offset check a long index run (quadratic: minutes for a

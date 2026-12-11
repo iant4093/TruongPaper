@@ -74,20 +74,60 @@ export function contextMenuItems(
   if (field) {
     const readOnly = field.readOnly || field.disabled;
     const some = hasSelection(field);
+    // Field Cut/Copy: check the execCommand RESULT (it returns false on
+    // engines without the command, and throws on some) and fall back to
+    // the async clipboard API — the selection Copy below is hardened the
+    // same way. Only a total failure (both paths) toasts.
+    const runFieldCommand = async (command: 'cut' | 'copy') => {
+      field.focus();
+      let ok = false;
+      try { ok = typeof document.execCommand === 'function' && document.execCommand(command); }
+      catch { ok = false; }
+      if (ok) return;
+      try {
+        if (typeof navigator.clipboard?.writeText !== 'function') throw new Error('Clipboard is unavailable');
+        const start = field.selectionStart;
+        const end = field.selectionEnd;
+        if (start === null || end === null) throw new Error('Could not read the selection');
+        const text = field.value.slice(start, end);
+        await navigator.clipboard.writeText(text);
+        if (command === 'cut') insertText(field, '');
+      } catch (err) {
+        toast.error(err, command === 'cut' ? 'Could not cut' : 'Could not copy');
+      }
+    };
     items.push(
-      { label: 'Cut', icon: <Scissors size={14} />, disabled: readOnly || !some || field.type === 'password', run: () => { field.focus(); document.execCommand('cut'); } },
-      { label: 'Copy', icon: <Copy size={14} />, disabled: !some || field.type === 'password', run: () => { field.focus(); document.execCommand('copy'); } },
+      { label: 'Cut', icon: <Scissors size={14} />, disabled: readOnly || !some || field.type === 'password', run: () => runFieldCommand('cut') },
+      { label: 'Copy', icon: <Copy size={14} />, disabled: !some || field.type === 'password', run: () => runFieldCommand('copy') },
       {
         label: 'Paste', icon: <ClipboardPaste size={14} />, disabled: readOnly,
         run: async () => {
+          if (!field.isConnected) return;
+          // Intent at start: paste only lands if the user has not moved on
+          // during the clipboard await — a field that unmounted (detached)
+          // or lost focus to another control meanwhile must not be pasted
+          // into (insertText would focus-yank it back), and a late
+          // rejection must not toast over whatever replaced it.
+          const focusAtStart = document.activeElement;
+          const intentLost = (): boolean => {
+            if (!field.isConnected) return true;
+            const now = document.activeElement;
+            if (now === field) return false;
+            if (focusAtStart === field) return true;
+            return now !== focusAtStart && now !== document.body;
+          };
           try {
             const text = await navigator.clipboard.readText();
+            if (intentLost()) return;
             // An exactly-empty clipboard is a no-op: inserting '' would run
             // insertText with an empty string and DELETE the field's current
             // selection for no gain.
             if (text === '') return;
             insertText(field, text);
-          } catch (err) { toast.error(err, 'Could not paste'); }
+          } catch (err) {
+            if (!field.isConnected) return;
+            toast.error(err, 'Could not paste');
+          }
         },
       },
       { label: 'Select all', icon: <TextSelect size={14} />, run: () => { field.focus(); field.select(); } },
@@ -125,7 +165,19 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
   /** Close and give keyboard focus back to whatever opened the menu. */
   const closeAndRestore = useCallback(() => {
     setMenu(null);
-    if (openerRef.current?.isConnected) openerRef.current.focus();
+    const opener = openerRef.current;
+    const openerDisabled = !!opener && (opener as HTMLButtonElement).disabled === true;
+    if (opener?.isConnected && !openerDisabled) {
+      opener.focus();
+      if (document.activeElement === opener) return;
+    }
+    // Fallback chain: a disabled/stale/hidden opener's focus() no-ops and
+    // would strand focus on <body>. When focus is stranded (body, or the
+    // unmounting menu list), land on the view heading instead.
+    const active = document.activeElement;
+    if (!active || active === document.body || listRef.current?.contains(active as Node)) {
+      document.querySelector<HTMLElement>('.view-content h2[tabindex="-1"]')?.focus();
+    }
   }, []);
 
   useEffect(() => {
@@ -136,14 +188,34 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
       // composed path to the nearest focusable/control ancestor, else fall back.
       const pathEl = event.composedPath?.().find((n): n is Element => n instanceof Element);
       const targetEl = pathEl ?? (event.target instanceof Element ? event.target : null);
-      const fromTarget = targetEl?.closest?.('button, input, textarea, select, a[href], [tabindex]') as HTMLElement | null | undefined;
+      // A right-click INSIDE the already-open menu: keep the open menu and
+      // its items exactly as they are (rebuilding from the menu's own
+      // target would make the field entries vanish and turn selection
+      // Copy into a copy of the menu label). Only reposition it.
+      if (listRef.current && targetEl && listRef.current.contains(targetEl)) {
+        setMenu((prev) => (prev ? { ...prev, x: event.clientX, y: event.clientY } : prev));
+        return;
+      }
+      // Skip disabled controls while walking to the opener: a disabled
+      // button's focus() is a no-op, so restoring to it would strand
+      // focus on <body> — continue the walk above it (then the active
+      // element, itself only if enabled).
+      let fromTarget: HTMLElement | null = null;
+      let searchFrom: Element | null = targetEl;
+      while (searchFrom) {
+        const candidate = searchFrom.closest?.('button, input, textarea, select, a[href], [tabindex]') as HTMLElement | null | undefined;
+        if (!candidate) break;
+        if ((candidate as HTMLButtonElement).disabled !== true) { fromTarget = candidate; break; }
+        searchFrom = candidate.parentElement;
+      }
       // A right-click lands inside the already-open menu (its own <ul> is the
       // nearest [tabindex] ancestor): never capture the menu subtree as opener,
       // or restoring focus would target the unmounting menu. Keep the old opener.
       const inOwnMenu = !!fromTarget && !!listRef.current?.contains(fromTarget);
+      const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       openerRef.current = inOwnMenu
         ? openerRef.current
-        : fromTarget ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+        : fromTarget ?? (activeEl && (activeEl as HTMLButtonElement).disabled !== true ? activeEl : null);
       const s = useAppStore.getState();
       const monitor = s.monitors.find((m) => m.monitorId === s.selectedMonitorId) ?? s.monitors[0];
       const kind = monitor?.activeSource.kind;

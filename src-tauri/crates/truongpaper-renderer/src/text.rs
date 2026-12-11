@@ -261,6 +261,16 @@ pub fn layout_text(
 /// box is ~4.2 x pointsize x the font's line-height ratio.
 pub const TEXT_UNITS_PER_POINT: f32 = 300.0 / 72.0;
 
+/// Per-`FontMetrics` caches of `glyph_id`-derived measurements: a
+/// `glyph_id` lookup walks the face's cmap subtables linearly, so a
+/// crafted face with tens of thousands of duplicate unicode subtables
+/// made every repeated character (no-hit or hit) pay the full scan in
+/// `advance`/`kern`/`line_width` *before* any raster budget existed.
+/// Caching the derived advance/kern per char/pair bounds each distinct
+/// char to one cmap scan per metrics instance (the rasterize loop has
+/// its own `(font, char)` cache).
+const MAX_METRICS_GLYPH_CACHE: usize = 8192;
+
 /// [`TextMetrics`] for an `ab_glyph` font at a Wallpaper Engine `pointsize`.
 pub struct FontMetrics<'a> {
     font: &'a FontVec,
@@ -269,6 +279,11 @@ pub struct FontMetrics<'a> {
     base_pointsize: f32,
     /// Cap shrink applied *outside* the [`text_px_scale`] clamp (1.0 normally).
     scale_factor: f32,
+    /// Memoised `advance` results by char (covers the fallback-font
+    /// branch too, whose per-char lookup re-walks every fallback face).
+    advance_cache: std::cell::RefCell<HashMap<char, f32>>,
+    /// Memoised `kern` results by char pair.
+    kern_cache: std::cell::RefCell<HashMap<(char, char), f32>>,
 }
 
 impl<'a> FontMetrics<'a> {
@@ -278,6 +293,8 @@ impl<'a> FontMetrics<'a> {
             scale: PxScale::from(text_px_scale(font, pointsize)),
             base_pointsize: pointsize,
             scale_factor: 1.0,
+            advance_cache: std::cell::RefCell::new(HashMap::new()),
+            kern_cache: std::cell::RefCell::new(HashMap::new()),
         }
     }
 
@@ -297,6 +314,8 @@ impl<'a> FontMetrics<'a> {
             scale: PxScale::from(text_px_scale(font, pointsize) * factor),
             base_pointsize: pointsize,
             scale_factor: factor,
+            advance_cache: std::cell::RefCell::new(HashMap::new()),
+            kern_cache: std::cell::RefCell::new(HashMap::new()),
         }
     }
 }
@@ -320,14 +339,23 @@ pub fn text_px_scale<F: Font>(font: &F, pointsize: f32) -> f32 {
 
 impl TextMetrics for FontMetrics<'_> {
     fn advance(&self, c: char) -> f32 {
+        if let Some(&adv) = self.advance_cache.borrow().get(&c) {
+            return adv;
+        }
         let f = self.font.as_scaled(self.scale);
-        if let Some(fb) = fallback_font_for(self.font, c) {
+        let adv = if let Some(fb) = fallback_font_for(self.font, c) {
             let fs = fb.as_scaled(PxScale::from(
                 text_px_scale(fb, self.base_pointsize) * self.scale_factor,
             ));
-            return fs.h_advance(fs.glyph_id(c));
+            fs.h_advance(fs.glyph_id(c))
+        } else {
+            f.h_advance(f.glyph_id(c))
+        };
+        let mut cache = self.advance_cache.borrow_mut();
+        if cache.len() < MAX_METRICS_GLYPH_CACHE {
+            cache.insert(c, adv);
         }
-        f.h_advance(f.glyph_id(c))
+        adv
     }
     fn ascent(&self) -> f32 {
         self.font.as_scaled(self.scale).ascent()
@@ -339,13 +367,22 @@ impl TextMetrics for FontMetrics<'_> {
         self.font.as_scaled(self.scale).line_gap()
     }
     fn kern(&self, left: char, right: char) -> f32 {
-        if fallback_font_for(self.font, left).is_some()
+        if let Some(&k) = self.kern_cache.borrow().get(&(left, right)) {
+            return k;
+        }
+        let k = if fallback_font_for(self.font, left).is_some()
             || fallback_font_for(self.font, right).is_some()
         {
-            return 0.0;
+            0.0
+        } else {
+            let f = self.font.as_scaled(self.scale);
+            f.kern(f.glyph_id(left), f.glyph_id(right))
+        };
+        let mut cache = self.kern_cache.borrow_mut();
+        if cache.len() < MAX_METRICS_GLYPH_CACHE {
+            cache.insert((left, right), k);
         }
-        let f = self.font.as_scaled(self.scale);
-        f.kern(f.glyph_id(left), f.glyph_id(right))
+        k
     }
 }
 
@@ -525,15 +562,43 @@ pub fn rasterize(
     // unboundedly just because each individual glyph is small.
     let mut raster_budget: u64 = MAX_TOTAL_RASTER_PIXELS;
     let mut outline_cache = OutlineCache::default();
+    // Per-`rasterize` `(font, char) -> glyph_id` cache (and the fallback
+    // decision per char): `glyph_id` walks the face's cmap subtables
+    // linearly, so a crafted face with tens of thousands of duplicate
+    // unicode subtables froze repeated no-hit/hit chars here before the
+    // raster budget ever applied. Bounded by entry count; the fonts
+    // outlive the call, so pointer keys cannot alias within it.
+    let mut glyph_id_cache: HashMap<(usize, char), ab_glyph::GlyphId> = HashMap::new();
+    let mut fallback_cache: HashMap<char, Option<&'static FontRef<'static>>> = HashMap::new();
     for line in layout_text(&metrics, text, (width as f32, height as f32), style) {
         let mut x = line.x;
         let mut prev: Option<ab_glyph::GlyphId> = None;
         for c in line.text.chars() {
-            if let Some(fb) = fallback_font_for(font, c) {
+            let fb_cached = match fallback_cache.get(&c) {
+                Some(v) => *v,
+                None => {
+                    let v = fallback_font_for(font, c);
+                    if fallback_cache.len() < MAX_METRICS_GLYPH_CACHE {
+                        fallback_cache.insert(c, v);
+                    }
+                    v
+                }
+            };
+            if let Some(fb) = fb_cached {
                 // The scene's font lacks this glyph (CJK): draw it from a system font.
                 let fscale = PxScale::from(text_px_scale(fb, base_pointsize) * cap_factor);
                 let fs = fb.as_scaled(fscale);
-                let id = fs.glyph_id(c);
+                let fb_key = (fb as *const FontRef<'static> as usize, c);
+                let id = match glyph_id_cache.get(&fb_key) {
+                    Some(&id) => id,
+                    None => {
+                        let id = fs.glyph_id(c);
+                        if glyph_id_cache.len() < MAX_METRICS_GLYPH_CACHE {
+                            glyph_id_cache.insert(fb_key, id);
+                        }
+                        id
+                    }
+                };
                 prev = None;
                 let glyph = id.with_scale_and_position(fscale, point(x, line.baseline));
                 let adv = fs.h_advance(id);
@@ -557,7 +622,17 @@ pub fn rasterize(
                 }
                 continue;
             }
-            let id = scaled.glyph_id(c);
+            let primary_key = (font as *const FontVec as usize, c);
+            let id = match glyph_id_cache.get(&primary_key) {
+                Some(&id) => id,
+                None => {
+                    let id = scaled.glyph_id(c);
+                    if glyph_id_cache.len() < MAX_METRICS_GLYPH_CACHE {
+                        glyph_id_cache.insert(primary_key, id);
+                    }
+                    id
+                }
+            };
             if let Some(p) = prev {
                 x += scaled.kern(p, id);
             }
@@ -615,9 +690,14 @@ struct OutlineCache {
     /// id)`: the raw-table walk (glyf composite tree or CFF
     /// charstring execution) is independent of scale/position, so
     /// repeats of the same glyph at advancing pen positions must not
-    /// re-pay the full scan on every outline-cache miss. Bounded by
-    /// entry count (bool verdicts are small).
-    expansion_cache: HashMap<(usize, u32), bool>,
+    /// re-pay the full scan on every outline-cache miss. The stored
+    /// work estimate is still drained per `outline()` execution
+    /// (the outline cache key includes pen position, so advancing
+    /// repeats re-execute the outline — charging only on the
+    /// expansion miss let a ~65k-op no-curve glyph execute ~1e10 ops
+    /// over a long string for the flat parse charge alone). Bounded
+    /// by entry count (bool + work verdicts are small).
+    expansion_cache: HashMap<(usize, u32), (bool, u64)>,
     /// Memoised CFF INDEX offset tables parsed by the expansion
     /// precheck (shared across glyph ids in this rasterize call).
     cff_index_memo: CffIndexMemo,
@@ -796,6 +876,314 @@ fn glyph_expansion_exceeds_cap_charged_memo(
     (exceeds, work)
 }
 
+/// Largest tuple×point work estimate (per expanded glyph instance,
+/// summed over the component expansion) a variable-font glyph's
+/// `gvar` outline may carry before it is refused: at the default
+/// instance coordinates (the only ones `ab_glyph` outlines with here)
+/// peak-0 tuples are active with scalar 1, and a crafted font can
+/// declare 4095 of them against a ~1k-point glyph — ttf-parser's
+/// `infer_deltas`/`PackedPoints` then pays points×tuples×(contour
+/// scans) inside `outline()` while the raster budget only charged
+/// curve points *after* the parse. Legitimate default-instance work
+/// (a handful of active tuples over normal glyphs) stays orders of
+/// magnitude below this.
+const MAX_GVAR_WORK: u64 = 4_194_304;
+
+/// Parsed `gvar` header facts (ttf-parser `gvar::Table::parse` shape),
+/// offsets slice-relative to the `gvar` table in the face bytes.
+struct GvarInfo {
+    axis_count: usize,
+    shared_tuples_offset: usize,
+    glyph_count: usize,
+    long_offsets: bool,
+    data_array_offset: usize,
+}
+
+fn gvar_parse(gvar: &[u8]) -> Option<GvarInfo> {
+    if sfnt_be_u32(gvar, 0)? != 0x0001_0000 {
+        return None;
+    }
+    let axis_count = sfnt_be_u16(gvar, 4)? as usize;
+    if axis_count == 0 {
+        return None;
+    }
+    let shared_count = sfnt_be_u16(gvar, 6)? as usize;
+    let shared_tuples_offset = sfnt_be_u32(gvar, 8)? as usize;
+    let glyph_count = sfnt_be_u16(gvar, 12)? as usize;
+    let flags = sfnt_be_u16(gvar, 14)?;
+    let data_array_offset = sfnt_be_u32(gvar, 16)? as usize;
+    // Shared tuple records must lie inside the table.
+    let shared_len = shared_count.checked_mul(axis_count)?.checked_mul(2)?;
+    let shared_end = shared_tuples_offset.checked_add(shared_len)?;
+    if shared_end > gvar.len() {
+        return None;
+    }
+    // The glyph-variation data array must start inside the table.
+    if data_array_offset > gvar.len() {
+        return None;
+    }
+    // The offsets array (glyph_count + 1 entries) sits right after the
+    // 20-byte header in the parser's stream and must fit as well.
+    let long_offsets = flags & 1 == 1;
+    let entry_size = if long_offsets { 4 } else { 2 };
+    let offsets_len = glyph_count.checked_add(1)?.checked_mul(entry_size)?;
+    if 20usize.checked_add(offsets_len)? > gvar.len() {
+        return None;
+    }
+    Some(GvarInfo {
+        axis_count,
+        shared_tuples_offset,
+        glyph_count,
+        long_offsets,
+        data_array_offset,
+    })
+}
+
+/// Normalized-coordinate count the parser outlines with (`coords`
+/// len): the fvar axis count (capped at 64) when `fvar` parses, else
+/// 0. Every coordinate is the default (0) here — this crate never
+/// calls `set_variation`.
+fn fvar_coords_len(fvar: Option<&[u8]>) -> usize {
+    let Some(fvar) = fvar else { return 0 };
+    if sfnt_be_u32(fvar, 0) != Some(0x0001_0000) {
+        return 0;
+    }
+    let Some(axes_offset) = sfnt_be_u16(fvar, 4).map(|v| v as usize) else {
+        return 0;
+    };
+    let Some(axis_count) = sfnt_be_u16(fvar, 8) else {
+        return 0;
+    };
+    if axis_count == 0 {
+        return 0;
+    }
+    let axes_len = (axis_count as usize).checked_mul(20).unwrap_or(usize::MAX);
+    if axes_offset
+        .checked_add(axes_len)
+        .is_none_or(|e| e > fvar.len())
+    {
+        return 0;
+    }
+    (axis_count as usize).min(64)
+}
+
+/// Glyph `gid`'s variation-data range within the `gvar` slice
+/// (offsets are relative to the data array), mirroring the parser's
+/// short (value ×2) / long offset arrays.
+fn gvar_glyph_range(gvar: &[u8], info: &GvarInfo, gid: u32) -> Option<(usize, usize)> {
+    if gid as usize >= info.glyph_count {
+        return None;
+    }
+    let read_off = |idx: u32| -> Option<usize> {
+        let at = 20usize.checked_add((idx as usize).checked_mul(if info.long_offsets {
+            4
+        } else {
+            2
+        })?)?;
+        if info.long_offsets {
+            sfnt_be_u32(gvar, at).map(|v| v as usize)
+        } else {
+            sfnt_be_u16(gvar, at).map(|v| v as usize * 2)
+        }
+    };
+    let start = info.data_array_offset.checked_add(read_off(gid)?)?;
+    let end = info.data_array_offset.checked_add(read_off(gid + 1)?)?;
+    if start > end || end > gvar.len() {
+        return None;
+    }
+    Some((start, end))
+}
+
+/// Parses one packed-point-numbers blob at `at` (ttf-parser
+/// `PackedPointsIter::new`): `(has_points, bytes_consumed)`. `has` is
+/// false only for a zero count ("no points"); malformed runs
+/// (overrun/undersized buffer) fail like the parser.
+fn gvar_packed_points(data: &[u8], at: usize) -> Option<(bool, usize)> {
+    let b1 = *data.get(at)?;
+    let (count, mut p) = if b1 & 0x80 != 0 {
+        let b2 = *data.get(at.checked_add(1)?)?;
+        (
+            (((b1 & 0x7f) as usize) << 8) | b2 as usize,
+            at.checked_add(2)?,
+        )
+    } else {
+        (b1 as usize, at.checked_add(1)?)
+    };
+    if count == 0 {
+        return Some((false, p - at));
+    }
+    let mut i = 0usize;
+    while i < count {
+        let control = *data.get(p)?;
+        p += 1;
+        let run = ((control & 0x7f) as usize) + 1;
+        let adv = if control & 0x80 != 0 {
+            run.checked_mul(2)?
+        } else {
+            run
+        };
+        data.get(p..p.checked_add(adv)?)?;
+        p = p.checked_add(adv)?;
+        i = i.checked_add(run)?;
+    }
+    if i > count || p - at > u16::MAX as usize {
+        return None;
+    }
+    Some((true, p - at))
+}
+
+/// Tuple scalar at the all-zero instance coordinates (ttf-parser
+/// `parse_tuple_variation_header` with `v == 0` on every axis; raw
+/// F2DOT14 values keep the ratios exact). Peak-0 tuples keep scalar
+/// 1; non-intermediate non-zero peaks are out of range at `v == 0`.
+fn gvar_scalar_zero(peak: &[i16], start: Option<&[i16]>, end: Option<&[i16]>) -> f32 {
+    let mut scalar = 1.0f32;
+    for (ax, &peak_v) in peak.iter().enumerate() {
+        if peak_v == 0 {
+            continue;
+        }
+        if let (Some(s), Some(e)) = (start, end) {
+            let (s, e) = (s[ax], e[ax]);
+            if s > peak_v || peak_v > e || (s < 0 && e > 0) {
+                continue;
+            }
+            if 0 < s || 0 > e {
+                return 0.0;
+            }
+            if 0 < peak_v {
+                if peak_v != s {
+                    scalar *= (0 - s) as f32 / (peak_v - s) as f32;
+                }
+            } else if peak_v != e {
+                scalar *= (e - 0) as f32 / (e - peak_v) as f32;
+            }
+        } else {
+            return 0.0;
+        }
+    }
+    scalar
+}
+
+/// Work estimate for one glyph instance's `gvar` outline: active
+/// tuples (scalar > 0 at the default coordinates — peak-0 tuples are
+/// always active) times the glyph's point count (+ phantom points),
+/// squared for tuples carrying point numbers (shared or private),
+/// whose unreferenced points drive `infer_deltas` contour rescans in
+/// the parser. Header/data shapes the parser would refuse return the
+/// work accumulated so far (the outline then fails closed in the
+/// parser, bounded by the headers actually walked).
+fn gvar_work_for_glyph(
+    gvar: &[u8],
+    info: &GvarInfo,
+    coords_len: usize,
+    gid: u32,
+    points_len: usize,
+) -> u64 {
+    // Coordinate-count mismatch makes the parser's variation parse
+    // fail before any tuple work happens.
+    if coords_len != info.axis_count {
+        return 0;
+    }
+    let Some((ds, de)) = gvar_glyph_range(gvar, info, gid) else {
+        return 0;
+    };
+    if ds == de {
+        return 0;
+    }
+    let d = &gvar[ds..de];
+    let (Some(count_raw), Some(data_offset)) = (sfnt_be_u16(d, 0), sfnt_be_u16(d, 2)) else {
+        return 0;
+    };
+    let tuple_count = (count_raw & 0x0fff) as usize;
+    if tuple_count == 0 {
+        return 0;
+    }
+    let mut ser = data_offset as usize;
+    let mut shared_has_points = false;
+    if count_raw & 0x8000 != 0 {
+        match gvar_packed_points(d, ser) {
+            Some((has, consumed)) => {
+                shared_has_points = has;
+                ser += consumed;
+            }
+            None => return 0,
+        }
+    }
+    let points = points_len.saturating_add(4) as u64;
+    let read_tuple = |buf: &[u8], at: usize| -> Option<Vec<i16>> {
+        let mut out = Vec::with_capacity(info.axis_count);
+        for k in 0..info.axis_count {
+            out.push(sfnt_be_u16(buf, at.checked_add(k.checked_mul(2)?)?).map(|v| v as i16)?);
+        }
+        Some(out)
+    };
+    let mut pos = 4usize;
+    let mut work = 0u64;
+    for _ in 0..tuple_count {
+        let (Some(slen), Some(tidx)) = (sfnt_be_u16(d, pos), sfnt_be_u16(d, pos + 2)) else {
+            return work;
+        };
+        pos += 4;
+        let embedded = tidx & 0x8000 != 0;
+        let intermediate = tidx & 0x4000 != 0;
+        let private_points = tidx & 0x2000 != 0;
+        let index = (tidx & 0x0fff) as usize;
+        let peak = if embedded {
+            let Some(p) = read_tuple(d, pos) else {
+                return work;
+            };
+            pos += info.axis_count * 2;
+            p
+        } else {
+            let at = info.shared_tuples_offset.checked_add(
+                index
+                    .checked_mul(info.axis_count)
+                    .and_then(|v| v.checked_mul(2))
+                    .unwrap_or(usize::MAX),
+            );
+            let Some(at) = at else { return work };
+            // Shared records live in the `gvar` table, not in this
+            // glyph's variation-data slice.
+            let Some(p) = read_tuple(gvar, at) else {
+                return work;
+            };
+            p
+        };
+        let (start_t, end_t) = if intermediate {
+            let (Some(s), Some(e)) = (read_tuple(d, pos), read_tuple(d, pos + info.axis_count * 2))
+            else {
+                return work;
+            };
+            pos += info.axis_count * 4;
+            (Some(s), Some(e))
+        } else {
+            (None, None)
+        };
+        let scalar = gvar_scalar_zero(&peak, start_t.as_deref(), end_t.as_deref());
+        if scalar > 0.0 {
+            let has_points = if private_points {
+                match gvar_packed_points(d, ser) {
+                    Some((has, _)) => has,
+                    None => return work,
+                }
+            } else {
+                shared_has_points
+            };
+            let per = if has_points {
+                points.saturating_mul(points)
+            } else {
+                points
+            };
+            work = work.saturating_add(per);
+            if work > MAX_GVAR_WORK {
+                return work;
+            }
+        }
+        ser = ser.saturating_add(slen as usize);
+    }
+    work
+}
+
 fn glyph_expansion_exceeds_cap_in_face(
     data: &[u8],
     base: usize,
@@ -922,6 +1310,14 @@ fn glyph_expansion_exceeds_cap_in_face(
         }
         Some((start, end))
     };
+    // Variable-font `gvar` path: when the parser outlines through
+    // `gvar` (glyf usable + a parseable `gvar` table), tuple×point
+    // work is charged (and capped) per expanded instance below,
+    // before `outline()` runs it.
+    let gvar_range_opt = if glyf_usable { table(b"gvar") } else { None };
+    let gvar_parsed = gvar_range_opt.and_then(|(off, end)| gvar_parse(&data[off..end]));
+    let gvar_coords_len = fvar_coords_len(table(b"fvar").map(|(off, end)| &data[off..end]));
+    let mut gvar_work_total: u64 = 0;
     let mut visited = 0usize;
     // Component references *pushed* so far (root included): bounding
     // pushes, not just pops, caps the stack itself — one glyph record
@@ -973,6 +1369,20 @@ fn glyph_expansion_exceeds_cap_in_face(
                     if expanded_points > MAX_EXPANDED_GLYPH_POINTS {
                         return true;
                     }
+                    if let (Some(info), Some((go, ge))) = (&gvar_parsed, gvar_range_opt) {
+                        let w = gvar_work_for_glyph(
+                            &data[go..ge],
+                            info,
+                            gvar_coords_len,
+                            gid,
+                            last as usize + 1,
+                        );
+                        *work = work.saturating_add(w);
+                        gvar_work_total = gvar_work_total.saturating_add(w);
+                        if gvar_work_total > MAX_GVAR_WORK {
+                            return true;
+                        }
+                    }
                 }
             }
             Some(c) if c < 0 => {}
@@ -1000,6 +1410,7 @@ fn glyph_expansion_exceeds_cap_in_face(
             continue;
         }
         let mut p = start + 10;
+        let mut comp_count = 0usize;
         loop {
             let Some(record_end) = p.checked_add(4).filter(|e| *e <= end) else {
                 break;
@@ -1028,6 +1439,7 @@ fn glyph_expansion_exceeds_cap_in_face(
                 break;
             }
             pushed += 1;
+            comp_count += 1;
             if pushed > MAX_EXPANDED_GLYPH_COMPONENTS {
                 return true;
             }
@@ -1035,6 +1447,17 @@ fn glyph_expansion_exceeds_cap_in_face(
             p += total;
             if flags & 0x0020 == 0 {
                 break;
+            }
+        }
+        // Composite `gvar` work is per component (the parser's
+        // `points_len` for a composite glyph), charged like the
+        // simple-glyph arm above.
+        if let (Some(info), Some((go, ge))) = (&gvar_parsed, gvar_range_opt) {
+            let w = gvar_work_for_glyph(&data[go..ge], info, gvar_coords_len, gid, comp_count);
+            *work = work.saturating_add(w);
+            gvar_work_total = gvar_work_total.saturating_add(w);
+            if gvar_work_total > MAX_GVAR_WORK {
+                return true;
             }
         }
     }
@@ -1099,6 +1522,14 @@ struct CffIndexMemo {
     /// check looks up ~6 tags, and rescanning up to 65535 directory
     /// records per tag per glyph froze on crafted faces.
     sfnt_dirs: HashMap<(usize, usize), Rc<HashMap<[u8; 4], Option<(usize, usize)>>>>,
+    /// Insertion/access order of `sfnt_dirs` keys (oldest first) for
+    /// eviction once the aggregate retained-record cap is reached.
+    sfnt_dir_order: std::collections::VecDeque<(usize, usize)>,
+    /// Total directory records retained across `sfnt_dirs` (sum of the
+    /// per-face map lengths): the entry cap alone (64 faces) retained
+    /// 64 × 65535 records — hundreds of MB from a ~1 MB crafted TTC —
+    /// per `rasterize` call.
+    sfnt_dir_records: usize,
 }
 
 /// The memo owned by an `OutlineCache` is enabled; the standalone
@@ -1111,10 +1542,21 @@ impl Default for CffIndexMemo {
             scanned_entries: 0,
             enabled: true,
             sfnt_dirs: HashMap::new(),
+            sfnt_dir_order: std::collections::VecDeque::new(),
+            sfnt_dir_records: 0,
         }
     }
 }
 
+/// Retained sfnt directories per memo (in addition to the aggregate
+/// record cap below, which is the binding constraint for TTC faces
+/// with near-65535-record directories).
+const SFNT_DIR_MEMO_MAX_DIRS: usize = 64;
+/// Total directory records retained across all memoised sfnt
+/// directories plus the CFF INDEX scan budget: one 65535-record
+/// directory is a few MB of map entries, so this bounds the memo to
+/// a handful of MB even for a 64-face crafted TTC.
+const SFNT_DIR_MEMO_MAX_RECORDS: usize = 65_535;
 const CFF_INDEX_MEMO_MAX_ENTRIES: usize = 128;
 const CFF_INDEX_MEMO_MAX_SCANNED: u64 = 4_000_000;
 /// Budget units charged per INDEX offset entry scanned on a memo miss.
@@ -1128,6 +1570,8 @@ impl CffIndexMemo {
             scanned_entries: 0,
             enabled: false,
             sfnt_dirs: HashMap::new(),
+            sfnt_dir_order: std::collections::VecDeque::new(),
+            sfnt_dir_records: 0,
         }
     }
 
@@ -1141,13 +1585,39 @@ impl CffIndexMemo {
         let key = (data.as_ptr() as usize, base);
         if self.enabled {
             if let Some(dir) = self.sfnt_dirs.get(&key) {
+                // Refresh recency so eviction drops the least recently
+                // used directory first.
+                if let Some(pos) = self.sfnt_dir_order.iter().position(|k| *k == key) {
+                    if let Some(k) = self.sfnt_dir_order.remove(pos) {
+                        self.sfnt_dir_order.push_back(k);
+                    }
+                }
                 return (dir.clone(), 1);
             }
         }
         let (dir, scanned) = sfnt_parse_directory(data, base);
+        let records = dir.len();
         let rc = Rc::new(dir);
-        if self.enabled && self.sfnt_dirs.len() < 64 {
-            self.sfnt_dirs.insert(key, rc.clone());
+        if self.enabled && records <= SFNT_DIR_MEMO_MAX_RECORDS {
+            // Aggregate record cap: evict oldest directories until the
+            // new one fits (total retained records and directory count).
+            while self.sfnt_dir_records.saturating_add(records) > SFNT_DIR_MEMO_MAX_RECORDS
+                || self.sfnt_dirs.len() >= SFNT_DIR_MEMO_MAX_DIRS
+            {
+                let Some(old_key) = self.sfnt_dir_order.pop_front() else {
+                    break;
+                };
+                if let Some(old) = self.sfnt_dirs.remove(&old_key) {
+                    self.sfnt_dir_records = self.sfnt_dir_records.saturating_sub(old.len());
+                }
+            }
+            if self.sfnt_dir_records.saturating_add(records) <= SFNT_DIR_MEMO_MAX_RECORDS
+                && self.sfnt_dirs.len() < SFNT_DIR_MEMO_MAX_DIRS
+            {
+                self.sfnt_dir_records = self.sfnt_dir_records.saturating_add(records);
+                self.sfnt_dir_order.push_back(key);
+                self.sfnt_dirs.insert(key, rc.clone());
+            }
         }
         (rc, scanned)
     }
@@ -1396,6 +1866,125 @@ fn cff_dict_number(data: &[u8], i: &mut usize) -> Option<f64> {
     }
 }
 
+/// Length-aware skip of one DICT number at `*i`, mirroring ttf-parser's
+/// `skip_number`: fixed-width payloads are skipped by length, and a
+/// real (30) is skipped to the byte carrying an `f` nibble regardless
+/// of nibble validity/length (invalid reals — nibble 13, unparseable
+/// text, past the 64-char float stack — are still consumed whole, so
+/// the following operator tokens stay aligned with the parser's
+/// operator search). `None` only when the payload runs past the
+/// buffer (truncated): the parser's operator search ends there.
+fn cff_dict_skip_number(data: &[u8], i: &mut usize) -> Option<()> {
+    let b = *data.get(*i)?;
+    match b {
+        28 => {
+            data.get(*i + 1..*i + 3)?;
+            *i += 3;
+        }
+        29 => {
+            data.get(*i + 1..*i + 5)?;
+            *i += 5;
+        }
+        30 => {
+            let mut j = *i + 1;
+            loop {
+                let byte = *data.get(j)?;
+                j += 1;
+                if byte >> 4 == 15 || byte & 0x0f == 15 {
+                    break;
+                }
+            }
+            *i = j;
+        }
+        32..=246 => {
+            *i += 1;
+        }
+        247..=254 => {
+            data.get(*i + 1)?;
+            *i += 2;
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+/// Outcome of reading one DICT number leniently (see
+/// [`cff_dict_skip_number`]): a strict value, a complete-but-invalid
+/// number (consumed whole, no value), or a truncated payload (the
+/// scan ends, retaining offsets found so far — the parser's operator
+/// search ends there instead of reinterpreting payload bytes as
+/// phantom operators that overwrite parsed offsets).
+enum DictNumber {
+    Value(f64),
+    Invalid,
+    Truncated,
+}
+
+fn cff_dict_number_lenient(data: &[u8], i: &mut usize) -> DictNumber {
+    let start = *i;
+    match cff_dict_number(data, i) {
+        Some(v) => DictNumber::Value(v),
+        None => {
+            let mut j = start;
+            match cff_dict_skip_number(data, &mut j) {
+                Some(()) => {
+                    *i = j;
+                    DictNumber::Invalid
+                }
+                None => DictNumber::Truncated,
+            }
+        }
+    }
+}
+
+/// One operator run of a DICT scan: operands are stored only up to the
+/// parser's arguments-buffer cap (ttf-parser `parse_operands` stops
+/// storing at the buffer length but keeps the operator search going),
+/// the total count is still tracked (exactly-one/two-operand forms
+/// fail closed when the run overflows the cap, exactly like the
+/// parser's truncated `operands_len == cap`), and a complete-but-
+/// invalid number poisons the run (the parser's `parse_number` fails
+/// for that operator's operands) without ending the scan. Numbers are
+/// always consumed by length, never rescanned byte-wise, so payload
+/// bytes can never be reinterpreted as phantom operators.
+struct DictRun {
+    operands: Vec<f64>,
+    total: usize,
+    invalid: bool,
+    cap: usize,
+}
+
+impl DictRun {
+    fn new(cap: usize) -> Self {
+        Self {
+            operands: Vec::new(),
+            total: 0,
+            invalid: false,
+            cap,
+        }
+    }
+    fn clear(&mut self) {
+        self.operands.clear();
+        self.total = 0;
+        self.invalid = false;
+    }
+    /// The stored operands when the run is exactly `n` valid operands
+    /// (parser `parse_offset`/`parse_range` shape), else `None`.
+    fn exact(&self, n: usize) -> Option<&[f64]> {
+        if self.invalid || self.total != n {
+            None
+        } else {
+            Some(&self.operands)
+        }
+    }
+    fn push(&mut self, v: f64) {
+        self.total = self.total.saturating_add(1);
+        if self.operands.len() < self.cap {
+            self.operands.push(v);
+        }
+    }
+}
+
 /// Whether `b` is a one-byte DICT operator (ttf-parser
 /// `is_dict_one_byte_op`): 0..=27, 31 and 255 are operators;
 /// 28/29/30/32..=254 are numbers.
@@ -1412,13 +2001,20 @@ fn cff_offset_usize(v: f64) -> Option<usize> {
 }
 
 /// Top DICT scan: `(CharStrings offset, Private DICT (size, offset),
-/// is_cid, charset offset)`. Non-fatal per operand: a malformed
-/// number or a truncated escape drops only the current operand run,
-/// never the offsets gathered so far.
+/// is_cid, charset offset)`, mirroring ttf-parser's two-phase
+/// `DictionaryParser` (operator search with length-aware
+/// `skip_number`, operands parsed per operator): a truncated number
+/// ends the search retaining offsets found so far (payload bytes are
+/// never reinterpreted as phantom operators overwriting them), a
+/// complete-but-invalid number poisons only its operand run, and
+/// over-cap runs truncate the stored stack per operator instead of
+/// aborting the scan (the caller charges the dict bytes scanned).
+/// An op 17 whose operands do not parse as exactly one offset fails
+/// the whole scan, like the parser's `parse_offset()?`.
 fn cff_top_dict(
     data: &[u8],
 ) -> Option<(Option<usize>, Option<(usize, usize)>, bool, Option<usize>)> {
-    let mut operands: Vec<f64> = Vec::new();
+    let mut run = DictRun::new(MAX_CFF_STACK);
     let mut charstrings = None;
     let mut private = None;
     let mut cid = false;
@@ -1433,21 +2029,20 @@ fn cff_top_dict(
                         cid = true; // ROS: CID-keyed font
                     }
                     i += 2;
-                    operands.clear();
+                    run.clear();
                 }
                 None => break,
             }
         } else if cff_dict_is_operator(b) {
             match b {
                 17 => {
-                    charstrings = operands.last().and_then(|v| cff_offset_usize(*v));
+                    let v = run.exact(1).and_then(|ops| cff_offset_usize(ops[0]))?;
+                    charstrings = Some(v);
                 }
-                18 if operands.len() >= 2 => {
-                    if let (Some(size), Some(off)) =
-                        (cff_offset_usize(operands[0]), cff_offset_usize(operands[1]))
-                    {
-                        private = Some((size, off));
-                    }
+                18 => {
+                    private = run.exact(2).and_then(|ops| {
+                        Some((cff_offset_usize(ops[0])?, cff_offset_usize(ops[1])?))
+                    });
                 }
                 15 => {
                     // ttf-parser's `parse_offset` requires exactly one
@@ -1456,41 +2051,36 @@ fn cff_top_dict(
                     // several operands resolved seac codes through a
                     // charset the parser never uses, so seac glyphs
                     // expanded through the wrong glyphs uncounted.
-                    charset = if operands.len() == 1 {
-                        cff_offset_usize(operands[0])
-                    } else {
-                        None
-                    };
+                    charset = run.exact(1).and_then(|ops| cff_offset_usize(ops[0]));
                 }
                 _ => {}
             }
             i += 1;
-            operands.clear();
+            run.clear();
         } else {
-            match cff_dict_number(data, &mut i) {
-                // Operand runs cap at the parser's arguments-stack cap:
-                // past it the scan fails closed instead of allocating a
-                // Vec sized by a multi-MB dict of bare numbers.
-                Some(v) => {
-                    if operands.len() >= MAX_CFF_STACK {
-                        return None;
-                    }
-                    operands.push(v);
+            match cff_dict_number_lenient(data, &mut i) {
+                DictNumber::Value(v) => run.push(v),
+                DictNumber::Invalid => {
+                    run.invalid = true;
+                    run.total = run.total.saturating_add(1);
                 }
-                None => {
-                    operands.clear();
-                    i += 1;
-                }
+                // Truncated payload: the parser's operator search ends
+                // here; offsets found so far stand.
+                DictNumber::Truncated => break,
             }
         }
     }
     Some((charstrings, private, cid, charset))
 }
 
-/// Private DICT scan: the `Subrs` offset (op 19), if present.
-/// Non-fatal per operand like [`cff_top_dict`].
+/// Private DICT scan: the `Subrs` offset (op 19, exactly one operand
+/// like the parser's `parse_offset`), if present. Number handling
+/// mirrors [`cff_top_dict`]: length-aware consumption, truncated
+/// payloads end the scan retaining the offset found so far, invalid
+/// or over-cap runs fail the operator's operands (assigning `None`,
+/// like the parser) without aborting the scan.
 fn cff_private_subrs(data: &[u8]) -> Option<usize> {
-    let mut operands: Vec<f64> = Vec::new();
+    let mut run = DictRun::new(MAX_CFF_STACK);
     let mut subrs = None;
     let mut i = 0usize;
     while i < data.len() {
@@ -1499,31 +2089,24 @@ fn cff_private_subrs(data: &[u8]) -> Option<usize> {
             match data.get(i + 1) {
                 Some(_) => {
                     i += 2;
-                    operands.clear();
+                    run.clear();
                 }
                 None => break,
             }
         } else if cff_dict_is_operator(b) {
             if b == 19 {
-                subrs = operands.last().and_then(|v| cff_offset_usize(*v));
+                subrs = run.exact(1).and_then(|ops| cff_offset_usize(ops[0]));
             }
             i += 1;
-            operands.clear();
+            run.clear();
         } else {
-            match cff_dict_number(data, &mut i) {
-                // Operand runs cap at the parser's arguments-stack cap:
-                // past it the scan fails closed instead of allocating a
-                // Vec sized by a multi-MB dict of bare numbers.
-                Some(v) => {
-                    if operands.len() >= MAX_CFF_STACK {
-                        return None;
-                    }
-                    operands.push(v);
+            match cff_dict_number_lenient(data, &mut i) {
+                DictNumber::Value(v) => run.push(v),
+                DictNumber::Invalid => {
+                    run.invalid = true;
+                    run.total = run.total.saturating_add(1);
                 }
-                None => {
-                    operands.clear();
-                    i += 1;
-                }
+                DictNumber::Truncated => break,
             }
         }
     }
@@ -1545,10 +2128,14 @@ fn cff2_parse_offset(operands: &[f64]) -> Option<usize> {
 /// read as `1200 + second byte` (FDArray is 12 36 → 1236). A CharStrings
 /// offset that does not parse exactly-one-operand fails the whole scan,
 /// as does a final offset of 0; FDArray/VariationStore offsets simply
-/// stay unset when malformed. A malformed number ends the scan (the
-/// parser's operator search fails there).
+/// stay unset when malformed. Number handling mirrors the parser's
+/// `skip_number`/`parse_operands`: complete-but-invalid numbers
+/// (invalid/unparseable/over-long reals) are consumed whole as
+/// operands and scanning continues to later clean operators, over-cap
+/// runs truncate the stored stack per operator, and only a truncated
+/// payload ends the operator search.
 fn cff2_top_dict(data: &[u8]) -> Option<(usize, Option<usize>, Option<usize>)> {
-    let mut operands: Vec<f64> = Vec::new();
+    let mut run = DictRun::new(MAX_CFF2_STACK);
     let mut charstrings = None;
     let mut fdarray = None;
     let mut varstore = None;
@@ -1558,34 +2145,30 @@ fn cff2_top_dict(data: &[u8]) -> Option<(usize, Option<usize>, Option<usize>)> {
         if b == 12 {
             let Some(&op2) = data.get(i + 1) else { break };
             if op2 == 36 {
-                fdarray = cff2_parse_offset(&operands);
+                fdarray = run.exact(1).and_then(cff2_parse_offset);
             }
             i += 2;
-            operands.clear();
+            run.clear();
         } else if cff_dict_is_operator(b) {
             match b {
                 17 => {
-                    charstrings = Some(cff2_parse_offset(&operands)?);
+                    charstrings = Some(run.exact(1).and_then(cff2_parse_offset)?);
                 }
                 24 => {
-                    varstore = cff2_parse_offset(&operands);
+                    varstore = run.exact(1).and_then(cff2_parse_offset);
                 }
                 _ => {}
             }
             i += 1;
-            operands.clear();
+            run.clear();
         } else {
-            match cff_dict_number(data, &mut i) {
-                // Operand runs cap at the CFF2 arguments-stack cap (513):
-                // past it the scan fails closed instead of allocating a
-                // Vec sized by a multi-MB dict of bare numbers.
-                Some(v) => {
-                    if operands.len() >= MAX_CFF2_STACK {
-                        return None;
-                    }
-                    operands.push(v);
+            match cff_dict_number_lenient(data, &mut i) {
+                DictNumber::Value(v) => run.push(v),
+                DictNumber::Invalid => {
+                    run.invalid = true;
+                    run.total = run.total.saturating_add(1);
                 }
-                None => break,
+                DictNumber::Truncated => break,
             }
         }
     }
@@ -1600,37 +2183,34 @@ fn cff2_top_dict(data: &[u8]) -> Option<(usize, Option<usize>, Option<usize>)> {
 /// op 18 (exactly two operands, through `i32`), stopping at the first
 /// op 18 like the parser.
 fn cff2_font_dict_private(data: &[u8]) -> Option<(usize, usize)> {
-    let mut operands: Vec<f64> = Vec::new();
+    let mut run = DictRun::new(MAX_CFF2_STACK);
     let mut i = 0usize;
     while i < data.len() {
         let b = data[i];
         if b == 12 {
             data.get(i + 1)?;
             i += 2;
-            operands.clear();
+            run.clear();
         } else if cff_dict_is_operator(b) {
             if b == 18 {
-                if operands.len() != 2 {
-                    return None;
-                }
-                let size = cff_offset_usize(operands[0])?;
-                let off = cff_offset_usize(operands[1])?;
+                // Invalid/over-cap/over-long operand runs fail this
+                // operator's operands (the parser stops the Font DICT
+                // search here with no range), like a wrong count.
+                let ops = run.exact(2)?;
+                let size = cff_offset_usize(ops[0])?;
+                let off = cff_offset_usize(ops[1])?;
                 return Some((size, off));
             }
             i += 1;
-            operands.clear();
+            run.clear();
         } else {
-            match cff_dict_number(data, &mut i) {
-                // Operand runs cap at the CFF2 arguments-stack cap (513):
-                // past it the scan fails closed instead of allocating a
-                // Vec sized by a multi-MB dict of bare numbers.
-                Some(v) => {
-                    if operands.len() >= MAX_CFF2_STACK {
-                        return None;
-                    }
-                    operands.push(v);
+            match cff_dict_number_lenient(data, &mut i) {
+                DictNumber::Value(v) => run.push(v),
+                DictNumber::Invalid => {
+                    run.invalid = true;
+                    run.total = run.total.saturating_add(1);
                 }
-                None => break,
+                DictNumber::Truncated => break,
             }
         }
     }
@@ -1640,32 +2220,28 @@ fn cff2_font_dict_private(data: &[u8]) -> Option<(usize, usize)> {
 /// CFF2 Private DICT scan: the `Subrs` offset (op 19, exactly one
 /// operand), stopping at the first op 19 like the parser.
 fn cff2_private_subrs(data: &[u8]) -> Option<usize> {
-    let mut operands: Vec<f64> = Vec::new();
+    let mut run = DictRun::new(MAX_CFF2_STACK);
     let mut i = 0usize;
     while i < data.len() {
         let b = data[i];
         if b == 12 {
             data.get(i + 1)?;
             i += 2;
-            operands.clear();
+            run.clear();
         } else if cff_dict_is_operator(b) {
             if b == 19 {
-                return cff2_parse_offset(&operands);
+                return run.exact(1).and_then(cff2_parse_offset);
             }
             i += 1;
-            operands.clear();
+            run.clear();
         } else {
-            match cff_dict_number(data, &mut i) {
-                // Operand runs cap at the CFF2 arguments-stack cap (513):
-                // past it the scan fails closed instead of allocating a
-                // Vec sized by a multi-MB dict of bare numbers.
-                Some(v) => {
-                    if operands.len() >= MAX_CFF2_STACK {
-                        return None;
-                    }
-                    operands.push(v);
+            match cff_dict_number_lenient(data, &mut i) {
+                DictNumber::Value(v) => run.push(v),
+                DictNumber::Invalid => {
+                    run.invalid = true;
+                    run.total = run.total.saturating_add(1);
                 }
-                None => break,
+                DictNumber::Truncated => break,
             }
         }
     }
@@ -2591,7 +3167,15 @@ fn cached_outline_glyph<F: Font>(
     // runs (the budget previously drained only after the outline).
     let verdict_key = (key.0, glyph.id.0 as u32);
     let exceeds = match cache.expansion_cache.get(&verdict_key) {
-        Some(&v) => v,
+        Some(&(v, work)) => {
+            // Charged per `outline()` execution (this outline-cache
+            // miss re-executes the outline/charstring interpreter):
+            // the flat parse charge alone (~64) let a 65k-op
+            // no-curve glyph run ~1e10 ops over a long advancing
+            // string before the 64M budget drained.
+            *budget = budget.saturating_sub(work.max(1));
+            v
+        }
         None => {
             let (exceeds, work) = glyph_expansion_exceeds_cap_charged_memo(
                 font.font_data(),
@@ -2600,7 +3184,7 @@ fn cached_outline_glyph<F: Font>(
             );
             *budget = budget.saturating_sub(work.max(1));
             if cache.expansion_cache.len() < 8192 {
-                cache.expansion_cache.insert(verdict_key, exceeds);
+                cache.expansion_cache.insert(verdict_key, (exceeds, work));
             }
             exceeds
         }
@@ -4012,6 +4596,216 @@ mod tests {
         // Negative-cache hit: no second parse charge.
         let second = cached_outline_glyph(&font, glyph, &mut cache, &mut budget);
         assert!(second.is_none());
+        assert_eq!(budget, after_first);
+    }
+
+    #[test]
+    fn round21_cff_dict_truncated_invalid_and_overcap_numbers_mirror_parser() {
+        let enc28 = |v: i16| vec![28u8, (v >> 8) as u8, (v & 0xff) as u8];
+        // (2) Truncated longint whose payload byte is a phantom op 17:
+        // the scan ends retaining the first CharStrings offset instead
+        // of overwriting it with None from the reinterpreted byte.
+        let mut dict = enc28(55);
+        dict.push(17);
+        dict.extend([29, 0x11]);
+        assert_eq!(cff_top_dict(&dict), Some((Some(55), None, false, None)));
+        // Truncated real (no terminating `f` nibble) ending in a phantom
+        // op 17 byte likewise retains.
+        let mut dict = enc28(56);
+        dict.push(17);
+        dict.extend([30, 0x11]);
+        assert_eq!(cff_top_dict(&dict), Some((Some(56), None, false, None)));
+        // Private Subrs: truncated longint with a phantom op 19 payload
+        // must not overwrite the parsed Subrs offset with None.
+        let mut priv_dict = enc28(33);
+        priv_dict.push(19);
+        priv_dict.extend([29, 0x13]);
+        assert_eq!(cff_private_subrs(&priv_dict), Some(33));
+        // (3) CFF2: a complete-but-invalid real (nibble 13) is consumed
+        // whole like the parser's `skip_number`; a later clean op 17
+        // after a dummy operator takes effect.
+        let mut dict = vec![30u8, 0x1d, 0xf0, 0];
+        dict.extend(enc28(77));
+        dict.push(17);
+        assert_eq!(cff2_top_dict(&dict), Some((77, None, None)));
+        // Over-long real (>64 nibbles) likewise.
+        let mut dict = vec![30u8];
+        dict.extend(vec![0x11u8; 50]);
+        dict.extend([0xf0, 0]);
+        dict.extend(enc28(78));
+        dict.push(17);
+        assert_eq!(cff2_top_dict(&dict), Some((78, None, None)));
+        // Invalid real in a CFF2 Font DICT / Private DICT scan: consumed,
+        // dummy clears the run, the clean op 18 / op 19 is honored.
+        let mut font_dict = vec![30u8, 0x1d, 0xf0, 0];
+        font_dict.extend(enc28(4));
+        font_dict.extend(enc28(200));
+        font_dict.push(18);
+        assert_eq!(cff2_font_dict_private(&font_dict), Some((4, 200)));
+        let mut priv2 = vec![30u8, 0x1d, 0xf0, 0];
+        priv2.extend(enc28(12));
+        priv2.push(19);
+        assert_eq!(cff2_private_subrs(&priv2), Some(12));
+        // (4) Over-cap bare-operand runs truncate per operator instead
+        // of aborting the scan: dummy op clears the run, the following
+        // clean op 17 / op 19 / op 18 is honored.
+        let mut dict = vec![200u8; 100];
+        dict.push(0);
+        dict.extend(enc28(66));
+        dict.push(17);
+        assert_eq!(cff_top_dict(&dict), Some((Some(66), None, false, None)));
+        let mut priv3 = vec![200u8; 100];
+        priv3.push(0);
+        priv3.extend(enc28(12));
+        priv3.push(19);
+        assert_eq!(cff_private_subrs(&priv3), Some(12));
+        let mut dict2 = vec![200u8; 600];
+        dict2.push(0);
+        dict2.extend(enc28(99));
+        dict2.push(17);
+        assert_eq!(cff2_top_dict(&dict2), Some((99, None, None)));
+        let mut font2 = vec![200u8; 600];
+        font2.push(0);
+        font2.extend(enc28(4));
+        font2.extend(enc28(200));
+        font2.push(18);
+        assert_eq!(cff2_font_dict_private(&font2), Some((4, 200)));
+    }
+
+    #[test]
+    fn round21_gvar_tuple_point_work_is_bounded_before_outline() {
+        // Variable font: 1 axis (fvar matching), short gvar offsets,
+        // one shared peak-0 tuple record (scalar 1 at the default
+        // coordinates), a shared packed-points blob, and `tuples`
+        // near-identical tuple headers. A ~1000-point simple glyph.
+        let build = |tuples: u16| -> Vec<u8> {
+            let mut var = Vec::new();
+            var.extend((0x8000u16 | tuples).to_be_bytes());
+            var.extend(((4 + 4 * tuples as usize) as u16).to_be_bytes());
+            for _ in 0..tuples {
+                var.extend(2u16.to_be_bytes()); // serialized len
+                var.extend(0u16.to_be_bytes()); // shared tuple 0, peak 0
+            }
+            var.extend([1u8, 0x00, 0x00]); // shared packed points: 1 point
+            var.extend(vec![0u8; 2 * tuples as usize]);
+            if var.len() % 2 == 1 {
+                var.push(0);
+            }
+            let mut gvar = Vec::new();
+            gvar.extend(0x0001_0000u32.to_be_bytes());
+            gvar.extend(1u16.to_be_bytes()); // axisCount
+            gvar.extend(1u16.to_be_bytes()); // sharedTupleCount
+            gvar.extend(24u32.to_be_bytes()); // sharedTuples offset (20 + 2*2)
+            gvar.extend(1u16.to_be_bytes()); // glyphCount
+            gvar.extend(0u16.to_be_bytes()); // flags: short offsets
+            let data_off = 26u32;
+            gvar.extend(data_off.to_be_bytes());
+            gvar.extend(0u16.to_be_bytes());
+            gvar.extend(((var.len() / 2) as u16).to_be_bytes());
+            gvar.extend(0i16.to_be_bytes()); // shared peak tuple: (0)
+            assert_eq!(gvar.len(), data_off as usize);
+            gvar.extend(&var);
+            let mut fvar = Vec::new();
+            fvar.extend(0x0001_0000u32.to_be_bytes());
+            fvar.extend(16u16.to_be_bytes()); // axesArrayOffset
+            fvar.extend(0u16.to_be_bytes());
+            fvar.extend(1u16.to_be_bytes()); // axisCount
+            fvar.extend(20u16.to_be_bytes()); // axisSize
+            fvar.extend(0u16.to_be_bytes());
+            fvar.extend(0u16.to_be_bytes());
+            fvar.extend([0u8; 20]); // one axis record
+            let mut head = vec![0u8; 54];
+            head[50..52].copy_from_slice(&0i16.to_be_bytes());
+            let mut maxp = vec![0u8; 6];
+            maxp[4..6].copy_from_slice(&1u16.to_be_bytes());
+            let glyf = simple_glyph(999);
+            let mut loca = Vec::new();
+            loca.extend(0u16.to_be_bytes());
+            loca.extend(((glyf.len() / 2) as u16).to_be_bytes());
+            build_sfnt(&[
+                (b"glyf", glyf),
+                (b"loca", loca),
+                (b"head", head),
+                (b"maxp", maxp),
+                (b"gvar", gvar),
+                (b"fvar", fvar),
+            ])
+        };
+        // 100 active peak-0 tuples × 1004 points² (shared points)
+        // blows the work bound before any outline parse.
+        let bomb = build(100);
+        assert!(glyph_expansion_exceeds_cap(&bomb, 0));
+        let (_, work) = glyph_expansion_exceeds_cap_charged(&bomb, 0);
+        assert!(work > MAX_GVAR_WORK, "gvar work must be charged: {work}");
+        // A single active tuple over the same glyph stays bounded.
+        assert!(!glyph_expansion_exceeds_cap(&build(1), 0));
+    }
+
+    #[test]
+    fn round21_sfnt_memo_caps_total_retained_records() {
+        let build = |seed: u32| -> Vec<u8> {
+            let mut data = Vec::with_capacity(12 + 16 * 65535);
+            data.extend(0x0001_0000u32.to_be_bytes());
+            data.extend(65535u16.to_be_bytes());
+            data.extend([0u8; 6]);
+            for i in 0..65535u32 {
+                data.extend((seed.wrapping_add(i)).to_be_bytes());
+                data.extend([0u8; 12]);
+            }
+            data
+        };
+        let a = build(0);
+        let b = build(1_000_000);
+        let mut memo = CffIndexMemo::default();
+        memo.sfnt_directory(&a, 0);
+        assert_eq!(memo.sfnt_dir_records, 65535);
+        assert_eq!(memo.sfnt_dirs.len(), 1);
+        // Inserting a second maximal directory evicts the oldest: the
+        // aggregate retained records never exceed the cap.
+        memo.sfnt_directory(&b, 0);
+        assert_eq!(memo.sfnt_dir_records, 65535);
+        assert_eq!(memo.sfnt_dirs.len(), 1);
+        assert!(memo.sfnt_dirs.contains_key(&(b.as_ptr() as usize, 0)));
+        assert!(!memo.sfnt_dirs.contains_key(&(a.as_ptr() as usize, 0)));
+    }
+
+    #[test]
+    fn round21_metrics_and_expansion_caches_charge_and_hit() {
+        let vfs = WeVirtualFileSystem::mount(
+            std::env::temp_dir(),
+            std::env::temp_dir().join("truongpaper-test-core"),
+        );
+        let Ok(font) = load_font(&vfs, None) else {
+            return;
+        };
+        // Prefilled advance/kern caches are served without a cmap walk.
+        let metrics = FontMetrics::new(&font, 20.0);
+        metrics.advance_cache.borrow_mut().insert('A', 42.0);
+        metrics.kern_cache.borrow_mut().insert(('a', 'b'), 7.0);
+        assert_eq!(metrics.advance('A'), 42.0);
+        assert_eq!(metrics.kern('a', 'b'), 7.0);
+        assert_eq!(metrics.advance('A'), 42.0);
+        // Expansion-cache hit (advancing pen position = outline-cache
+        // miss, so `outline()` re-executes) still drains the stored
+        // work estimate; an outline-cache hit drains nothing.
+        let scale = PxScale::from(20.0);
+        let glyph = font
+            .as_scaled(scale)
+            .glyph_id('A')
+            .with_scale_and_position(scale, point(10.0, 0.0));
+        let mut cache = OutlineCache::default();
+        cache.expansion_cache.insert(
+            (&font as *const FontVec as usize, glyph.id.0 as u32),
+            (false, 12_345),
+        );
+        let mut budget: u64 = 1_000_000;
+        assert!(cached_outline_glyph(&font, glyph.clone(), &mut cache, &mut budget).is_some());
+        assert!(
+            budget <= 1_000_000 - 12_345,
+            "expansion work not charged: {budget}"
+        );
+        let after_first = budget;
+        assert!(cached_outline_glyph(&font, glyph, &mut cache, &mut budget).is_some());
         assert_eq!(budget, after_first);
     }
 

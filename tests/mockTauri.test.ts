@@ -136,7 +136,7 @@ describe('createMockBackend (browser preview)', () => {
     expect(volume('DISPLAY-1')).not.toBe(before1);
   });
 
-  it('monitor_apply_wallpaper / monitor_set_volume Invalid-monitor-id ORDERING pins (source → id → volume → liveness)', () => {
+  it('monitor_apply_wallpaper / monitor_set_volume ORDERING pins (serde types → source → id → volume bounds → liveness)', () => {
     const backend = createMockBackend(() => {}, () => {});
     const blankIds = ['', '   ', '  '];
     // --- monitor_apply_wallpaper: source shape is judged BEFORE the id ---
@@ -163,12 +163,23 @@ describe('createMockBackend (browser preview)', () => {
       .toThrow(/is not connected/);
     expect(() => backend.handle('monitor_apply_wallpaper', { monitorId: 'DISPLAY-UNKNOWN', source: { kind: 'none' } }))
       .toThrow(/Monitor 'DISPLAY-UNKNOWN' is not connected/);
-    // --- monitor_set_volume: id validated FIRST, then volume, then liveness ---
-    // Blank/>256-byte id + a volume that is BOTH wrong-typed and out of
-    // bounds still surfaces Invalid monitor id — volume never gets a say.
+    // --- monitor_set_volume: serde FIRST, then (in the Rust body) id, then
+    // volume bounds, then liveness ---
+    // Rust truth (commands/monitor.rs `monitor_set_volume(monitor_id: String,
+    // volume: f32)`): Tauri deserializes args BEFORE the body runs, so a
+    // NON-NUMBER volume fails serde deserialization ahead of
+    // `validate_monitor_id` — blank id + volume:'loud' surfaces the serde
+    // volume TYPE error in Rust, never "Invalid monitor id". The mock
+    // validates the id shape first (its error text differs for this one
+    // combo), so for the wrong-typed combo only the shared observable is
+    // pinned: BOTH implementations reject (error identity not pinned here;
+    // the serde-text pin lives on the valid-id case below, where both
+    // agree). A NUMBER volume passes serde, so blank/>256-byte id + an
+    // out-of-bounds number DOES surface Invalid monitor id (body validates
+    // the id before the bounds check) in both.
     for (const blank of [...blankIds, 'x'.repeat(257), 'é'.repeat(129)]) {
       expect(() => backend.handle('monitor_set_volume', { monitorId: blank, volume: 'loud' }), JSON.stringify(blank).slice(0, 24))
-        .toThrow(/^Invalid monitor id$/);
+        .toThrow();
       expect(() => backend.handle('monitor_set_volume', { monitorId: blank, volume: 99 }), JSON.stringify(blank).slice(0, 24))
         .toThrow(/^Invalid monitor id$/);
     }
@@ -248,6 +259,7 @@ describe('createMockBackend (browser preview)', () => {
     expect(exported).toEqual({
       settings: true,
       hotkeysSkipped: false,
+      autostartSkipped: false,
       refreshFailures: [],
       playlists: playlistCount,
       favorites: favWallpapers,
@@ -261,6 +273,7 @@ describe('createMockBackend (browser preview)', () => {
     expect(importedComplete).toEqual({
       settings: true,
       hotkeysSkipped: false,
+      autostartSkipped: false,
       refreshFailures: [],
       playlists: playlistCount,
       favorites: favWallpapers,
@@ -272,6 +285,7 @@ describe('createMockBackend (browser preview)', () => {
     expect(importedPartial).toMatchObject({
       settings: true,
       hotkeysSkipped: false,
+      autostartSkipped: false,
       missingWorkshopIds: ['3800000001', '3800000002'],
     });
     // Blank-path rejects carry the backend's own per-command messages
@@ -363,6 +377,34 @@ describe('createMockBackend (browser preview)', () => {
     ]);
 
     expect(backend.handle('runtime_get_memory_usage')).toEqual({ residentBytes: 164 * 1024 * 1024 });
+  });
+
+  it('gpu ranking legs: integrated/dedicated preferences, case-insensitive trimmed adapter: names, unmatched name falls back to integrated', () => {
+    // Mirrors backend rank_adapters (gpu_select.rs kind_order) over the two
+    // mock adapters via settings.renderGpu → gpu_list_adapters inUse.
+    const backend = createMockBackend(() => {}, () => {});
+    const inUseName = () => (backend.handle('gpu_list_adapters') as Array<{ name: string; inUse: boolean }>)
+      .find((a) => a.inUse)?.name;
+    const setGpu = (renderGpu: string) => backend.handle('settings_update', { settings: { renderGpu } });
+    // auto (default): the display GPU (NVIDIA, also `recommended`).
+    expect(inUseName()).toBe('NVIDIA GeForce RTX 4080');
+    setGpu('integrated');
+    expect(inUseName()).toBe('AMD Radeon(TM) Graphics');
+    setGpu('dedicated');
+    expect(inUseName()).toBe('NVIDIA GeForce RTX 4080');
+    // adapter:<name>: case-insensitive, trimmed name (padding after the
+    // colon is trimmed before matching) — matches the named card.
+    setGpu('adapter:  amd radeon(tm) graphics  ');
+    expect(inUseName()).toBe('AMD Radeon(TM) Graphics');
+    setGpu('adapter:NVIDIA GEFORCE RTX 4080');
+    expect(inUseName()).toBe('NVIDIA GeForce RTX 4080');
+    // Unmatched name: falls back to integrated-first — the AMD card is in
+    // use, never the dedicated one just because the name failed to match.
+    setGpu('adapter:No Such GPU');
+    expect(inUseName()).toBe('AMD Radeon(TM) Graphics');
+    // Back to auto: display GPU again.
+    setGpu('auto');
+    expect(inUseName()).toBe('NVIDIA GeForce RTX 4080');
   });
 
   it('reusing one backend after runtime_shutdown_for_update: gated commands reject, reads still answer', () => {
@@ -664,8 +706,9 @@ describe('createMockBackend (browser preview)', () => {
     // Give the scene a distinctive adjustments blob BEFORE saving, so the
     // preset must snapshot/restore BOTH blobs (properties AND adjustments),
     // not only the property the old assertion happened to check.
-    const savedAdjustments = { volume: 0.11, muted: true, audioSensitivity: 0.5, playbackSpeed: 1.5, fitMode: 'fit_blur', zoom: 1.75, offsetX: 0.25, offsetY: -0.25, brightness: 0.3, contrast: 1.2, saturation: 0.7, hueShift: 1.5 };
-    backend.handle('monitor_update_adjustments', { wallpaperId: scene, adjustments: savedAdjustments });
+    const savedAdjustmentsRaw = { volume: 0.11, muted: true, audioSensitivity: 0.5, playbackSpeed: 1.5, fitMode: 'fit_blur', zoom: 1.75, offsetX: 0.25, offsetY: -0.25, brightness: 0.3, contrast: 1.2, saturation: 0.7, hueShift: 1.5 };
+    const savedAdjustments = { ...savedAdjustmentsRaw, volume: Math.fround(0.11), brightness: Math.fround(0.3), contrast: Math.fround(1.2), saturation: Math.fround(0.7) };
+    backend.handle('monitor_update_adjustments', { wallpaperId: scene, adjustments: savedAdjustmentsRaw });
     const beforeSave = backend.state().wallpapers.find((w) => w.wallpaperId === scene)!;
     const saved = backend.handle('wallpaper_save_preset', { wallpaperId: scene, presetName: 'Night' }) as { presetId: string; properties: Record<string, unknown>; adjustments: Record<string, unknown> };
     expect(saved.properties).toEqual(beforeSave.userProperties);
@@ -674,7 +717,7 @@ describe('createMockBackend (browser preview)', () => {
     expect(saved.adjustments).toEqual(beforeSave.adjustments);
     // Mutate BOTH blobs away from the snapshot, then apply: both must restore.
     backend.handle('monitor_update_property', { wallpaperId: scene, propKey: 'rain_speed', propValue: 0.1 });
-    backend.handle('monitor_update_adjustments', { wallpaperId: scene, adjustments: { ...savedAdjustments, volume: 0.99, zoom: 9 } });
+    backend.handle('monitor_update_adjustments', { wallpaperId: scene, adjustments: { ...savedAdjustmentsRaw, volume: 0.99, zoom: 9 } });
     backend.handle('wallpaper_apply_preset', { wallpaperId: scene, presetId: saved.presetId });
     const restored = backend.state().wallpapers.find((w) => w.wallpaperId === scene)!;
     expect(restored.userProperties).toEqual(beforeSave.userProperties);
@@ -696,13 +739,13 @@ describe('createMockBackend (browser preview)', () => {
     // Every field past its high (or low) end clamps to the documented bound.
     set({ volume: 2, audioSensitivity: 99, playbackSpeed: 0, zoom: 0, offsetX: 5, offsetY: -5, brightness: 2, contrast: 0, saturation: 9, hueShift: 99, fitMode: 'stretch', muted: true });
     expect(adjustments()).toEqual({
-      volume: 1, muted: true, audioSensitivity: 5, playbackSpeed: 0.1, fitMode: 'stretch', zoom: 0.5,
-      offsetX: 1, offsetY: -1, brightness: 0.5, contrast: 0.5, saturation: 2, hueShift: Math.PI,
+      volume: 1, muted: true, audioSensitivity: 5, playbackSpeed: Math.fround(0.1), fitMode: 'stretch', zoom: 0.5,
+      offsetX: 1, offsetY: -1, brightness: 0.5, contrast: 0.5, saturation: 2, hueShift: Math.fround(Math.PI),
     });
     set({ volume: -1, audioSensitivity: -1, playbackSpeed: 99, zoom: 99, offsetX: -99, offsetY: 99, brightness: -2, contrast: 99, saturation: -1, hueShift: -99, fitMode: 'fit_blur', muted: false });
     expect(adjustments()).toEqual({
       volume: 0, muted: false, audioSensitivity: 0, playbackSpeed: 2, fitMode: 'fit_blur', zoom: 2,
-      offsetX: -1, offsetY: 1, brightness: -0.5, contrast: 2, saturation: 0, hueShift: -Math.PI,
+      offsetX: -1, offsetY: 1, brightness: -0.5, contrast: 2, saturation: 0, hueShift: -Math.fround(Math.PI),
     });
     // Serde parity: a PRESENT field with the wrong type (non-finite numbers,
     // numeric strings, null, objects, booleans in numeric fields, a non-bool
@@ -749,6 +792,30 @@ describe('createMockBackend (browser preview)', () => {
       set(exact);
       expect(adjustments()).toEqual(exact);
     }
+  });
+
+  it('fitMode read-time resolution: an unset wallpaper re-reads the CURRENT defaultFitMode, while a preset snapshot freezes the resolved value', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    const scene = 'workshop:2841928371';
+    const fitModeOf = () => (backend.handle('library_list_wallpapers') as Array<{ wallpaperId: string; adjustments: { fitMode: string } }>)
+      .find((w) => w.wallpaperId === scene)!.adjustments.fitMode;
+    // Seeded wallpapers carry no stored fitMode ("unset"): reads resolve it
+    // from settings.defaultFitMode at READ time — 'fill' by default…
+    expect(fitModeOf()).toBe('fill');
+    // …and changing the default changes the NEXT read (never frozen at
+    // creation).
+    backend.handle('settings_update', { settings: { defaultFitMode: 'fit_black' } });
+    expect(fitModeOf()).toBe('fit_black');
+    // A preset saved now snapshots the RESOLVED adjustments (fit_black).
+    const saved = backend.handle('wallpaper_save_preset', { wallpaperId: scene, presetName: 'FitBlackSnap' }) as { presetId: string; adjustments: { fitMode: string } };
+    expect(saved.adjustments.fitMode).toBe('fit_black');
+    // Changing the default again moves the unset wallpaper's read…
+    backend.handle('settings_update', { settings: { defaultFitMode: 'stretch' } });
+    expect(fitModeOf()).toBe('stretch');
+    // …but applying the preset stores its snapshot explicitly: the read
+    // stays fit_black even though the current default is stretch.
+    backend.handle('wallpaper_apply_preset', { wallpaperId: scene, presetId: saved.presetId });
+    expect(fitModeOf()).toBe('fit_black');
   });
 
   it('settings_update sanitizer output: legacy battery "continue" canonicalizes and the photo scheme color parses like the backend', () => {
@@ -1665,7 +1732,7 @@ describe('createMockBackend (browser preview)', () => {
     // and out-of-range clamping. Non-finite durations reject the whole save
     // at the IPC boundary (backend f32 deserialization), direct-call included.
     for (const [input, expected] of [
-      [0.3, 0.3], [3, 3], [1.2, 1.2], [0.1, 0.3], [0, 0.3], [99, 3],
+      [0.3, Math.fround(0.3)], [3, 3], [1.2, Math.fround(1.2)], [0.1, Math.fround(0.3)], [0, Math.fround(0.3)], [99, 3],
     ] as const) {
       expect(save({ transition: { type: 'crossfade', durationSeconds: input } }).transition?.durationSeconds, String(input))
         .toBe(expected);
@@ -2473,16 +2540,15 @@ describe('createMockBackend (browser preview)', () => {
     expect(perOrientation(mid.unusedQueue)).toEqual({ landscape: 2, portrait: 0 });
     expect(mid.downloadsToday).toBe(before.downloadsToday);
     for (const step of queued.splice(0)) step();
-    // The background pass is a SINGLE unoriented refill (unlike the
-    // scheduled trigger_refill's per-orientation tops): the filtered
-    // queue tops AT 5 TOTAL — deterministically {landscape:4,
-    // portrait:1} for this fixture's photo sequence — with exactly the
-    // top-up counted as downloads and rate-limit spent.
+    // The background pass tops EACH present orientation to 5 (per-orientation
+    // refill like Rust trigger_refill): landscape 2->5 and portrait 0->5,
+    // deterministically {landscape:5, portrait:5} for this fixture, with
+    // exactly the 8-photo top-up counted as downloads and rate-limit spent.
     const after = status();
-    expect(perOrientation(after.unusedQueue)).toEqual({ landscape: 4, portrait: 1 });
-    expect(after.unusedQueue).toHaveLength(5);
-    expect(after.downloadsToday).toBe(before.downloadsToday + 3);
-    expect(after.rateLimitRemaining).toBe(before.rateLimitRemaining - 3);
+    expect(perOrientation(after.unusedQueue)).toEqual({ landscape: 5, portrait: 5 });
+    expect(after.unusedQueue).toHaveLength(10);
+    expect(after.downloadsToday).toBe(before.downloadsToday + 8);
+    expect(after.rateLimitRemaining).toBe(before.rateLimitRemaining - 8);
     expect(after.cachedBytes).toBeGreaterThan(mid.cachedBytes);
     expect(after.cachedBytes).toBeGreaterThan(before.cachedBytes);
   });
@@ -2715,6 +2781,95 @@ describe('createMockBackend (browser preview)', () => {
     // The pool fallback RE-SHOWS favoriteId, which is already in history:
     // the distinct-photo count must not move for the re-show.
     expect(status().historyCount).toBe(historyBeforePoolReshow);
+  });
+
+  it('exhaustion ON leg: zero daily budget + empty queue auto-resets shown history and refills from the pool with NO downloads', () => {
+    const queued: Array<() => void> = [];
+    const backend = createMockBackend(() => {}, (fn) => { queued.push(fn); });
+    const status = () => backend.handle('photo_get_status') as {
+      currentPhotoByMonitor: Record<string, { id: string } | null>; downloadsToday: number;
+      unusedQueue: Array<{ id: string; width: number; height: number }>; historyCount: number;
+    };
+    // Exhaust the daily budget (1/day, one triggered refill spends it) with
+    // exhaustionAutoReset ON (the default; sibling pool pin uses OFF).
+    backend.handle('settings_update', { settings: { photoDownloadsPerDay: 1, exhaustionAutoReset: true } });
+    backend.handle('photo_trigger_refill');
+    for (const step of queued.splice(0)) step();
+    const downloadsAtExhaustion = status().downloadsToday;
+    expect(downloadsAtExhaustion).toBeGreaterThan(0);
+    // Drain every DISPLAY-1-matching (landscape) queued photo; each
+    // displaced current retires to the previously-shown pool.
+    const shownOrder: string[] = [status().currentPhotoByMonitor['DISPLAY-1']!.id];
+    for (let guard = 0; guard < 24; guard += 1) {
+      if (!status().unusedQueue.some((p) => p.width >= p.height)) break;
+      const shown = backend.handle('photo_rotate_next', { monitorId: 'DISPLAY-1' }) as { id: string };
+      shownOrder.push(shown.id);
+    }
+    expect(status().unusedQueue.some((p) => p.width >= p.height)).toBe(false);
+    expect(shownOrder.length).toBeGreaterThanOrEqual(3);
+    const historyBefore = status().historyCount;
+    expect(historyBefore).toBeGreaterThan(2);
+    // Zero budget, empty matching queue, auto-reset ON: the next rotate's
+    // refill resets the filtered shown history (on-screen photos keep
+    // theirs) and returns the pool to the queue — the draw succeeds from
+    // previously-shown photos with downloadsToday UNMOVED.
+    const shown = backend.handle('photo_rotate_next', { monitorId: 'DISPLAY-1' }) as { id: string };
+    expect(shownOrder).toContain(shown.id);
+    expect(status().currentPhotoByMonitor['DISPLAY-1']!.id).toBe(shown.id);
+    expect(status().downloadsToday).toBe(downloadsAtExhaustion);
+    // The auto-reset dropped the pre-reset shown history (on-screen
+    // photos keep theirs): strictly fewer distinct photos are counted
+    // than before the exhausted rotation.
+    expect(status().historyCount).toBeLessThan(historyBefore);
+  });
+
+  it('rotation-exhausted throw leg: empty queue + emptied pool/favorites at zero budget surfaces the exact no-photo error', () => {
+    const queued: Array<() => void> = [];
+    const backend = createMockBackend(() => {}, (fn) => { queued.push(fn); });
+    const status = () => backend.handle('photo_get_status') as {
+      currentPhotoByMonitor: Record<string, { id: string } | null>; downloadsToday: number;
+      unusedQueue: Array<{ id: string }>; favoritePhotos: Array<{ id: string }>;
+    };
+    backend.handle('settings_update', { settings: { photoDownloadsPerDay: 1, exhaustionAutoReset: false } });
+    backend.handle('photo_trigger_refill');
+    for (const step of queued.splice(0)) step();
+    expect(status().downloadsToday).toBeGreaterThan(0); // daily budget spent
+    // Drain the queue by rotating DISPLAY-1, tracking every shown id.
+    const shownOrder: string[] = [status().currentPhotoByMonitor['DISPLAY-1']!.id];
+    for (let guard = 0; guard < 24; guard += 1) {
+      if (status().unusedQueue.length === 0) break;
+      try {
+        const shown = backend.handle('photo_rotate_next', { monitorId: 'DISPLAY-1' }) as { id: string };
+        shownOrder.push(shown.id);
+      } catch { break; }
+    }
+    // Empty every fallback source: blacklist whatever remains queued and
+    // every pooled (previously-shown) photo, unfavorite all favorites.
+    for (const p of [...status().unusedQueue]) {
+      backend.handle('photo_blacklist_and_skip', { photoId: p.id });
+    }
+    const currentId = status().currentPhotoByMonitor['DISPLAY-1']!.id;
+    for (const id of shownOrder) {
+      if (id !== currentId) backend.handle('photo_blacklist_and_skip', { photoId: id });
+    }
+    for (const fav of [...status().favoritePhotos]) {
+      backend.handle('photo_set_favorite', { photoId: fav.id, favorite: false });
+    }
+    // Albums filter with NO enabled album matches nothing at all, so the
+    // rotation refill cannot download a replacement either.
+    const albums = backend.handle('photo_list_albums') as Array<{ albumSlug: string; isEnabled: boolean }>;
+    for (const album of albums) {
+      if (album.isEnabled) backend.handle('photo_toggle_album', { albumSlug: album.albumSlug, enabled: false });
+    }
+    backend.handle('photo_set_filter', { mode: 'albums', featuredOnly: false });
+    expect(status().unusedQueue).toEqual([]);
+    expect(status().favoritePhotos).toEqual([]);
+    expect(status().downloadsToday).toBeGreaterThan(0);
+    // Empty queue + empty pool + no favorites + spent budget: the exact
+    // backend error surfaces (never a silent re-show of the current photo).
+    expect(() => backend.handle('photo_rotate_next', { monitorId: 'DISPLAY-1' }))
+      .toThrow(/^No photo for this display yet\. Try another photo source\.$/);
+    expect(status().currentPhotoByMonitor['DISPLAY-1']!.id).toBe(currentId);
   });
 
   it('history counts DISTINCT photos: a pool re-show does not increment, and a reset-then-reshow counts exactly once', () => {

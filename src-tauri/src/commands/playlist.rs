@@ -91,22 +91,30 @@ pub async fn playlist_delete(
                 }
             }
             for (monitor_id, _) in state.host.monitors_snapshot() {
-                let own_deleted = state
+                // Only the *drawn* entry counts (installed attribution):
+                // a span-shadowed own entry carrying a stale deleted
+                // source is not what this display shows, and visiting it
+                // for a resurrect check would clobber the newer routed
+                // apply it actually draws.
+                let drawn = state.host.routed_entry_id(&monitor_id);
+                if state
                     .host
-                    .monitor(&monitor_id)
-                    .is_some_and(|rt| rt.source == deleted_source);
-                let routed = state.host.routed_entry_id(&monitor_id);
-                let routed_deleted = routed != monitor_id
-                    && state
-                        .host
-                        .monitor(&routed)
-                        .is_some_and(|rt| rt.source == deleted_source);
-                if own_deleted || routed_deleted {
+                    .monitor(&drawn)
+                    .is_some_and(|rt| rt.source == deleted_source)
+                {
                     candidates.insert(monitor_id);
                 }
             }
             candidates.extend(
                 crate::commands::monitor::pending_apply_monitors_for_wallpapers(&pending_item_ids),
+            );
+            // First-time playlist applies register at apply start (before
+            // the first-playable scan and for PhotoApiDraw items too, which
+            // never register a workshop pending guard): those monitors are
+            // visited here so locking them waits the apply out instead of
+            // the delete returning Ok while it persists a dangling source.
+            candidates.extend(
+                crate::commands::monitor::pending_apply_monitors_for_playlist(&playlist_id),
             );
             pass_monitors = candidates
                 .into_iter()
@@ -182,19 +190,21 @@ pub async fn playlist_delete(
                 // with the Photo API.
                 let resurrects_deleted = match &current {
                     Ok((cur, playlist_exists)) if !playlist_exists => {
+                        // Only the *drawn* entry's source counts (installed
+                        // attribution, as in the second-pass candidate scan
+                        // above): the monitor's own entry can be a
+                        // span-shadowed stale `Playlist{deleted}` that this
+                        // display does not draw — firing on it would clobber
+                        // the newer routed persisted apply with PhotoApi.
+                        // When the own entry IS the drawn entry (no span, or
+                        // pinned per-display), `routed_entry_id` returns it
+                        // and this checks it exactly as before.
+                        let drawn = state.host.routed_entry_id(monitor_id);
                         cur.as_ref() == Some(&deleted_source)
                             || state
                                 .host
-                                .monitor(monitor_id)
+                                .monitor(&drawn)
                                 .is_some_and(|rt| rt.source == deleted_source)
-                            || {
-                                let routed = state.host.routed_entry_id(monitor_id);
-                                routed != *monitor_id
-                                    && state
-                                        .host
-                                        .monitor(&routed)
-                                        .is_some_and(|rt| rt.source == deleted_source)
-                            }
                     }
                     _ => false,
                 };
@@ -215,14 +225,30 @@ pub async fn playlist_delete(
                 if !is_live {
                     if resurrects_deleted {
                         let conn = state.db.lock();
-                        if let Err(err) =
-                            db::set_monitor_source(&conn, monitor_id, &WallpaperSource::PhotoApi)
-                        {
-                            first_error.get_or_insert_with(|| {
-                                format!(
-                                    "could not persist the photo fallback for a disconnected display: {err}"
-                                )
-                            });
+                        // Only rewrite the persisted source when it is
+                        // *still* the deleted playlist (rechecked under
+                        // this lock): a newer persisted choice (e.g. a
+                        // routed apply that landed after the snapshot
+                        // above) must never be overwritten with PhotoApi
+                        // on a disconnected display.
+                        let still_deleted = db::monitor_sources(&conn)
+                            .map(|sources| sources.get(monitor_id) == Some(&deleted_source))
+                            .unwrap_or(false)
+                            && db::get_playlist(&conn, &playlist_id)
+                                .map(|playlist| playlist.is_none())
+                                .unwrap_or(false);
+                        if still_deleted {
+                            if let Err(err) = db::set_monitor_source(
+                                &conn,
+                                monitor_id,
+                                &WallpaperSource::PhotoApi,
+                            ) {
+                                first_error.get_or_insert_with(|| {
+                                    format!(
+                                        "could not persist the photo fallback for a disconnected display: {err}"
+                                    )
+                                });
+                            }
                         }
                     }
                     Ok(())

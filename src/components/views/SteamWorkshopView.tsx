@@ -1,6 +1,6 @@
 // src/components/views/SteamWorkshopView.tsx
 // View 2: "Steam Workshop" Library View
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { RefreshCw, Search } from 'lucide-react';
 import { WorkshopBrowser } from '../WorkshopBrowser';
 import { WorkshopImport } from '../WorkshopImport';
@@ -119,6 +119,13 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
   // A background settle after the user scrolled away (focus on <body>) must
   // never yank focus to search.
   const downloadHadFocusRef = useRef(false);
+  // The download card that last held focus (by workshop id): the
+  // prev-downloads settle recovery below must consult the SETTLING
+  // download's own away/focus records, not this global had-focus alone —
+  // a settle for card A while the user is mid-flight on card B (whose
+  // Cancel click set B's away tracking going) must not yank focus to
+  // search out from under B's flight.
+  const focusedDownloadIdRef = useRef<string | null>(null);
   // Per-flight away records keyed by workshop id: a single shared flag
   // reset by every initiation erased another flight's recorded away.
   const downloadAwayByIdRef = useRef(new Map<string, boolean>());
@@ -128,7 +135,7 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
     const insideCard = (target: EventTarget | null) =>
       target instanceof Element && !!target.closest?.('.download-card');
     const clearIfOutside = (event: Event) => {
-      if (!insideCard(event.target)) downloadHadFocusRef.current = false;
+      if (!insideCard(event.target)) { downloadHadFocusRef.current = false; focusedDownloadIdRef.current = null; }
     };
     const insideCardFor = (id: string, target: EventTarget | null): boolean => {
       if (!(target instanceof Element)) return false;
@@ -143,6 +150,8 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
     };
     const onFocusIn = (event: Event) => {
       downloadHadFocusRef.current = insideCard(event.target);
+      const card = event.target instanceof Element ? event.target.closest?.('.download-card') : null;
+      focusedDownloadIdRef.current = card instanceof Element ? card.getAttribute('data-workshop-id') : null;
     };
     const onScrollKey = (event: Event) => {
       const key = (event as KeyboardEvent).key;
@@ -210,13 +219,28 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
   const prevDownloadsRef = useRef<Record<string, (typeof downloadsById)[string]>>({});
   useEffect(() => {
     const prev = prevDownloadsRef.current;
-    const changed = Object.keys(prev).some((id) => !downloadsById[id] || downloadsById[id].state !== prev[id].state);
+    const settlingIds = Object.keys(prev).filter((id) => !downloadsById[id] || downloadsById[id].state !== prev[id].state);
     prevDownloadsRef.current = downloadsById;
     // Only reclaim focus lost FROM a download card (had-focus record above,
     // cleared on any move away): a background settle while the user keyboard-
-    // scrolls (focus on <body>) must not yank focus to search.
-    if (changed && downloadHadFocusRef.current && document.activeElement === document.body) {
+    // scrolls (focus on <body>) must not yank focus to search. And only for
+    // the SETTLING download itself: its per-id away record must be clear,
+    // focus must last have been in ITS card, and no other in-flight
+    // download the user is still with may be mid-flight — card A's removal
+    // while card B's cancel is in flight must not yank focus to search
+    // (B's own settle owns that recovery).
+    const eligible = settlingIds.some((id) => {
+      if (downloadAwayByIdRef.current.get(id)) return false;
+      const focusedId = focusedDownloadIdRef.current;
+      if (focusedId && focusedId !== id) return false;
+      for (const other of downloadInFlightRef.current) {
+        if (!settlingIds.includes(other) && !downloadAwayByIdRef.current.get(other)) return false;
+      }
+      return true;
+    });
+    if (eligible && downloadHadFocusRef.current && document.activeElement === document.body) {
       downloadHadFocusRef.current = false;
+      focusedDownloadIdRef.current = null;
       if (recoverRef.current) recoverRef.current();
       else document.querySelector<HTMLInputElement>('[aria-label="Search Workshop library"]')?.focus();
     }
@@ -250,7 +274,7 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
     <>
       <SectionTitle>Downloads</SectionTitle>
       {active.map((d) => (
-        <div key={d.workshopId} className="card download-card">
+        <div key={d.workshopId} className="card download-card" data-workshop-id={d.workshopId}>
           <div className="download-row">
             <span>{d.title}</span>
             <span>{d.state === 'error' ? 'Failed' : `${Math.round(d.progressPercent)}%`}</span>
@@ -294,6 +318,25 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
   );
 };
 
+/** Library-refresh syncing lives in a shared module registry (like the
+ *  cancelling marks in WallpaperCard): the Installed view unmounts when
+ *  the user leaves the Workshop tab mid-scan, and a mount-local flag
+ *  would remount enabled — a second click fires a concurrent duplicate
+ *  scan (and a duplicate toast) while the first is still running. */
+let sharedSyncing = false;
+const syncingListeners = new Set<() => void>();
+const setSharedSyncing = (value: boolean): void => {
+  if (sharedSyncing === value) return;
+  sharedSyncing = value;
+  syncingListeners.forEach((listener) => listener());
+};
+const subscribeSharedSyncing = (listener: () => void): (() => void) => {
+  syncingListeners.add(listener);
+  return () => { syncingListeners.delete(listener); };
+};
+const useSharedSyncing = (): boolean =>
+  useSyncExternalStore(subscribeSharedSyncing, () => sharedSyncing, () => false);
+
 const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () => void; active?: boolean }> = ({ onBrowse, onOpenDetails, active = true }) => {
   const wallpapers = useAppStore((s) => s.wallpapers);
   const loaded = useAppStore((s) => s.loaded);
@@ -308,7 +351,8 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
 
   const [filter, setFilter] = useState<WorkshopFilter>('all');
   const [query, setQuery] = useState('');
-  const [syncing, setSyncing] = useState(false);
+  const syncing = useSharedSyncing();
+  const setSyncing = setSharedSyncing;
   const [applyingId, setApplyingId] = useState<string | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   // Both tab contents stay mounted (hidden) once visited: while Installed is hidden its
@@ -365,6 +409,9 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
     };
   }, []);
   const runSync = async () => {
+    // A sync already running (started from a previous mount of this view)
+    // owns the scan: never fire a concurrent duplicate.
+    if (sharedSyncing) return;
     // Had-focus at initiation: only a refresh started from its own focused
     // button may reclaim focus on settle (the disable drops it to <body>).
     syncHadFocusRef.current = !!syncBtnRef.current && document.activeElement === syncBtnRef.current;

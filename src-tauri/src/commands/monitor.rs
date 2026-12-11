@@ -301,6 +301,69 @@ pub(crate) fn pending_apply_monitors_for_wallpapers(wallpaper_ids: &[String]) ->
     monitors.into_iter().collect()
 }
 
+/// Playlist applies currently in flight, by monitor (`monitor -> (playlist_id, count)`).
+/// Registered by [`apply_source`]/[`show_playlist_item`] at apply *start* — before the
+/// first-playable scan and for every item kind, including `PhotoApiDraw`, which never
+/// registers a workshop pending guard — so a playlist delete's second pass
+/// (`pending_apply_monitors_for_playlist`) can see a first-time apply that has read the
+/// playlist but persisted/installed nothing yet. The count lets the nested
+/// `apply_source` -> `show_playlist_item` registrations for one apply coexist.
+static PENDING_PLAYLIST_APPLIES: LazyLock<parking_lot::Mutex<HashMap<String, (String, usize)>>> =
+    LazyLock::new(Default::default);
+
+struct PendingPlaylistApplyGuard {
+    monitor_id: String,
+    playlist_id: String,
+}
+
+impl PendingPlaylistApplyGuard {
+    fn register(monitor_id: &str, playlist_id: &str) -> Self {
+        let mut pending = PENDING_PLAYLIST_APPLIES.lock();
+        let entry = pending
+            .entry(monitor_id.to_string())
+            .or_insert_with(|| (playlist_id.to_string(), 0));
+        entry.0 = playlist_id.to_string();
+        entry.1 += 1;
+        Self {
+            monitor_id: monitor_id.to_string(),
+            playlist_id: playlist_id.to_string(),
+        }
+    }
+}
+
+impl Drop for PendingPlaylistApplyGuard {
+    fn drop(&mut self) {
+        let mut pending = PENDING_PLAYLIST_APPLIES.lock();
+        let drained = match pending.get_mut(&self.monitor_id) {
+            Some((playlist_id, count)) if *playlist_id == self.playlist_id => {
+                *count = count.saturating_sub(1);
+                *count == 0
+            }
+            _ => false,
+        };
+        if drained {
+            pending.remove(&self.monitor_id);
+        }
+    }
+}
+
+/// Monitors with a playlist apply for `playlist_id` in flight right now (deduped,
+/// sorted). Used by playlist deletion's second pass alongside
+/// [`pending_apply_monitors_for_wallpapers`]: locking such a monitor waits the
+/// apply out, after which the under-lock recheck sees any resurrecting
+/// `Playlist{deleted}` source (and the apply's own recheck bails instead).
+pub(crate) fn pending_apply_monitors_for_playlist(playlist_id: &str) -> Vec<String> {
+    let pending = PENDING_PLAYLIST_APPLIES.lock();
+    let mut monitors: Vec<String> = pending
+        .iter()
+        .filter(|(_, (id, count))| id == playlist_id && *count > 0)
+        .map(|(monitor, _)| monitor.clone())
+        .collect();
+    monitors.sort();
+    monitors.dedup();
+    monitors
+}
+
 /// Every monitor a `wallpaper_id` write must serialize with right now: the ones already
 /// showing it *and* the ones with an apply for it in flight.
 fn wallpaper_write_targets(
@@ -2772,6 +2835,15 @@ async fn start_wallpaper_runtime(
         // Web/Video this runs inside wallpaper_webview::show's activation callback,
         // whose failure path destroys the just-built window instead of showing it.
         crate::commands::updater::ensure_not_updater_shutdown()?;
+        // Playlist-exists recheck at the persist point: an apply that
+        // snapshotted its playlist before a concurrent delete must not
+        // persist (or show) a dangling `Playlist{deleted}` source when it
+        // finally activates — bail instead, under the caller's apply lock.
+        if let WallpaperSource::Playlist { playlist_id } = source {
+            if db::get_playlist(&state.db.lock(), playlist_id)?.is_none() {
+                return Err(format!("Playlist '{playlist_id}' not found"));
+            }
+        }
         seed_persisted_pause_volume(state, monitor_id);
         db::set_monitor_source(&state.db.lock(), monitor_id, source)?;
         let (transition, secs) = transition_for(state, source);
@@ -3292,9 +3364,151 @@ pub(crate) fn forward_adjustments(
     // already received exactly that from the bulk update. Generation +
     // wallpaper rechecked so a concurrent apply that replaced the runtime
     // meanwhile is never clobbered by the fixup.
-    for (monitor_id, before) in &showing_before {
-        let (entry_transition, _) = transition_for(state, &before.source);
-        if entry_transition == transition {
+    //
+    // A span-shadowed secondary must never be fixed up with a plain
+    // routed `set_source(secondary, ...)`: `set_source` routes that write
+    // to the span source (the drawn entry), overwriting the drawn entry's
+    // source/uniforms with the secondary's shadow transition. There is no
+    // exact-target-entry uniforms writer on the host, so shadowed entries
+    // go first and their routed source is restored immediately after
+    // (synchronously, before this call returns): the routed write records
+    // the secondary's exact fields in the host's clobber stash, and the
+    // restoring direct `set_source` on the drawn source materializes
+    // those fields onto the secondary entry while leaving the drawn
+    // entry with its own source/uniforms — the final state writes only
+    // the secondary's transition onto the secondary. A routed group is
+    // only executed when every shadowed entry targeting that source
+    // passed its generation/wallpaper recheck and the source entry was
+    // snapshot beforehand, so the restore can never materialize a stale
+    // stash entry onto a secondary this fixup did not write.
+    let divergent: Vec<(String, crate::host::MonitorRuntime, IpcTransitionType)> = showing_before
+        .iter()
+        .filter_map(|(monitor_id, before)| {
+            let (entry_transition, _) = transition_for(state, &before.source);
+            (entry_transition != transition)
+                .then(|| (monitor_id.clone(), before.clone(), entry_transition))
+        })
+        .collect();
+    let mut shadowed: Vec<(String, crate::host::MonitorRuntime, IpcTransitionType)> = Vec::new();
+    let mut drawn_fixups: Vec<(String, crate::host::MonitorRuntime, IpcTransitionType)> =
+        Vec::new();
+    for entry in divergent {
+        if state.host.route_apply(&entry.0, true) != entry.0 {
+            shadowed.push(entry);
+        } else {
+            drawn_fixups.push(entry);
+        }
+    }
+    // Snapshot each distinct routed (drawn) source before any fixup write.
+    struct RoutedSnapshot {
+        id: String,
+        runtime: Option<crate::host::MonitorRuntime>,
+        in_showing: bool,
+    }
+    let mut routed_snapshots: Vec<RoutedSnapshot> = Vec::new();
+    for (monitor_id, _, _) in &shadowed {
+        let routed = state.host.route_apply(monitor_id, true);
+        if routed_snapshots.iter().any(|snap| snap.id == routed) {
+            continue;
+        }
+        let in_showing = showing_before.iter().any(|(id, _)| *id == routed);
+        routed_snapshots.push(RoutedSnapshot {
+            id: routed.clone(),
+            runtime: state.host.monitor(&routed),
+            in_showing,
+        });
+    }
+    // Eligible shadow writes: generation + wallpaper still match the
+    // pre-bulk snapshot for the secondary entry itself.
+    struct ShadowWrite {
+        monitor_id: String,
+        routed: String,
+        source: WallpaperSource,
+        wallpaper_id: Option<String>,
+        uniforms: truongpaper_renderer::CompositorUniforms,
+    }
+    let mut shadow_writes: Vec<ShadowWrite> = Vec::new();
+    for (monitor_id, before, entry_transition) in &shadowed {
+        let routed = state.host.route_apply(monitor_id, true);
+        let Some(now) = state.host.monitor(monitor_id) else {
+            continue;
+        };
+        if now.wallpaper_id.as_deref() != Some(wallpaper_id) || now.generation != before.generation
+        {
+            continue;
+        }
+        shadow_writes.push(ShadowWrite {
+            monitor_id: monitor_id.clone(),
+            routed,
+            source: now.source.clone(),
+            wallpaper_id: now.wallpaper_id.clone(),
+            uniforms: adjustments.compositor_uniforms(*entry_transition),
+        });
+    }
+    // A routed group executes only when complete (every shadow targeting
+    // that source is eligible) and restorable (its entry was snapshot).
+    let mut executed_routed: Vec<String> = Vec::new();
+    for snap in &routed_snapshots {
+        if snap.runtime.is_none() {
+            continue;
+        }
+        let group: Vec<&ShadowWrite> = shadow_writes
+            .iter()
+            .filter(|write| write.routed == snap.id)
+            .collect();
+        let complete = !group.is_empty()
+            && shadowed
+                .iter()
+                .filter(|(monitor_id, _, _)| state.host.route_apply(monitor_id, true) == snap.id)
+                .all(|(monitor_id, _, _)| {
+                    group.iter().any(|write| &write.monitor_id == monitor_id)
+                });
+        if !complete {
+            continue;
+        }
+        for write in &group {
+            state.host.set_source(
+                &write.monitor_id,
+                write.source.clone(),
+                write.wallpaper_id.clone(),
+                write.uniforms,
+            );
+        }
+        executed_routed.push(snap.id.clone());
+    }
+    // Restore each executed routed source with its own fields — its own
+    // transition uniforms when it was part of the bulk update, its exact
+    // pre-fixup uniforms otherwise. The direct write also materializes
+    // each executed secondary's stashed fields onto its own entry.
+    let mut restored: Vec<String> = Vec::new();
+    for snap in &routed_snapshots {
+        if !executed_routed.contains(&snap.id) {
+            continue;
+        }
+        let Some(rt) = &snap.runtime else {
+            continue;
+        };
+        let Some(now) = state.host.monitor(&snap.id) else {
+            continue;
+        };
+        if now.generation != rt.generation {
+            continue;
+        }
+        let uniforms = if snap.in_showing {
+            adjustments.compositor_uniforms(transition_for(state, &rt.source).0)
+        } else {
+            rt.uniforms
+        };
+        state.host.set_source(
+            &snap.id,
+            rt.source.clone(),
+            rt.wallpaper_id.clone(),
+            uniforms,
+        );
+        restored.push(snap.id.clone());
+    }
+    for (monitor_id, before, entry_transition) in &drawn_fixups {
+        if restored.contains(monitor_id) {
             continue;
         }
         let Some(now) = state.host.monitor(monitor_id) else {
@@ -3308,7 +3522,7 @@ pub(crate) fn forward_adjustments(
             monitor_id,
             now.source.clone(),
             now.wallpaper_id.clone(),
-            adjustments.compositor_uniforms(entry_transition),
+            adjustments.compositor_uniforms(*entry_transition),
         );
     }
     // Web / Video sound (volume, mute, playback speed) is pushed by the webview bridge from the
@@ -3522,6 +3736,23 @@ pub(crate) async fn show_photo(
                                 WallpaperSource::PhotoApi
                             }
                         }
+                        WallpaperSource::Workshop { wallpaper_id } => {
+                            // Same dangling-source guard for a directly shown
+                            // Workshop wallpaper: deleted during this show, its
+                            // row is gone, and rolling back to `Workshop{deleted}`
+                            // would persist a source no apply can resolve (every
+                            // later restore fails "not in the library") instead
+                            // of the safe PhotoApi fallback. The error still
+                            // surfaces below.
+                            let workshop_exists = db::get_wallpaper(&state.db.lock(), wallpaper_id)
+                                .map(|row| row.is_some())
+                                .unwrap_or(true);
+                            if workshop_exists {
+                                previous.source.clone()
+                            } else {
+                                WallpaperSource::PhotoApi
+                            }
+                        }
                         other => other.clone(),
                     };
                     db::set_monitor_source(&state.db.lock(), monitor_id, &rollback_source)?;
@@ -3605,6 +3836,10 @@ pub(crate) async fn show_playlist_item(
     item: &PlaylistItem,
     draw_new_photo: bool,
 ) -> Result<(), String> {
+    // Registered at show start (all item kinds): a playlist delete's
+    // second pass must see this in-flight apply even before anything is
+    // persisted/installed (see `PENDING_PLAYLIST_APPLIES`).
+    let _pending_playlist = PendingPlaylistApplyGuard::register(monitor_id, playlist_id);
     let source = WallpaperSource::Playlist {
         playlist_id: playlist_id.to_string(),
     };
@@ -3615,6 +3850,12 @@ pub(crate) async fn show_playlist_item(
         PlaylistItem::PhotoApiDraw => {
             {
                 let conn = state.db.lock();
+                // Recheck at the persist point: a playlist deleted while
+                // this show was being prepared must not be persisted as a
+                // dangling source (bail under the caller's apply lock).
+                if db::get_playlist(&conn, playlist_id)?.is_none() {
+                    return Err(format!("Playlist '{playlist_id}' not found"));
+                }
                 db::set_monitor_source(&conn, monitor_id, &source)?;
             }
             show_photo(app, state, photo, monitor_id, draw_new_photo).await
@@ -3688,6 +3929,12 @@ pub(crate) async fn apply_source(
             Ok(())
         }
         WallpaperSource::Playlist { playlist_id } => {
+            // Registered at apply START, before the playlist read and the
+            // first-playable scan below: that scan awaits per Workshop
+            // candidate, and a delete landing in the window must still see
+            // this monitor in its second pass (for PhotoApiDraw-chosen
+            // applies too, which never register a workshop pending guard).
+            let _pending_playlist = PendingPlaylistApplyGuard::register(monitor_id, playlist_id);
             let playlist = {
                 let conn = state.db.lock();
                 db::get_playlist(&conn, playlist_id)?
@@ -3708,6 +3955,17 @@ pub(crate) async fn apply_source(
                         )
                     }
                 })?;
+            // Recheck after the first-playable scan (which awaited): a
+            // playlist deleted during the scan may already be gone, and
+            // showing/persisting from the stale snapshot would resurrect a
+            // dangling source. Bail under the caller's apply lock instead;
+            // the delete's own fallback visits this monitor next.
+            {
+                let conn = state.db.lock();
+                if db::get_playlist(&conn, playlist_id)?.is_none() {
+                    return Err(format!("Playlist '{playlist_id}' not found"));
+                }
+            }
             show_playlist_item(
                 app,
                 state,
@@ -4100,6 +4358,26 @@ pub async fn monitor_set_volume(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_playlist_guard_is_visible_until_the_last_nested_guard_drops() {
+        let outer = PendingPlaylistApplyGuard::register("TEST-PL-MON", "pl-1");
+        assert_eq!(
+            pending_apply_monitors_for_playlist("pl-1"),
+            vec!["TEST-PL-MON".to_string()]
+        );
+        assert!(pending_apply_monitors_for_playlist("pl-other").is_empty());
+        // Nested registration (apply_source -> show_playlist_item for one
+        // apply) keeps the monitor pending until both guards drop.
+        let inner = PendingPlaylistApplyGuard::register("TEST-PL-MON", "pl-1");
+        drop(inner);
+        assert_eq!(
+            pending_apply_monitors_for_playlist("pl-1"),
+            vec!["TEST-PL-MON".to_string()]
+        );
+        drop(outer);
+        assert!(pending_apply_monitors_for_playlist("pl-1").is_empty());
+    }
 
     #[test]
     fn only_the_newest_queued_apply_runs() {

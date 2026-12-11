@@ -129,24 +129,43 @@ fn prompt_shaped_marker(lower: &str, markers: &[&str]) -> Option<(usize, usize)>
             while limit > 0 && !after.is_char_boundary(limit) {
                 limit -= 1;
             }
-            let Some(colon_rel) = after[..limit].find(':') else {
+            // Try subsequent colons on the line (bounded): the FIRST colon
+            // after the marker need not be the prompt terminator — an
+            // email prompt's address can itself contain a colon
+            // (`... email at a:b@host: `), and that colon is followed by a
+            // non-space byte, so stopping at it rejected the whole prompt
+            // and stalled sign-in. A colon qualifies when what follows it
+            // is end-of-buffer/space/newline (the pinned prompts end
+            // `": "`), and it must sit on the marker's line.
+            let mut colon_idx_found: Option<usize> = None;
+            let mut search_from = 0usize;
+            for _ in 0..8 {
+                let Some(rel) = after[search_from..limit].find(':') else {
+                    break;
+                };
+                let colon_rel = search_from + rel;
+                // The colon must be on the marker's line: no newline
+                // between the marker and the colon (a warning line
+                // followed by a prompt line must not lend the warning a
+                // colon). Any later colon is on a later line too.
+                if after[..colon_rel].contains('\n') {
+                    break;
+                }
+                let colon_idx = after_start + colon_rel;
+                let after_colon = lower.get(colon_idx + 1..).unwrap_or("");
+                let shape_ok = after_colon.is_empty()
+                    || after_colon.starts_with(' ')
+                    || after_colon.starts_with('\n')
+                    || after_colon.starts_with('\r');
+                if shape_ok {
+                    colon_idx_found = Some(colon_idx);
+                    break;
+                }
+                search_from = colon_rel + 1;
+            }
+            let Some(colon_idx) = colon_idx_found else {
                 continue;
             };
-            // The colon must be on the marker's line: no newline between
-            // the marker and the colon (a warning line followed by a
-            // prompt line must not lend the warning a colon).
-            if after[..colon_rel].contains('\n') {
-                continue;
-            }
-            let colon_idx = after_start + colon_rel;
-            let after_colon = lower.get(colon_idx + 1..).unwrap_or("");
-            let shape_ok = after_colon.is_empty()
-                || after_colon.starts_with(' ')
-                || after_colon.starts_with('\n')
-                || after_colon.starts_with('\r');
-            if !shape_ok {
-                continue;
-            }
             if best.is_none_or(|(b, _)| idx < b) {
                 best = Some((idx, colon_idx));
             }
@@ -358,13 +377,50 @@ fn download_failure(output: &str) -> Option<&'static str> {
     }
 }
 
+/// Whether a stdout line is a per-file progress/download line (the shapes
+/// DepotDownloader prints while downloading, carrying untrusted file
+/// paths): a numeric-percent progress line (` 42.68% depots/<id>/<path>`,
+/// the same shape the parser turns into `ProgressPercent`) or a per-file
+/// line led by a download/save verb. Failure phrases are only scanned on
+/// lines that are NOT these shapes, so a path that merely CONTAINS a
+/// failure phrase (e.g. `depots/no valid depot key/file.bin`) cannot latch
+/// a download failure on an otherwise successful run. Genuine failure
+/// reports are whole lines of their own (`No valid depot key for ...`,
+/// exception lines, `Error: ...`) and match none of these shapes.
+fn stdout_line_is_file_progress(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    // Numeric-percent progress: the token before `%` parses as a number
+    // (mirrors the `ProgressPercent` shape in `StdoutParser::feed_line`).
+    if let Some(pct_idx) = trimmed.find('%') {
+        if trimmed[..pct_idx]
+            .split_whitespace()
+            .last()
+            .is_some_and(|num| num.parse::<f32>().is_ok())
+        {
+            return true;
+        }
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    [
+        "downloading ",
+        "downloaded ",
+        "saving ",
+        "writing ",
+        "extracting ",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
+}
+
 async fn handle_stdout_line(
     line: &str,
     parser: &mut StdoutParser,
     failure: &mut Option<&'static str>,
     event_tx: &mpsc::Sender<SidecarEvent>,
 ) {
-    *failure = failure.or_else(|| download_failure(line));
+    if !stdout_line_is_file_progress(line) {
+        *failure = failure.or_else(|| download_failure(line));
+    }
     // The license list arrives after the account is logged in. A bare
     // "Done!" can also mean the transport connected, especially on retry.
     if failure.is_none()
@@ -2758,6 +2814,52 @@ mod tests {
         assert_eq!(p2.kind, "totp");
         assert!(!p2.prompt.contains("previous"), "{}", p2.prompt);
         assert_eq!(s.push(b"more output"), None);
+    }
+
+    #[test]
+    fn email_prompt_with_colon_in_address_still_detected() {
+        // The first colon after the email marker sits inside the address
+        // (`a:b@host`) and is followed by a non-space byte; the prompt
+        // terminator is the colon after the address. Trying only the
+        // first colon rejected the prompt and stalled sign-in forever.
+        let buf =
+            b"STEAM GUARD! Please enter the auth code sent to the email at a:b@steam.example: ";
+        let p = detect_2fa_prompt(buf).expect("prompt with colon in address");
+        assert_eq!(p.kind, "email");
+        assert!(p.prompt.ends_with("b@steam.example:"), "{}", p.prompt);
+    }
+
+    #[test]
+    fn stdout_progress_path_phrase_does_not_latch_failure() {
+        // A per-file progress line carries an untrusted path; a failure
+        // phrase inside that path must not latch a download failure.
+        assert!(stdout_line_is_file_progress(
+            " 42.68% depots/no valid depot key/file.bin"
+        ));
+        assert!(stdout_line_is_file_progress(
+            "Downloading depots/no valid depot key/file.bin"
+        ));
+        assert!(!stdout_line_is_file_progress(
+            "No valid depot key for 431961, unable to download."
+        ));
+    }
+
+    #[tokio::test]
+    async fn pump_stdout_ignores_failure_phrase_in_progress_path() {
+        let (events, mut received) = mpsc::channel(8);
+        let stdout = " 42.68% depots/no valid depot key/file.bin\nDownloading depots/missing public subsection or manifest section/x.bin\n";
+        let failure = pump_stdout(stdout.as_bytes(), &events, None, &sink())
+            .await
+            .unwrap();
+        assert_eq!(failure, None);
+        // The genuine failure report later in the stream still latches.
+        let stdout2 = " 42.68% depots/no valid depot key/file.bin\nNo valid depot key for 431961, unable to download.\n";
+        let failure2 = pump_stdout(stdout2.as_bytes(), &events, None, &sink())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(failure2.contains("depot information"));
+        let _ = received.try_recv();
     }
 
     #[test]

@@ -325,7 +325,14 @@ it('installed Apply Now (positive): selects, applies to the selected display, th
   expect(applyMonitorSource).toHaveBeenCalledWith('M2', { kind: 'workshop', wallpaperId: INSTALLED_ID });
   expect(selectWallpaper.mock.invocationCallOrder[0]).toBeLessThan(applyMonitorSource.mock.invocationCallOrder[0]);
   await vi.waitFor(() => expect(useAppStore.getState().inspectedWorkshop).toBeNull());
-  await vi.waitFor(() => expect(screen.queryByRole('dialog', { name: 'Workshop Preview' })).toBeNull());
+  // No dialog-DOM-null waitFor here: AnimatePresence exit completion
+  // depends on requestAnimationFrame, which this file's fake-timer tests
+  // can leave permanently dead (see workshopBrowserFocus.test.tsx header)
+  // depending on execution order — a DOM-null wait would then time out
+  // shuffle-dependently. The exit-complete SIGNAL pinned synchronously
+  // is inspectedWorkshop → null above (the modal renders iff a preview
+  // is inspected); DOM unmount timing is framer-motion internals,
+  // pinned with a live rAF in workshopBrowserFocus.test.tsx.
   // A non-Application never enters the trust gate.
   expect(invokeMock.mock.calls.some(([cmd]) => String(cmd).startsWith('application_'))).toBe(false);
   expect(useFeedback.getState().toasts).toEqual([]);
@@ -1259,4 +1266,46 @@ it('commitJumpIfLeavingPager: tabbing OUT of the pager from Next/Prev blur-commi
   fireEvent.blur(nextBtn(), { relatedTarget: searchInput });
   expect(box.value).toBe('2');
   expect(browseCount()).toBe(3);
+});
+
+it('commitJumpIfLeavingPager while a load is IN FLIGHT: the loading guard skips the blur-commit entirely (no racing browse, draft untouched)', async () => {
+  // Gate the page-2 browse so loading is genuinely in flight when the
+  // pager blur happens (the ungated legs above land before any blur).
+  let releaseSecond!: (v: WorkshopBrowsePage) => void;
+  const secondGate = new Promise<WorkshopBrowsePage>((resolve) => { releaseSecond = resolve; });
+  let browseCalls = 0;
+  invokeMock.mockImplementation(async (cmd: string, args?: { query?: { page: number } }) => {
+    if (cmd !== 'steam_browse_workshop') return { residentBytes: 32 * 1024 * 1024 };
+    browseCalls += 1;
+    if (browseCalls === 2) return secondGate;
+    return { ...page, page: args?.query?.page ?? 1 };
+  });
+  render(<WorkshopBrowser />);
+  await screen.findByRole('button', { name: 'Preview Test mountain' });
+  const box = screen.getByRole('textbox', { name: 'Workshop page number' }) as HTMLInputElement;
+  const searchInput = screen.getByLabelText('Search Steam Workshop');
+  const nextBtn = () => screen.getByLabelText('Next Workshop page') as HTMLButtonElement;
+  const browseCount = () => invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_browse_workshop').length;
+  expect(box.value).toBe('1');
+  // Start the gated page-2 load: loading commits (pager disabled).
+  await act(async () => { fireEvent.click(nextBtn()); });
+  await vi.waitFor(() => expect(browseCount()).toBe(2));
+  expect(nextBtn().disabled).toBe(true);
+  // Type a draft page 3 mid-flight (jsdom dispatches change on the
+  // disabled box), then blur Next → outside (the search box) — the exact
+  // leaving-pager shape the ungated leg commits on.
+  fireEvent.change(box, { target: { value: '3' } });
+  expect(box.value).toBe('3');
+  fireEvent.blur(nextBtn(), { relatedTarget: searchInput });
+  // Loading guard: NO commit — no third browse racing the in-flight
+  // page-2 fetch, and the draft is untouched (not reset, not flushed):
+  // the guard returns before both the reset and changePage branches.
+  expect(browseCount()).toBe(2);
+  expect(box.value).toBe('3');
+  // The gated load lands on page 2 (never 3): the draft re-syncs to the
+  // displayed page and no further browse fires.
+  await act(async () => { releaseSecond({ ...page, page: 2 }); });
+  expect(await screen.findByText(/Page 2/)).toBeTruthy();
+  expectLastBrowse({ query: expect.objectContaining({ page: 2 }) });
+  expect(browseCount()).toBe(2);
 });

@@ -670,6 +670,10 @@ impl EffectChainPlan {
                 };
                 let mut any_ref = false;
                 let mut any_dead_ref = false;
+                // Any raw mention (including discarded/overwritten
+                // ones): suppresses the union-context fallback below,
+                // which exists only for FBOs no pass field names at all.
+                let mut any_mention = false;
                 for (pass_index, pass) in effect.passes.iter().enumerate() {
                     let over = effect_ref.passes.get(pass_index);
                     // The pass's material (first pass) is loaded once here:
@@ -748,26 +752,81 @@ impl EffectChainPlan {
                         &merged
                     };
                     let pass_active = conditions_met(&pass.conditions, pass_ctx, user_props);
-                    let material_ref = material_first.as_ref().is_some_and(|first| {
-                        if first.textures.iter().flatten().any(|s| references(s)) {
-                            return true;
+                    if pass_active {
+                        let defaults_mention = material_first.as_ref().is_some_and(|first| {
+                            let defaults = shader_defaults_cache
+                                .entry(first.shader.clone())
+                                .or_insert_with(|| shader_default_textures(vfs, &first.shader));
+                            defaults.iter().any(|(_, s)| references(s))
+                        });
+                        if pass.target.as_deref().is_some_and(|s| references(s))
+                            || pass.source.as_deref().is_some_and(|s| references(s))
+                            || pass.bind.iter().any(|b| references(&b.name))
+                            || over
+                                .is_some_and(|o| o.textures.iter().flatten().any(|s| references(s)))
+                            || material_first.as_ref().is_some_and(|first| {
+                                first.textures.iter().flatten().any(|s| references(s))
+                            })
+                            || defaults_mention
+                        {
+                            any_mention = true;
+                        }
+                    }
+                    // Only *effective* slot assignments count, mirroring
+                    // the execution resolver's final per-slot state
+                    // (last-wins): material slot 0 is discarded for the
+                    // current target, scene-override slots past 8 are
+                    // capped away, binds overwrite material/override
+                    // slots, and shader defaults only fill slots still
+                    // empty. Counting discarded/overwritten mentions
+                    // activated gated FBOs whose live pass never samples
+                    // them (stale cleared target instead of rollback).
+                    let mut effective_slots: std::collections::HashMap<u32, String> =
+                        std::collections::HashMap::new();
+                    if let Some(first) = &material_first {
+                        for (slot, name) in first.textures.iter().enumerate().skip(1) {
+                            if let Some(name) = name.as_deref().filter(|n| !n.trim().is_empty()) {
+                                effective_slots.insert(slot as u32, name.to_string());
+                            }
+                        }
+                        if let Some(over) = over {
+                            for (slot, name) in over.textures.iter().enumerate().take(8) {
+                                if let Some(name) = name.as_deref().filter(|n| !n.trim().is_empty())
+                                {
+                                    effective_slots.insert(slot as u32, name.to_string());
+                                }
+                            }
+                        }
+                        for bind in &pass.bind {
+                            if bind.name.trim().is_empty() {
+                                continue;
+                            }
+                            if !conditions_met(&bind.conditions, &merged, user_props) {
+                                continue;
+                            }
+                            effective_slots.insert(bind.index as u32, bind.name.clone());
                         }
                         let defaults = shader_defaults_cache
                             .entry(first.shader.clone())
-                            .or_insert_with(|| shader_default_textures(vfs, &first.shader));
-                        defaults.iter().any(|(_, s)| references(s))
-                    });
-                    let referenced = pass_active
-                        && (pass.target.as_deref().is_some_and(|s| references(s))
-                            || pass.source.as_deref().is_some_and(|s| references(s))
-                            || pass.bind.iter().any(|b| {
-                                references(&b.name)
-                                    && conditions_met(&b.conditions, &merged, user_props)
-                            })
-                            || over.is_some_and(|o| {
-                                o.textures.iter().flatten().any(|s| references(s))
-                            })
-                            || material_ref);
+                            .or_insert_with(|| shader_default_textures(vfs, &first.shader))
+                            .clone();
+                        for (slot, name) in defaults {
+                            effective_slots.entry(slot).or_insert(name);
+                        }
+                    }
+                    let slot_ref = effective_slots.values().any(|s| references(s));
+                    // `source` is only read by copy commands (a material
+                    // pass's source field is discarded, as is a swap's
+                    // target/source); `target` is the write target for
+                    // material/copy passes.
+                    let command_kind = pass.command.as_deref().map(|c| c.trim());
+                    let is_copy = command_kind.is_some_and(|c| c.eq_ignore_ascii_case("copy"));
+                    let is_swap = command_kind.is_some_and(|c| c.eq_ignore_ascii_case("swap"));
+                    let target_ref =
+                        !is_swap && pass.target.as_deref().is_some_and(|s| references(s));
+                    let source_ref =
+                        is_copy && pass.source.as_deref().is_some_and(|s| references(s));
+                    let referenced = pass_active && (target_ref || source_ref || slot_ref);
                     if !referenced {
                         continue;
                     }
@@ -778,6 +837,7 @@ impl EffectChainPlan {
                 }
                 !any_ref
                     && !any_dead_ref
+                    && !any_mention
                     && conditions_met(&fbo.conditions, &effect_combo_ctx, user_props)
             };
             let active_fbos: Vec<EffectFboSpec> = effect

@@ -301,7 +301,11 @@ fn strict_selected_seq(value: &serde_json::Value) -> Option<u64> {
         return (u <= i64::MAX as u64).then_some(u);
     }
     let f = number.as_f64()?;
-    if f.is_finite() && f.fract() == 0.0 && f >= 0.0 && f <= i64::MAX as f64 {
+    // Strict bound below 2^63: `i64::MAX as f64` rounds *up* to exactly
+    // 2^63, so `f <= i64::MAX as f64` would admit 2^63 itself, whose cast to
+    // an integer saturates/overflows the bound. The largest f64 below 2^63
+    // is integral and fits. (Exact power of two, no rounding ambiguity.)
+    if f.is_finite() && f.fract() == 0.0 && f >= 0.0 && f < 9_223_372_036_854_775_808.0 {
         Some(f as u64)
     } else {
         None
@@ -1179,9 +1183,11 @@ pub fn apply_hotkeys(app: &AppHandle, next: &str, pause: &str) -> Result<(), Str
                         rollback_release.push(s);
                     }
                 }
+                let mut still_registered_rollbacks: Vec<Shortcut> = Vec::new();
                 for s in rollback_release {
                     if !unregister(s) {
                         track_orphan(s);
+                        still_registered_rollbacks.push(s);
                     }
                 }
                 let original = format!(
@@ -1200,6 +1206,24 @@ pub fn apply_hotkeys(app: &AppHandle, next: &str, pause: &str) -> Result<(), Str
                 for s in [previous.next, previous.pause].into_iter().flatten() {
                     match manager.register(s) {
                         Ok(()) => restored_shortcuts.push(s),
+                        Err(e) if still_registered_rollbacks.contains(&s) => {
+                            // The rollback-release unregister above failed, so
+                            // this shortcut is *still registered* — the
+                            // re-register only failed as already-registered.
+                            // That is a successful restore (it is registered),
+                            // not a failed previous: counting it as
+                            // not-registered double-counts it (zombie +
+                            // not-registered) and misreports it as orphaned
+                            // not-registered. Its zombie orphan entry is
+                            // dropped now that it is tracked as restored again
+                            // (a later partial-rollback unregister re-tracks
+                            // it if that unregister fails too).
+                            restored_shortcuts.push(s);
+                            ORPHANED.lock().retain(|o| {
+                                !(o.shortcut == s && o.kind == OrphanKind::StillRegistered)
+                            });
+                            let _ = e;
+                        }
                         Err(e) => {
                             // Not re-registered and (below) not tracked as active:
                             // track it as a not-registered orphan so the next swap
@@ -1362,6 +1386,28 @@ mod tests {
         // No primary flagged: first display.
         assert_eq!(pick(None, &[("X", false), ("Y", false)]), Some("X"));
         assert_eq!(pick(Some("B"), &[]), None);
+    }
+
+    #[test]
+    fn strict_seq_rejects_two_to_the_sixty_third_as_a_float() {
+        // `i64::MAX as f64` rounds up to exactly 2^63, so a float token of
+        // 2^63 must be rejected by the strict `< 2^63` bound — admitting it
+        // would record a saturating cast that blocks every Date.now() token.
+        let value = |raw: &str| serde_json::from_str::<serde_json::Value>(raw).unwrap();
+        // The exact integer 2^63 - 1 fits the u64 path and is accepted; it
+        // does not round-trip through f64.
+        assert_eq!(
+            strict_selected_seq(&value("9223372036854775807")),
+            Some(i64::MAX as u64)
+        );
+        // The largest float below 2^63 is integral and accepted, 2^63 itself
+        // is not.
+        assert_eq!(
+            strict_selected_seq(&value("9223372036854774784.0")),
+            Some(9223372036854774784)
+        );
+        assert_eq!(strict_selected_seq(&value("9223372036854775808.0")), None);
+        assert_eq!(strict_selected_seq(&value("9.223372036854776e18")), None);
     }
 
     #[test]

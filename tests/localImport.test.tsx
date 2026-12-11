@@ -501,6 +501,57 @@ it('does not steal focus on settle when the user moved to a real control during 
   expect(document.activeElement).not.toBe(trigger);
 });
 
+it.each([
+  ['pointerdown', (awayEl: HTMLElement) => fireEvent.pointerDown(awayEl)],
+  ['wheel', (awayEl: HTMLElement) => fireEvent.wheel(awayEl)],
+  ['touchmove', (awayEl: HTMLElement) => fireEvent.touchMove(awayEl)],
+  ['scroll', (awayEl: HTMLElement) => fireEvent.scroll(awayEl)],
+  ['scroll-key', (_awayEl: HTMLElement) => fireEvent.keyDown(document.body, { key: 'ArrowDown' })],
+] as const)('away-tracker %s leg: an outside %s while focus is on <body> mid-flight cancels the settle refocus (no steal)', async (_label, fireAway) => {
+  // The away tracker (LocalImport.tsx mount effect): a pointer/wheel/
+  // touch/scroll/scroll-key move OUTSIDE the import while it is in flight
+  // marks the user as having moved on, so the settle must NOT reclaim
+  // focus to the trigger — even though focus is stranded on <body> (the
+  // exact state where the positive restore pin DOES refocus). Deleting
+  // any one listener (or the scroll-key activeElement===body gate) lets
+  // that leg's settle steal focus back to the trigger.
+  openMock.mockResolvedValue('/Users/me/clip.mp4');
+  let releaseImport!: (v: typeof item) => void;
+  invokeMock.mockImplementation(() => new Promise((resolve) => { releaseImport = resolve; }));
+  render(<><LocalImport /><div data-testid="away-zone">Outside zone</div></>);
+  const trigger = screen.getByRole('button', { name: /Import from computer/ }) as HTMLButtonElement;
+  const awayEl = screen.getByTestId('away-zone');
+  fireEvent.click(trigger);
+  trigger.focus();
+  expect(document.activeElement).toBe(trigger);
+  await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Video file' })); });
+  await vi.waitFor(() => expect(trigger.disabled).toBe(true));
+  document.body.tabIndex = -1;
+  try {
+    // Replay the browser disable-drop to <body> WITHOUT a focusin (the
+    // temporarily-un-disable blur path from the positive restore pin):
+    // a focusin would itself trip the away tracker and mask the leg.
+    await act(async () => {
+      trigger.removeAttribute('disabled');
+      trigger.blur();
+      trigger.setAttribute('disabled', '');
+    });
+    expect(document.activeElement).toBe(document.body);
+    // The outside away move, with focus stranded on <body>.
+    await act(async () => { fireAway(awayEl); });
+    expect(document.activeElement).toBe(document.body);
+    await act(async () => { releaseImport(item); });
+    await vi.waitFor(() => expect(trigger.disabled).toBe(false));
+    // Give the settle rAF its chance to (not) steal, then prove focus
+    // was NOT reclaimed to the trigger.
+    await act(async () => { await new Promise((r) => setTimeout(r, 50)); });
+    expect(document.activeElement).toBe(document.body);
+    expect(document.activeElement).not.toBe(trigger);
+  } finally {
+    document.body.removeAttribute('tabindex');
+  }
+});
+
 it('isCancelled NAME-ONLY leg: a plain { name: "CancelledError" } rejection is silent on both channels (dialog and import)', async () => {
   // The isCancelled check (LocalImport.tsx:70-73) is instanceof OR
   // name === 'CancelledError': a cross-realm/serialized rejection that is
@@ -544,4 +595,44 @@ it('shows the two choices in a menu that closes on Escape', () => {
   fireEvent.keyDown(document, { key: 'Escape' });
   expect(screen.queryByRole('menu')).toBeNull();
   expect(document.activeElement).toBe(trigger);
+});
+
+it('held Escape: auto-repeats are swallowed until keyup (the drawer beneath stays), then a fresh Escape passes through', async () => {
+  // The first Escape closes the menu and unregisters its handler, so
+  // held-key auto-repeats would sail through to the DetailsDrawer beneath
+  // and close it too. The mount-level capture guard stays armed until
+  // the Escape KEYUP, swallowing repeats meanwhile. A drawer sentinel
+  // (bubble listener on an outside element) records every Escape that
+  // reaches beneath the menu.
+  render(<><LocalImport /><div data-testid="drawer-sentinel">Drawer</div></>);
+  const sentinel = screen.getByTestId('drawer-sentinel');
+  const drawerEscapes = vi.fn();
+  sentinel.addEventListener('keydown', drawerEscapes);
+  try {
+    const trigger = screen.getByRole('button', { name: /Import from computer/ });
+    fireEvent.click(trigger);
+    const firstItem = screen.getAllByRole('menuitem')[0];
+    firstItem.focus();
+    expect(document.activeElement).toBe(firstItem);
+    // The genuine first Escape (no repeat): closes the menu, restores
+    // focus to the trigger, and arms the repeat guard.
+    await act(async () => { fireEvent.keyDown(firstItem, { key: 'Escape' }); });
+    expect(screen.queryByRole('menu')).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+    expect(drawerEscapes).not.toHaveBeenCalled();
+    // Held-key auto-repeats (repeat:true) before keyup: swallowed at
+    // capture — the drawer beneath never sees them and stays open.
+    for (let i = 0; i < 3; i += 1) {
+      await act(async () => { fireEvent.keyDown(sentinel, { key: 'Escape', repeat: true }); });
+    }
+    expect(drawerEscapes).not.toHaveBeenCalled();
+    expect(screen.queryByTestId('drawer-sentinel')).toBeTruthy();
+    // Keyup disarms the guard…
+    await act(async () => { fireEvent.keyUp(document, { key: 'Escape' }); });
+    // …and a FRESH Escape now reaches the drawer beneath exactly once.
+    await act(async () => { fireEvent.keyDown(sentinel, { key: 'Escape' }); });
+    expect(drawerEscapes).toHaveBeenCalledTimes(1);
+  } finally {
+    sentinel.removeEventListener('keydown', drawerEscapes);
+  }
 });

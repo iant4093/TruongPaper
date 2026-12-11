@@ -1988,8 +1988,12 @@ pub fn vp8l_meta_group_info(data: &[u8], implicit: Option<(u32, u32)>) -> Option
 /// Decompressed-profile size of one `iCCP` chunk payload (profile name +
 /// method byte + zlib stream), measured by a bounded counting inflate —
 /// the same derivation photo-api's decoder prescan uses, with the same
-/// 512 MiB ceiling. `None` on malformed/truncated data (the caller then
-/// charges the compressed length only).
+/// 512 MiB ceiling. `None` only on a malformed chunk header (the caller
+/// then charges the compressed length only). An INFLATE error returns the
+/// bytes counted SO FAR: fdeflate allocates the inflated Vec as it goes
+/// (a corrupt-Adler stream still allocates the full inflated profile
+/// before the png decoder swallows the error), so the partial count is a
+/// lower bound on an allocation already made.
 fn embedded_iccp_profile_len(chunk_data: &[u8]) -> Option<u64> {
     use std::io::Read as _;
     const CAP: u64 = 512 * 1024 * 1024;
@@ -2012,13 +2016,16 @@ fn embedded_iccp_profile_len(chunk_data: &[u8]) -> Option<u64> {
                     return Some(CAP);
                 }
             }
-            Err(_) => return None,
+            Err(_) => return Some(total),
         }
     }
 }
 
-/// Retained i16 coefficient-block bytes for a progressive (SOF2) JPEG
-/// frame — the same derivation as photo-api's `progressive_coeff_bytes`:
+/// Retained i16 coefficient-block bytes for a JPEG frame whose scans
+/// retain full-frame coefficient vectors — progressive (SOF2) frames, and
+/// baseline/extended frames whose first scan is partial (see
+/// `embedded_jpeg_retained_bound`): the same derivation as photo-api's
+/// `progressive_coeff_bytes`:
 /// per component `ceil(comp_w/8) * ceil(comp_h/8)` DCT blocks at 128
 /// B/block, component dims scaled by the SOF2 sampling factors (~3 B/px
 /// at 4:2:0, ~6 B/px at 4:4:4). A zero sampling nibble is malformed:
@@ -2055,52 +2062,115 @@ fn embedded_progressive_coeff_bytes(w: u32, h: u32, sampling: &[(u32, u32)]) -> 
 /// copies zune-jpeg makes during header decode and retains in its info
 /// struct through `decode_into` (APP1 Exif/XMP/Extended-XMP — the
 /// extended form is copied twice, segment + reassembled Vec — APP2
-/// ICC/gain-map/MPF, APP13 IPTC), and for a progressive (SOF2) frame
-/// the retained i16 coefficient blocks. The segment walk is bounded
-/// (256 segments, like photo-api); not reaching SOS/EOI fails closed
-/// at the cap (uncounted APP segments might still be copied).
+/// ICC/gain-map/MPF, APP13 IPTC), and retained i16 coefficient blocks:
+/// always for a progressive (SOF2) frame, and for a baseline/extended
+/// frame whose first scan (SOS) carries fewer components than the frame
+/// (zune retains full-frame coefficient vectors on a partial first scan).
+/// The marker search mirrors zune-jpeg's header loop byte-for-byte
+/// (verified against the vendored zune-jpeg 0.5 `decode_headers_internal`
+/// / `parse_marker_inner`): non-FF junk bytes between segments are
+/// skipped (non-strict mode), FF fill bytes are skipped, an FF00-stuffed
+/// byte drops the following byte as junk, and TEM/RST/SOI plus every
+/// other unhandled marker are LENGTH-skipped exactly like zune's UNKNOWN
+/// arm (RST markers carry a length there — they are not standalone). Only
+/// SOF0/SOF1/SOF2 record a frame (zune rejects other SOF markers), so a
+/// fake SOF3.. segment cannot shadow the real SOF2 dims/coeffs. The
+/// segment walk is bounded (256 segments, junk/fill scan budget 1 MiB);
+/// not reaching SOS/EOI fails closed at the cap (uncounted APP segments
+/// might still be copied).
 fn embedded_jpeg_retained_bound(raw: &[u8]) -> u64 {
     const CAP: u64 = 512 * 1024 * 1024;
-    const SOF_MARKERS: [u8; 13] = [
-        0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF,
-    ];
     const XMP_PREFIX: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
     const EXT_XMP_PREFIX: &[u8] = b"http://ns.adobe.com/xmp/extension/\0";
     const HDR_META_PREFIX: &[u8] = b"urn:iso:std:iso:ts:21496:-1\0";
     const IPTC_PREFIX: &[u8] = b"Photoshop 3.0\0";
     let mut header_metadata: u64 = 0;
     let mut coeff_bytes: u64 = 0;
-    let mut sof_seen = false;
     let mut finished = false;
+    // First real SOF0/SOF1/SOF2: marker, component count, sampling, dims.
+    let mut sof_marker: Option<u8> = None;
+    let mut sof_num_components: usize = 0;
+    let mut sof_sampling: Vec<(u32, u32)> = Vec::new();
+    let mut sof_dims: (u32, u32) = (0, 0);
     let mut pos = 2usize; // past SOI
-    for _ in 0..256 {
-        // Marker: skip any 0xFF padding (bounded), then the marker byte.
-        let marker: u8 = {
-            let mut padding = 0usize;
-            loop {
-                let Some(&b) = raw.get(pos) else {
-                    return CAP;
-                };
-                pos += 1;
+    let mut scan_budget: usize = 1 << 20;
+    // Byte-scan resync to the next marker, mirroring zune's loop: find an
+    // FF, skip the FF/00 fill run after it, and accept the next byte as a
+    // marker only when the run's last byte is FF (an FF00-stuffed byte
+    // drops the following byte as junk). `None` on EOF; budget exhaustion
+    // is reported by the caller via the returned `false` flag slot.
+    fn next_marker(raw: &[u8], pos: &mut usize, budget: &mut usize) -> Option<u8> {
+        loop {
+            let mut found_ff = false;
+            while *budget > 0 {
+                *budget -= 1;
+                let b = *raw.get(*pos)?;
+                *pos += 1;
                 if b == 0xFF {
-                    padding += 1;
-                    if padding > 1024 {
-                        return CAP;
-                    }
+                    found_ff = true;
+                    break;
+                }
+            }
+            if !found_ff {
+                return None;
+            }
+            let mut prev = 0xFFu8;
+            loop {
+                if *budget == 0 {
+                    return None;
+                }
+                *budget -= 1;
+                let b = *raw.get(*pos)?;
+                *pos += 1;
+                if b == 0xFF || b == 0x00 {
+                    prev = b;
                     continue;
                 }
-                break b;
+                if prev == 0xFF {
+                    return Some(b);
+                }
+                // FF00-stuffed: drop this byte as junk, resume scanning.
+                break;
             }
+        }
+    }
+    for _ in 0..256 {
+        let Some(marker) = next_marker(raw, &mut pos, &mut scan_budget) else {
+            break;
         };
         match marker {
-            0xD8 => continue,
-            0xD9 | 0xDA => {
+            0xD9 => {
                 finished = true;
                 break;
             }
-            0x01 | 0xD0..=0xD7 => continue,
+            0xDA => {
+                finished = true;
+                // SOS Ns (first payload byte): a baseline/extended frame
+                // whose first scan has fewer components than the frame
+                // retains full-frame coefficient blocks, like SOF2.
+                if sof_marker.is_some_and(|m| m != 0xC2) {
+                    if let Some(len_bytes) = raw.get(pos..pos + 2) {
+                        let seg_len = u16::from_be_bytes([len_bytes[0], len_bytes[1]]);
+                        if seg_len >= 3 {
+                            if let Some(&ns) = raw.get(pos + 2) {
+                                if (ns as usize) < sof_num_components {
+                                    coeff_bytes = embedded_progressive_coeff_bytes(
+                                        sof_dims.0,
+                                        sof_dims.1,
+                                        &sof_sampling,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                break;
+            }
             _ => {}
         }
+        // Every other marker — TEM (0x01), RSTn, repeated SOI, SOF3+,
+        // DAC/DNL, APP, DQT/DHT, COM, unknown — is length-skipped,
+        // mirroring zune's UNKNOWN arm.
         let Some(len_bytes) = raw.get(pos..pos + 2) else {
             return CAP;
         };
@@ -2159,23 +2229,24 @@ fn embedded_jpeg_retained_bound(raw: &[u8]) -> u64 {
             }
             _ => {}
         }
-        if SOF_MARKERS.contains(&marker) && !sof_seen {
-            sof_seen = true;
+        if matches!(marker, 0xC0 | 0xC1 | 0xC2) && sof_marker.is_none() {
+            sof_marker = Some(marker);
             if payload_len >= 6 {
                 if let Some(sof) = raw.get(payload_start..payload_start + 6) {
                     let height = u32::from(u16::from_be_bytes([sof[1], sof[2]]));
                     let width = u32::from(u16::from_be_bytes([sof[3], sof[4]]));
+                    sof_dims = (width, height);
+                    sof_num_components = sof[5] as usize;
+                    let want = (sof_num_components * 3).min(payload_len.saturating_sub(6));
+                    if let Some(comps) = raw.get(payload_start + 6..payload_start + 6 + want) {
+                        sof_sampling = comps
+                            .chunks_exact(3)
+                            .map(|c| (u32::from(c[1] >> 4), u32::from(c[1] & 0x0F)))
+                            .collect();
+                    }
                     if marker == 0xC2 {
-                        let num_components = sof[5] as usize;
-                        let want = (num_components * 3).min(payload_len.saturating_sub(6));
-                        if let Some(comps) = raw.get(payload_start + 6..payload_start + 6 + want) {
-                            let sampling: Vec<(u32, u32)> = comps
-                                .chunks_exact(3)
-                                .map(|c| (u32::from(c[1] >> 4), u32::from(c[1] & 0x0F)))
-                                .collect();
-                            coeff_bytes =
-                                embedded_progressive_coeff_bytes(width, height, &sampling);
-                        }
+                        coeff_bytes =
+                            embedded_progressive_coeff_bytes(width, height, &sof_sampling);
                     }
                 }
             }
@@ -3528,6 +3599,70 @@ mod tests {
             embedded_retained_bound(&png),
             iccp.len() as u64 + 50_000 + 1234 * 2,
             "iCCP compressed+decompressed, zTXt doubled, post-IDAT ignored"
+        );
+        // Junk byte before APP2 + SOF2: byte-scan resync (zune-style)
+        // still finds both (a length-walk from the junk byte overshoots).
+        let mut junky = vec![0xFF, 0xD8, 0x42];
+        let mut app2 = b"ICC_PROFILE\0".to_vec();
+        app2.extend_from_slice(&[1, 1]);
+        app2.extend_from_slice(&vec![b'y'; 2000]);
+        seg(&mut junky, 0xE2, &app2);
+        seg(
+            &mut junky,
+            0xC2,
+            &[
+                8u8, 0x03, 0x20, 0x03, 0x20, 3, 1, 0x22, 0, 2, 0x11, 0, 3, 0x11, 0,
+            ],
+        );
+        junky.extend_from_slice(&[0xFF, 0xDA]);
+        assert_eq!(
+            embedded_retained_bound(&junky),
+            junky.len() as u64 + 2000 + 15_000 * 128
+        );
+        // RST marker is LENGTH-skipped (zune UNKNOWN arm): a planted FFDA
+        // inside its payload must not end the walk before the APP2 copy.
+        let mut rst = vec![0xFF, 0xD8];
+        seg(&mut rst, 0xD5, &[0xFF, 0xDA, 0x00, 0x06, 1, 2]);
+        seg(&mut rst, 0xE2, &app2);
+        rst.extend_from_slice(&[0xFF, 0xDA]);
+        assert_eq!(embedded_retained_bound(&rst), rst.len() as u64 + 2000);
+        // Fake SOF3 before the real SOF2 does not shadow dims/coeffs.
+        let mut fake = vec![0xFF, 0xD8];
+        seg(
+            &mut fake,
+            0xC3,
+            &[8u8, 0x00, 0x0A, 0x00, 0x0A, 1, 1, 0x11, 0],
+        );
+        seg(
+            &mut fake,
+            0xC2,
+            &[
+                8u8, 0x03, 0x20, 0x03, 0x20, 3, 1, 0x22, 0, 2, 0x11, 0, 3, 0x11, 0,
+            ],
+        );
+        fake.extend_from_slice(&[0xFF, 0xDA]);
+        assert_eq!(
+            embedded_retained_bound(&fake),
+            fake.len() as u64 + 15_000 * 128
+        );
+        // Baseline SOF0: full first scan (Ns=3) charges no coefficients;
+        // partial first scan (Ns=1) retains full-frame blocks like SOF2.
+        let mut base = vec![0xFF, 0xD8];
+        seg(
+            &mut base,
+            0xC0,
+            &[
+                8u8, 0x03, 0x20, 0x03, 0x20, 3, 1, 0x22, 0, 2, 0x11, 0, 3, 0x11, 0,
+            ],
+        );
+        seg(&mut base, 0xDA, &[3u8, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(embedded_retained_bound(&base), base.len() as u64);
+        let mut partial = base.clone();
+        let sos_pos = partial.windows(2).position(|w| w == [0xFF, 0xDA]).unwrap();
+        partial[sos_pos + 4] = 1;
+        assert_eq!(
+            embedded_retained_bound(&partial),
+            partial.len() as u64 + 15_000 * 128
         );
         // Other formats charge nothing here.
         assert_eq!(embedded_retained_bound(b"RIFF....WEBP"), 0);

@@ -364,8 +364,51 @@ export function upsertPlaylist(list: Playlist[], item: Playlist): Playlist[] {
   return insertSorted(list.filter((p) => p.playlistId !== item.playlistId), item, comparePlaylists);
 }
 
+/** Mirror of backend `parse_album_slug` (truongpaper-core models.rs), in
+ *  Rust order: cut query/fragment FIRST (a `/album/<other>` inside `?…`/`#…`
+ *  must not win), trim trailing slashes, take the segment after the last
+ *  `/album/` (else the last `/`), Rust-trim + lowercase, and reject empty,
+ *  the literal `album`, and any non-ASCII-alphanumeric/`-` character. Rust
+ *  trim uses the Unicode White_Space set (U+0085 trims, U+FEFF does not),
+ *  the reverse of JS `trim()` on those two code points. */
+const ALBUM_SLUG_RUST_WHITESPACE = '[\u0009-\u000d\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]';
+function rustTrimAlbumSlugInput(value: string): string {
+  return value
+    .replace(new RegExp(`^${ALBUM_SLUG_RUST_WHITESPACE}+`), '')
+    .replace(new RegExp(`${ALBUM_SLUG_RUST_WHITESPACE}+$`), '');
+}
+export function parseCanonicalAlbumSlug(input: string): string | null {
+  const path = rustTrimAlbumSlugInput(input).split(/[?#]/)[0].replace(/\/+$/, '');
+  if (!path) return null;
+  const afterAlbum = path.lastIndexOf('/album/');
+  const rawSlug = afterAlbum >= 0
+    ? path.slice(afterAlbum + '/album/'.length)
+    : path.includes('/') ? path.slice(path.lastIndexOf('/') + 1) : path;
+  const slug = rustTrimAlbumSlugInput(rawSlug).toLowerCase();
+  if (!slug || slug === 'album') return null;
+  return /^[a-z0-9-]+$/.test(slug) ? slug : null;
+}
+
 export function upsertSavedAlbum(list: SavedAlbum[], item: SavedAlbum): SavedAlbum[] {
-  return insertSorted(list.filter((a) => a.albumSlug !== item.albumSlug), item, compareSavedAlbums);
+  // Backend `upsert_saved_album` merges legacy non-canonical rows onto the
+  // canonical slug on (re-)add: it renames/deletes every stored row whose
+  // slug parses to the canonical slug, leaving exactly one row. Mirror that
+  // locally or the stale legacy row survives as a duplicate "ghost" card
+  // whose toggle resolves to the backend canonical row while the store
+  // updates only the legacy one. Canonicalize the added album itself too
+  // (the backend returns it canonical; a non-canonical spelling must not
+  // be kept as a second local identity).
+  const canonical = typeof item.albumSlug === 'string' ? parseCanonicalAlbumSlug(item.albumSlug) : null;
+  const canonicalItem = canonical && canonical !== item.albumSlug
+    ? { ...item, albumSlug: canonical }
+    : item;
+  const kept = list.filter((a) => {
+    if (!a || a.albumSlug === item.albumSlug || a.albumSlug === canonicalItem.albumSlug) return false;
+    if (canonical && typeof a.albumSlug === 'string'
+      && parseCanonicalAlbumSlug(a.albumSlug) === canonical) return false;
+    return true;
+  });
+  return insertSorted(kept, canonicalItem, compareSavedAlbums);
 }
 
 /** `listed` items that `current` lacks are inserted in sorted order; shown items keep local edits. */
@@ -1528,11 +1571,19 @@ export const useAppStore = create<AppState>((set, get) => {
       // and tombstones landing during the awaits below must be observed.
       const stillLatestParkedApply = () => pending.applySeq === undefined
         || applySeqByMonitor.get(pending.monitorId) === pending.applySeq;
-      // Slot restore gate shared by the changed-since and generic branches: tombstone
-      // and superseded applies never restore. Local-list presence is NOT required:
+      // The parked display must still exist in the live list (same check
+      // `pendingOccupantStaleOrGone` applies to slot occupants): a monitor
+      // removed by a landing during these awaits can neither restore a
+      // prompt (it would strand a gone-display prompt until the next
+      // landing evicted it) nor replay (recording trust first would only
+      // fail the replay on the missing monitor).
+      const parkedMonitorExists = () => get().monitors.some((m) => m.monitorId === pending.monitorId);
+      // Slot restore gate shared by the changed-since and generic branches: tombstone,
+      // superseded and gone-monitor applies never restore. Local-list presence is NOT required:
       // the captured pending already matches this wallpaper (slot/wallpaper id), and
       // probe-parked prompts are for locally-unknown apps by construction.
-      const canRestoreParked = () => !deletedWallpaperTombstones.has(wallpaperId) && stillLatestParkedApply();
+      const canRestoreParked = () => !deletedWallpaperTombstones.has(wallpaperId)
+        && stillLatestParkedApply() && parkedMonitorExists();
       // Restore the parked prompt into the (cleared) slot, or — when another park took
       // the slot during the awaits — QUEUE behind it (different-monitor refreshed
       // intent included) instead of silently dropping it; promotion re-checks
@@ -1660,7 +1711,7 @@ export const useAppStore = create<AppState>((set, get) => {
         }
         throw error;
       }
-      // Recheck tombstone + parked apply seq before replaying. Deleted meanwhile:
+      // Recheck tombstone + parked apply seq + monitor existence before replaying. Deleted meanwhile:
       // drop the replay (CancelledError below — silent, but not a success — the
       // wallpaper is gone). Superseded: a newer apply for this monitor started while trust was
       // being recorded owns the display now — the trust stands (the user confirmed
@@ -1674,6 +1725,14 @@ export const useAppStore = create<AppState>((set, get) => {
         throw new CancelledError();
       }
       if (!stillLatestParkedApply()) {
+        promoteQueuedUntrustedApplication();
+        throw new CancelledError();
+      }
+      // Gone meanwhile (a landing removed the parked display while trust was
+      // being recorded): the trust stands (the user confirmed it), but there
+      // is no display to replay onto — cancel silently like the superseded
+      // case instead of surfacing the replay's missing-monitor error.
+      if (!parkedMonitorExists()) {
         promoteQueuedUntrustedApplication();
         throw new CancelledError();
       }

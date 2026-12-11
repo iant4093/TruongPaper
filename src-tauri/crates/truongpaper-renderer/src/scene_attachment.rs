@@ -21,26 +21,51 @@ pub struct PuppetAttachment {
     pub local: Mat4,
 }
 
-fn find_mdat(bytes: &[u8]) -> Option<usize> {
-    bytes
-        .windows(8)
-        .position(|w| &w[..4] == b"MDAT" && w[4..8].iter().all(u8::is_ascii_digit))
+/// Parses the `MDAT` section of a `.mdl` file. Missing or truncated data gives an empty list.
+///
+/// Every `MDATdddd\0` candidate is validated (structured header,
+/// sane section-end offset, a first entry that actually parses)
+/// and later candidates are tried when one fails: a false tag
+/// inside material/mesh bytes must not shadow the real section
+/// (attachments then fell back to the parent centre).
+pub fn parse_attachments(bytes: &[u8]) -> Vec<PuppetAttachment> {
+    let mut from = 0usize;
+    // Bound the candidate retries: each validation is O(section) at
+    // worst, so a tag-dense crafted buffer cannot re-walk it per hit.
+    for _ in 0..128 {
+        let Some(rel) = bytes[from..]
+            .windows(8)
+            .position(|w| &w[..4] == b"MDAT" && w[4..8].iter().all(u8::is_ascii_digit))
+        else {
+            return Vec::new();
+        };
+        let start = from + rel;
+        from = start + 1;
+        // The version string is NUL-terminated (`MDAT0001\0`).
+        if bytes.get(start + 8) != Some(&0u8) {
+            continue;
+        }
+        if let Some(out) = parse_mdat_at(bytes, start) {
+            return out;
+        }
+    }
+    Vec::new()
 }
 
-/// Parses the `MDAT` section of a `.mdl` file. Missing or truncated data gives an empty list.
-pub fn parse_attachments(bytes: &[u8]) -> Vec<PuppetAttachment> {
-    let Some(start) = find_mdat(bytes) else {
-        return Vec::new();
-    };
+fn parse_mdat_at(bytes: &[u8], start: usize) -> Option<Vec<PuppetAttachment>> {
     let mut pos = start + 9 + 4;
     // The u32 after the version string is the section end offset as an absolute
     // file offset. Honour it as a bound so a bogus count cannot read into
-    // whatever section follows. An invalid value (some writers leave 0) falls
-    // back to EOF only — it is not a section-relative offset.
+    // whatever section follows. A zero value (some writers leave 0) falls
+    // back to EOF only — it is not a section-relative offset. Any other
+    // out-of-range value marks this candidate as bogus.
     let raw_end = bytes
         .get(start + 9..start + 13)
         .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
         .unwrap_or(0);
+    if raw_end != 0 && (raw_end <= pos || raw_end > bytes.len()) {
+        return None;
+    }
     let section_end = if raw_end > pos && raw_end <= bytes.len() {
         raw_end
     } else {
@@ -56,25 +81,49 @@ pub fn parse_attachments(bytes: &[u8]) -> Vec<PuppetAttachment> {
     };
     let u16_at = |pos: &mut usize| take(pos, 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
     let Some(count) = u16_at(&mut pos) else {
-        return Vec::new();
+        return None;
     };
+    if count == 0 {
+        return Some(Vec::new());
+    }
+    // Candidate validation: the first entry must parse fully (bone,
+    // a bounded name, a finite matrix); a false tag's random payload
+    // does not. Later truncated/non-finite entries keep the old
+    // partial-read behaviour (entries read so far stand).
     let mut out = Vec::new();
-    for _ in 0..count {
-        let Some(bone) = u16_at(&mut pos) else { break };
+    for idx in 0..count {
+        let truncate = |out: Vec<PuppetAttachment>| -> Option<Vec<PuppetAttachment>> {
+            if idx == 0 {
+                None
+            } else {
+                Some(out)
+            }
+        };
+        let Some(bone) = u16_at(&mut pos) else {
+            return truncate(out);
+        };
         let Some(end) = bytes
             .get(pos..section_end)
             .and_then(|b| b.iter().position(|&c| c == 0))
         else {
-            break;
+            return truncate(out);
         };
+        if idx == 0 && end > 256 {
+            return None;
+        }
         let name = String::from_utf8_lossy(&bytes[pos..pos + end]).into_owned();
         pos += end + 1;
-        let Some(m) = take(&mut pos, 64) else { break };
+        let Some(m) = take(&mut pos, 64) else {
+            return truncate(out);
+        };
         let mut cols = [0.0f32; 16];
         for (i, c) in m.chunks_exact(4).enumerate() {
             cols[i] = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
         }
         if cols.iter().any(|v| !v.is_finite()) {
+            if idx == 0 {
+                return None;
+            }
             continue;
         }
         out.push(PuppetAttachment {
@@ -83,7 +132,7 @@ pub fn parse_attachments(bytes: &[u8]) -> Vec<PuppetAttachment> {
             local: Mat4::from_cols_array(&cols),
         });
     }
-    out
+    Some(out)
 }
 
 /// Bind-pose position of attachment `name` in the puppet's layer-local space.
@@ -219,6 +268,28 @@ mod tests {
             local,
         }];
         assert_eq!(attachment_point(&bones, &a, "head"), None);
+    }
+
+    #[test]
+    fn round21_false_mdat_candidates_do_not_shadow_real_section() {
+        // False tag with a bogus section-end offset, then a false tag
+        // whose first entry matrix is non-finite garbage, then the
+        // real section: validation falls through to the real one.
+        let mut b = b"junkMDAT0001\0".to_vec();
+        b.extend(0xffff_ffffu32.to_le_bytes());
+        b.extend(3u16.to_le_bytes());
+        b.extend([0xffu8; 40]);
+        b.extend(b"MDAT0001\0");
+        b.extend(0u32.to_le_bytes()); // EOF fallback end
+        b.extend(1u16.to_le_bytes());
+        b.extend(0u16.to_le_bytes()); // bone 0
+        b.extend(b"x\0");
+        b.extend([0xffu8; 64]); // NaN matrix payload
+        b.extend(&mdat(&[(0, "head", [3.0, 4.0])]));
+        let a = parse_attachments(&b);
+        assert_eq!(a.len(), 1, "{a:?}");
+        assert_eq!(a[0].name, "head");
+        assert_eq!(a[0].local.w_axis.truncate(), Vec3::new(3.0, 4.0, 0.0));
     }
 
     #[test]

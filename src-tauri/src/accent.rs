@@ -395,7 +395,17 @@ mod imp {
             state.host.routed_entry_id(&m.id) == landed
                 && drawn_entry_holds_wallpaper(&state, &m.id, item)
         });
-        if !enabled(&state) || !on_primary {
+        if !on_primary {
+            // The primary's drawn entry does not hold this item (e.g. an
+            // unknown-type install that landed nothing, or a de-landed
+            // previous color still recorded): supersede like `refresh`'s
+            // holds-false path, or a queued Auto photo claim broadcasts
+            // afterward and tints from the blank/previous wallpaper.
+            let seq = PHOTO_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+            supersede_queued_broadcasts_gated(Some(seq));
+            return;
+        }
+        if !enabled(&state) {
             return;
         }
         // A photo's color still being worked out must not land after this wallpaper's.

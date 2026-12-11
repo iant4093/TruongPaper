@@ -11,6 +11,9 @@ anyhow.workspace = true
 rustfft.workspace = true
 cpal.workspace = true
 kira.workspace = true
+# Direct symphonia use for the capped manual decode loop in sound_layer
+# (same version/features kira enables, so no new crates enter the graph).
+symphonia = { version = "0.5", default-features = false, features = ["flac", "mp3", "ogg", "vorbis", "wav", "pcm"] }
 arc-swap.workspace = true
 parking_lot.workspace = true
 rand.workspace = true

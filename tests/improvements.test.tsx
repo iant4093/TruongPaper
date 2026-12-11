@@ -145,12 +145,17 @@ describe('wallpaper load errors', () => {
     // from dismissing the not-yet-emitted failure.
     const landedApply = vi.fn(async () => { throw new Error('follow-up refresh failed after landing'); });
     const landedRefreshLive = vi.fn(async () => {
-      // Dismiss ASYNC (after a tick), not synchronously (round-20 #93, the
-      // uiFeatures async-flip pattern): a catch that fires refreshLive()
-      // WITHOUT awaiting it would run the landed check before the dismissal
-      // lands and toast — only an awaited re-read sees the cleared failure
-      // and suppresses it. A synchronous stub would pass with the await
-      // deleted.
+      // Dismiss after TWO microtask hops, not synchronously and not after
+      // just one tick: refreshLiveLanded itself is async, so a catch that
+      // awaits only the OUTER refreshLiveLanded() call (with the inner
+      // `await before.refreshLive()` deleted) would still get one
+      // microtask of slack — enough for a one-hop stub's dismissal to
+      // land before its error check, falsely passing. Two hops outrun
+      // that one-tick slack: only the genuine inner await (the check
+      // runs strictly after this stub fully resolves) sees the cleared
+      // failure and suppresses the toast. A synchronous or one-hop stub
+      // would pass with the inner await deleted.
+      await Promise.resolve();
       await Promise.resolve();
       useAppStore.getState().dismissWallpaperError('DISPLAY-2');
     });
@@ -398,7 +403,7 @@ describe('debounced slider writes', () => {
       cleanup(); // unmount flushes the trailing write
       await act(async () => { await vi.advanceTimersByTimeAsync(0); });
       saved = await realInvoke<typeof scene[]>('library_list_wallpapers');
-      expect(saved.find((w) => w.wallpaperId === NEON)!.adjustments.volume).toBe(0.3);
+      expect(saved.find((w) => w.wallpaperId === NEON)!.adjustments.volume).toBe(Math.fround(0.3));
     } finally {
       vi.useRealTimers();
     }

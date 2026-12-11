@@ -252,6 +252,12 @@ export const AllWallpapersView: React.FC<{
   // capture below): the transition recovery may only reclaim focus lost
   // from a download card, never steal it back from wherever the user went.
   const downloadCardHadFocusRef = useRef(false);
+  // The download card that last held focus (by workshop id): the
+  // prev-downloads settle recovery below consults the SETTLING download's
+  // per-id away record and this focus identity, not the global had-focus
+  // alone — a settle for card A while card B's cancel/retry is mid-flight
+  // must not yank focus to search out from under B.
+  const focusedDownloadIdRef = useRef<string | null>(null);
   // Recovery rights end on any move away from the download cards: a
   // pointerdown/wheel on a non-focusable element outside fires no focusin,
   // and a focusin outside the root never reaches the capture below — both
@@ -272,7 +278,7 @@ export const AllWallpapersView: React.FC<{
     const insideDownloadCard = (target: EventTarget | null) =>
       target instanceof Element && !!target.closest?.('.wallpaper-card.is-downloading');
     const clearIfOutside = (event: Event) => {
-      if (!insideDownloadCard(event.target)) downloadCardHadFocusRef.current = false;
+      if (!insideDownloadCard(event.target)) { downloadCardHadFocusRef.current = false; focusedDownloadIdRef.current = null; }
     };
     const insideCardFor = (id: string, target: EventTarget | null): boolean => {
       if (!(target instanceof Element)) return false;
@@ -327,10 +333,24 @@ export const AllWallpapersView: React.FC<{
   }, []);
   useEffect(() => {
     const prev = prevDownloadsRef.current;
-    const changed = Object.keys(prev).some((id) => !downloadsById[id] || downloadsById[id].state !== prev[id].state);
+    const settlingIds = Object.keys(prev).filter((id) => !downloadsById[id] || downloadsById[id].state !== prev[id].state);
     prevDownloadsRef.current = downloadsById;
-    if (changed && downloadCardHadFocusRef.current && document.activeElement === document.body) {
+    // Per-id settle recovery: only the settling download's own away record
+    // and focus identity count — another card's in-flight cancel/retry the
+    // user is still with blocks this settle's reclaim (its own settle owns
+    // the recovery), mirroring SteamWorkshopView's DownloadsList.
+    const eligible = settlingIds.some((id) => {
+      if (downloadAwayByIdRef.current.get(id)) return false;
+      const focusedId = focusedDownloadIdRef.current;
+      if (focusedId && focusedId !== id) return false;
+      for (const other of downloadInFlightRef.current) {
+        if (!settlingIds.includes(other) && !downloadAwayByIdRef.current.get(other)) return false;
+      }
+      return true;
+    });
+    if (eligible && downloadCardHadFocusRef.current && document.activeElement === document.body) {
       downloadCardHadFocusRef.current = false;
+      focusedDownloadIdRef.current = null;
       searchRef.current?.focus();
     }
   }, [downloadsById]);
@@ -691,7 +711,9 @@ export const AllWallpapersView: React.FC<{
 
   return (
     <div onFocusCapture={(event) => {
-      downloadCardHadFocusRef.current = !!(event.target as HTMLElement).closest?.('.wallpaper-card.is-downloading');
+      const card = (event.target as HTMLElement).closest?.('.wallpaper-card.is-downloading');
+      downloadCardHadFocusRef.current = !!card;
+      focusedDownloadIdRef.current = card?.getAttribute?.('data-workshop-id') ?? null;
     }}>
       <ViewHeader title="Library" subtitle="Your wallpapers, all in one place."
         actions={<LocalImport onStatus={(m) => { if (m && !/^Copying/.test(m)) toast.info(m); }} onError={(m) => toast.error(m)} onImported={() => { setQuery(''); setFilter('all'); }} />} />

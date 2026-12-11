@@ -549,6 +549,103 @@ describe('Library downloads', () => {
     }
   });
 
+  it('concurrent TWO-id flights: the per-id away map cancels only the flight whose card was left (in-card events are not away for their own id)', async () => {
+    // downloadAwayByIdRef is keyed by workshop id and each flight captures
+    // its OWN card element at initiation: an away event inside card A is
+    // IN-card for flight A (no cancel) but OUTSIDE card B (flight B
+    // cancelled). A single shared away flag (the pre-map shape) would
+    // cancel both or neither. Both directions are pinned: phase 1 wheels
+    // inside A, phase 2 (fresh flights) wheels inside B.
+    await openApp();
+    const searchBox = screen.getByRole('textbox', { name: 'Search library' });
+    const runPhase = async (wheelInside: 'A' | 'B') => {
+      const gates = new Map<string, () => void>();
+      useAppStore.setState({
+        downloadWorkshopItem: async (id: string) => {
+          await new Promise<void>((resolve) => { gates.set(id, resolve); });
+        },
+        downloadsById: {
+          '123': { workshopId: '123', title: 'Aurora Peaks', progressPercent: 30, state: 'error', error: 'No space left' },
+          '456': { workshopId: '456', title: 'Broken Peaks', progressPercent: 30, state: 'error', error: 'No space left' },
+        },
+      });
+      const cardA = (await screen.findByText('Aurora Peaks')).closest('article')!;
+      const cardB = (await screen.findByText('Broken Peaks')).closest('article')!;
+      const retryA = within(cardA).getByRole('button', { name: /^Retry download:/ }) as HTMLButtonElement;
+      const retryB = within(cardB).getByRole('button', { name: /^Retry download:/ }) as HTMLButtonElement;
+      // Initiate BOTH flights with focus in their cards (concurrent).
+      retryA.focus();
+      await act(async () => { fireEvent.click(retryA); });
+      await vi.waitFor(() => expect(within(cardA).getByRole('button', { name: /^Retry download:/ }).textContent).toBe('Retrying…'));
+      retryB.focus();
+      await act(async () => { fireEvent.click(retryB); });
+      await vi.waitFor(() => expect(within(cardB).getByRole('button', { name: /^Retry download:/ }).textContent).toBe('Retrying…'));
+      expect([...gates.keys()].sort()).toEqual(['123', '456']);
+      // Wheel INSIDE one card only, then replay the disable-drop to <body>
+      // (recovery would otherwise reclaim for BOTH flights).
+      await act(async () => { fireEvent.wheel(wheelInside === 'A' ? cardA : cardB); });
+      searchBox.focus();
+      searchBox.blur();
+      expect(document.activeElement).toBe(document.body);
+      const [firstId, secondId] = wheelInside === 'A' ? ['456', '123'] : ['123', '456'];
+      const [firstCard, secondCard] = wheelInside === 'A' ? [cardB, cardA] : [cardA, cardB];
+      // Settle the AWAY flight first: its card re-enables but recovery is
+      // cancelled — focus stays on <body>.
+      await act(async () => { gates.get(firstId)?.(); });
+      await vi.waitFor(() => expect(within(firstCard).getByRole('button', { name: /^Retry download:/ }).textContent).toBe('Retry'));
+      await act(async () => { await new Promise<void>((resolve) => { requestAnimationFrame(() => resolve()); }); });
+      expect(document.activeElement, `${wheelInside}: away flight ${firstId} must not reclaim`).toBe(document.body);
+      // Settle the IN-CARD flight: its away record is clean, so recovery
+      // reclaims focus to Search.
+      await act(async () => { gates.get(secondId)?.(); });
+      await vi.waitFor(() => expect(within(secondCard).getByRole('button', { name: /^Retry download:/ }).textContent).toBe('Retry'));
+      await vi.waitFor(() => expect(document.activeElement).toBe(searchBox));
+    };
+    await runPhase('A');
+    // Phase 2 needs fresh failed cards (phase 1 settled both to Retry —
+    // the re-seed inside runPhase restores error state for new flights).
+    await runPhase('B');
+  });
+
+  it('touchmove/scroll-away mid-retry-flight cancels settle recovery (touchmove and scroll legs)', async () => {
+    // Twins of the wheel-away pin: touchmove (touch-scroll) and scroll on
+    // a non-focusable outside element end recovery rights exactly like
+    // wheel. Each event gets a FRESH focused flight.
+    await openApp();
+    const searchBox = screen.getByRole('textbox', { name: 'Search library' });
+    for (const kind of ['touchMove', 'scroll'] as const) {
+      let releaseRetry!: () => void;
+      const retryGate = new Promise<void>((resolve) => { releaseRetry = resolve; });
+      useAppStore.setState({
+        downloadWorkshopItem: async () => { await retryGate; },
+        downloadsById: { '123': { workshopId: '123', title: 'Aurora Peaks', progressPercent: 30, state: 'error', error: 'No space left' } },
+      });
+      const card = (await screen.findByText('Aurora Peaks')).closest('article')!;
+      const retryBtn = within(card).getByRole('button', { name: /^Retry download:/ }) as HTMLButtonElement;
+      retryBtn.focus();
+      expect(document.activeElement, kind).toBe(retryBtn);
+      await act(async () => { fireEvent.click(retryBtn); });
+      await vi.waitFor(() => expect(within(card).getByRole('button', { name: /^Retry download:/ }).textContent).toBe('Retrying…'));
+      searchBox.focus();
+      searchBox.blur();
+      expect(document.activeElement, kind).toBe(document.body);
+      const outside = document.createElement('div');
+      outside.textContent = 'elsewhere';
+      document.body.appendChild(outside);
+      try {
+        await act(async () => { fireEvent[kind](outside); });
+        expect(document.activeElement, kind).toBe(document.body);
+        await act(async () => { releaseRetry(); });
+        await vi.waitFor(() => expect(within(card).getByRole('button', { name: /^Retry download:/ }).textContent).toBe('Retry'));
+        await act(async () => { await new Promise<void>((resolve) => { requestAnimationFrame(() => resolve()); }); });
+        expect(document.activeElement, kind).toBe(document.body);
+        expect(document.activeElement, kind).not.toBe(searchBox);
+      } finally {
+        outside.remove();
+      }
+    }
+  });
+
   it('away-flag reset AT INITIATION: a stale away from a PRIOR flight does not block a later focused flight reclaiming focus', async () => {
     // retryDownload resets downloadAwayRef at initiation (AllWallpapersView:
     // `downloadAwayRef.current = false` before the invoke). Flight 1 goes
@@ -746,6 +843,40 @@ describe('Library downloads', () => {
     // Focus lost to <body> during the flight is recovered to Search — the
     // rejection path must run the same focus recovery as a resolve.
     await vi.waitFor(() => expect(document.activeElement).toBe(searchBox));
+  });
+
+  it('rejected-retry toast gate, BOTH sides: a generic rejection toasts "Download failed", a cancel-message rejection stays silent', async () => {
+    // retryDownload's catch: `if (!isCancelMessage(e)) toast.error(e,
+    // 'Download failed')` — generic errors surface, user-cancels
+    // (/^download cancelled/i) never toast. Each side gets a fresh flight.
+    await openApp();
+    const runRejectedRetry = async (error: Error) => {
+      useFeedback.setState({ toasts: [] });
+      let rejectRetry!: (error: Error) => void;
+      const retryGate = new Promise<void>((_resolve, reject) => { rejectRetry = reject; });
+      useAppStore.setState({
+        downloadWorkshopItem: async () => { await retryGate; },
+        downloadsById: { '123': { workshopId: '123', title: 'Aurora Peaks', progressPercent: 30, state: 'error', error: 'No space left' } },
+      });
+      const card = (await screen.findByText('Aurora Peaks')).closest('article')!;
+      const retryBtn = within(card).getByRole('button', { name: /^Retry download:/ }) as HTMLButtonElement;
+      await act(async () => { fireEvent.click(retryBtn); });
+      await vi.waitFor(() => expect(within(card).getByRole('button', { name: /^Retry download:/ }).textContent).toBe('Retrying…'));
+      await act(async () => { rejectRetry(error); });
+      await vi.waitFor(() => {
+        const btn = within(card).getByRole('button', { name: /^Retry download:/ }) as HTMLButtonElement;
+        expect(btn.disabled).toBe(false);
+      });
+    };
+    // Generic side: the toast fires with the Download failed prefix.
+    await runRejectedRetry(new Error('network down before progress'));
+    expect(useFeedback.getState().toasts).toEqual([
+      expect.objectContaining({ tone: 'error', message: expect.stringContaining('Download failed') }),
+    ]);
+    expect(useFeedback.getState().toasts[0].message).toContain('network down before progress');
+    // Cancel side: silent — no toast at all (the user stopped it).
+    await runRejectedRetry(new Error('Download cancelled by user'));
+    expect(useFeedback.getState().toasts).toEqual([]);
   });
 
   it('guards a double-clicked Retry on a failed Library card', async () => {

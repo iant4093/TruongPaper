@@ -29,6 +29,16 @@ pub(crate) const MAX_PARTICLE_INITIALIZERS: usize = 128;
 /// caps elsewhere): a 10k-entry child file built per instance retained
 /// cloned spec strings by the gigabyte.
 pub(crate) const MAX_PARTICLE_CHILDREN: usize = 64;
+/// Most `emitter` entries one particle file may carry. Real WE presets
+/// declare a single emitter (rarely a few); entries past this cap are
+/// dropped at parse — an uncapped list was iterated per step and per
+/// instance creation, freezing on a crafted file.
+pub(crate) const MAX_PARTICLE_EMITTERS: usize = 256;
+/// Most `controlpoint` entries one particle file may carry. Real WE
+/// presets declare at most the 8 addressable points (ids 0..7); the
+/// list is iterated per step (cursor-bound points) and per instance
+/// creation, so it gets the same parse-time cap as emitters.
+pub(crate) const MAX_PARTICLE_CONTROL_POINTS: usize = 256;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -79,6 +89,11 @@ pub struct ParticleFile {
     /// `operator` compiled into typed structs on first use (shared by every instance of this
     /// file). Edit `operator` before the first step; the cache is not invalidated.
     compiled_operators: std::sync::OnceLock<std::sync::Arc<[Operator]>>,
+    /// `initializer` compiled into typed structs on first use (shared
+    /// by every instance, like the operators): initializers run per
+    /// spawn, and their vec3 fields re-parsed from the JSON values on
+    /// every spawn before this.
+    compiled_initializers: std::sync::OnceLock<std::sync::Arc<[CompiledInitializer]>>,
     /// `children` as shared `Arc`s, built once per file: every instance of
     /// this file clones these `Arc`s into its child groups instead of
     /// re-cloning each spec's strings per instance.
@@ -144,6 +159,25 @@ pub struct ParticleEmitterSpec {
     pub distancemax: Value,
     pub origin: String,
     pub controlpoint: usize,
+    /// Memoised `origin`/`directions` parses (compiled once per spec,
+    /// shared by every instance): `parse_vec3_str` ran per spawn on
+    /// strings that never change for a given spec.
+    origin_vec3_cache: std::sync::OnceLock<Vec3>,
+    directions_vec3_cache: std::sync::OnceLock<Vec3>,
+}
+
+impl ParticleEmitterSpec {
+    fn origin_vec3(&self) -> Vec3 {
+        *self
+            .origin_vec3_cache
+            .get_or_init(|| parse_vec3_str(&self.origin, Vec3::ZERO))
+    }
+
+    fn directions_vec3(&self) -> Vec3 {
+        *self
+            .directions_vec3_cache
+            .get_or_init(|| parse_vec3_str(&self.directions, Vec3::ONE))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -160,6 +194,18 @@ pub struct ParticleControlPointSpec {
     pub offset: String,
     pub flags: u32, // bit 0 (1) = link to mouse cursor
     pub locktopointer: bool,
+    /// Memoised `offset` parse (see `ParticleEmitterSpec`): the
+    /// cursor-bound control points re-parsed their offset string on
+    /// every step before this.
+    offset_vec3_cache: std::sync::OnceLock<Vec3>,
+}
+
+impl ParticleControlPointSpec {
+    fn offset_vec3(&self) -> Vec3 {
+        *self
+            .offset_vec3_cache
+            .get_or_init(|| parse_vec3_str(&self.offset, Vec3::ZERO))
+    }
 }
 
 /// Error returned when a particle JSON document cannot be decoded.
@@ -214,6 +260,8 @@ impl Default for ParticleEmitterSpec {
             distancemax: Value::Null,
             origin: String::new(),
             controlpoint: 0,
+            origin_vec3_cache: std::sync::OnceLock::new(),
+            directions_vec3_cache: std::sync::OnceLock::new(),
         }
     }
 }
@@ -234,6 +282,8 @@ impl ParticleEmitterSpec {
             distancemax: v.get("distancemax").cloned().unwrap_or_default(),
             origin: json_string(v, "origin", ""),
             controlpoint: json_u32(v, "controlpoint", 0) as usize,
+            origin_vec3_cache: std::sync::OnceLock::new(),
+            directions_vec3_cache: std::sync::OnceLock::new(),
         })
     }
 }
@@ -276,6 +326,7 @@ impl ParticleControlPointSpec {
                 .get("locktopointer")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            offset_vec3_cache: std::sync::OnceLock::new(),
         }
     }
 }
@@ -291,6 +342,21 @@ impl ParticleFile {
                     .iter()
                     .take(MAX_PARTICLE_OPERATORS)
                     .map(Operator::compile)
+                    .collect()
+            })
+            .clone()
+    }
+
+    /// The compiled initializer list, built once per file (capped at
+    /// [`MAX_PARTICLE_INITIALIZERS`]): per-spawn vec3/number parses of
+    /// the raw JSON values happened on every spawn before this.
+    pub(crate) fn compiled_initializers(&self) -> std::sync::Arc<[CompiledInitializer]> {
+        self.compiled_initializers
+            .get_or_init(|| {
+                self.initializer
+                    .iter()
+                    .take(MAX_PARTICLE_INITIALIZERS)
+                    .map(CompiledInitializer::compile)
                     .collect()
             })
             .clone()
@@ -326,6 +392,7 @@ impl ParticleFile {
             material: json_string(v, "material", ""),
             emitter: json_array(v, "emitter")
                 .iter()
+                .take(MAX_PARTICLE_EMITTERS)
                 .map(ParticleEmitterSpec::from_json)
                 .collect::<Result<_, _>>()?,
             initializer: json_array(v, "initializer")
@@ -344,6 +411,7 @@ impl ParticleFile {
                 .collect::<Result<_, _>>()?,
             controlpoint: json_array(v, "controlpoint")
                 .iter()
+                .take(MAX_PARTICLE_CONTROL_POINTS)
                 .map(ParticleControlPointSpec::from_json)
                 .collect(),
             flags: json_u32(v, "flags", 0),
@@ -359,6 +427,7 @@ impl ParticleFile {
                 .collect(),
             child_files: Vec::new(),
             compiled_operators: std::sync::OnceLock::new(),
+            compiled_initializers: std::sync::OnceLock::new(),
             shared_child_specs: std::sync::OnceLock::new(),
         })
     }
@@ -663,7 +732,7 @@ impl ParticleSystemInstance {
         let mut control_points = [Vec3::ZERO; 8];
         for cp in &spec.controlpoint {
             if cp.id < 8 {
-                control_points[cp.id] = parse_vec3_str(&cp.offset, Vec3::ZERO);
+                control_points[cp.id] = cp.offset_vec3();
             }
         }
         let inst = Self {
@@ -809,12 +878,15 @@ impl ParticleSystemInstance {
         let mut control_points = [Vec3::ZERO; 8];
         for cp in &spec.controlpoint {
             if cp.id < 8 {
-                control_points[cp.id] = parse_vec3_str(&cp.offset, Vec3::ZERO);
+                control_points[cp.id] = cp.offset_vec3();
             }
         }
         self.control_points = control_points;
-        self.groups =
-            crate::particle_tree::ChildGroup::reconcile(std::mem::take(&mut self.groups), &spec);
+        self.groups = crate::particle_tree::ChildGroup::reconcile(
+            std::mem::take(&mut self.groups),
+            &spec,
+            self.draw_scale,
+        );
         self.instantaneous_remaining = spec
             .emitter
             .iter()
@@ -894,7 +966,7 @@ impl ParticleSystemInstance {
             if cp.id < 8 && (cp.locktopointer || (cp.flags & 1) != 0) {
                 // Cursor + offset in f64, clamped: the f32 sum overflowed
                 // to infinity for huge finite cursor/offset values.
-                let off = parse_vec3_str(&cp.offset, Vec3::ZERO);
+                let off = cp.offset_vec3();
                 self.control_points[cp.id] = Vec3::new(
                     clamp_f64_to_f32(cursor_local.x as f64 + off.x as f64),
                     clamp_f64_to_f32(cursor_local.y as f64 + off.y as f64),
@@ -1034,6 +1106,11 @@ impl ParticleSystemInstance {
         let time = self.elapsed_time_f64;
 
         let (anchor, worldspace) = (self.anchor, self.worldspace);
+        // Vortex/attract centers are anchor-relative (like the
+        // control points they read); worldspace particles are
+        // absolute, so their centers gain the anchor (see
+        // `apply_with_center_offset`).
+        let center_offset = if worldspace { anchor } else { Vec3::ZERO };
         let mut deaths = Vec::new();
         let len_before_retain = self.particles.len();
         self.particles.retain_mut(|p| {
@@ -1056,7 +1133,7 @@ impl ParticleSystemInstance {
             let life_frac = ((p.age / p.lifetime.max(0.0001) as f64).clamp(0.0, 1.0)) as f32;
 
             for op in operators.iter() {
-                op.apply(p, dt, life_frac, time, &cps);
+                op.apply_with_center_offset(p, dt, life_frac, time, &cps, center_offset);
             }
             // A NaN / inf from a bad expression would corrupt the vertex buffer.
             p.position.is_finite()
@@ -1085,13 +1162,13 @@ impl ParticleSystemInstance {
         // Spawn positioning in f64 clamped: the f32 origin sum and the
         // random-offset products overflowed to infinity for huge (finite)
         // emitter/control-point/direction values.
-        let origin_offset = parse_vec3_str(&emitter.origin, Vec3::ZERO);
+        let origin_offset = emitter.origin_vec3();
         let origin64 = [
             cp_pos.x as f64 + origin_offset.x as f64,
             cp_pos.y as f64 + origin_offset.y as f64,
             cp_pos.z as f64 + origin_offset.z as f64,
         ];
-        let dirs = parse_vec3_str(&emitter.directions, Vec3::ONE);
+        let dirs = emitter.directions_vec3();
 
         let pos = if emitter.name == "boxrandom" {
             // Saturating parsers like the sphere path below (`as_f64` +
@@ -1192,66 +1269,50 @@ impl ParticleSystemInstance {
         };
 
         let spec = self.spec.clone();
-        // Capped like the compiled operator list: initializers run per
-        // spawn, so an unbounded list is per-spawn freeze work.
-        for init in spec.initializer.iter().take(MAX_PARTICLE_INITIALIZERS) {
-            let name = init.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            match name {
-                "lifetimerandom" => {
-                    let min = init.get("min").and_then(|v| v.as_f64()).unwrap_or(1.0);
-                    let max = init.get("max").and_then(|v| v.as_f64()).unwrap_or(5.0);
-                    p.lifetime = self.rand_range_f64(min, max).max(0.05);
+        // Compiled once per file (capped like the operator list):
+        // initializers run per spawn, so an unbounded list is
+        // per-spawn freeze work, and their vec3 fields re-parsed the
+        // JSON on every spawn.
+        for init in spec.compiled_initializers().iter() {
+            match init {
+                CompiledInitializer::Lifetime { min, max } => {
+                    p.lifetime = self.rand_range_f64(*min, *max).max(0.05);
                 }
-                "sizerandom" => {
-                    let min = init.get("min").and_then(|v| v.as_f64()).unwrap_or(10.0);
-                    let max = init.get("max").and_then(|v| v.as_f64()).unwrap_or(30.0);
-                    p.size = self.rand_range_f64(min, max);
+                CompiledInitializer::Size { min, max } => {
+                    p.size = self.rand_range_f64(*min, *max);
                     p.initial_size = p.size;
                 }
-                "alpharandom" => {
-                    let min = init.get("min").and_then(|v| v.as_f64()).unwrap_or(0.5);
-                    let max = init.get("max").and_then(|v| v.as_f64()).unwrap_or(1.0);
-                    p.alpha = self.rand_range_f64(min, max);
+                CompiledInitializer::Alpha { min, max } => {
+                    p.alpha = self.rand_range_f64(*min, *max);
                     p.initial_alpha = p.alpha;
                 }
-                "colorrandom" => {
-                    let cmin = parse_vec3_json(init.get("min"), Vec3::ZERO) / 255.0;
-                    let cmax = parse_vec3_json(init.get("max"), Vec3::splat(255.0)) / 255.0;
+                CompiledInitializer::Color { min, max } => {
                     let t = self.rand01();
-                    p.color = cmin.lerp(cmax, t);
+                    p.color = min.lerp(*max, t);
                     p.initial_color = p.color;
                 }
-                "velocityrandom" => {
-                    let vmin = parse_vec3_json(init.get("min"), Vec3::splat(-20.0));
-                    let vmax = parse_vec3_json(init.get("max"), Vec3::splat(20.0));
+                CompiledInitializer::Velocity { min, max } => {
                     p.velocity = Vec3::new(
-                        self.rand_range(vmin.x, vmax.x),
-                        self.rand_range(vmin.y, vmax.y),
-                        self.rand_range(vmin.z, vmax.z),
+                        self.rand_range(min.x, max.x),
+                        self.rand_range(min.y, max.y),
+                        self.rand_range(min.z, max.z),
                     );
                 }
-                "rotationrandom" => {
-                    let rmin = parse_vec3_json(init.get("min"), Vec3::ZERO);
-                    let rmax = parse_vec3_json(
-                        init.get("max"),
-                        Vec3::new(0.0, 0.0, std::f32::consts::TAU),
-                    );
+                CompiledInitializer::Rotation { min, max } => {
                     p.rotation = Vec3::new(
-                        self.rand_range(rmin.x, rmax.x),
-                        self.rand_range(rmin.y, rmax.y),
-                        self.rand_range(rmin.z, rmax.z),
+                        self.rand_range(min.x, max.x),
+                        self.rand_range(min.y, max.y),
+                        self.rand_range(min.z, max.z),
                     );
                 }
-                "angularvelocityrandom" => {
-                    let amin = parse_vec3_json(init.get("min"), Vec3::ZERO);
-                    let amax = parse_vec3_json(init.get("max"), Vec3::new(0.0, 0.0, 1.0));
+                CompiledInitializer::AngularVelocity { min, max } => {
                     p.angular_velocity = Vec3::new(
-                        self.rand_range(amin.x, amax.x),
-                        self.rand_range(amin.y, amax.y),
-                        self.rand_range(amin.z, amax.z),
+                        self.rand_range(min.x, max.x),
+                        self.rand_range(min.y, max.y),
+                        self.rand_range(min.z, max.z),
                     );
                 }
-                _ => {}
+                CompiledInitializer::Other => {}
             }
         }
 
@@ -1412,6 +1473,62 @@ impl ParticleSystemInstance {
     }
 }
 
+/// A particle initializer parsed once from its JSON object (defaults
+/// match the per-spawn reads it replaces, `/255` color scaling included).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum CompiledInitializer {
+    Lifetime { min: f64, max: f64 },
+    Size { min: f64, max: f64 },
+    Alpha { min: f64, max: f64 },
+    Color { min: Vec3, max: Vec3 },
+    Velocity { min: Vec3, max: Vec3 },
+    Rotation { min: Vec3, max: Vec3 },
+    AngularVelocity { min: Vec3, max: Vec3 },
+    Other,
+}
+
+impl CompiledInitializer {
+    fn compile(init: &Value) -> Self {
+        let range = |key_min: &str, key_max: &str, dmin: f64, dmax: f64| {
+            (
+                init.get(key_min).and_then(|v| v.as_f64()).unwrap_or(dmin),
+                init.get(key_max).and_then(|v| v.as_f64()).unwrap_or(dmax),
+            )
+        };
+        match init.get("name").and_then(|v| v.as_str()).unwrap_or("") {
+            "lifetimerandom" => {
+                let (min, max) = range("min", "max", 1.0, 5.0);
+                Self::Lifetime { min, max }
+            }
+            "sizerandom" => {
+                let (min, max) = range("min", "max", 10.0, 30.0);
+                Self::Size { min, max }
+            }
+            "alpharandom" => {
+                let (min, max) = range("min", "max", 0.5, 1.0);
+                Self::Alpha { min, max }
+            }
+            "colorrandom" => Self::Color {
+                min: parse_vec3_json(init.get("min"), Vec3::ZERO) / 255.0,
+                max: parse_vec3_json(init.get("max"), Vec3::splat(255.0)) / 255.0,
+            },
+            "velocityrandom" => Self::Velocity {
+                min: parse_vec3_json(init.get("min"), Vec3::splat(-20.0)),
+                max: parse_vec3_json(init.get("max"), Vec3::splat(20.0)),
+            },
+            "rotationrandom" => Self::Rotation {
+                min: parse_vec3_json(init.get("min"), Vec3::ZERO),
+                max: parse_vec3_json(init.get("max"), Vec3::new(0.0, 0.0, std::f32::consts::TAU)),
+            },
+            "angularvelocityrandom" => Self::AngularVelocity {
+                min: parse_vec3_json(init.get("min"), Vec3::ZERO),
+                max: parse_vec3_json(init.get("max"), Vec3::new(0.0, 0.0, 1.0)),
+            },
+            _ => Self::Other,
+        }
+    }
+}
+
 /// A particle operator parsed once from its JSON object (defaults match Wallpaper Engine's).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Operator {
@@ -1553,6 +1670,26 @@ impl Operator {
 
     /// Advances one particle by `dt` (`life_frac` is its normalized age, `time` the system clock).
     fn apply(&self, p: &mut SingleParticle, dt: f32, life_frac: f32, time: f64, cps: &[Vec3; 8]) {
+        self.apply_with_center_offset(p, dt, life_frac, time, cps, Vec3::ZERO);
+    }
+
+    /// [`Self::apply`] with control-point centers converted into the
+    /// particle's space: control points are stored anchor-relative,
+    /// while a worldspace instance's particles live in absolute
+    /// layer space (anchored at spawn), so their centers must gain
+    /// the instance anchor — comparing absolute positions against
+    /// anchor-relative centers offset every vortex/attract center by
+    /// −anchor for worldspace children with a non-zero anchor. The
+    /// caller passes the anchor for worldspace instances, ZERO else.
+    fn apply_with_center_offset(
+        &self,
+        p: &mut SingleParticle,
+        dt: f32,
+        life_frac: f32,
+        time: f64,
+        cps: &[Vec3; 8],
+        center_offset: Vec3,
+    ) {
         match *self {
             Self::Movement { gravity, drag } => {
                 // f64 accumulation clamped to f32: in f32 a huge gravity*dt
@@ -1726,9 +1863,9 @@ impl Operator {
                 // pairs, losing the direction entirely downstream.
                 let cp = cps.get(control_point).copied().unwrap_or(Vec3::ZERO);
                 let center64 = [
-                    cp.x as f64 + offset.x as f64,
-                    cp.y as f64 + offset.y as f64,
-                    cp.z as f64 + offset.z as f64,
+                    cp.x as f64 + offset.x as f64 + center_offset.x as f64,
+                    cp.y as f64 + offset.y as f64 + center_offset.y as f64,
+                    cp.z as f64 + offset.z as f64 + center_offset.z as f64,
                 ];
                 let r64 = [
                     p.position.x as f64 - center64[0],
@@ -1787,9 +1924,12 @@ impl Operator {
                 // to infinity for opposite-huge centre/particle positions
                 // (then `to_cp / dist` was NaN/0), pinning the attract force.
                 let cp = cps.get(control_point).copied().unwrap_or(Vec3::ZERO);
-                let dx = cp.x as f64 + origin.x as f64 - p.position.x as f64;
-                let dy = cp.y as f64 + origin.y as f64 - p.position.y as f64;
-                let dz = cp.z as f64 + origin.z as f64 - p.position.z as f64;
+                let dx =
+                    cp.x as f64 + origin.x as f64 + center_offset.x as f64 - p.position.x as f64;
+                let dy =
+                    cp.y as f64 + origin.y as f64 + center_offset.y as f64 - p.position.y as f64;
+                let dz =
+                    cp.z as f64 + origin.z as f64 + center_offset.z as f64 - p.position.z as f64;
                 let dist = (dx * dx + dy * dy + dz * dz).sqrt();
                 if dist > 0.001 && dist < threshold as f64 {
                     let falloff = 1.0 - dist / threshold as f64;
@@ -1816,28 +1956,46 @@ pub fn parse_vec3_str(s: &str, default: Vec3) -> Vec3 {
     // token (which shifted every later component into the wrong axis).
     // Literal `inf`/`nan` tokens are not numeric overflow: they keep the
     // old drop behaviour.
-    let mut it = s.split_whitespace().filter_map(|p| {
-        let v = p.parse::<f64>().ok()?;
+    //
+    // The scan is bounded: authored vec3 strings carry three numeric
+    // tokens, so at most 64 tokens are examined (and oversized tokens
+    // are skipped unparsed) — a crafted string of arbitrarily many
+    // non-numeric tokens previously rescanned in full on every step /
+    // spawn that reached this parse.
+    const MAX_TOKENS_SCANNED: usize = 64;
+    const MAX_TOKEN_LEN: usize = 128;
+    let mut found: [Option<f32>; 3] = [None; 3];
+    let mut nfound = 0usize;
+    for (scanned, p) in s.split_whitespace().enumerate() {
+        if nfound == 3 || scanned >= MAX_TOKENS_SCANNED {
+            break;
+        }
+        if p.len() > MAX_TOKEN_LEN {
+            continue;
+        }
+        let Ok(v) = p.parse::<f64>() else {
+            continue;
+        };
         if v.is_nan() {
-            return None;
+            continue;
         }
         if v.is_infinite() {
-            let numeric = {
-                let t = p.trim_start_matches(['+', '-']);
-                t.chars()
-                    .next()
-                    .is_some_and(|c| c.is_ascii_digit() || c == '.')
-            };
+            let t = p.trim_start_matches(['+', '-']);
+            let numeric = t
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit() || c == '.');
             if !numeric {
-                return None;
+                continue;
             }
         }
-        Some(clamp_f64_to_f32(v))
-    });
-    match (it.next(), it.next(), it.next()) {
-        (Some(x), Some(y), Some(z)) => Vec3::new(x, y, z),
-        (Some(x), Some(y), None) => Vec3::new(x, y, 0.0),
-        (Some(x), None, None) => Vec3::splat(x),
+        found[nfound] = Some(clamp_f64_to_f32(v));
+        nfound += 1;
+    }
+    match found {
+        [Some(x), Some(y), Some(z)] => Vec3::new(x, y, z),
+        [Some(x), Some(y), None] => Vec3::new(x, y, 0.0),
+        [Some(x), None, None] => Vec3::splat(x),
         _ => default,
     }
 }
@@ -2429,5 +2587,99 @@ mod round13_tests {
         assert_eq!(sys.particles.len(), 6, "swapped-in burst fired");
         assert!(sys.spawned_instantaneous);
         assert_eq!(sys.instantaneous_remaining, vec![0]);
+    }
+
+    #[test]
+    fn round21_particle_list_caps_vec3_bound_and_worldspace_centers() {
+        // (9) Emitter/controlpoint lists are capped at parse.
+        let emitters = (0..300)
+            .map(|_| r#"{"name":"boxrandom"}"#)
+            .collect::<Vec<_>>()
+            .join(",");
+        let cps = (0..300)
+            .map(|i| format!(r#"{{"id":{},"offset":"1 2 3"}}"#, i % 8))
+            .collect::<Vec<_>>()
+            .join(",");
+        let file = ParticleFile::from_json_str(&format!(
+            r#"{{"maxcount":10,"emitter":[{emitters}],"controlpoint":[{cps}]}}"#
+        ))
+        .unwrap();
+        assert_eq!(file.emitter.len(), MAX_PARTICLE_EMITTERS);
+        assert_eq!(file.controlpoint.len(), MAX_PARTICLE_CONTROL_POINTS);
+        // (10) The vec3 scan stops after a bounded number of tokens:
+        // numbers behind hundreds of junk tokens are not found, and a
+        // single oversized token is skipped unparsed.
+        let junk = format!("{} 1 2 3", "junk ".repeat(500));
+        assert_eq!(parse_vec3_str(&junk, Vec3::ZERO), Vec3::ZERO);
+        let huge = format!("{} 1 2 3", "x".repeat(4096));
+        assert_eq!(parse_vec3_str(&huge, Vec3::ZERO), Vec3::new(1.0, 2.0, 3.0));
+        assert_eq!(
+            parse_vec3_str("1 2 3", Vec3::ZERO),
+            Vec3::new(1.0, 2.0, 3.0)
+        );
+        // Memoised emitter parses serve the compiled values.
+        let file = ParticleFile::from_json_str(
+            r#"{"maxcount":10,"emitter":[{"name":"boxrandom","origin":"1 2 3","directions":"0 1 0"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(file.emitter[0].origin_vec3(), Vec3::new(1.0, 2.0, 3.0));
+        assert_eq!(file.emitter[0].directions_vec3(), Vec3::new(0.0, 1.0, 0.0));
+        // (11) Worldspace centers gain the anchor: a vortex centered
+        // at anchor-relative (10,0,0) with anchor (100,0,0) acts on a
+        // particle at absolute (110,10,0) as if at relative (10,10,0).
+        let particle = |position: Vec3| SingleParticle {
+            position,
+            initial_position: position,
+            velocity: Vec3::ZERO,
+            rotation: Vec3::ZERO,
+            angular_velocity: Vec3::ZERO,
+            color: Vec3::ONE,
+            initial_color: Vec3::ONE,
+            alpha: 1.0,
+            initial_alpha: 1.0,
+            size: 1.0,
+            initial_size: 1.0,
+            age: 0.0,
+            lifetime: 10.0,
+            noise_seed: 0.0,
+            alive: true,
+            id: 1,
+        };
+        let mut cps = [Vec3::ZERO; 8];
+        cps[0] = Vec3::new(10.0, 0.0, 0.0);
+        let vortex = Operator::Vortex {
+            control_point: 0,
+            offset: Vec3::ZERO,
+            axis: Vec3::Z,
+            inner: 0.0,
+            outer: 250.0,
+            speed_inner: 100.0,
+            speed_outer: 0.0,
+        };
+        let mut p = particle(Vec3::new(110.0, 10.0, 0.0));
+        vortex.apply_with_center_offset(&mut p, 0.01, 0.0, 0.0, &cps, Vec3::new(100.0, 0.0, 0.0));
+        assert!(
+            p.velocity.x < -0.5,
+            "worldspace vortex tangent: {:?}",
+            p.velocity
+        );
+        let attract = Operator::ControlPointAttract {
+            control_point: 0,
+            origin: Vec3::ZERO,
+            scale: 200.0,
+            threshold: 512.0,
+        };
+        let mut p = particle(Vec3::new(110.0, 0.0, 0.0));
+        cps[0] = Vec3::ZERO;
+        attract.apply_with_center_offset(&mut p, 0.01, 0.0, 0.0, &cps, Vec3::ZERO);
+        let wrong = p.velocity.x;
+        let mut p = particle(Vec3::new(110.0, 0.0, 0.0));
+        attract.apply_with_center_offset(&mut p, 0.01, 0.0, 0.0, &cps, Vec3::new(100.0, 0.0, 0.0));
+        assert!(
+            p.velocity.x < -1.8,
+            "worldspace attract: {:?} (wrong-space {wrong})",
+            p.velocity
+        );
+        assert!(wrong > p.velocity.x, "anchor must close the distance");
     }
 }

@@ -71,13 +71,21 @@ fn parse_workshop_id_depth(input: &str, depth: usize) -> Option<String> {
     }
 
     // Tolerate a pasted link without a scheme (host matching is case-insensitive).
+    // Scheme detection looks only at the scheme position: a `://` later in
+    // the query/fragment (e.g. `?searchtext=https://...` on a scheme-less
+    // link) must not suppress the `https://` prefix — checking
+    // `contains("://")` anywhere sent such links to `Url::parse` as
+    // relative references, which always fail.
     let lowered = trimmed.to_ascii_lowercase();
-    let candidate = if trimmed.contains("://") {
-        trimmed.to_string()
-    } else if lowered.starts_with("steamcommunity.com/")
-        || lowered.starts_with("www.steamcommunity.com/")
-    {
+    let has_scheme = trimmed
+        .find("://")
+        .is_some_and(|colon| !trimmed[..colon].contains(['/', '?', '#']));
+    let scheme_less_host = lowered.starts_with("steamcommunity.com/")
+        || lowered.starts_with("www.steamcommunity.com/");
+    let candidate = if scheme_less_host && !has_scheme {
         format!("https://{trimmed}")
+    } else if has_scheme {
+        trimmed.to_string()
     } else {
         return None;
     };
@@ -211,6 +219,20 @@ mod tests {
         );
         assert_eq!(
             parse_workshop_id("steam://url/CommunityFilePage/2841928371/"),
+            id
+        );
+        // Scheme-less link whose QUERY contains `://`: scheme detection must
+        // look only at the scheme position, not anywhere in the string.
+        assert_eq!(
+            parse_workshop_id(
+                "steamcommunity.com/sharedfiles/filedetails/?id=2841928371&searchtext=https://example.com/x"
+            ),
+            id
+        );
+        assert_eq!(
+            parse_workshop_id(
+                "www.steamcommunity.com/sharedfiles/filedetails/?id=2841928371#https://example.com/"
+            ),
             id
         );
     }

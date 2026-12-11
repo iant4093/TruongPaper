@@ -329,9 +329,13 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
       {/^(sign in to steam|steam login required)/i.test(previewError) && <button className="button" onClick={openAuth}>Sign in</button>}</div>}
     <div ref={gridRef} className="wallpaper-grid workshop-browse-grid" aria-busy={loading}
       style={{ gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))` }}>
-      {!loading && !error && data?.items.map((item) => <button key={item.workshopId} type="button" className="workshop-result card" data-workshop-tile={item.workshopId} aria-label={`Preview ${item.title}`} onClick={() => void preview(item.workshopId)} disabled={!!previewing}>
+      {!loading && !error && data?.items.map((item) => <button key={item.workshopId} type="button" className="workshop-result card" data-workshop-tile={item.workshopId} aria-label={`Preview ${item.title}`} aria-describedby={`workshop-tile-desc-${item.workshopId}`} onClick={() => void preview(item.workshopId)} disabled={!!previewing}>
         <Thumb src={safeWorkshopPreviewUrl(item.previewUrl)} alt={item.title} height={150} lazy />
-        <div className="workshop-result-body"><div className="workshop-result-type"><span>{workshopTypeFromTags(item.tags)}</span><span>{guest[item.workshopId] === 'available' && <span className="workshop-mirror-badge" title="Available on GGNetwork, a third-party mirror">GGNetwork</span>}{installedIds.has(item.workshopId) ? 'Installed' : previewing === item.workshopId ? 'Opening…' : ''}</span></div>
+        {/* The aria-label above would otherwise suppress this metadata for
+            assistive tech (a button's name replaces its contents): the
+            body is the tile's accessible DESCRIPTION, carrying type,
+            author, subscribers/rating and the badges. */}
+        <div className="workshop-result-body" id={`workshop-tile-desc-${item.workshopId}`}><div className="workshop-result-type"><span>{workshopTypeFromTags(item.tags)}</span><span>{guest[item.workshopId] === 'available' && <span className="workshop-mirror-badge" title="Available on GGNetwork, a third-party mirror">GGNetwork</span>}{installedIds.has(item.workshopId) ? 'Installed' : previewing === item.workshopId ? 'Opening…' : ''}</span></div>
           <div className="workshop-result-title" title={item.title}>{item.title}</div>
           <div className="workshop-result-author">{item.author || 'Workshop creator'}</div>
           <div className="workshop-result-stats"><span>{count(item.subscribers)} subscribers</span>{item.rating > 0 ? <span aria-label={`${item.rating} out of 5 stars`}><Star size={11} fill="currentColor" />{item.rating}/5</span> : <span className="workshop-result-unrated">Not rated</span>}</div>

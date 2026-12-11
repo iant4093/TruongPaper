@@ -70,12 +70,82 @@ it('restores focus to the preview tile after the preview MODAL closes', async ()
   expect(document.activeElement).toBe(tile);
   await act(async () => { fireEvent.click(tile); });
   expect(await screen.findByRole('dialog', { name: 'Workshop Preview' })).toBeTruthy();
+  // Replay the disabled-tile drop BEFORE the close (a browser drops the
+  // disabled tile's focus to <body> at preview start; jsdom keeps it, and
+  // the modal's own focus handling otherwise masks the path): with focus
+  // stranded on <body> at close time, the inspected-id → null effect in
+  // WorkshopBrowser must restore the activated tile itself (prev=body gate).
+  document.body.tabIndex = -1;
+  try {
+    await act(async () => { document.body.focus(); });
+    expect(document.activeElement).toBe(document.body);
+  } finally {
+    document.body.removeAttribute('tabindex');
+  }
   await act(async () => { useAppStore.getState().closeWorkshopPreview(); });
   // The dialog exits via AnimatePresence: wait for the exit to finish and
   // the dialog to unmount before asserting where focus landed.
   await vi.waitFor(() => expect(screen.queryByRole('dialog', { name: 'Workshop Preview' })).toBeNull(), { timeout: 5000 });
   const tileAfter = screen.getByRole('button', { name: 'Preview Test mountain' });
   await vi.waitFor(() => expect(document.activeElement).toBe(tileAfter), { timeout: 5000 });
+});
+
+it('settle-restore NOT-STEAL (inspect flight): focusing another control mid-inspect means the settle rAF must not steal it back to the tile', async () => {
+  let rejectInspect!: (err: Error) => void;
+  invokeMock.mockImplementation(async (cmd: string, args?: { query?: { page: number }; urlOrId?: string }) => {
+    if (cmd === 'steam_browse_workshop') return { ...page, page: args?.query?.page ?? 1 };
+    if (cmd === 'steam_inspect_url') return new Promise((_resolve, reject) => { rejectInspect = reject; });
+    return { residentBytes: 32 * 1024 * 1024 };
+  });
+  render(<><WorkshopBrowser /><WorkshopPreviewModal /></>);
+  const tile = await screen.findByRole('button', { name: 'Preview Test mountain' });
+  const searchInput = screen.getByLabelText('Search Steam Workshop');
+  await act(async () => { tile.focus(); });
+  expect(document.activeElement).toBe(tile);
+  await act(async () => { fireEvent.click(tile); });
+  // Mid-flight the user deliberately puts focus on the search box (a real
+  // control): the settle rAF restore (activeElement===body gate) must
+  // leave it there — the positive twin above restores the tile only from
+  // <body>.
+  await act(async () => { searchInput.focus(); });
+  expect(document.activeElement).toBe(searchInput);
+  await act(async () => { rejectInspect(new Error('inspect boom')); });
+  expect(await screen.findByText(/inspect boom/, {}, { timeout: 5000 })).toBeTruthy();
+  // Give the settle rAF its chance to (not) fire.
+  await act(async () => { await new Promise((r) => setTimeout(r, 50)); });
+  expect(document.activeElement).toBe(searchInput);
+  expect(document.activeElement).not.toBe(screen.getByRole('button', { name: 'Preview Test mountain' }));
+});
+
+it('settle-restore NOT-STEAL (load flight): focusing another control mid-load means the load-settle restore must not steal it to the search box', async () => {
+  let releaseSecond!: (v: WorkshopBrowsePage) => void;
+  const secondGate = new Promise<WorkshopBrowsePage>((resolve) => { releaseSecond = resolve; });
+  let browseCalls = 0;
+  invokeMock.mockImplementation(async (cmd: string, args?: { query?: { page: number } }) => {
+    if (cmd !== 'steam_browse_workshop') return { residentBytes: 32 * 1024 * 1024 };
+    browseCalls += 1;
+    if (browseCalls === 2) return secondGate;
+    return { ...page, page: args?.query?.page ?? 1 };
+  });
+  render(<WorkshopBrowser />);
+  const tile = await screen.findByRole('button', { name: 'Preview Test mountain' });
+  const searchInput = screen.getByLabelText('Search Steam Workshop');
+  const filtersBtn = screen.getByRole('button', { name: /^Filters/ });
+  await act(async () => { tile.focus(); });
+  expect(document.activeElement).toBe(tile);
+  await act(async () => { fireEvent.click(screen.getByLabelText('Next Workshop page')); });
+  expect(tile.isConnected).toBe(false);
+  expect(document.activeElement).toBe(document.body);
+  // Mid-flight, deliberately focus a DIFFERENT real control (Filters —
+  // not the search box the settle restore would reclaim to): settling
+  // must not steal it.
+  await act(async () => { filtersBtn.focus(); });
+  expect(document.activeElement).toBe(filtersBtn);
+  await act(async () => { releaseSecond({ ...page, page: 2 }); });
+  await vi.waitFor(() => expect(screen.getByRole('textbox', { name: 'Workshop page number' })).toBeTruthy(), { timeout: 5000 });
+  await act(async () => { await new Promise((r) => setTimeout(r, 50)); });
+  expect(document.activeElement).toBe(filtersBtn);
+  expect(document.activeElement).not.toBe(searchInput);
 });
 
 it('restores focus to the SEARCH box when a grid-triggered load settles after focus was lost to the tile unmount', async () => {

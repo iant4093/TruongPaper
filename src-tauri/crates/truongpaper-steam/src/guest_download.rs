@@ -1693,9 +1693,63 @@ fn validate_archive(archive_path: &Path, cancelled: &std::sync::atomic::AtomicBo
                     if examined > MAX_CDFH_POSITIONS {
                         return false;
                     }
-                    if read_span_at(&magic_file, pos.saturating_add(42), 4)
-                        .and_then(|b| b.try_into().ok())
-                        .map(|b| u64::from(u32::from_le_bytes(b)))
+                    // Local-header offset from the CDFH: the 32-bit field
+                    // at +42, or — when it carries the ZIP64 sentinel
+                    // (0xFFFFFFFF) — the ZIP64 extra field (0x0001), whose
+                    // local-offset value follows the original/compressed
+                    // size values whenever those fields carry sentinels in
+                    // the fixed header. A prepended ZIP64 archive whose
+                    // offsets are sentinels would otherwise fail the magic
+                    // check at every mirror offset. The extra-field walk is
+                    // bounded (4-byte field headers, sizes clamped to the
+                    // declared extra length).
+                    let cdfh_local_offset =
+                        read_span_at(&magic_file, pos, 46).and_then(|hdr| -> Option<u64> {
+                            let local32 = u32::from_le_bytes([hdr[42], hdr[43], hdr[44], hdr[45]]);
+                            if local32 != u32::MAX {
+                                return Some(u64::from(local32));
+                            }
+                            let size_sentinel =
+                                |at: usize| hdr[at..at + 4] == [0xFF, 0xFF, 0xFF, 0xFF];
+                            let mut skip = 0u64;
+                            if size_sentinel(20) {
+                                skip += 8; // original size (ZIP64)
+                            }
+                            if size_sentinel(24) {
+                                skip += 8; // compressed size (ZIP64)
+                            }
+                            let name_len = u64::from(u16::from_le_bytes([hdr[28], hdr[29]]));
+                            let extra_len = u64::from(u16::from_le_bytes([hdr[30], hdr[31]]));
+                            let comment_len = u64::from(u16::from_le_bytes([hdr[32], hdr[33]]));
+                            let mut cursor = pos
+                                .checked_add(46)?
+                                .checked_add(name_len)?
+                                .checked_add(comment_len)?;
+                            let mut remaining = extra_len;
+                            while remaining >= 4 {
+                                let field = read_span_at(&magic_file, cursor, 4)?;
+                                let field_id = u16::from_le_bytes([field[0], field[1]]);
+                                let field_size =
+                                    u64::from(u16::from_le_bytes([field[2], field[3]]));
+                                cursor = cursor.checked_add(4)?;
+                                remaining -= 4;
+                                if field_size > remaining {
+                                    return None;
+                                }
+                                if field_id == 0x0001 {
+                                    let at = cursor.checked_add(skip)?;
+                                    let raw = read_span_at(&magic_file, at, 8)?;
+                                    return Some(u64::from_le_bytes([
+                                        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6],
+                                        raw[7],
+                                    ]));
+                                }
+                                cursor = cursor.checked_add(field_size)?;
+                                remaining -= field_size;
+                            }
+                            None
+                        });
+                    if cdfh_local_offset
                         .and_then(|local| local.checked_add(archive_offset))
                         .is_some_and(has_magic)
                     {
@@ -2143,6 +2197,70 @@ mod tests {
             zip_entry_count_eocd(&path, &std::sync::atomic::AtomicBool::new(false)),
             Some((1, 8))
         );
+        assert!(validate_archive(&path, &std::sync::atomic::AtomicBool::new(false)).is_ok());
+    }
+
+    #[test]
+    fn validate_resolves_zip64_sentinel_local_offset_in_prepended_archive() {
+        // Absolute-offset prepended archive whose CDFH local-offset field
+        // carries the ZIP64 sentinel (0xFFFFFFFF): the real offset lives in
+        // the ZIP64 extra field (0x0001). The magic fallback must resolve
+        // it there instead of failing every mirror at the sentinel value.
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("plain.zip");
+        let mut writer = ZipWriter::new(File::create(&plain).unwrap());
+        writer
+            .start_file("a.txt", SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(b"hello").unwrap();
+        writer.finish().unwrap();
+        let orig = fs::read(&plain).unwrap();
+        let cdfh_pos = orig
+            .windows(4)
+            .position(|w| w == b"PK\x01\x02")
+            .expect("central directory header");
+        let name_len = u16::from_le_bytes([orig[cdfh_pos + 28], orig[cdfh_pos + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([orig[cdfh_pos + 30], orig[cdfh_pos + 31]]) as usize;
+        let comment_len = u16::from_le_bytes([orig[cdfh_pos + 32], orig[cdfh_pos + 33]]) as usize;
+        let tail_start = cdfh_pos + 46 + name_len + extra_len + comment_len;
+        let prepend_len = 8u64;
+        let mut bytes = b"JUNKJUNK".to_vec();
+        bytes.extend_from_slice(&orig[..cdfh_pos]);
+        // Rebuilt CDFH: sentinel local offset + ZIP64 extra carrying the
+        // absolute local-header offset (the prepended length).
+        let mut hdr = orig[cdfh_pos..cdfh_pos + 46].to_vec();
+        hdr[42..46].copy_from_slice(&u32::MAX.to_le_bytes());
+        let new_extra_len = (extra_len + 12) as u16;
+        hdr[30..32].copy_from_slice(&new_extra_len.to_le_bytes());
+        bytes.extend_from_slice(&hdr);
+        bytes.extend_from_slice(&orig[cdfh_pos + 46..cdfh_pos + 46 + name_len]);
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // extra id 0x0001
+        bytes.extend_from_slice(&8u16.to_le_bytes()); // one u64 follows
+        bytes.extend_from_slice(&prepend_len.to_le_bytes());
+        bytes.extend_from_slice(&orig[cdfh_pos + 46 + name_len..tail_start]);
+        bytes.extend_from_slice(&orig[tail_start..]);
+        // EOCD: CD offset becomes absolute (+prepend), CD size grows by the
+        // inserted extra field.
+        let eocd_pos = bytes
+            .windows(4)
+            .rposition(|w| w == b"PK\x05\x06")
+            .expect("end of central directory");
+        let cd_size = u32::from_le_bytes([
+            bytes[eocd_pos + 12],
+            bytes[eocd_pos + 13],
+            bytes[eocd_pos + 14],
+            bytes[eocd_pos + 15],
+        ]) + 12;
+        bytes[eocd_pos + 12..eocd_pos + 16].copy_from_slice(&cd_size.to_le_bytes());
+        let cd_offset = u32::from_le_bytes([
+            bytes[eocd_pos + 16],
+            bytes[eocd_pos + 17],
+            bytes[eocd_pos + 18],
+            bytes[eocd_pos + 19],
+        ]) + prepend_len as u32;
+        bytes[eocd_pos + 16..eocd_pos + 20].copy_from_slice(&cd_offset.to_le_bytes());
+        let path = dir.path().join("prepended-zip64.zip");
+        fs::write(&path, &bytes).unwrap();
         assert!(validate_archive(&path, &std::sync::atomic::AtomicBool::new(false)).is_ok());
     }
 

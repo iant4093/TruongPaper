@@ -523,6 +523,12 @@ impl Tiff<'_> {
 
     /// Where an entry's value lives (inline when it fits in 4 bytes).
     fn value_at(&self, typ: u16, count: u32, entry: usize) -> Option<usize> {
+        // A zero count has no value: its size-0 "inline" slot is the entry's
+        // own value field, and reading it would surface the following bytes
+        // (next entry / header) as a spurious value.
+        if count == 0 {
+            return None;
+        }
         let size = match typ {
             1 | 2 | 7 => 1,
             3 => 2,
@@ -556,12 +562,18 @@ impl Tiff<'_> {
         if typ != 5 && typ != 10 {
             return None;
         }
+        if count == 0 {
+            return None;
+        }
         let at = self.value_at(typ, count, entry)?;
         let (n, d) = (self.u32(at)? as f64, self.u32(at + 4)? as f64);
         (d != 0.0).then(|| n / d)
     }
 
     fn integer(&self, typ: u16, count: u32, entry: usize) -> Option<u32> {
+        if count == 0 {
+            return None;
+        }
         let at = self.value_at(typ, count, entry)?;
         match typ {
             3 => self.u16(at).map(u32::from),
@@ -671,6 +683,25 @@ pub(crate) mod tests {
             settings.line().as_deref(),
             Some("Canon EOS R7 · 12mm · f/6.3 · 1/125s · ISO 100")
         );
+    }
+
+    #[test]
+    fn zero_count_tiff_values_are_absent() {
+        // A count-0 entry has no value: reading its inline slot would surface
+        // the following entry/header bytes as a spurious rational/integer.
+        let mut data = vec![0u8; 64];
+        // Plausible following bytes at the entry's value field (offset 18 for
+        // an entry at 10): numerator 1, denominator 125 as LE u32s.
+        data[18..22].copy_from_slice(&1u32.to_le_bytes());
+        data[22..26].copy_from_slice(&125u32.to_le_bytes());
+        let tiff = Tiff {
+            data: &data,
+            le: true,
+        };
+        assert_eq!(tiff.value_at(5, 0, 10), None);
+        assert_eq!(tiff.rational(5, 0, 10), None);
+        assert_eq!(tiff.integer(4, 0, 10), None);
+        assert_eq!(tiff.integer(3, 0, 10), None);
     }
 
     #[test]

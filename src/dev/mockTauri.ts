@@ -463,7 +463,22 @@ export function createMockBackend(
       : currentDefaultFitMode();
     return fitMode === stored ? w : { ...w, adjustments: { ...w.adjustments, fitMode } };
   };
-  const wallpapersForRead = (): WallpaperItem[] => wallpapers.map(resolveWallpaperForRead);
+  /** SQLite `COLLATE NOCASE` ordering (db.rs list queries): case folding is
+   *  ASCII-only (A–Z), everything else compares by code unit; ties fall to
+   *  the id column's BINARY order. Mirrors `ORDER BY title COLLATE NOCASE,
+   *  wallpaper_id` / `ORDER BY name COLLATE NOCASE, playlist_id` on every
+   *  read, instead of insertion order. */
+  const compareNoCase = (a: string, b: string): number => {
+    const aa = a.replace(/[A-Z]/g, (c) => c.toLowerCase());
+    const bb = b.replace(/[A-Z]/g, (c) => c.toLowerCase());
+    return aa < bb ? -1 : aa > bb ? 1 : 0;
+  };
+  const compareIds = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
+  const compareWallpapersForRead = (a: WallpaperItem, b: WallpaperItem): number =>
+    compareNoCase(a.title ?? '', b.title ?? '') || compareIds(a.wallpaperId ?? '', b.wallpaperId ?? '');
+  const comparePlaylistsForRead = (a: Playlist, b: Playlist): number =>
+    compareNoCase(a.name ?? '', b.name ?? '') || compareIds(a.playlistId ?? '', b.playlistId ?? '');
+  const wallpapersForRead = (): WallpaperItem[] => wallpapers.map(resolveWallpaperForRead).sort(compareWallpapersForRead);
   /** Backend trust storage: the FULL fingerprint recorded by
    *  `application_set_trusted`, keyed by the raw wallpaper id. Trust is
    *  never a bare boolean: `application_is_trusted`, playlist playability
@@ -584,6 +599,7 @@ export function createMockBackend(
       items: [{ kind: 'photo_api_draw' }, { kind: 'workshop', wallpaperId: 'workshop:2841928371' }, { kind: 'photo_api_draw' }],
     },
   ];
+  const playlistsForRead = (): Playlist[] => [...playlists].sort(comparePlaylistsForRead);
   const presets: WallpaperPreset[] = [];
   /** Current item index per monitor showing a playlist (for `playback_next`). */
   const playlistIndexByMonitor = new Map<string, { playlistId: string; index: number }>();
@@ -698,14 +714,80 @@ export function createMockBackend(
         // refill call, like the backend's `did_reset`.
         if (!didExhaustionReset && settings.exhaustionAutoReset && queuedCount() === 0) {
           didExhaustionReset = true;
-          const onScreen = onScreenCountByAlbum();
-          historyByAlbum.clear();
-          for (const [slug, count] of onScreen) historyByAlbum.set(slug, count);
-          historyPhotoIds.clear();
-          for (const p of Object.values(currentByMonitor)) {
-            if (p) historyPhotoIds.set(p.id, p.albumSlug);
+          // Scoped like Rust `reset_exhausted_filter_history(conn, filter,
+          // displayed)`: only history rows matching THIS pass's filter
+          // (featured / albums / orientation dimensions of the `matches`
+          // predicate) are deleted — on-screen ids always keep theirs —
+          // and only previously-shown photos matching it requeue. Clearing
+          // ALL history / requeueing the whole shown pool would resurrect
+          // photos the active filter excludes. Photo objects known in any
+          // pool re-derive the dimensions (current metadata, like the Rust
+          // cache clause); for history ids with no known object only the
+          // album dimension is knowable, so they reset only when that
+          // album is unrestricted by the other dimensions. The blacklist
+          // exclusion lives in the requeue predicate, not the history
+          // delete (Rust deletes blacklisted rows too), hence the
+          // probe-id clone for the history-scope test.
+          const scopeMatches = matches ?? matchesActivePhotoFilter;
+          const displayedIds = new Set(
+            Object.values(currentByMonitor).filter((p): p is PhotoItem => !!p).map((p) => p.id),
+          );
+          const knownById = new Map<string, PhotoItem>();
+          for (const p of queue) knownById.set(p.id, p);
+          for (const p of favorites.values()) knownById.set(p.id, p);
+          for (const p of shownPool.values()) knownById.set(p.id, p);
+          for (const p of Object.values(currentByMonitor)) if (p) knownById.set(p.id, p);
+          const probeMatches = (albumSlug: string, featured: boolean, portrait: boolean): boolean => {
+            try {
+              return scopeMatches({
+                id: '\u0000scope-probe',
+                albumSlug,
+                albumUrl: `https://iantruongphotography.com/album/${albumSlug}`,
+                filePath: '',
+                width: portrait ? 4000 : 6000,
+                height: portrait ? 6000 : 4000,
+                bytes: 0,
+                featured,
+                isFavorite: false,
+                downloadedAt: 0,
+                lastShownAt: null,
+              });
+            } catch { return false; }
+          };
+          const albumUnrestricted = (albumSlug: string): boolean =>
+            probeMatches(albumSlug, true, false) && probeMatches(albumSlug, false, false)
+            && probeMatches(albumSlug, true, true) && probeMatches(albumSlug, false, true);
+          const removedByAlbum = new Map<string, number>();
+          for (const [id, albumSlug] of [...historyPhotoIds]) {
+            if (displayedIds.has(id)) continue;
+            const known = knownById.get(id);
+            const inScope = known
+              ? scopeMatches({ ...known, id: '\u0000scope-probe' })
+              : albumUnrestricted(albumSlug);
+            if (!inScope) continue;
+            historyPhotoIds.delete(id);
+            removedByAlbum.set(albumSlug, (removedByAlbum.get(albumSlug) ?? 0) + 1);
           }
-          returnShownPoolToQueue(null);
+          const onScreen = onScreenCountByAlbum();
+          for (const albumSlug of [...historyByAlbum.keys()]) {
+            if (albumUnrestricted(albumSlug)) {
+              // Every photo of this album is in scope: its aggregate count
+              // (including seeded rows with no mock photo object) resets
+              // to the on-screen keep count, like the album-scoped
+              // `photo_reset_history` branch.
+              const keep = onScreen.get(albumSlug) ?? 0;
+              if (keep > 0) historyByAlbum.set(albumSlug, keep);
+              else historyByAlbum.delete(albumSlug);
+            } else {
+              const removed = removedByAlbum.get(albumSlug) ?? 0;
+              if (removed > 0) {
+                const next = Math.max(0, (historyByAlbum.get(albumSlug) ?? 0) - removed);
+                if (next > 0) historyByAlbum.set(albumSlug, next);
+                else historyByAlbum.delete(albumSlug);
+              }
+            }
+          }
+          returnShownPoolToQueue(null, scopeMatches);
           continue;
         }
         break;
@@ -737,6 +819,12 @@ export function createMockBackend(
     }
   };
 
+  /** Photo orientation for the per-orientation refill passes: portrait only
+   *  when both dimensions are known and height > width (unknown dimensions
+   *  classify as landscape, as the existing per-orientation passes do). */
+  const orientationOfPhoto = (photo: PhotoItem): 'landscape' | 'portrait' =>
+    (photo.width !== null && photo.height !== null && photo.height > photo.width ? 'portrait' : 'landscape');
+
   /** Backend `trigger_refill` shape, shared by the scheduled and awaited paths:
    *  with orientation skipping on, loop the orientations present among the live
    *  displays (landscape first, portrait second; no displays = landscape only)
@@ -753,8 +841,7 @@ export function createMockBackend(
     for (const orientation of orientations) {
       const portrait = orientation === 'portrait';
       const matchesOrientation = (photo: PhotoItem): boolean =>
-        matchesActivePhotoFilter(photo)
-        && (photo.width !== null && photo.height !== null && photo.height > photo.width ? 'portrait' : 'landscape') === orientation;
+        matchesActivePhotoFilter(photo) && orientationOfPhoto(photo) === orientation;
       const overridesForOrientation = (): Partial<PhotoItem> | null => {
         const base = activePhotoFilterOverrides();
         if (!base) return null;
@@ -904,16 +991,28 @@ export function createMockBackend(
     const source = monitors.find((m) => m.monitorId === monitorId)?.activeSource ?? { kind: 'photo_api' };
     emitEvent('wallpaper://changed', { monitorId, source, currentItem: shown, transitionUsed: settings.transitionType });
     emitEvent('wallpaper://loaded', { monitorId, wallpaperId: null });
-    // Background refill once the *filtered* unused queue drops to <= 2
-    // (backend `needs_deck_refill` threshold, keyed on the active filter's
-    // unused count, not the raw queue length): top up filtered to 5.
-    if (queue.filter(matchesActivePhotoFilter).length <= 2) {
+    // Background refill, backend `needs_deck_refill` + `trigger_refill`
+    // shape: per-orientation when orientation skipping is on — the check is
+    // each PRESENT orientation's filtered unused count (<= 2 = threshold),
+    // and the refill tops EACH present orientation to 5, not one combined
+    // unoriented pool (which would leave a drained portrait queue unfilled
+    // behind plenty of landscape photos, or vice versa). With skipping off
+    // it is the single unoriented check/pass.
+    const needsBackgroundRefill = (() => {
+      if (!settings.skipMismatchedOrientation) {
+        return queue.filter(matchesActivePhotoFilter).length <= 2;
+      }
+      const present = new Set(monitors.map((m) => (m.height > m.width ? 'portrait' : 'landscape')));
+      return [...present].some((orientation) =>
+        queue.filter((p) => matchesActivePhotoFilter(p) && orientationOfPhoto(p) === orientation).length <= 2);
+    })();
+    if (needsBackgroundRefill) {
       isRefilling = true;
       schedule(() => {
         // Execution-time recheck: a refill scheduled before an updater shutdown
         // must not draw or emit once the shutdown lands.
         if (updaterShutdownRequested) { isRefilling = false; return; }
-        refillQueue(activePhotoFilterOverrides, matchesActivePhotoFilter);
+        refillActiveFilterByOrientation();
         isRefilling = false;
         emitEvent('photo-queue://updated', photoStatus());
         drawOnEmptyPhotoDisplays();
@@ -923,19 +1022,24 @@ export function createMockBackend(
     return shown;
   };
 
-  /** Mirror of backend `parse_album_slug`: Rust-trim (NOT JS trim: U+0085 is
-   *  trimmed, U+FEFF is not), drop trailing slashes, take the segment after the
-   *  last `/album/` (else last `/`), cut query/hash, Rust-trim + lowercase; only
-   *  ASCII letters/digits/`-` survive, anything else (incl. empty) is null. */
+  /** Mirror of backend `parse_album_slug` (models.rs), in Rust ORDER:
+   *  Rust-trim (NOT JS trim: U+0085 is trimmed, U+FEFF is not), cut the
+   *  query/fragment FIRST (a `/album/<other>` inside `?…`/`#…` must not
+   *  override the real slug, and a trailing slash before `?…` still trims),
+   *  drop trailing slashes, take the segment after the last `/album/` (else
+   *  last `/`), Rust-trim + lowercase, and reject empty, the literal
+   *  `album` segment (an empty-slug URL's last component), and anything
+   *  beyond ASCII letters/digits/`-`. */
   const parseAlbumSlug = (input: string): string | null => {
-    const trimmed = rustTrim(input).replace(/\/+$/, '');
-    if (!trimmed) return null;
-    const afterAlbum = trimmed.lastIndexOf('/album/');
+    const path = rustTrim(input).split(/[?#]/)[0].replace(/\/+$/, '');
+    if (!path) return null;
+    const afterAlbum = path.lastIndexOf('/album/');
     const tail = afterAlbum >= 0
-      ? trimmed.slice(afterAlbum + '/album/'.length)
-      : trimmed.includes('/') ? trimmed.slice(trimmed.lastIndexOf('/') + 1) : trimmed;
-    const slug = rustTrim(tail.split(/[?#]/)[0]).toLowerCase();
-    return slug && /^[a-z0-9-]+$/.test(slug) ? slug : null;
+      ? path.slice(afterAlbum + '/album/'.length)
+      : path.includes('/') ? path.slice(path.lastIndexOf('/') + 1) : path;
+    const slug = rustTrim(tail).toLowerCase();
+    if (!slug || slug === 'album') return null;
+    return /^[a-z0-9-]+$/.test(slug) ? slug : null;
   };
 
   /** Distinct on-screen photo count per album, for history resets that must
@@ -957,13 +1061,16 @@ export function createMockBackend(
    *  shown-pool shrinks to match (on-screen, blacklisted and other albums'
    *  photos stay put). Evicted photos are gone from the pool, so they cannot
    *  return — consistent with their files being absent. */
-  const returnShownPoolToQueue = (albumSlug: string | null) => {
+  const returnShownPoolToQueue = (albumSlug: string | null, matches?: (photo: PhotoItem) => boolean) => {
     const displayedIds = new Set(
       Object.values(currentByMonitor).filter((p): p is PhotoItem => !!p).map((p) => p.id),
     );
     const queuedIds = new Set(queue.map((p) => p.id));
     for (const photo of [...shownPool.values()]) {
-      if (albumSlug !== null && photo.albumSlug !== albumSlug) continue;
+      // With a predicate (the exhaustion reset's current-pass filter:
+      // featured/albums/orientation) only photos matching it requeue;
+      // otherwise the album equality scope of `photo_reset_history`.
+      if (matches ? !matches(photo) : albumSlug !== null && photo.albumSlug !== albumSlug) continue;
       if (displayedIds.has(photo.id) || blacklistedIds.has(photo.id) || queuedIds.has(photo.id)) continue;
       shownPool.delete(photo.id);
       queue = [...queue, photo];
@@ -1202,9 +1309,11 @@ export function createMockBackend(
     // f32 semantics: a finite JS number below f32::MAX + 0.5 ULP rounds to a
     // finite f32 in Rust (3.4028234663852886e38 + 2^103) and clamps; only beyond
     // that boundary does it read as non-finite and fall back to the 1.2 default.
+    // Stored as Rust f32: the value rounds to f32 on deserialize and clamps
+    // between the f32 bounds (0.3f32..=3.0f32, default 1.2f32).
     s.transitionDurationSeconds = Number.isFinite(s.transitionDurationSeconds)
       && Math.abs(s.transitionDurationSeconds) < F32_MAX_ROUNDING_BOUNDARY
-      ? Math.min(3, Math.max(0.3, s.transitionDurationSeconds)) : 1.2;
+      ? Math.min(3, Math.max(Math.fround(0.3), Math.fround(s.transitionDurationSeconds))) : Math.fround(1.2);
     if (!['fill', 'fit_blur', 'fit_black', 'stretch'].includes(s.defaultFitMode)) s.defaultFitMode = 'fill';
     // Legacy spellings canonicalize (backend `sanitize_settings`): they are
     // accepted by the renderer parser but never kept as stored values.
@@ -1328,10 +1437,12 @@ export function createMockBackend(
       // per-field default instead of clamping it to the bound. Below the boundary
       // it rounds to a finite f32 and clamps.
       if (Math.abs(value) >= F32_MAX_ROUNDING_BOUNDARY) return fallback;
-      return value;
+      // Every numeric field is a Rust f32: deserialize rounds to f32 first,
+      // then `sanitized()` clamps between the f32 bounds.
+      return Math.fround(value);
     };
     const clampOr = (value: number, min: number, max: number): number =>
-      Math.min(max, Math.max(min, value));
+      Math.min(Math.fround(max), Math.max(Math.fround(min), Math.fround(value)));
     if (raw.muted !== undefined && typeof raw.muted !== 'boolean') {
       throw new Error('Invalid adjustments: muted must be a boolean');
     }
@@ -2375,30 +2486,38 @@ export function createMockBackend(
       const playlist = playlists.find((p) => p.playlistId === playlistId);
       if (!playlist) throw new Error(`Playlist '${playlistId}' not found`);
       const len = playlist.items.length;
-      // Revalidate the stored position against the *current* playlist: a position
-      // recorded for another playlist, one now out of bounds (the playlist was
-      // edited/shrunk), or one pointing at an item the mode/playability no longer
-      // allows is stale — fall back to the first playable item instead of stepping
-      // from a position that no longer means what it did.
       const stored = playlistIndexByMonitor.get(monitor.monitorId);
       const playableAt = (idx: number) => {
         const item = playlist.items[idx];
         return !!item && playlistItemAllowed(playlist, item) && playlistItemPlayable(item);
       };
-      const hasValidCurrent = !!stored && stored.playlistId === playlistId
-        && stored.index >= 0 && stored.index < len && playableAt(stored.index);
-      // Backend semantics (`controls.rs::next_on_monitor`): seed the current
-      // position (stored if still valid, else the first playable item), then
-      // ADVANCE from it. A stale position must not show the first playable item
-      // directly — seeding then stepping is what the scheduler does.
-      const current = hasValidCurrent ? stored.index : firstPlayablePlaylistIndex(playlist);
+      // Backend semantics (`controls.rs::forced_next_can_advance` /
+      // `rotation_action`): when a LIVE entry exists for this playlist, its
+      // RAW index drives the advance — the search starts at `raw % len`
+      // with NO in-range/playability gate on the raw item itself (an
+      // edited/shrunk playlist can leave it out of bounds or pointing at an
+      // item the mode/playability no longer allows), and the unchanged
+      // comparison is against the raw index, not the wrapped one (so a
+      // single playable Workshop item DOES advance from raw 99, but not
+      // from raw 0). Only with no live entry does the seed fall back to
+      // the first playable item, then advance from it.
+      let current = -1;
+      let unchangedIndex = -1;
+      if (len > 0 && stored && stored.playlistId === playlistId) {
+        current = ((stored.index % len) + len) % len;
+        unchangedIndex = stored.index;
+      } else if (len > 0) {
+        const first = firstPlayablePlaylistIndex(playlist);
+        current = first;
+        unchangedIndex = first;
+      }
       let next = -1;
       if (current >= 0) {
         for (let step = 1; step <= len; step += 1) {
           const idx = (current + step) % len;
           if (playableAt(idx)) { next = idx; break; }
         }
-        if (next === current && playlist.items[next].kind === 'workshop') next = -1;
+        if (next === unchangedIndex && playlist.items[next].kind === 'workshop') next = -1;
       }
       if (next < 0) {
         throw new Error('This playlist has nothing to advance');
@@ -2429,7 +2548,7 @@ export function createMockBackend(
     },
 
     // --- Playlists, Auto-Updater & Global Settings ---
-    playlist_list: () => playlists,
+    playlist_list: () => playlistsForRead(),
     playlist_save: (args) => {
       // Mirror the backend's save_playlist validation/clamping so the preview rejects
       // exactly what the real app would (and returns the normalized playlist).
@@ -2597,9 +2716,10 @@ export function createMockBackend(
         transition = {
           type: (types.includes(mappedType) ? mappedType : 'liquid_glass') as TransitionType,
           // f32 semantics: at/beyond the rounding boundary (f32::MAX + 2^103) reads
-          // as non-finite -> 1.2, not clamped; below it clamps.
+          // as non-finite -> 1.2f32, not clamped; below it the f32-rounded
+          // value clamps between the f32 bounds 0.3f32..=3.0f32.
           durationSeconds: Number.isFinite(duration) && Math.abs(duration) < F32_MAX_ROUNDING_BOUNDARY
-            ? Math.min(3, Math.max(0.3, duration)) : 1.2,
+            ? Math.min(3, Math.max(Math.fround(0.3), Math.fround(duration))) : Math.fround(1.2),
         };
       }
       const playlist: Playlist = {
@@ -2610,7 +2730,11 @@ export function createMockBackend(
         items,
         ...(transition ? { transition } : {}),
       };
-      playlists = [...playlists.filter((p) => p.playlistId !== playlist.playlistId), playlist];
+      // Keep the stored list in backend read order (`name COLLATE NOCASE,
+      // playlist_id`): re-sorting here preserves the saved playlist's sorted
+      // position instead of moving an updated playlist to the end.
+      playlists = [...playlists.filter((p) => p.playlistId !== playlist.playlistId), playlist]
+        .sort(comparePlaylistsForRead);
       return playlist;
     },
     settings_get: () => settings,
@@ -2904,6 +3028,7 @@ export function createMockBackend(
       return {
         settings: true,
         hotkeysSkipped: false,
+        autostartSkipped: false,
         refreshFailures: [],
         playlists: playlists.length,
         favorites: wallpapers.filter((w) => w.isFavorite).length,
@@ -2919,6 +3044,7 @@ export function createMockBackend(
       return {
         settings: true,
         hotkeysSkipped: false,
+        autostartSkipped: false,
         refreshFailures: [],
         playlists: playlists.length,
         // Rust counts only successfully starred WALLPAPER ids from the
@@ -2976,7 +3102,7 @@ export function createMockBackend(
       if (!handler) throw new Error(`[mockTauri] Unhandled command: ${cmd}`);
       return handler(args);
     },
-    state: () => ({ photoStatus: photoStatus(), savedAlbums, wallpapers: wallpapersForRead(), monitors, playlists, settings }),
+    state: () => ({ photoStatus: photoStatus(), savedAlbums, wallpapers: wallpapersForRead(), monitors, playlists: playlistsForRead(), settings }),
   };
 }
 

@@ -33,9 +33,16 @@ function fakeUpdate(events: Array<{ event: string; data: Record<string, number> 
 }
 
 beforeEach(() => {
+  // mockReset (not mockClear) for ALL FOUR module mocks: a per-test
+  // mockResolvedValue/mockRejectedValue sentinel must not leak into the
+  // next test. mockClear only drops call history and keeps the last
+  // implementation — getVersion/message previously leaked implementations
+  // across tests (the version sentinel below needed a manual restore).
   checkMock.mockReset();
-  getVersionMock.mockClear();
-  messageMock.mockClear();
+  getVersionMock.mockReset();
+  getVersionMock.mockResolvedValue('1.0.0');
+  messageMock.mockReset();
+  messageMock.mockResolvedValue(undefined);
   invokeMock.mockReset();
   invokeMock.mockResolvedValue(undefined);
 });
@@ -48,11 +55,16 @@ describe('services/updates', () => {
     // Distinct sentinel: a hardcoded '1.0.0' (the mock's default and the
     // package version) would pass a resolves-to-'1.0.0' assertion alone.
     getVersionMock.mockResolvedValue('9.8.7-sentinel-version');
-    const m = await freshModule();
-    await expect(m.appVersion()).resolves.toBe('9.8.7-sentinel-version');
-    // The proxy must actually CALL the plugin's getVersion.
-    expect(getVersionMock).toHaveBeenCalledTimes(1);
-    getVersionMock.mockResolvedValue('1.0.0');
+    try {
+      const m = await freshModule();
+      await expect(m.appVersion()).resolves.toBe('9.8.7-sentinel-version');
+      // The proxy must actually CALL the plugin's getVersion.
+      expect(getVersionMock).toHaveBeenCalledTimes(1);
+    } finally {
+      // Restore the default even when an assertion above fails (the
+      // beforeEach mockReset is the backstop for the next test).
+      getVersionMock.mockResolvedValue('1.0.0');
+    }
   });
 
   it('returns null and notifies listeners when no update is available', async () => {

@@ -119,19 +119,36 @@ describe('realisticClipboardData shape', () => {
 });
 
 /** A real paste event, plus the insertion jsdom cannot perform itself:
- *  the browser sets the input value (native setter, so React's value
- *  tracking sees it) and fires `input`, which is what the controlled
- *  inputs' onChange listens to. Returns after the value lands. */
+ *  the browser inserts the pasted text AT THE CARET (replacing any
+ *  selection, truncated to the field's maxLength so the RESULT fits),
+ *  moves the caret past the inserted text, sets the value via the native
+ *  setter (so React's value tracking sees it) and fires `input`, which
+ *  is what the controlled inputs' onChange listens to. Returns after
+ *  the value lands. (Replacing the whole value wholesale — the old
+ *  helper shape — modeled no real paste into a non-empty field.) */
 async function pasteInto(input: HTMLInputElement, text: string) {
   const notPrevented = fireEvent.paste(input, { clipboardData: realisticClipboardData(text) });
   // A paste handler that prevented the default (or a disabled/readOnly
   // field, which a real user paste could not insert into) means no
   // insertion happens.
   if (!notPrevented || input.disabled || input.readOnly) return;
+  let start = input.value.length;
+  let end = input.value.length;
+  try {
+    if (input.selectionStart !== null) start = input.selectionStart;
+    if (input.selectionEnd !== null) end = input.selectionEnd;
+  } catch { /* no selection API: append at the end */ }
+  let inserted = text;
+  if (input.maxLength > 0) {
+    const room = input.maxLength - (input.value.length - (end - start));
+    inserted = text.slice(0, Math.max(0, room));
+  }
+  const merged = input.value.slice(0, start) + inserted + input.value.slice(end);
   const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
-  setter.call(input, text);
+  setter.call(input, merged);
+  try { input.setSelectionRange(start + inserted.length, start + inserted.length); } catch { /* best effort */ }
   fireEvent.input(input);
-  await vi.waitFor(() => expect(input.value).toBe(text));
+  await vi.waitFor(() => expect(input.value).toBe(merged));
 }
 
 describe('<WorkshopImport />', () => {
@@ -311,6 +328,56 @@ describe('<WorkshopImport />', () => {
     input.remove();
   });
 
+  it('pasteInto caret-append: pasting into a NON-EMPTY field inserts at the caret (append at end, mid-string splice, selection replace)', async () => {
+    const input = document.createElement('input');
+    document.body.appendChild(input);
+    try {
+      input.value = 'mount';
+      input.focus();
+      input.setSelectionRange(5, 5); // caret at end
+      await pasteInto(input, 'ain');
+      expect(input.value).toBe('mountain');
+      expect(input.selectionStart).toBe(8);
+      // Mid-string caret: insertion splices, existing text survives.
+      input.setSelectionRange(2, 2);
+      await pasteInto(input, 'XX');
+      expect(input.value).toBe('moXXuntain');
+      expect(input.selectionStart).toBe(4);
+      // A selection is REPLACED by the paste, like a real browser.
+      input.setSelectionRange(0, 2);
+      await pasteInto(input, 'MO');
+      expect(input.value).toBe('MOXXuntain');
+    } finally {
+      input.remove();
+    }
+  });
+
+  it('pasteInto truncates to maxLength200 like a browser (Discover search box): only the fitting prefix lands', async () => {
+    // The WorkshopBrowser search input carries maxLength={200}: a real
+    // paste longer than the room left is truncated by the browser to
+    // fit — the helper must land exactly that, not the full text and
+    // not a wholesale replace.
+    invokeMock.mockImplementation(async (cmd: string) =>
+      cmd === 'steam_browse_workshop'
+        ? { items: [], page: 1, totalPages: 1, totalItems: 0, tagGroups: [] }
+        : null);
+    render(<WorkshopBrowser />);
+    const input = await screen.findByRole('searchbox', { name: 'Search Steam Workshop' }) as HTMLInputElement;
+    expect(input.maxLength).toBe(200);
+    const long = 'q'.repeat(250);
+    await pasteInto(input, long);
+    expect(input.value).toBe('q'.repeat(200));
+    expect(input.value).toHaveLength(200);
+    // With existing content, only the remaining room is filled:
+    // 'ab' + 198 pasted chars = 200 total, tail still starts the paste.
+    fireEvent.change(input, { target: { value: 'ab' } });
+    input.focus();
+    input.setSelectionRange(2, 2);
+    await pasteInto(input, long);
+    expect(input.value).toBe(`ab${'q'.repeat(198)}`);
+    expect(input.value).toHaveLength(200);
+  });
+
   it('dispatches one paste to the focused element; WorkshopImport beside it triggers no inspect', async () => {
     const item = { workshopId: '2841928371', title: 'Neon Rain City' };
     invokeMock.mockImplementation(async (cmd: string) =>
@@ -377,5 +444,47 @@ describe('<WorkshopImport />', () => {
     expect(invokeMock).toHaveBeenCalledWith('photo_add_album', { urlOrSlug: 'cape-horn-11-7', displayName: undefined });
     expect(useAppStore.getState().savedAlbums.map((a) => a.albumSlug)).toEqual(['cape-horn-11-7']);
     expect((input as HTMLInputElement).value).toBe('');
+  });
+
+  it('kind-gate NEGATIVE (Photography): a Workshop link in the album field is rejected — NO photo_add_album, guidance shown', async () => {
+    // submitAlbum gates on parsed.kind === 'photo_album': a steam_workshop
+    // parse must refuse BEFORE any addAlbum invoke (a kind-blind submit
+    // would call photo_add_album with the workshop URL/slug).
+    invokeMock.mockImplementation(async (cmd: string) =>
+      cmd === 'photo_list_albums' ? [] : cmd === 'photo_add_album'
+        ? { albumSlug: 'should-not-happen', displayName: 'Nope', albumUrl: '', isEnabled: true, addedAt: 1 }
+        : null);
+    render(<PhotosApiView />);
+    const input = screen.getByRole('textbox', { name: 'Ian Truong Photography album link or slug' });
+    const pasted = 'https://steamcommunity.com/sharedfiles/filedetails/?id=2841928371';
+    await pasteInto(input as HTMLInputElement, pasted);
+    invokeMock.mockClear();
+    await act(async () => { fireEvent.submit(input.closest('form')!); });
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'photo_add_album')).toHaveLength(0);
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_inspect_url')).toHaveLength(0);
+    expect(screen.getByText('Enter an iantruongphotography.com album URL or slug')).toBeTruthy();
+    expect(useAppStore.getState().savedAlbums).toEqual([]);
+  });
+
+  it('kind-gate NEGATIVE (Discover): an album link in the Workshop search is a SEARCH, not a preview (no steam_inspect_url)', async () => {
+    // WorkshopBrowser's submit previews ONLY steam_workshop parses; a
+    // photo_album link falls through to a normal browse search carrying
+    // the pasted text verbatim.
+    const albumUrl = 'https://iantruongphotography.com/album/cape-horn-11-7';
+    invokeMock.mockImplementation(async (cmd: string) =>
+      cmd === 'steam_browse_workshop'
+        ? { items: [], page: 1, totalPages: 1, totalItems: 0, tagGroups: [] }
+        : null);
+    render(<WorkshopBrowser />);
+    const input = await screen.findByRole('searchbox', { name: 'Search Steam Workshop' });
+    const pasted = albumUrl;
+    await pasteInto(input as HTMLInputElement, pasted);
+    invokeMock.mockClear();
+    await act(async () => { fireEvent.submit(input.closest('form')!); });
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_inspect_url')).toHaveLength(0);
+    expect(invokeMock).toHaveBeenCalledWith('steam_browse_workshop', {
+      query: { search: albumUrl, sort: 'trending', page: 1, days: 7, tags: [] },
+    });
+    expect(useAppStore.getState().inspectedWorkshop).toBeNull();
   });
 });

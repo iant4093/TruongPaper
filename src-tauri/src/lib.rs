@@ -193,12 +193,11 @@ pub fn tray_reopenable() -> bool {
 }
 
 /// A critical startup step failed: log it, show it to the user (release GUI builds have no
-/// console to print to), and propagate so setup aborts with context instead of a bare panic.
-fn startup_fail(
-    app: &tauri::App,
-    what: &str,
-    err: impl std::fmt::Display,
-) -> Box<dyn std::error::Error> {
+/// console to print to), then exit the process directly. Never return an `Err` for the
+/// setup hook to propagate: Tauri 2.12.5 panics on a setup-hook `Err` in its Ready
+/// handler, so the `Builder::build` exit(1) path in [`run`] never sees these failures
+/// and the user gets a panic after the dialog instead of a clean nonzero exit.
+fn startup_fail(app: &tauri::App, what: &str, err: impl std::fmt::Display) -> ! {
     tracing::error!("startup failed while {what}: {err}");
     eprintln!("TruongPaper could not start ({what}): {err}");
     {
@@ -211,7 +210,7 @@ fn startup_fail(
             .title("TruongPaper")
             .blocking_show();
     }
-    format!("{what}: {err}").into()
+    std::process::exit(1);
 }
 
 fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
@@ -228,11 +227,11 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     // tray-less process with no visible window when tray creation fails.
     register_bundled_core_assets(app);
     let (app_data_dir, moved_from) =
-        data_dir(app).map_err(|e| startup_fail(app, "find its data folder", e))?;
+        data_dir(app).unwrap_or_else(|e| startup_fail(app, "find its data folder", e));
     std::fs::create_dir_all(&app_data_dir)
-        .map_err(|e| startup_fail(app, "create its data folder", e))?;
+        .unwrap_or_else(|e| startup_fail(app, "create its data folder", e));
     let conn = truongpaper_core::open_and_initialize_db(&app_data_dir.join(DB_FILE_NAME))
-        .map_err(|e| startup_fail(app, "open its database", e))?;
+        .unwrap_or_else(|e| startup_fail(app, "open its database", e));
     if let Some(old) = &moved_from {
         match data_dir::rewrite_moved_paths(&conn, old, &app_data_dir) {
             Ok(n) => tracing::info!(
@@ -278,7 +277,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             }
         }))
         .build()
-        .map_err(|e| startup_fail(app, "build its HTTP client", e))?;
+        .unwrap_or_else(|e| startup_fail(app, "build its HTTP client", e));
     clock.mark("http client ready");
 
     let state = AppState::new(conn, app_data_dir.clone(), http.clone());

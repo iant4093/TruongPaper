@@ -47,7 +47,10 @@ let ctx: FakeCtx;
 const initial = useAppStore.getState();
 
 beforeEach(() => {
-  invokeMock.mockClear();
+  // mockReset (not mockClear): also drops any queued mockImplementationOnce
+  // / per-test implementation a previous test left unconsumed, so no
+  // held-promise login stub can leak into the next test.
+  invokeMock.mockReset();
   invokeMock.mockImplementation(defaultInvoke);
   listeners.clear();
   useAppStore.setState(initial, true);
@@ -153,9 +156,11 @@ describe('<SteamAuthModal />', () => {
       render(<SteamAuthModal />);
     });
     const qrButton = screen.getByRole('button', { name: 'Show QR code' });
-    // Focus the QR button BEFORE submit so qrButtonHadFocusRef is recorded
-    // (onFocus, SteamAuthModal.tsx:230) — the heading fallback at :109-114
-    // is gated on exactly that record.
+    // Focus the QR button BEFORE submit (the keyboard path): its unmount
+    // drops focus to <body>, and the heading fallback parks on the heading
+    // whenever focus is stranded on <body> at signing-in start. The
+    // had-focus ref is write-only now (set/cleared, never read as a gate);
+    // the no-pre-focus mouse leg below pins the same park from <body>.
     await act(async () => { qrButton.focus(); });
     expect(document.activeElement).toBe(qrButton);
     await act(async () => { fireEvent.click(qrButton); });
@@ -176,6 +181,29 @@ describe('<SteamAuthModal />', () => {
     await act(async () => { rejectLogin(new Error('QR session expired')); });
     await vi.waitFor(() => expect(document.activeElement).toBe(screen.getByRole('button', { name: 'New QR code' })));
     expect(screen.getByRole('button', { name: 'Steam app (QR)' })).toHaveProperty('disabled', false);
+  });
+
+  it('QR heading-park WITHOUT pre-focus: a mouse/WKWebView submit that never focuses the QR button still parks on the heading', async () => {
+    // WKWebView mouse clicks do not focus buttons, so the flight starts
+    // with focus stranded on <body> — the park must be unconditional on
+    // that, not gated on a had-focus record (the focused leg above).
+    let rejectLogin!: (err: Error) => void;
+    invokeMock.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectLogin = reject; }));
+    await act(async () => {
+      useAppStore.setState({ authModalOpen: true });
+      render(<SteamAuthModal />);
+    });
+    // No qrButton.focus(): drop the modal's initial focus to <body> (the
+    // WKWebView mouse state) and click — fireEvent.click does not focus.
+    await act(async () => { (document.activeElement as HTMLElement | null)?.blur(); });
+    expect(document.activeElement).toBe(document.body);
+    const qrButton = screen.getByRole('button', { name: 'Show QR code' });
+    await act(async () => { fireEvent.click(qrButton); });
+    expect(useAppStore.getState().steamSigningIn).toBe(true);
+    expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Sign in to Steam' }));
+    // Settle from the heading park refocuses the remounted QR button.
+    await act(async () => { rejectLogin(new Error('QR session expired')); });
+    await vi.waitFor(() => expect(document.activeElement).toBe(screen.getByRole('button', { name: 'New QR code' })));
   });
 
   it('QR settle must NOT steal focus the user put on Close mid-flight (settle not-steal guard, QR path)', async () => {
@@ -234,9 +262,10 @@ describe('<SteamAuthModal />', () => {
     // The password field must be a real password input (masked), not text.
     expect((passwordInput as HTMLInputElement).type).toBe('password');
     passwordEl = passwordInput as HTMLElement;
-    // Focus password pre-submit: the form's onFocusCapture records it
-    // (passwordHadFocusRef), which the mid-flight heading fallback at
-    // :120-126 is gated on.
+    // Focus password pre-submit (keyboard path): disabling drops focus to
+    // <body>, and the heading fallback parks whenever focus is on <body>
+    // at signing-in start — passwordHadFocusRef is write-only and does
+    // not gate it (the no-pre-focus mouse leg below proves the same park).
     await act(async () => { passwordInput.focus(); });
     expect(document.activeElement).toBe(passwordInput);
     await act(async () => { fireEvent.click(screen.getByText('Sign In')); });
@@ -252,6 +281,29 @@ describe('<SteamAuthModal />', () => {
     await act(async () => { rejectCreds(new Error('bad password')); });
     await vi.waitFor(() => expect(document.activeElement).toBe(screen.getByPlaceholderText('Steam Password')));
     expect((screen.getByPlaceholderText('Steam Password') as HTMLInputElement).disabled).toBe(false);
+  });
+
+  it('password heading-park WITHOUT pre-focus: autofilled credentials + mouse submit (no focused control) still parks on the heading', async () => {
+    // WKWebView mouse submit never focuses a form control (and autofill
+    // leaves focus on <body>): the park must fire from <body> alone, with
+    // no password focus and no synthetic blur/re-record replay.
+    let rejectCreds!: (err: Error) => void;
+    invokeMock.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectCreds = reject; }));
+    await act(async () => {
+      useAppStore.setState({ authModalOpen: true });
+      render(<SteamAuthModal />);
+    });
+    fireEvent.click(screen.getByText('Username and code'));
+    fireEvent.change(screen.getByPlaceholderText('Steam Username'), { target: { value: 'ian' } });
+    fireEvent.change(screen.getByPlaceholderText('Steam Password'), { target: { value: 'pw' } });
+    await act(async () => { (document.activeElement as HTMLElement | null)?.blur(); });
+    expect(document.activeElement).toBe(document.body);
+    await act(async () => { fireEvent.click(screen.getByText('Sign In')); });
+    expect(useAppStore.getState().steamSigningIn).toBe(true);
+    expect((screen.getByPlaceholderText('Steam Password') as HTMLInputElement).disabled).toBe(true);
+    expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Sign in to Steam' }));
+    await act(async () => { rejectCreds(new Error('bad password')); });
+    await vi.waitFor(() => expect(document.activeElement).toBe(screen.getByPlaceholderText('Steam Password')));
   });
 
   it('password settle must NOT steal focus the user put on Close mid-flight (settle not-steal guard, password path)', async () => {
@@ -289,16 +341,20 @@ describe('<SteamAuthModal />', () => {
     expect(document.activeElement).not.toBe(screen.getByPlaceholderText('Steam Password'));
   });
 
-  it('password disable-blur guard GENUINE leg: a post-commit disable-blur while signing in keeps the focus record (no synthetic re-record)', async () => {
-    // The heading-park pin above replays the browser's disable-drop BEFORE
-    // the commit and re-records focus synthetically — the onBlurCapture
-    // guard (`if (steamSigningIn) return`, SteamAuthModal.tsx:245) never
-    // actually ran with signingIn=true there. This leg runs the REAL
-    // sequence: submit commits with the inputs disabled (store publishes
+  it('password post-commit disable-blur leg: focus stranded on <body> at signing-in start parks on the heading (unconditional park; the had-focus ref is write-only)', async () => {
+    // Actual production semantics (SteamAuthModal.tsx password effect):
+    // the heading park fires whenever focus is on <body> at signing-in
+    // start — passwordHadFocusRef is WRITE-ONLY (the focus/blur captures
+    // set/clear it, nothing reads it as a gate), so the onBlurCapture
+    // `if (steamSigningIn) return` guard has no observable effect on the
+    // park: with or without the record, a post-commit disable-blur to
+    // <body> parks on the heading. This leg pins that observable (park
+    // from <body> after a genuine post-commit blur closure) rather than
+    // claiming the guard isolates anything. It runs the REAL sequence:
+    // submit commits with the inputs disabled (store publishes
     // steamSigningIn first), jsdom keeps focus on the disabled password
     // input, and only THEN is the disable-blur replayed — so the blur
-    // handler's closure genuinely carries steamSigningIn=true and the
-    // guard must keep passwordHadFocusRef intact.
+    // handler's closure genuinely carries steamSigningIn=true.
     let rejectCreds!: (err: Error) => void;
     invokeMock.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectCreds = reject; }));
     await act(async () => {
@@ -314,14 +370,16 @@ describe('<SteamAuthModal />', () => {
     await act(async () => { fireEvent.click(screen.getByText('Sign In')); });
     // Post-commit state (the real disable moment): signing in, input
     // disabled, focus STILL on it in jsdom (a browser would drop it to
-    // <body> — replayed next), and the record still armed (the heading
-    // effect could not fire yet: activeElement was never <body>).
+    // <body> — replayed next; the heading effect could not fire yet:
+    // activeElement was never <body>).
     expect(useAppStore.getState().steamSigningIn).toBe(true);
     expect((passwordInput as HTMLInputElement).disabled).toBe(true);
     expect(document.activeElement).toBe(passwordInput);
     // The genuine disable-blur: focus drops to <body> AFTER the commit,
-    // relatedTarget null. With the guard, the record survives; without it,
-    // onBlurCapture would clear the record (null is outside the form).
+    // relatedTarget null. The blur capture runs with steamSigningIn=true
+    // (its guard returns early) — but since the record is write-only, the
+    // observable pinned here is simply: focus on <body> at signing-in
+    // start parks on the heading, record or no record.
     // jsdom's blur() on a DISABLED element is a no-op (as pinned in
     // localImport.test.tsx), so replay the drop faithfully: a
     // null-relatedTarget focusOut on the password input (what a browser
@@ -338,12 +396,10 @@ describe('<SteamAuthModal />', () => {
     // browser the effect itself runs at the disable commit, AFTER the
     // browser's own focus drop, so it sees <body> immediately; jsdom
     // needs this dep toggle to replay that effect moment at the same
-    // state (signing-in, focus on <body>, record intact). The intact
-    // record must land focus on the heading. A cleared record would
-    // strand focus on <body> here — the observable the guard protects.
-    // (A need2Fa prompt toggle would NOT isolate the guard: the separate
-    // 2FA-ack refocus effect also lands on the heading after a prompt
-    // clears, masking a cleared password record.)
+    // state (signing-in, focus on <body>). The unconditional park must
+    // land focus on the heading. (This does not isolate the write-only
+    // record: a cleared record parks identically — that unconditional
+    // <body> gate is exactly the production semantics being pinned.)
     await act(async () => { useAppStore.setState({ steamSigningIn: false }); });
     await act(async () => { useAppStore.setState({ steamSigningIn: true }); });
     expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Sign in to Steam' }));
@@ -435,11 +491,22 @@ describe('<SteamAuthModal />', () => {
         listeners.get('steam-auth://need-2fa')!({ payload: { kind: 'totp', prompt: 'Enter the code' } } as never);
       });
       fireEvent.change(screen.getByPlaceholderText('Authenticator 2FA Code'), { target: { value: 'AB12C' } });
-      // Re-park on the heading — the precondition of the ack effect's
-      // headingParked branch (SteamAuthModal.tsx:145-151) and of the settle
-      // timer's headingLanded branch (:336-343).
-      await act(async () => { heading.focus(); });
-      expect(document.activeElement).toBe(heading);
+      // Genuine typing-user flow: focus the CODE input (not a manual
+      // heading pre-focus). The ack clears need2Fa and swaps back to the
+      // (disabled, still-signing-in) password form; a browser drops the
+      // reused node's focus to <body> at that disable, and the ack effect
+      // / settle timer re-park on the heading. jsdom instead keeps focus
+      // on the reused node even once disabled, and blur() on a disabled
+      // input is a no-op — so the submit stub replays the browser drop
+      // pre-commit (input still enabled), exactly like the password-park
+      // pin's blur replay.
+      const codeInput = screen.getByPlaceholderText('Authenticator 2FA Code');
+      await act(async () => { codeInput.focus(); });
+      expect(document.activeElement).toBe(codeInput);
+      invokeMock.mockImplementationOnce(async () => {
+        (document.activeElement as HTMLElement | null)?.blur();
+        return null;
+      });
       await act(async () => { fireEvent.click(screen.getByText('Verify code')); });
       expect(invokeMock).toHaveBeenCalledWith('steam_submit_2fa_code', { code: 'AB12C' });
       expect(useAppStore.getState().need2Fa).toBeNull();
@@ -550,22 +617,22 @@ describe('<SteamAuthModal />', () => {
       // focus to <body> in a browser (jsdom keeps it on the tab), and the
       // prompt arrives AFTER that drop.
       document.body.tabIndex = -1;
-      await act(async () => { document.body.focus(); });
-      expect(document.activeElement).toBe(document.body);
-      await act(async () => {
-        listeners.get('steam-auth://need-2fa')!({ payload: { kind: 'email', prompt: 'Check your email' } } as never);
-      });
-      document.body.removeAttribute('tabindex');
+      try {
+        await act(async () => { document.body.focus(); });
+        expect(document.activeElement).toBe(document.body);
+        await act(async () => {
+          listeners.get('steam-auth://need-2fa')!({ payload: { kind: 'email', prompt: 'Check your email' } } as never);
+        });
+      } finally {
+        document.body.removeAttribute('tabindex');
+      }
       expect(screen.getByText('Check your email')).toBeTruthy();
-      // The prompt's arrival autofocuses the code input (autoFocus): focus
-      // lands INSIDE the dialog on the code field with no user navigation.
-      // KNOWN PRODUCTION GAP (verified by probe): React's autoFocus is
-      // mount-only (commitMount), and the password->2FA form swap REUSES
-      // the password DOM node for the code input (same type/position in
-      // the two conditional forms), so no mount — and no focus — happens
-      // on arrival; focus stays on <body>. This pin asserts the CORRECT
-      // expected behavior; the fix belongs to production (key the 2FA
-      // form/input so it remounts, or focus it from an effect).
+      // Prompt arrival focuses the code input when focus is stranded
+      // (production effect on need2Fa: <body>/heading/token fields →
+      // code input) — React's mount-only autoFocus alone would miss the
+      // password->2FA DOM-node reuse, so the effect does it explicitly.
+      // The not-steal counterpart (Close focused → arrival stays) is
+      // pinned in the dedicated arrival leg below.
       expect(document.activeElement).toBe(screen.getByPlaceholderText('Email Steam Guard Code'));
       fireEvent.change(screen.getByPlaceholderText('Email Steam Guard Code'), { target: { value: 'AB12C' } });
       await act(async () => {
@@ -586,6 +653,35 @@ describe('<SteamAuthModal />', () => {
       // verify-success that cleared it would re-enable the modal's
       // tabs/inputs mid-login.
       expect(useAppStore.getState().steamSigningIn).toBe(true);
+    } finally {
+      unlisten();
+    }
+  });
+
+  it('2FA prompt arrival does NOT steal focus from Close (a deliberately focused real control stays)', async () => {
+    const unlisten = await initStoreListeners();
+    try {
+      await act(async () => {
+        useAppStore.setState({ authModalOpen: true });
+        render(<SteamAuthModal />);
+      });
+      fireEvent.click(screen.getByText('Username and code'));
+      fireEvent.change(screen.getByPlaceholderText('Steam Username'), { target: { value: 'ian' } });
+      fireEvent.change(screen.getByPlaceholderText('Steam Password'), { target: { value: 'pw' } });
+      await act(async () => { fireEvent.click(screen.getByText('Sign In')); });
+      expect(useAppStore.getState().steamSigningIn).toBe(true);
+      // Deliberate mid-flight placement on Close before the prompt lands:
+      // the arrival effect may focus the code input only from stranded
+      // focus (<body>/heading/token), never stealing a real control.
+      const closeButton = screen.getByRole('button', { name: 'Close' });
+      await act(async () => { closeButton.focus(); });
+      expect(document.activeElement).toBe(closeButton);
+      await act(async () => {
+        listeners.get('steam-auth://need-2fa')!({ payload: { kind: 'totp', prompt: 'Enter the code' } } as never);
+      });
+      expect(screen.getByText('Enter the code')).toBeTruthy();
+      expect(document.activeElement).toBe(closeButton);
+      expect(document.activeElement).not.toBe(screen.getByPlaceholderText('Authenticator 2FA Code'));
     } finally {
       unlisten();
     }

@@ -853,12 +853,27 @@ useFeedback.subscribe((state, prev) => {
       }
     }
     // Prune settled tokens (and their id registrations) that are no longer
-    // visible or queued so the maps stay bounded by the questions in flight.
+    // visible or queued so the maps stay bounded by the questions in flight —
+    // EXCEPT tokens still present in `prev`: a subscriber that answers
+    // synchronously during an `ask()` publish notification settles the token
+    // and removes the entry in a nested set, whose notification would
+    // otherwise prune the settled tombstone before `publishAskConfirm`'s
+    // post-publish settled-check runs. That check would then miss the
+    // settlement and republish the already-resolved prompt as a phantom
+    // blocking the queue. Keeping the tombstone through the notification
+    // that removed the entry (it prunes on the next one, where it is in
+    // neither `prev` nor the present state) lets the publish cycle observe
+    // the settlement first.
+    const prevTokens = new Set<object>();
+    for (const snap of prevSnapshots) {
+      const guardToken = snap.token ?? tokenForConfirmEntry(snap.entry, snap.id);
+      if (guardToken) prevTokens.add(guardToken);
+    }
     for (const settledToken of [...settledConfirmTokens]) {
-      if (!presentTokens.has(settledToken)) settledConfirmTokens.delete(settledToken);
+      if (!presentTokens.has(settledToken) && !prevTokens.has(settledToken)) settledConfirmTokens.delete(settledToken);
     }
     for (const [registeredId, registeredToken] of [...tokenByConfirmId]) {
-      if (!presentTokens.has(registeredToken) && !rawResolversByToken.has(registeredToken)) {
+      if (!presentTokens.has(registeredToken) && !prevTokens.has(registeredToken) && !rawResolversByToken.has(registeredToken)) {
         tokenByConfirmId.delete(registeredId);
       }
     }

@@ -195,6 +195,51 @@ export const PhotoSourceSettings: React.FC<{ onMore: () => void }> = ({ onMore }
   const photosFromHadFocusRef = useRef(false);
   const photosFromDisabledRenderRef = useRef(photosFromDisabled);
   photosFromDisabledRenderRef.current = photosFromDisabled;
+  // Away tracking (ToggleRow pattern): a pointer/wheel/touch/scroll/
+  // keyboard-scroll/focus move outside the "Photos from" field while it is
+  // disabled ends the settle refocus below — focus stranded on <body> by
+  // the disable must not be yanked back after the user scrolled/clicked
+  // away (a click on a non-focusable element fires no focusin to clear
+  // the had-focus record on its own).
+  useEffect(() => {
+    const outside = (event: Event) => {
+      const target = event.target;
+      return !(target instanceof Node && photosFromWrapRef.current?.contains(target));
+    };
+    const onAway = (event: Event) => {
+      if (!photosFromDisabledRenderRef.current) return;
+      if (outside(event)) photosFromHadFocusRef.current = false;
+    };
+    const onWheelAway = () => {
+      if (!photosFromDisabledRenderRef.current) return;
+      photosFromHadFocusRef.current = false;
+    };
+    const onKeyDown = (event: Event) => {
+      if (!photosFromDisabledRenderRef.current) return;
+      const key = (event as KeyboardEvent).key;
+      if (key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== 'ArrowUp' && key !== 'ArrowDown'
+        && key !== 'PageDown' && key !== 'PageUp' && key !== 'Home' && key !== 'End' && key !== ' ' && key !== 'Spacebar') return;
+      if (outside(event)) photosFromHadFocusRef.current = false;
+    };
+    const onFocusIn = (event: Event) => {
+      if (!photosFromDisabledRenderRef.current) return;
+      if (outside(event)) photosFromHadFocusRef.current = false;
+    };
+    document.addEventListener('pointerdown', onAway, true);
+    document.addEventListener('wheel', onWheelAway, true);
+    document.addEventListener('touchmove', onWheelAway, true);
+    document.addEventListener('scroll', onWheelAway, true);
+    document.addEventListener('keydown', onKeyDown, true);
+    document.addEventListener('focusin', onFocusIn, true);
+    return () => {
+      document.removeEventListener('pointerdown', onAway, true);
+      document.removeEventListener('wheel', onWheelAway, true);
+      document.removeEventListener('touchmove', onWheelAway, true);
+      document.removeEventListener('scroll', onWheelAway, true);
+      document.removeEventListener('keydown', onKeyDown, true);
+      document.removeEventListener('focusin', onFocusIn, true);
+    };
+  }, []);
   const prevPhotosFromDisabledRef = useRef(photosFromDisabled);
   useEffect(() => {
     const wasDisabled = prevPhotosFromDisabledRef.current;
@@ -253,7 +298,7 @@ export const PhotoSourceSettings: React.FC<{ onMore: () => void }> = ({ onMore }
   );
 };
 
-export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void; onMore: () => void; onPlaylistDeleted?: (playlistId: string) => void }> = ({ playlist, onClose, onMore, onPlaylistDeleted }) => {
+export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void; onMore: () => void; onPlaylistDeleted?: (playlistId: string) => void; active?: boolean }> = ({ playlist, onClose, onMore, onPlaylistDeleted, active = true }) => {
   const savePlaylist = useAppStore((s) => s.savePlaylist);
   const deletePlaylist = useAppStore((s) => s.deletePlaylist);
   const playbackNext = useAppStore((s) => s.playbackNext);
@@ -289,6 +334,10 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
   const saveHadFocusRef = useRef(false);
   const nextBtnRef = useRef<HTMLButtonElement>(null);
   const nextHadFocusRef = useRef(false);
+  // The playlist the Next had-focus record belongs to: a selection switch
+  // must not pair the previous playlist's record with an external
+  // playingHere flip on the new one (wrong name input refocused).
+  const nextFocusPlaylistIdRef = useRef<string | null>(null);
   const nextDisabledRenderRef = useRef(false);
   nextDisabledRenderRef.current = nextPending || panelDisabled;
   const deleteBtnRef = useRef<HTMLButtonElement>(null);
@@ -310,22 +359,34 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     if (btn && !btn.disabled) btn.focus();
     else focusNameInput();
   }, [nextPending, panelDisabled]);
+  // Drawer closed (scrim/close): the panel stays mounted inert, and the
+  // Next button's blur-to-<body> (relatedTarget null, kept for the flip
+  // recovery) must not survive the close — a later external flip would
+  // otherwise steal body-parked focus into the inert drawer / heading.
+  useEffect(() => {
+    if (!active) { nextHadFocusRef.current = false; nextFocusPlaylistIdRef.current = null; }
+  }, [active]);
   // External playingHere flip: the Next button unmounts (another surface
   // rotated this playlist off the display) dropping its focus to <body> —
   // no disable/settle transition fires. Refocus the editor's name field /
   // view heading when the flip takes the button away from under focus.
+  // Gated on drawer-active and playlist identity: an inert (closed)
+  // drawer or a record from a previous playlist must never reclaim.
   const prevPlayingHereRef = useRef(playingHere);
   useEffect(() => {
     const wasPlaying = prevPlayingHereRef.current;
     prevPlayingHereRef.current = playingHere;
     if (!wasPlaying || playingHere || !nextHadFocusRef.current) return;
+    const forId = nextFocusPlaylistIdRef.current;
     nextHadFocusRef.current = false;
+    nextFocusPlaylistIdRef.current = null;
+    if (!active || !forId || forId !== playlist.playlistId) return;
     if (document.activeElement !== document.body) return;
     focusNameInput();
     if (document.activeElement === document.body) {
       document.querySelector<HTMLElement>('.view-content h2[tabindex="-1"]')?.focus();
     }
-  }, [playingHere]);
+  }, [playingHere, active, playlist.playlistId]);
   const prevDeleteDisabledRef = useRef(false);
   useEffect(() => {
     const wasDisabled = prevDeleteDisabledRef.current;
@@ -596,15 +657,19 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
       }}>
       {playingHere && monitorId && (
         <button type="button" ref={nextBtnRef} className="button" disabled={nextPending || saving || deleting || sharedBusy} aria-busy={nextPending}
-          onFocus={() => { nextHadFocusRef.current = true; }}
+          onFocus={() => { nextHadFocusRef.current = true; nextFocusPlaylistIdRef.current = playlist.playlistId; }}
           onBlur={(event) => {
             if (nextDisabledRenderRef.current) return;
             // Blur to <body> (relatedTarget null) is focus LOST to the
             // playingHere-flip unmount — keep the record so the flip
             // effect above can refocus; a blur INTO another element is a
-            // deliberate move away and clears it.
+            // deliberate move away and clears it. (A scrim close's
+            // blur-to-body is cleared by the active gate above instead.)
             if (event.relatedTarget === null) return;
-            if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) nextHadFocusRef.current = false;
+            if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) {
+              nextHadFocusRef.current = false;
+              nextFocusPlaylistIdRef.current = null;
+            }
           }}
           onClick={() => {
             if (nextPendingRef.current || savingRef.current || deletingRef.current || isAnyPlaylistsBusy()) return;

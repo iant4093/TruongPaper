@@ -152,6 +152,34 @@ fn enumeration_acceptable(
     }
 }
 
+/// The monitor list for one Smart Pause refresh, with its enumeration stamp.
+///
+/// Normally the shared cache's stamped snapshot suffices (cache hits return
+/// the same stamp, which [`enumeration_acceptable`] already refuses to count
+/// as a second confirmation). But when a suspect partial list is pending and
+/// this read is still that *same* cached enumeration (stamp unchanged), the
+/// confirmation probe must be a fresh enumeration, never a cache hit: bypass
+/// the cache (invalidate, then re-read stamped) so the confirming list comes
+/// from a query made now, with a new store sequence. This closes any residual
+/// stamp-collision path (e.g. another caller's store serving as the
+/// "confirmation") — a partial list is only ever accepted after a fresh
+/// enumeration returns it again.
+#[cfg(not(target_os = "windows"))]
+fn fresh_or_cached_monitors(
+    app: &AppHandle,
+    pending_enumeration: &Option<(Vec<String>, u64)>,
+) -> (Vec<crate::commands::monitor::LiveMonitor>, u64) {
+    let (cached, stamp) = crate::desktop_host::live_monitors_cached_stamped(app);
+    let same_as_pending = pending_enumeration
+        .as_ref()
+        .is_some_and(|(_, pending_stamp)| *pending_stamp == stamp);
+    if same_as_pending {
+        crate::desktop_host::invalidate_live_monitors();
+        return crate::desktop_host::live_monitors_cached_stamped(app);
+    }
+    (cached, stamp)
+}
+
 fn prefs_from(settings: &AppSettings) -> (OcclusionPrefs, BatteryPolicy) {
     (
         OcclusionPrefs {
@@ -178,7 +206,7 @@ impl OcclusionProbe {
     }
 
     fn refresh_monitors(&mut self, app: &AppHandle) {
-        let (cached, stamp) = crate::desktop_host::live_monitors_cached_stamped(app);
+        let (cached, stamp) = fresh_or_cached_monitors(app, &mut self.pending_enumeration);
         let next: Vec<(String, truongpaper_platform::ScreenRect)> = cached
             .into_iter()
             .map(|m| {
@@ -325,7 +353,7 @@ impl OcclusionProbe {
     }
 
     fn refresh_monitors(&mut self, app: &AppHandle) {
-        let (cached, stamp) = crate::desktop_host::live_monitors_cached_stamped(app);
+        let (cached, stamp) = fresh_or_cached_monitors(app, &mut self.pending_enumeration);
         let next: Vec<String> = cached.into_iter().map(|m| m.id).collect();
         if enumeration_acceptable(
             &self.monitors.clone(),

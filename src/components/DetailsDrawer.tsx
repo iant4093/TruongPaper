@@ -144,7 +144,13 @@ export const DetailsDrawer: React.FC<{
           removeBtn.focus();
           return;
         }
+        // Button still disabled by another flight: the ONE legitimate
+        // defer — that flight's settle consumes the record. Every other
+        // return path below (focus elsewhere, away recorded, button gone)
+        // must clear it, or a stale pair steals focus at a later settle.
+        if (removeBtn && removeBtn.disabled) return;
       }
+      removeHadFocusRef.current = false;
       return;
     }
     if (!applyHadFocusRef.current) return;
@@ -266,7 +272,12 @@ export const DetailsDrawer: React.FC<{
           removeBtn.focus();
           return;
         }
+        // Button still disabled by another flight: legitimately defer to
+        // that settle. Focus-elsewhere/away/button-gone clears instead,
+        // so no stale pair survives into a later settle.
+        if (removeBtn && removeBtn.disabled) return;
       }
+      removeHadFocusRef.current = false;
       return;
     }
     if (!favHadFocusRef.current) return;
@@ -438,7 +449,7 @@ export const DetailsDrawer: React.FC<{
           <PhotoSourceSettings onMore={() => onNavigate('photos')} />
         </div>
       ) : playlist ? (
-        <PlaylistDetails playlist={playlist} onClose={onClose} onMore={() => onNavigate('playlists')} onPlaylistDeleted={onPlaylistDeleted} />
+        <PlaylistDetails playlist={playlist} onClose={onClose} onMore={() => onNavigate('playlists')} onPlaylistDeleted={onPlaylistDeleted} active={active} />
       ) : selected && (
         <>
           <div className="inspector-preview"><Thumb src={wallpaperPreviewSrc(selected)} alt={selected.title} height={150} /></div>

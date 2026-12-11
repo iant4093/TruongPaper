@@ -163,6 +163,7 @@ export interface WallpaperItem {
 export interface BackupSummary {
   settings: boolean;
   hotkeysSkipped: boolean;
+  autostartSkipped?: boolean;
   refreshFailures: string[];
   playlists: number;
   favorites: number;
@@ -446,6 +447,7 @@ export interface WallpaperLoadedPayload {
 export interface BackupImportSummary {
   settings: boolean;
   hotkeysSkipped: boolean;
+  autostartSkipped?: boolean;
   refreshFailures: string[];
   playlists: number;
   favorites: number;

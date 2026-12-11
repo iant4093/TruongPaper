@@ -1183,33 +1183,60 @@ fn resolve_color_blend_mode(
 }
 
 /// Builds a we-formats `UserBoundValue` from raw JSON (Form A/B/C) for fields the schema lacks.
+/// A binding whose `value` is itself a binding object re-resolves
+/// recursively (bounded depth, like `resolve_bound_with`): the inner
+/// authored default is carried as the outer binding's default instead
+/// of dropping the whole field to the caller's hard-coded default,
+/// and a user-less wrapper passes the inner binding through intact.
 fn raw_bound<T>(v: Option<&Value>, conv: fn(&Value) -> Option<T>) -> Option<UserBoundValue<T>> {
-    let v = v?;
-    if let Some(plain) = conv(v) {
-        return Some(UserBoundValue::Plain(plain));
-    }
-    let value = conv(v.get("value")?)?;
-    let user = match v.get("user") {
-        Some(Value::String(name)) => Some(UserConditionSpec::PropertyName(name.clone())),
-        Some(obj @ Value::Object(_)) => {
-            obj.get("name")
-                .and_then(Value::as_str)
-                .map(|name| UserConditionSpec::Conditional {
-                    name: name.to_string(),
-                    condition: obj.get("condition").map(|c| match c {
-                        Value::String(s) => s.clone(),
-                        other => other.to_json_string(),
-                    }),
-                })
+    fn raw_bound_depth<T>(
+        v: &Value,
+        conv: fn(&Value) -> Option<T>,
+        depth: usize,
+    ) -> Option<UserBoundValue<T>> {
+        if depth > 32 {
+            return None;
         }
-        _ => None,
-    };
-    Some(UserBoundValue::Bound {
-        user,
-        script: None,
-        scriptproperties: None,
-        value,
-    })
+        if let Some(plain) = conv(v) {
+            return Some(UserBoundValue::Plain(plain));
+        }
+        let inner = v.get("value")?;
+        let inner_bound = raw_bound_depth(inner, conv, depth + 1);
+        let user = match v.get("user") {
+            Some(Value::String(name)) => Some(UserConditionSpec::PropertyName(name.clone())),
+            Some(obj @ Value::Object(_)) => {
+                obj.get("name")
+                    .and_then(Value::as_str)
+                    .map(|name| UserConditionSpec::Conditional {
+                        name: name.to_string(),
+                        condition: obj.get("condition").map(|c| match c {
+                            Value::String(s) => s.clone(),
+                            other => other.to_json_string(),
+                        }),
+                    })
+            }
+            _ => None,
+        };
+        if user.is_none() {
+            if let Some(inner) = inner_bound {
+                return Some(inner);
+            }
+            return None;
+        }
+        let value = match inner_bound {
+            Some(UserBoundValue::Plain(x)) => x,
+            Some(UserBoundValue::Bound { value, .. }) => value,
+            None => return None,
+        };
+        Some(UserBoundValue::Bound {
+            user,
+            script: None,
+            scriptproperties: None,
+            value,
+        })
+    }
+    let v = v?;
+    raw_bound_depth(v, conv, 0)
 }
 
 fn opt_bool(b: &Option<UserBoundValue<bool>>, props: &UserPropertyMap, default: bool) -> bool {
@@ -3507,6 +3534,38 @@ mod round2_tests {
             .unwrap();
         props.insert("cam".into(), serde_json::json!(70));
         assert_eq!(raw_number(&v, "fov", &props), Some(70.0));
+    }
+
+    #[test]
+    fn round21_raw_bound_carries_nested_inner_default() {
+        // Binding whose `value` is itself a binding: the inner
+        // authored default (2.5) is carried as the outer default
+        // instead of dropping the field to the hard-coded 1.0.
+        let v = Value::parse(r#"{"user":"zprop","value":{"user":"inner","value":2.5}}"#).unwrap();
+        let bound = raw_bound(Some(&v), value_to_f32);
+        assert!(bound.is_some(), "nested bound must not drop to None");
+        let props = UserPropertyMap::new();
+        assert_eq!(opt_f32(&bound, &props, 1.0), 2.5);
+        // The outer live property still wins when present.
+        let mut props = UserPropertyMap::new();
+        props.insert("zprop".into(), serde_json::json!(3.0));
+        assert_eq!(opt_f32(&bound, &props, 1.0), 3.0);
+        // User-less wrapper passes the inner binding through intact.
+        let v = Value::parse(r#"{"value":{"user":"inner","value":4.5}}"#).unwrap();
+        let bound = raw_bound(Some(&v), value_to_f32);
+        let props = UserPropertyMap::new();
+        assert_eq!(opt_f32(&bound, &props, 1.0), 4.5);
+        // Nested bool (shake/clearEnabled shape) carries its default.
+        let v = Value::parse(r#"{"user":"sprop","value":{"user":"inner","value":true}}"#).unwrap();
+        let bound = raw_bound(Some(&v), value_to_bool);
+        assert!(opt_bool(&bound, &UserPropertyMap::new(), false));
+        // Plain and single-level shapes are unchanged.
+        let v = Value::parse(r#"{"user":"z","value":9.0}"#).unwrap();
+        let bound = raw_bound(Some(&v), value_to_f32);
+        assert_eq!(opt_f32(&bound, &UserPropertyMap::new(), 1.0), 9.0);
+        let v = Value::parse("7.0").unwrap();
+        let bound = raw_bound(Some(&v), value_to_f32);
+        assert_eq!(opt_f32(&bound, &UserPropertyMap::new(), 1.0), 7.0);
     }
 
     #[test]

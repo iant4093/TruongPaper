@@ -88,6 +88,14 @@ export const LocalImport: React.FC<{
   // the DetailsDrawer beneath and close it too. The guard stays armed
   // until the Escape keyUP, swallowing repeats at capture phase meanwhile.
   const suppressEscapeRepeatRef = useRef(false);
+  const suppressEscapeTimerRef = useRef<number | null>(null);
+  const clearSuppressEscapeGuard = () => {
+    suppressEscapeRepeatRef.current = false;
+    if (suppressEscapeTimerRef.current !== null) {
+      window.clearTimeout(suppressEscapeTimerRef.current);
+      suppressEscapeTimerRef.current = null;
+    }
+  };
   useEffect(() => {
     const outside = (event: Event) => !(event.target instanceof Node && root.current?.contains(event.target));
     const onAway = (event: Event) => {
@@ -108,8 +116,15 @@ export const LocalImport: React.FC<{
       event.stopImmediatePropagation();
     };
     const onEscapeUp = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') suppressEscapeRepeatRef.current = false;
+      if (event.key === 'Escape') clearSuppressEscapeGuard();
     };
+    // A missed keyup (key released in another app, a native dialog or an
+    // iframe swallowed it) must not leave the guard armed forever,
+    // swallowing the next FRESH Escape: window blur / page-hide clear it,
+    // and the failsafe timeout armed in the choosing effect bounds it
+    // even when neither fires.
+    const onWindowBlur = () => clearSuppressEscapeGuard();
+    const onVisibility = () => { if (document.visibilityState === 'hidden') clearSuppressEscapeGuard(); };
     document.addEventListener('pointerdown', onAway, true);
     document.addEventListener('wheel', onAway, true);
     document.addEventListener('touchmove', onAway, true);
@@ -118,6 +133,9 @@ export const LocalImport: React.FC<{
     document.addEventListener('keydown', onScrollKey, true);
     document.addEventListener('keydown', onEscapeDown, true);
     document.addEventListener('keyup', onEscapeUp, true);
+    window.addEventListener('keyup', onEscapeUp, true);
+    window.addEventListener('blur', onWindowBlur);
+    document.addEventListener('visibilitychange', onVisibility);
     return () => {
       document.removeEventListener('pointerdown', onAway, true);
       document.removeEventListener('wheel', onAway, true);
@@ -127,6 +145,10 @@ export const LocalImport: React.FC<{
       document.removeEventListener('keydown', onScrollKey, true);
       document.removeEventListener('keydown', onEscapeDown, true);
       document.removeEventListener('keyup', onEscapeUp, true);
+      window.removeEventListener('keyup', onEscapeUp, true);
+      window.removeEventListener('blur', onWindowBlur);
+      document.removeEventListener('visibilitychange', onVisibility);
+      clearSuppressEscapeGuard();
     };
   }, []);
   // Focus only once the trigger is enabled again (the busy render disables it),
@@ -161,6 +183,11 @@ export const LocalImport: React.FC<{
         // instead of letting repeats reach the drawer beneath.
         if (event.repeat) return;
         suppressEscapeRepeatRef.current = true;
+        // Failsafe: if the keyup is ever missed (other-app release, native
+        // dialog, iframe), bound the suppression so the next fresh Escape
+        // is not swallowed forever.
+        if (suppressEscapeTimerRef.current !== null) window.clearTimeout(suppressEscapeTimerRef.current);
+        suppressEscapeTimerRef.current = window.setTimeout(clearSuppressEscapeGuard, 5000);
         setChoosing(false);
         triggerRef.current?.focus();
       }

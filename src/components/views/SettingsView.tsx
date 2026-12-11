@@ -58,6 +58,46 @@ const HOTKEY_SHIFT = /Win/.test(navigator.platform) ? 'Shift+' : '';
 export const rustTrim = (s: string): string =>
   s.replace(/^[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+/, '')
     .replace(/[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/, '');
+/** Away tracking during a busy window (ToggleRow pattern, ui.tsx): while
+ *  `busyRef` is set, a pointer/focus/keyboard-scroll move outside `isInside`
+ *  — or any wheel/touch/scroll/move, even over the busy control itself —
+ *  cancels the pending settle refocus via `onAway`. Focus lost to our own
+ *  disable sits on <body>, so a click on a non-focusable element elsewhere
+ *  fires no focusin to clear the record on its own. */
+function useBusyAwayCancels(
+  busyRef: { current: boolean },
+  isInside: (target: EventTarget | null) => boolean,
+  onAway: () => void,
+): void {
+  useEffect(() => {
+    const outside = (event: Event) => !(event.target instanceof Node && isInside(event.target));
+    const onPointer = (event: Event) => { if (busyRef.current && outside(event)) onAway(); };
+    const onWheelAway = () => { if (busyRef.current) onAway(); };
+    const onKeyDown = (event: Event) => {
+      if (!busyRef.current) return;
+      const key = (event as KeyboardEvent).key;
+      if (key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== 'ArrowUp' && key !== 'ArrowDown'
+        && key !== 'PageDown' && key !== 'PageUp' && key !== 'Home' && key !== 'End' && key !== ' ' && key !== 'Spacebar') return;
+      if (outside(event)) onAway();
+    };
+    const onFocusIn = (event: Event) => { if (busyRef.current && outside(event)) onAway(); };
+    document.addEventListener('pointerdown', onPointer, true);
+    document.addEventListener('wheel', onWheelAway, true);
+    document.addEventListener('touchmove', onWheelAway, true);
+    document.addEventListener('scroll', onWheelAway, true);
+    document.addEventListener('keydown', onKeyDown, true);
+    document.addEventListener('focusin', onFocusIn, true);
+    return () => {
+      document.removeEventListener('pointerdown', onPointer, true);
+      document.removeEventListener('wheel', onWheelAway, true);
+      document.removeEventListener('touchmove', onWheelAway, true);
+      document.removeEventListener('scroll', onWheelAway, true);
+      document.removeEventListener('keydown', onKeyDown, true);
+      document.removeEventListener('focusin', onFocusIn, true);
+    };
+  }, []);
+}
+
 /** Rust `eq_ignore_ascii_case`: fold A–Z only, never Unicode-lowercase. */
 const asciiFold = (s: string): string => s.replace(/[A-Z]/g, (c) => c.toLowerCase());
 
@@ -89,22 +129,60 @@ const GlobalShortcuts: React.FC<{ nextHotkey: string; pauseHotkey: string; disab
   const shortcutFocusKindRef = useRef<'next' | 'pause' | 'save' | null>(null);
   const shortcutSavingRenderRef = useRef(saving);
   shortcutSavingRenderRef.current = saving;
+  // Deferred refocus: at save settle every candidate can be disabled by the
+  // PARENT (an install/backup started while the save flew). Parking focus
+  // on the heading there must not consume the record — when the parent
+  // re-enables, the deferred kind refocuses its control from the parked
+  // heading/body instead of stranding focus on the heading.
+  const shortcutDeferredRef = useRef<{ kind: 'next' | 'pause' | 'save'; heading: HTMLElement | null } | null>(null);
+  const shortcutBusyRenderRef = useRef(saving || disabled);
+  shortcutBusyRenderRef.current = saving || disabled;
   const prevShortcutSavingRef = useRef(saving);
+  const prevShortcutDisabledRef = useRef(disabled);
+  useBusyAwayCancels(
+    shortcutBusyRenderRef,
+    (target) => target instanceof Node && [nextInputRef.current, pauseInputRef.current, saveShortcutsBtnRef.current]
+      .some((el) => !!el && el.contains(target)),
+    () => { shortcutFocusKindRef.current = null; shortcutDeferredRef.current = null; },
+  );
   useEffect(() => {
     const wasSaving = prevShortcutSavingRef.current;
     prevShortcutSavingRef.current = saving;
-    if (!wasSaving || saving) return;
-    const kind = shortcutFocusKindRef.current;
-    shortcutFocusKindRef.current = null;
-    if (!kind || document.activeElement !== document.body) return;
+    const wasDisabled = prevShortcutDisabledRef.current;
+    prevShortcutDisabledRef.current = disabled;
     const btn = saveShortcutsBtnRef.current;
     const nextInput = nextInputRef.current;
     const pauseInput = pauseInputRef.current;
-    const primary = kind === 'save' ? btn : kind === 'next' ? nextInput : pauseInput;
     const usable = (el: HTMLElement | null) => !!el && !(el as HTMLInputElement).disabled;
-    const candidates = [primary, nextInput, pauseInput, btn];
-    candidates.find((el) => usable(el))?.focus();
-  }, [saving]);
+    const tryCandidates = (kind: 'next' | 'pause' | 'save'): boolean => {
+      const primary = kind === 'save' ? btn : kind === 'next' ? nextInput : pauseInput;
+      const hit = [primary, nextInput, pauseInput, btn].find((el) => usable(el));
+      if (!hit) return false;
+      hit.focus();
+      return true;
+    };
+    if (wasSaving && !saving) {
+      const kind = shortcutFocusKindRef.current;
+      shortcutFocusKindRef.current = null;
+      if (!kind || document.activeElement !== document.body) { shortcutDeferredRef.current = null; return; }
+      if (tryCandidates(kind)) { shortcutDeferredRef.current = null; return; }
+      // All candidates disabled (parent busy): fall back to the heading
+      // and keep the deferred record for the re-enable below.
+      const heading = document.querySelector<HTMLElement>('.view-content h2[tabindex="-1"]');
+      shortcutDeferredRef.current = { kind, heading };
+      heading?.focus();
+      return;
+    }
+    if (wasDisabled && !disabled && shortcutDeferredRef.current) {
+      const deferred = shortcutDeferredRef.current;
+      const active = document.activeElement;
+      if (active !== document.body && deferred.heading && active !== deferred.heading) {
+        shortcutDeferredRef.current = null;
+        return;
+      }
+      if (tryCandidates(deferred.kind)) shortcutDeferredRef.current = null;
+    }
+  }, [saving, disabled]);
   const shortcutBlur = (kind: 'next' | 'pause' | 'save') => (event: React.FocusEvent) => {
     if (shortcutSavingRenderRef.current) return;
     if (shortcutFocusKindRef.current === kind
@@ -269,6 +347,11 @@ export const GpuPicker: React.FC<{ value: string; onChange: (next: string) => vo
           // Keep retrying with bounded backoff until non-empty or the
           // value changes (effect cleanup cancels).
           if (!Array.isArray(list) || list.length === 0) { scheduleRetry(attempt); return; }
+          // Success ends the retry chain: clear any pending retry timer and
+          // bump its generation, or the stale timer fires a redundant load
+          // (and re-arms a ≤8s poll) after the good list has landed.
+          retryGeneration += 1;
+          if (retryTimer !== undefined) { window.clearTimeout(retryTimer); retryTimer = undefined; }
           hasListRef.current = true;
           setAdapters(list);
           setLoadFailed(false);
@@ -385,6 +468,12 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
   const backupBusyRenderRef = useRef(false);
   backupBusyRenderRef.current = busy;
   const focusSettingsHeading = () => document.querySelector<HTMLElement>('.view-content h2[tabindex="-1"]')?.focus();
+  useBusyAwayCancels(
+    backupBusyRenderRef,
+    (target) => target instanceof Node && [exportBtnRef.current, importBtnRef.current, downloadMissingBtnRef.current]
+      .some((el) => !!el && el.contains(target)),
+    () => { backupFocusKindRef.current = null; },
+  );
   const prevBusyActionRef = useRef(busyAction);
   useEffect(() => {
     const wasBusyAction = prevBusyActionRef.current;
@@ -469,6 +558,7 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
       const skipped: string[] = [];
       if (!restored.settings) skipped.push('settings were not restored');
       if ((restored as BackupImportSummary & { hotkeysSkipped?: boolean }).hotkeysSkipped) skipped.push('keyboard shortcuts were skipped');
+      if ((restored as BackupImportSummary & { autostartSkipped?: boolean }).autostartSkipped) skipped.push('launch at login was skipped');
       if (restored.refreshFailures?.length > 0) {
         skipped.push(`${plural(restored.refreshFailures.length, 'display')} could not be refreshed (${restored.refreshFailures.join(', ')})`);
       }
@@ -525,6 +615,7 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
             <div>Restored {summary.settings ? 'settings, ' : ''}{plural(summary.playlists, 'playlist')}, {plural(summary.favorites, 'favorite')} and {plural(summary.wallpapers, 'wallpaper')}.</div>
             {!summary.settings && <div>Settings were not restored from this backup.</div>}
             {(summary as BackupImportSummary & { hotkeysSkipped?: boolean }).hotkeysSkipped && <div>Keyboard shortcuts could not be registered and were skipped.</div>}
+            {(summary as BackupImportSummary & { autostartSkipped?: boolean }).autostartSkipped && <div>Launch at login could not be registered and was skipped.</div>}
             {summary.refreshFailures?.length > 0 && <div>{plural(summary.refreshFailures.length, 'display')} could not be refreshed ({summary.refreshFailures.join(', ')}) and {summary.refreshFailures.length === 1 ? 'keeps' : 'keep'} showing the previous wallpaper.</div>}
             {missingWorkshopIds.length > 0 && (
               <div className="backup-missing">
@@ -604,6 +695,12 @@ export const SettingsView: React.FC = () => {
   const updateBusyRenderRef = useRef(false);
   updateBusyRenderRef.current = checking || installing || !!progress;
   const focusSettingsHeadingMain = () => document.querySelector<HTMLElement>('.view-content h2[tabindex="-1"]')?.focus();
+  useBusyAwayCancels(
+    updateBusyRenderRef,
+    (target) => target instanceof Node && [checkBtnRef.current, installBtnRef.current]
+      .some((el) => !!el && el.contains(target)),
+    () => { updateFocusKindRef.current = null; },
+  );
   const prevCheckingRef = useRef(checking);
   useEffect(() => {
     const wasChecking = prevCheckingRef.current;
@@ -646,8 +743,14 @@ export const SettingsView: React.FC = () => {
   useEffect(() => {
     const prevAccount = prevSteamAccountRef.current;
     prevSteamAccountRef.current = steamAccount;
-    if (!prevAccount || steamAccount || !signOutHadFocusRef.current) return;
+    if (prevAccount === steamAccount) return;
+    // Any account change ends the sign-out episode's record: a truthy→truthy
+    // switch (or a fresh sign-in) must not leave a stale had-focus that a
+    // later, unrelated sign-out (never focused) would pair with. Only the
+    // exact truthy→null transition below consumes it for the refocus.
+    const hadFocus = signOutHadFocusRef.current;
     signOutHadFocusRef.current = false;
+    if (!prevAccount || steamAccount || !hadFocus) return;
     if (document.activeElement !== document.body) return;
     const btn = signInBtnRef.current;
     if (btn && !btn.disabled) btn.focus();
@@ -791,15 +894,27 @@ export const SettingsView: React.FC = () => {
           <button type="button" className="button" disabled={backupBusy || installing}
             onFocus={() => { signOutHadFocusRef.current = true; }}
             onBlur={(event) => {
-              // Null relatedTarget = focus lost to the logout unmount (or
-              // body): keep the record for the steamAccount effect above.
-              if (event.relatedTarget === null) return;
+              // Mirror the sibling guards: a blur whose relatedTarget is not
+              // inside this button — null (lost to <body>) included — is a
+              // deliberate move away and clears the record. Keeping it on a
+              // null blur let a later unrelated logout steal focus.
               if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) signOutHadFocusRef.current = false;
             }}
             onClick={async () => {
             signOutHadFocusRef.current = true;
-            if (!await confirmAction('Sign out of Steam?', 'Sign out', 'You will need to sign in again to download Workshop wallpapers.')) return;
-            try { await steamLogout(); toast.success('Signed out of Steam'); } catch (err) { toast.error(err); }
+            if (!await confirmAction('Sign out of Steam?', 'Sign out', 'You will need to sign in again to download Workshop wallpapers.')) {
+              // Declined settle: the click-time record must not pair with a
+              // later sign-out episode.
+              signOutHadFocusRef.current = false;
+              return;
+            }
+            try { await steamLogout(); toast.success('Signed out of Steam'); }
+            catch (err) {
+              // Failed logout settle: the account (and button) never left,
+              // so the record ends here instead of pairing later.
+              signOutHadFocusRef.current = false;
+              toast.error(err);
+            }
           }}>
             <LogOut size={14} /> Sign out
           </button>

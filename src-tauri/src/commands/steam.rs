@@ -215,6 +215,23 @@ fn guest_tempdir_is_stale(path: &Path) -> bool {
     guest_temp_is_stale(newest)
 }
 
+/// Whether a silent sidecar is proven stalled by comparing the activity
+/// snapshot at loop start (`previous`) with the one taken after an
+/// inactivity timeout (`now`): only a *complete* walk that is unchanged
+/// proves a stall. An incomplete (entry-cap) walk is active/unknown —
+/// writes past the cap are invisible to it, so an unchanged partial
+/// snapshot must never stall-kill (cancellation still works). `now = None`
+/// (no watch folder) proves a stall on silence alone, as before.
+fn activity_proves_stall(
+    previous: Option<(u64, Option<std::time::SystemTime>, bool)>,
+    now: Option<(u64, Option<std::time::SystemTime>, bool)>,
+) -> bool {
+    match now {
+        None => true,
+        Some(cur) => !cur.2 && Some(cur) == previous,
+    }
+}
+
 /// [`folder_activity`] off the async runtime; `None` without a folder.
 async fn watch_activity(dir: Option<&Path>) -> Option<(u64, Option<std::time::SystemTime>, bool)> {
     let dir = dir?.to_path_buf();
@@ -920,7 +937,7 @@ async fn run_sidecar(
                 // sidecar with a >cap folder is never stall-killed on
                 // this evidence; cancellation still works).
                 let now = watch_activity(limits.watch_dir.as_deref()).await;
-                if now.is_some_and(|cur| cur.2 || Some(cur) != activity) {
+                if !activity_proves_stall(activity, now) {
                     activity = now;
                     continue;
                 }
@@ -3325,6 +3342,26 @@ mod folder_activity_tests {
         let (_, _, complete) = folder_activity_capped(&dir, 100);
         assert!(!complete);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_a_complete_unchanged_walk_proves_a_stall() {
+        use super::activity_proves_stall;
+        let partial = (10u64, None, true);
+        // An unchanged partial (capped) snapshot is unknown, never a stall:
+        // both stall-kill and guest-sweep callers fail safe on it.
+        assert!(!activity_proves_stall(Some(partial), Some(partial)));
+        assert!(!activity_proves_stall(None, Some(partial)));
+        // A complete unchanged walk proves the stall; a changed one does not.
+        let complete = (10u64, None, false);
+        assert!(activity_proves_stall(Some(complete), Some(complete)));
+        assert!(!activity_proves_stall(
+            Some(complete),
+            Some((11, None, false))
+        ));
+        // No watch folder: silence alone stalls.
+        assert!(activity_proves_stall(Some(complete), None));
+        assert!(activity_proves_stall(None, None));
     }
 }
 

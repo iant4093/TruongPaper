@@ -958,6 +958,65 @@ fn round20_nonunique_spelling_does_not_activate_gated_fbo() {
 }
 
 #[test]
+fn round21_fbo_activity_counts_only_effective_slot_assignments() {
+    // Gated FBOs mentioned only in discarded/overwritten slots must
+    // not activate (their live passes would read a stale cleared
+    // target instead of executing): material slot 0 (discarded for
+    // the current target), a material slot overwritten by a bind, a
+    // shader default on an occupied slot, and an override slot ≥ 8.
+    let t = TempDir::new("fx-effective21");
+    let (vfs, g) = load(
+        &t,
+        r#"[ { "file": "effects/eff/effect.json",
+              "passes": [ {}, {},
+                  { "combos": { "GG": 1 },
+                    "textures": [null, null, null, null, null, null, null, null, "_rt_C"] } ] } ]"#,
+        None,
+    );
+    t.write(
+        "materials/fx/effA.json",
+        r#"{ "passes": [ { "shader": "effects/effA", "combos": { "GG": 1 },
+            "textures": [null, "_rt_A"] } ] }"#,
+    );
+    t.write(
+        "materials/fx/effB.json",
+        r#"{ "passes": [ { "shader": "effects/gated21", "combos": { "GG": 1 },
+            "textures": ["_rt_B", "util/white"] } ] }"#,
+    );
+    t.write(
+        "shaders/effects/gated21.frag",
+        "uniform sampler2D g_Texture1; // {\"default\":\"_rt_D\"}\nvoid main() {}\n",
+    );
+    t.write(
+        "effects/eff/effect.json",
+        r#"{ "fbos": [ { "name": "_rt_A", "conditions": [ { "GG": 1 } ] },
+                         { "name": "_rt_B", "conditions": [ { "GG": 1 } ] },
+                         { "name": "_rt_C", "conditions": [ { "GG": 1 } ] },
+                         { "name": "_rt_D", "conditions": [ { "GG": 1 } ] } ],
+             "passes": [
+                 { "material": "materials/fx/effA.json",
+                   "bind": [ { "name": "previous", "index": 1 } ] },
+                 { "material": "materials/fx/effB.json" },
+                 { "material": "materials/fx/a1.json" }
+             ] }"#,
+    );
+    let p = EffectChainPlan::build(&vfs, &g.layers[0], &g.user_props);
+    assert_eq!(p.passes().count(), 3, "{:?}", p.diagnostics);
+    assert!(
+        p.fbos.is_empty(),
+        "discarded/overwritten gated refs must not allocate: {:?}",
+        p.fbos.iter().map(|f| &f.id).collect::<Vec<_>>()
+    );
+    assert!(
+        !p.diagnostics
+            .iter()
+            .any(|d| d.contains("unknown render target '_rt_")),
+        "{:?}",
+        p.diagnostics
+    );
+}
+
+#[test]
 fn round16_unknown_fbo_format_and_blend_warn_in_plan() {
     let t = TempDir::new("fx-warnings16");
     setup(&t);

@@ -274,7 +274,7 @@ const invalidateAttempts = (): void => {
   attemptRegistry.clear();
 };
 
-export const WorkshopPreviewModal: React.FC = () => {
+export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = ({ onExitComplete }) => {
   const preview = useAppStore((s) => s.inspectedWorkshop);
   const authModalOpen = useAppStore((s) => s.authModalOpen);
   const downloadsById = useAppStore((s) => s.downloadsById);
@@ -673,7 +673,7 @@ export const WorkshopPreviewModal: React.FC = () => {
   const downloadedBytes = preview && progress ? (preview.fileSizeBytes * progress.progressPercent) / 100 : 0;
 
   return (
-    <AnimatePresence>
+    <AnimatePresence onExitComplete={onExitComplete}>
       {open && preview && (
         <motion.div
           key="workshop-preview"
@@ -718,7 +718,8 @@ export const WorkshopPreviewModal: React.FC = () => {
               {preview.timeUpdated ? ` • Updated ${new Date(preview.timeUpdated * 1000).toLocaleDateString()}` : ''}
             </div>
             {preview.description && (
-              <p style={{ fontSize: 12, color: 'var(--text-muted)', maxHeight: 64, overflow: 'hidden', margin: '8px 0 0' }}>
+              <p tabIndex={0} title={preview.description.replace(/\[[^\]]+\]/g, '')}
+                style={{ fontSize: 12, color: 'var(--text-muted)', maxHeight: 64, overflowY: 'auto', overflowX: 'hidden', margin: '8px 0 0' }}>
                 {preview.description.replace(/\[[^\]]+\]/g, '')}
               </p>
             )}
@@ -749,8 +750,8 @@ export const WorkshopPreviewModal: React.FC = () => {
                   GGNetwork is a third-party mirror, not run by Steam or TruongPaper. Downloading with Steam needs your own Steam account.
                 </p>
               )}
-              {error && <p role="alert" className="workshop-error">{error}</p>}
-              {progress?.state === 'downloading' && (
+              {!installed && error && <p role="alert" className="workshop-error">{error}</p>}
+              {!installed && progress?.state === 'downloading' && (
                 <>
                   <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 6 }}>
                     Downloading chunks... {Math.round(progress.progressPercent)}% ({formatBytes(downloadedBytes)} /{' '}
@@ -762,7 +763,9 @@ export const WorkshopPreviewModal: React.FC = () => {
                       onBlur={(event) => { if (event.relatedTarget instanceof Node) cancelHadFocusRef.current = false; }}
                       onClick={(event) => requestCancel(event.currentTarget)}>{cancelling ? 'Cancelling…' : 'Cancel download'}</button>
                   </div>
-                  <div style={{ height: 6, borderRadius: 999, background: 'rgba(255,255,255,0.12)' }}>
+                  <div role="progressbar" aria-label={`Downloading ${preview.title}`} aria-valuemin={0} aria-valuemax={100}
+                    aria-valuenow={Math.max(0, Math.min(100, Math.round(progress.progressPercent)))}
+                    style={{ height: 6, borderRadius: 999, background: 'rgba(255,255,255,0.12)' }}>
                     <div
                       style={{
                         width: `${Math.min(100, progress.progressPercent)}%`,

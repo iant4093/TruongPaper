@@ -191,6 +191,41 @@ fn pack_uniform_block_writes_builtins_and_constants_at_reflected_offsets() {
 }
 
 #[test]
+fn round21_reflection_mirrors_translator_attributes_and_sampler_statements() {
+    // Precision/tab/grouped/same-line/matrix-array attribute shapes
+    // locate like the translator assigns them.
+    let src = "highp attribute vec3 a_Position;\nattribute\tvec2 a_TexCoord, a_Extra;\nattribute mat4 a_Mat; attribute vec3 a_Norm;\nattribute vec3 a_Arr[3];\n";
+    let attrs = vertex_attribute_locations(src);
+    let got: Vec<(u32, &str, &str)> = attrs
+        .iter()
+        .map(|a| (a.location, a.glsl_type.as_str(), a.name.as_str()))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (0, "vec3", "a_Position"),
+            (1, "vec2", "a_TexCoord"),
+            (2, "vec2", "a_Extra"),
+            (3, "mat4", "a_Mat"),
+            (7, "vec3", "a_Norm"),
+            (8, "vec3", "a_Arr"),
+        ]
+    );
+    let va = layer_vertex_attributes(&attrs);
+    assert_eq!(
+        va.iter().map(|a| a.shader_location).collect::<Vec<_>>(),
+        [0, 1]
+    );
+    // Two sampler declarations on one physical line reflect both slots.
+    let slots =
+        reflect_texture_slots(&["uniform sampler2D g_Texture1; uniform sampler2D g_Texture3;\n"]);
+    assert_eq!(slots, vec![1, 3]);
+    // A wrapped grouped sampler reflects its continuation declarator.
+    let slots = reflect_texture_slots(&["uniform sampler2D g_Texture1,\n g_Texture2;\n"]);
+    assert_eq!(slots, vec![1, 2]);
+}
+
+#[test]
 fn pack_uniform_block_handles_mat3_unknown_and_out_of_range_fields() {
     let fields = vec![
         ReflectedUniformField {

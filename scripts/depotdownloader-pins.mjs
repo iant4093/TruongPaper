@@ -120,6 +120,47 @@ export function hostTargetTriple(platform, arch) {
   return null;
 }
 
+/** Cached Rosetta-translation probe (at most one sysctl per process).
+ *  @type {boolean | undefined} */
+let procTranslatedCache;
+/**
+ * True when this process runs translated under Rosetta 2 on arm64 hardware:
+ * `sysctl -n sysctl.proc_translated` is 1 only for that case on macOS (a
+ * native arm64 process reports 0, an x86_64 Mac has no such key with a
+ * value of 1). Both Node (`process.arch`) and rustc (`host:`) can report
+ * x86_64 under Rosetta, so neither candidate alone proves the kernel arch;
+ * the translated process's kernel CPU is arm64 and execs arm64 sidecars.
+ * @returns {boolean}
+ */
+export function isHostProcTranslatedArm64() {
+  if (procTranslatedCache !== undefined) return procTranslatedCache;
+  procTranslatedCache = false;
+  if (process.platform === 'darwin') {
+    try {
+      const out = execFileSync('sysctl', ['-n', 'sysctl.proc_translated'], { encoding: 'utf8', timeout: 5000 });
+      procTranslatedCache = out.trim() === '1';
+    } catch {
+      procTranslatedCache = false;
+    }
+  }
+  return procTranslatedCache;
+}
+
+/**
+ * Host triple used for cross-arch sidecar checks: any arm64 indication wins,
+ * and a Rosetta-translated process (both Node and rustc reporting x86_64 on
+ * arm64 hardware) counts as an arm64-capable host — the kernel execs the
+ * sidecar, and verify-depotdownloader's mandatory spawn stays authoritative.
+ * @returns {string | null}
+ */
+export function effectiveHostTargetTriple() {
+  const candidates = [hostTargetTriple(), hostTargetTriple(process.platform, process.arch)].filter(Boolean);
+  const arm64 = candidates.find((h) => archForTargetTriple(h) === 'arm64');
+  if (arm64) return arm64;
+  if (process.platform === 'darwin' && isHostProcTranslatedArm64()) return 'aarch64-apple-darwin';
+  return hostTargetTriple(process.platform, process.arch) ?? hostTargetTriple();
+}
+
 /**
  * Node `process.arch` spelling for a target triple's architecture, or null
  * when the triple names no known arch. Used to compare a sidecar target
@@ -148,7 +189,7 @@ export function archForTargetTriple(target) {
  */
 export function assertSidecarExecutableOnHost(target, hostTriple) {
   if (!target) return;
-  const host = hostTriple ?? hostTargetTriple();
+  const host = hostTriple ?? effectiveHostTargetTriple();
   if (!host) return;
   const platformOf = (/** @type {string} */ t) =>
     t.includes('windows') ? 'win32' : t.includes('darwin') ? 'darwin' : t.includes('linux') ? 'linux' : null;

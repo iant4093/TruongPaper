@@ -956,6 +956,111 @@ pub fn locale_defaults_to_12_hour(locale: &str) -> bool {
         "vie" => "vi".to_string(),
         "yor" => "yo".to_string(),
         "zul" => "zu".to_string(),
+        // Round-21 completeness audit: every remaining ISO 639-3 primary
+        // code for a 639-1 language present in the `likely_region` table
+        // (plus `gre`/`may`, the 639-2/B forms of `el`/`ms`), so a
+        // regionless/script-only alias locale takes its canonical
+        // language's likely region (and script guards, e.g. `kur_Arab`
+        // -> `ku_Arab` IQ, `ara_001` -> `ar_001`, `eng_Shaw` ->
+        // `en_Shaw` GB) instead of the unknown-language US fallback.
+        // Named in round 21: rus, ita, jpn, nld, tha, afr, cym, bod,
+        // div, lao, nep, pus, sin, kur (all below).
+        "abk" => "ab".to_string(),
+        "afr" => "af".to_string(),
+        "ara" => "ar".to_string(),
+        "arg" => "an".to_string(),
+        "ava" => "av".to_string(),
+        "ave" => "ae".to_string(),
+        "bak" => "ba".to_string(),
+        "bam" => "bm".to_string(),
+        "bod" => "bo".to_string(),
+        "bre" => "br".to_string(),
+        "che" => "ce".to_string(),
+        "chu" => "cu".to_string(),
+        "chv" => "cv".to_string(),
+        "cor" => "kw".to_string(),
+        "cos" => "co".to_string(),
+        "cym" => "cy".to_string(),
+        "div" => "dv".to_string(),
+        "ell" => "el".to_string(),
+        "eng" => "en".to_string(),
+        "epo" => "eo".to_string(),
+        "fao" => "fo".to_string(),
+        "fry" => "fy".to_string(),
+        "ful" => "ff".to_string(),
+        "gla" => "gd".to_string(),
+        "glv" => "gv".to_string(),
+        "gre" => "el".to_string(),
+        "grn" => "gn".to_string(),
+        "hat" => "ht".to_string(),
+        "hau" => "ha".to_string(),
+        "hin" => "hi".to_string(),
+        "ibo" => "ig".to_string(),
+        "ido" => "io".to_string(),
+        "iii" => "ii".to_string(),
+        "ile" => "ie".to_string(),
+        "ina" => "ia".to_string(),
+        "ita" => "it".to_string(),
+        "jpn" => "ja".to_string(),
+        "kal" => "kl".to_string(),
+        "kau" => "kr".to_string(),
+        "kaz" => "kk".to_string(),
+        "kik" => "ki".to_string(),
+        "kin" => "rw".to_string(),
+        "kir" => "ky".to_string(),
+        "kom" => "kv".to_string(),
+        "kon" => "kg".to_string(),
+        "kor" => "ko".to_string(),
+        "kur" => "ku".to_string(),
+        "lao" => "lo".to_string(),
+        "lat" => "la".to_string(),
+        "lim" => "li".to_string(),
+        "lin" => "ln".to_string(),
+        "lug" => "lg".to_string(),
+        "lub" => "lu".to_string(),
+        "ltz" => "lb".to_string(),
+        "may" => "ms".to_string(),
+        "mlg" => "mg".to_string(),
+        "mon" => "mn".to_string(),
+        "msa" => "ms".to_string(),
+        "nau" => "na".to_string(),
+        "nbl" => "nr".to_string(),
+        "nde" => "nd".to_string(),
+        "nep" => "ne".to_string(),
+        "nld" => "nl".to_string(),
+        "oci" => "oc".to_string(),
+        "oss" => "os".to_string(),
+        "pli" => "pi".to_string(),
+        "pus" => "ps".to_string(),
+        "roh" => "rm".to_string(),
+        "run" => "rn".to_string(),
+        "rus" => "ru".to_string(),
+        "sag" => "sg".to_string(),
+        "sin" => "si".to_string(),
+        "sme" => "se".to_string(),
+        "sna" => "sn".to_string(),
+        "sot" => "st".to_string(),
+        "srd" => "sc".to_string(),
+        "ssw" => "ss".to_string(),
+        "sun" => "su".to_string(),
+        "tah" => "ty".to_string(),
+        "tat" => "tt".to_string(),
+        "tgk" => "tg".to_string(),
+        "tgl" => "tl".to_string(),
+        "tha" => "th".to_string(),
+        "tuk" => "tk".to_string(),
+        "tso" => "ts".to_string(),
+        "tsn" => "tn".to_string(),
+        "uig" => "ug".to_string(),
+        "urd" => "ur".to_string(),
+        "uzb" => "uz".to_string(),
+        "ven" => "ve".to_string(),
+        "vol" => "vo".to_string(),
+        "wln" => "wa".to_string(),
+        "wol" => "wo".to_string(),
+        "xho" => "xh".to_string(),
+        "yid" => "yi".to_string(),
+        "zha" => "za".to_string(),
         "mol" => "ro".to_string(),
         _ => raw_language,
     };
@@ -1424,6 +1529,42 @@ mod tests {
         assert!(locale_defaults_to_12_hour("fre_US"));
         assert!(!locale_defaults_to_12_hour("ger_DE"));
         assert!(locale_defaults_to_12_hour("dan_US"));
+        // Round-21 completeness audit: every remaining ISO 639-3 primary
+        // code for a 639-1 language in the `likely_region` table,
+        // including the named rus/ita/jpn/nld/tha/afr/cym/bod/div/lao/
+        // nep/pus/sin/kur. Regionless forms take the canonical likely
+        // region (24-hour for every code here; ell/gre -> el -> GR is
+        // 12-hour and is asserted with that group below).
+        for lang in [
+            "rus", "ita", "jpn", "nld", "tha", "afr", "cym", "bod", "div", "lao", "nep", "pus",
+            "sin", "kur", "abk", "arg", "ava", "ave", "bak", "bam", "bre", "che", "chu", "chv",
+            "cor", "cos", "epo", "fao", "fry", "ful", "gla", "glv", "grn", "hat", "hau", "ibo",
+            "ido", "iii", "ile", "ina", "kal", "kau", "kaz", "kik", "kin", "kir", "kom", "kon",
+            "lat", "lim", "lin", "lug", "lub", "ltz", "mlg", "mon", "nau", "nbl", "nde", "oci",
+            "oss", "pli", "roh", "run", "sag", "sme", "sna", "sot", "srd", "ssw", "sun", "tah",
+            "tat", "tgk", "tuk", "tso", "tsn", "uig", "uzb", "ven", "vol", "wln", "wol", "xho",
+            "yid", "zha",
+        ] {
+            assert!(!locale_defaults_to_12_hour(lang), "{lang}");
+        }
+        // The 12-hour-canonical aliases map too (completeness, with
+        // discriminating script/region cases below): bare forms keep
+        // the canonical 12-hour outcome, not the US fallback's region.
+        for lang in [
+            "ara", "ell", "eng", "gre", "hin", "kor", "msa", "may", "tgl", "urd",
+        ] {
+            assert!(locale_defaults_to_12_hour(lang), "{lang}");
+        }
+        assert!(locale_defaults_to_12_hour("ara_001")); // ar_001 override, not bare 001 (H)
+        assert!(!locale_defaults_to_12_hour("eng_Shaw")); // en_Shaw -> GB
+        assert!(!locale_defaults_to_12_hour("kur_Latn")); // ku_Latn -> TR
+        assert!(locale_defaults_to_12_hour("kur_Arab")); // ku_Arab -> IQ
+        assert!(!locale_defaults_to_12_hour("tgk_Cyrl")); // tg_Cyrl -> TJ
+        assert!(locale_defaults_to_12_hour("tgk_Arab")); // tg_Arab -> PK
+        assert!(!locale_defaults_to_12_hour("pli_Latn")); // pi_Latn -> GB
+        assert!(locale_defaults_to_12_hour("pli_Deva")); // pi_Deva -> IN
+                                                         // An explicit region still wins over the alias's likely region.
+        assert!(locale_defaults_to_12_hour("rus_US"));
         // Canonical codes stay identity (no arm hijacks them).
         assert!(!locale_defaults_to_12_hour("fr"));
         assert!(!locale_defaults_to_12_hour("da"));

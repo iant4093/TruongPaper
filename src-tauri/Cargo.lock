@@ -6594,6 +6594,7 @@ dependencies = [
  "parking_lot",
  "rand 0.8.8",
  "rustfft",
+ "symphonia",
  "tracing",
  "truongpaper-we-formats",
 ]

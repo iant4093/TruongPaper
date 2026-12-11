@@ -153,6 +153,62 @@ impl PhotoServiceState {
         ))
     }
 
+    /// Fetches the full public catalog through the shared rate limiter: every
+    /// page request acquires budget (`try_acquire`, which also refuses while a
+    /// cooldown is running instead of fetching into it) and records its
+    /// outcome (`note_success`/`note_throttled_with`/`note_network_error`), so
+    /// a ≤50-page catalog walk is accounted like every queue path and the
+    /// status budget never lies. A budget/cooldown refusal returns a
+    /// throttled error (with the remaining cooldown as `retry_after`) without
+    /// touching the network. Pagination mirrors
+    /// `PhotoApiClient::fetch_full_catalog` exactly (cursor progress check,
+    /// page cap), one page at a time via `fetch_catalog_page`.
+    pub(crate) async fn fetch_full_catalog_limited(
+        &self,
+    ) -> Result<Vec<PublicCatalogAlbum>, PhotoApiError> {
+        let client = PhotoApiClient::new(&self.http);
+        let mut all = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut seen_cursors: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for _ in 0..truongpaper_photo_api::client::MAX_CATALOG_PAGES {
+            if !self.limiter.try_acquire() {
+                return Err(PhotoApiError::RateLimited {
+                    status: 429,
+                    retry_after: self.limiter.cooldown_remaining(),
+                });
+            }
+            let page = match client.fetch_catalog_page(cursor.as_deref()).await {
+                Ok(page) => {
+                    self.limiter.note_success();
+                    page
+                }
+                Err(err) => {
+                    if err.is_throttle() {
+                        self.limiter.note_throttled_with(err.retry_after());
+                    } else if err.is_network() {
+                        self.limiter.note_network_error();
+                    }
+                    return Err(err);
+                }
+            };
+            all.extend(page.items);
+            match page.next_cursor {
+                Some(next) if !next.is_empty() => {
+                    if !seen_cursors.insert(next.clone()) {
+                        return Err(PhotoApiError::Rejected(
+                            "catalog pagination did not progress".into(),
+                        ));
+                    }
+                    cursor = Some(next);
+                }
+                _ => return Ok(all),
+            }
+        }
+        Err(PhotoApiError::Rejected(
+            "catalog pagination truncated".into(),
+        ))
+    }
+
     /// Builds `PhotoStatus` synchronously (no I/O beyond SQLite).
     pub fn status(&self) -> Result<PhotoStatus, String> {
         let (mode, filter, max_cache_bytes, _) = self.load_active_filter(None)?;
@@ -1027,10 +1083,7 @@ pub async fn photo_fetch_public_catalog(
     app: AppHandle,
     state: State<'_, PhotoServiceState>,
 ) -> Result<Vec<PublicCatalogAlbum>, String> {
-    let albums = PhotoApiClient::new(&state.http)
-        .fetch_full_catalog()
-        .await
-        .map_err(e)?;
+    let albums = state.fetch_full_catalog_limited().await.map_err(e)?;
     remember_album_titles(&app, &albums);
     Ok(albums)
 }
@@ -1958,11 +2011,15 @@ pub(crate) fn set_host_caption(app: &AppHandle, state: &AppState, item: &PhotoIt
             let Some(photo) = app.try_state::<PhotoServiceState>() else {
                 return;
             };
-            match PhotoApiClient::new(&photo.http).fetch_full_catalog().await {
+            match photo.fetch_full_catalog_limited().await {
                 Ok(albums) => remember_album_titles(&app, &albums),
                 Err(err) => {
                     tracing::debug!("album titles unavailable: {err}");
-                    CATALOG_FETCHED.store(false, Ordering::Release);
+                    // Do NOT reset `CATALOG_FETCHED` on error: that retried
+                    // the full catalog (≤50 pages) on every subsequent show,
+                    // ignoring the limiter cooldown the failed attempt just
+                    // recorded. The cached failure stands for this run; the
+                    // limited fetch itself also refuses during a cooldown.
                 }
             }
         });
@@ -2345,8 +2402,11 @@ pub async fn photo_add_album(
         }
     };
 
-    let catalog_entry = client
-        .fetch_full_catalog()
+    // Through the limiter like the sample above (each catalog page acquires
+    // budget and notes its outcome); a budget/cooldown refusal reads as a
+    // catalog miss here and the stored-metadata preservation below applies.
+    let catalog_entry = state
+        .fetch_full_catalog_limited()
         .await
         .ok()
         .and_then(|items| items.into_iter().find(|a| a.slug == slug));
@@ -3320,6 +3380,32 @@ mod tests {
             Client::new(),
             Arc::new(Mutex::new(AppSettings::default())),
         )
+    }
+
+    #[test]
+    fn catalog_fetch_is_refused_by_an_exhausted_budget_without_network() {
+        let mut svc = service();
+        // Exhaust the window budget outright: the limited catalog fetch must
+        // refuse locally (throttled) instead of walking up to 50 pages free.
+        svc.limiter = Arc::new(SlidingRateLimiter::with_limits(
+            0,
+            std::time::Duration::from_secs(300),
+        ));
+        let err = tauri::async_runtime::block_on(svc.fetch_full_catalog_limited())
+            .expect_err("exhausted budget must refuse the catalog fetch");
+        assert!(err.is_throttle(), "expected throttled refusal, got {err}");
+
+        // A running cooldown (after a network failure) is likewise respected:
+        // refused with the remaining cooldown attached, no request made.
+        let svc = service();
+        svc.limiter.note_network_error();
+        let err = tauri::async_runtime::block_on(svc.fetch_full_catalog_limited())
+            .expect_err("cooldown must refuse the catalog fetch");
+        assert!(err.is_throttle(), "expected throttled refusal, got {err}");
+        assert!(
+            err.retry_after().is_some(),
+            "cooldown refusal must carry the remaining cooldown"
+        );
     }
 
     #[test]

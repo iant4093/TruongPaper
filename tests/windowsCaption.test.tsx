@@ -67,9 +67,31 @@ describe('WindowsCaptionButtons', () => {
     await act(async () => { render(<WindowsCaptionButtons />); });
     expect(screen.getByRole('button', { name: 'Restore window' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Maximize window' })).toBeNull();
+    // GLYPH kind pinned DISTINCTLY (not just the aria-label): the restore
+    // glyph is the overlapping-squares pair (a 7×7 rect PLUS a path),
+    // structurally different from the maximize glyph's single 9×9 rect.
+    // Neither carries a stroke-dasharray (that belongs to the unknown
+    // pre-sync glyph) — a kind mix-up rendering maximize's rect under the
+    // Restore label would fail these, not just the label assertions.
+    const restoreBtn = screen.getByRole('button', { name: 'Restore window' });
+    const restoreSvg = restoreBtn.querySelector('svg')!;
+    expect(restoreSvg.querySelectorAll('rect')).toHaveLength(1);
+    expect(restoreSvg.querySelector('rect')!.getAttribute('width')).toBe('7');
+    expect(restoreSvg.querySelector('rect')!.getAttribute('x')).toBe('0.5');
+    expect(restoreSvg.querySelector('rect')!.getAttribute('y')).toBe('2.5');
+    expect(restoreSvg.querySelectorAll('path')).toHaveLength(1);
+    expect(restoreSvg.querySelector('[stroke-dasharray]')).toBeNull();
+    const restoreHTML = restoreSvg.innerHTML; // snapshot: the same node re-renders in place
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Restore window' })); });
     expect(win.toggleMaximize).toHaveBeenCalledTimes(1);
     expect(await screen.findByRole('button', { name: 'Maximize window' })).toBeTruthy();
+    const maximizeSvg = screen.getByRole('button', { name: 'Maximize window' }).querySelector('svg')!;
+    expect(maximizeSvg.querySelectorAll('rect')).toHaveLength(1);
+    expect(maximizeSvg.querySelector('rect')!.getAttribute('width')).toBe('9');
+    expect(maximizeSvg.querySelector('rect')!.getAttribute('y')).toBe('0.5');
+    expect(maximizeSvg.querySelectorAll('path')).toHaveLength(0);
+    expect(maximizeSvg.querySelector('[stroke-dasharray]')).toBeNull();
+    expect(maximizeSvg.innerHTML).not.toBe(restoreHTML);
   });
 
   it('toggle click RE-QUERIES isMaximized after toggleMaximize (a toggle that does not flip win.max leaves the label unchanged) — both variants', async () => {
@@ -410,6 +432,42 @@ describe('WindowsCaptionButtons', () => {
       const callsAfterFocusSuccess = invokeMock.mock.calls.length;
       await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
       expect(invokeMock.mock.calls.length).toBe(callsAfterFocusSuccess);
+    } finally {
+      invokeMock.mockReset();
+      vi.useRealTimers();
+    }
+  });
+
+  it('backoff ATTEMPT RESET on success: fail → success → fail retries after 500ms again (not the escalated 2000ms)', async () => {
+    // The backoff attempt counter resets on any success: after a success
+    // lands mid-backoff, the NEXT failure restarts the ladder at 500ms.
+    // Without the reset that failure would retry at 2000ms (attempt 2's
+    // rung), stranding the label fail-closed four times longer.
+    vi.useFakeTimers();
+    try {
+      let calls = 0;
+      invokeMock.mockImplementation(async () => {
+        calls += 1;
+        // #1 mount fail, #2 retry success, #3 focus fail, #4 retry success.
+        if (calls === 1 || calls === 3) throw new Error('ipc down');
+        return true;
+      });
+      await act(async () => { render(<WindowsCaptionButtons />); });
+      expect(calls).toBe(1);
+      expect(screen.getByRole('button', { name: 'Close window' })).toBeTruthy();
+      await act(async () => { await vi.advanceTimersByTimeAsync(500); }); // retry #2 succeeds
+      expect(calls).toBe(2);
+      expect(screen.getByRole('button', { name: 'Hide window' })).toBeTruthy();
+      // A NEW failure after the success (focus re-query): attempt must
+      // have reset, so its retry is due in 500ms — not 1000/2000ms.
+      await act(async () => { window.dispatchEvent(new Event('focus')); });
+      expect(calls).toBe(3);
+      expect(screen.getByRole('button', { name: 'Close window' })).toBeTruthy();
+      await act(async () => { await vi.advanceTimersByTimeAsync(499); });
+      expect(calls).toBe(3); // nothing before 500ms…
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); }); // …retry fires at 500ms
+      expect(calls).toBe(4);
+      expect(screen.getByRole('button', { name: 'Hide window' })).toBeTruthy();
     } finally {
       invokeMock.mockReset();
       vi.useRealTimers();

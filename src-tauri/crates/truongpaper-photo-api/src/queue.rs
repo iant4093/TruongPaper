@@ -893,6 +893,21 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
             // photo absent from the caller's displayed snapshot), which
             // also requeues nothing. Report the exhausted small pool.
             if requeued == 0 {
+                // A deferred throttled/offline/over-budget outcome outranks
+                // the small-pool verdict (same priority as the checks above
+                // the reset path): reporting SmallPool here would put the
+                // caller into its long quiet period and suppress refills
+                // well past the deferred outcome's cooldown.
+                if pending_daily_limit {
+                    return Ok(RefillOutcome::DailyLimitReached { unused_count: 0 });
+                }
+                if let Some(outcome) = pending_network_outcome.clone() {
+                    // Only the two network outcomes are ever deferred.
+                    return Ok(match outcome {
+                        RefillOutcome::Offline => RefillOutcome::Offline,
+                        _ => RefillOutcome::RateLimitedOrBackedOff,
+                    });
+                }
                 return Ok(RefillOutcome::SmallPoolFullyQueued { unused_count: 0 });
             }
             // Union, don't replace: photos rejected during this same call stay skipped.
@@ -1880,8 +1895,28 @@ async fn refill_queue_limited<T: PhotoTransport>(
             continue;
         }
 
+        // Every non-unique classification below is a duplicate of a cached
+        // photo (by id): its album/featured metadata must still follow the
+        // freshly fetched response, exactly like the deck path's
+        // already-on-disk arm (`refresh_cached_photo_metadata` above).
+        // Without this, a reclassified cached photo keeps its stale
+        // album/featured forever: it never counts as new under the filter
+        // it actually belongs to now. The UPDATE is a no-op when no cache
+        // row exists (blacklist/orientation decided from the response).
+        let refresh_dup_metadata = |meta: &ApiPhotoResponse| -> PhotoApiResult<()> {
+            let conn = db.lock();
+            refresh_cached_photo_metadata(
+                &conn,
+                &meta.id,
+                &meta.album_slug,
+                &meta.album_url,
+                meta.featured,
+            )?;
+            Ok(())
+        };
         match classify(db, &meta, filter, currently_displayed_ids)? {
             CandidateStatus::AlreadyInUnusedQueue => {
+                refresh_dup_metadata(&meta)?;
                 consecutive_queue_dups += 1;
                 queue_dups_total += 1;
                 // Small album (< 5 photos): every unseen photo is already queued on disk.
@@ -1895,11 +1930,13 @@ async fn refill_queue_limited<T: PhotoTransport>(
                 continue;
             }
             CandidateStatus::AlreadyInHistory => {
+                refresh_dup_metadata(&meta)?;
                 consecutive_queue_dups = 0;
                 history_dups += 1;
                 continue;
             }
             CandidateStatus::Blacklisted | CandidateStatus::OrientationMismatch => {
+                refresh_dup_metadata(&meta)?;
                 consecutive_queue_dups = 0;
                 continue;
             }

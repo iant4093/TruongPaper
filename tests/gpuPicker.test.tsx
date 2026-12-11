@@ -307,6 +307,75 @@ describe('GpuPicker', () => {
     expect(comboAfter.textContent).not.toContain('(loading…)');
   });
 
+  it('load-token supersession: a held initial load settling AFTER the 2500ms reload overtakes it is rejected — stale success AND stale failure never publish', async () => {
+    // The load token (loadTokenRef): the initial load (token N) is held
+    // pending; the 2500ms post-change reload mints token N+1 and lands
+    // FIRST. When the held load finally settles, its token no longer
+    // matches, so neither its success nor its failure may publish,
+    // blank, or schedule retries over the fresh list.
+    const freshList = [{ name: 'Fresh GPU', kind: 'dedicated' as const, inUse: true, recommended: true }];
+    const staleList = [{ name: 'Stale GPU', kind: 'integrated' as const, inUse: false, recommended: false }];
+    const gpuCalls = () => invokeMock.mock.calls.filter(([cmd]) => cmd === 'gpu_list_adapters').length;
+
+    // --- Stale SUCCESS leg ---
+    vi.useFakeTimers();
+    try {
+      let releaseStale!: (list: unknown) => void;
+      const staleGate = new Promise<unknown>((resolve) => { releaseStale = resolve; });
+      invokeMock
+        .mockImplementationOnce(() => staleGate)
+        .mockResolvedValue(freshList);
+      await act(async () => { render(<GpuPicker value="adapter:Fresh GPU" onChange={vi.fn()} />); });
+      const combo = screen.getByRole('combobox', { name: 'Graphics card' });
+      expect(combo.textContent).toContain('Fresh GPU (loading…)');
+      expect(gpuCalls()).toBe(1);
+      // The 2500ms reload overtakes the held initial load and publishes.
+      await act(async () => { await vi.advanceTimersByTimeAsync(2500); });
+      await act(async () => {});
+      expect(gpuCalls()).toBe(2);
+      expect(combo.textContent).toContain('Fresh GPU (dedicated)');
+      // The stale initial load now resolves with a DIFFERENT list: token
+      // mismatch must reject its publish — the fresh verdict stands.
+      await act(async () => { releaseStale(staleList); });
+      await act(async () => {});
+      expect(combo.textContent).toContain('Fresh GPU (dedicated)');
+      expect(combo.textContent).not.toContain('Stale GPU');
+      expect(combo.textContent).not.toContain('(not found)');
+    } finally {
+      vi.useRealTimers();
+      cleanup();
+      invokeMock.mockReset();
+    }
+
+    // --- Stale FAILURE leg ---
+    vi.useFakeTimers();
+    try {
+      let rejectStale!: (err: Error) => void;
+      const staleGate = new Promise<unknown>((_resolve, reject) => { rejectStale = reject; });
+      invokeMock
+        .mockImplementationOnce(() => staleGate)
+        .mockResolvedValue(freshList);
+      await act(async () => { render(<GpuPicker value="adapter:Fresh GPU" onChange={vi.fn()} />); });
+      const combo = screen.getByRole('combobox', { name: 'Graphics card' });
+      await act(async () => { await vi.advanceTimersByTimeAsync(2500); });
+      await act(async () => {});
+      expect(combo.textContent).toContain('Fresh GPU (dedicated)');
+      expect(gpuCalls()).toBe(2);
+      // The stale initial load REJECTS late: token mismatch must reject
+      // the failure too — no loadFailed branding, and crucially NO retry
+      // scheduled from the stale catch.
+      await act(async () => { rejectStale(new Error('stale enumeration down')); });
+      await act(async () => {});
+      expect(combo.textContent).toContain('Fresh GPU (dedicated)');
+      expect(combo.textContent).not.toContain("couldn't load list");
+      await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+      await act(async () => {});
+      expect(gpuCalls()).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('shows older kind and name choices as the GPU they land on and keeps a missing one visible', async () => {
     invokeMock.mockResolvedValue([...twoGpus, { name: 'Intel Arc A770', kind: 'dedicated', inUse: false, recommended: false }]);
     await act(async () => { render(<GpuPicker value="integrated" onChange={vi.fn()} />); });
@@ -711,6 +780,69 @@ describe('GpuPicker', () => {
     const activeId = combo.getAttribute('aria-activedescendant');
     expect(activeId).toBeTruthy();
     expect(document.getElementById(activeId!)?.getAttribute('role')).toBe('option');
+  });
+
+  it('aria-selected follows the VALUE predicate (key === value), not the active/highlighted index', async () => {
+    // Dropdown renders aria-selected={key === value} while is-highlighted
+    // follows the ACTIVE index. Keyboard-moving the highlight must not
+    // move aria-selected: a predicate mistakenly keyed on the active
+    // index would report the highlighted option as selected.
+    const onChange = vi.fn();
+    const options: Array<readonly [string, string]> = [['alpha', 'Alpha'], ['alpine', 'Alpine'], ['beta', 'Beta']];
+    await act(async () => { render(<Dropdown label="Test" value="alpha" options={options} onChange={onChange} />); });
+    const combo = screen.getByRole('combobox', { name: 'Test' });
+    combo.focus();
+    await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
+    let opts = screen.getAllByRole('option');
+    expect(opts.map((o) => o.getAttribute('aria-selected'))).toEqual(['true', 'false', 'false']);
+    expect(opts[0].className).toContain('is-highlighted');
+    // Move the ACTIVE index to Alpine (highlight + activedescendant)…
+    await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
+    opts = screen.getAllByRole('option');
+    expect(opts[1].className).toContain('is-highlighted');
+    expect(combo.getAttribute('aria-activedescendant')).toBe(opts[1].id);
+    // …aria-selected still marks ONLY the value (alpha) as selected.
+    expect(opts.map((o) => o.getAttribute('aria-selected'))).toEqual(['true', 'false', 'false']);
+  });
+
+  it('scrollIntoView is called on the ACTIVE option when the active index changes (jsdom stub records calls)', async () => {
+    // jsdom has no scrollIntoView: stub it on the prototype recording
+    // (element, arg) per call, so the open-commit + active-change layout
+    // effect (Dropdown.tsx: menu.children[active].scrollIntoView
+    // ({block:'nearest'})) is observable rather than a silent no-op.
+    const calls: Array<{ el: Element; arg: unknown }> = [];
+    const original = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = vi.fn(function (this: Element, arg?: unknown) {
+      calls.push({ el: this, arg });
+    }) as typeof Element.prototype.scrollIntoView;
+    try {
+      const onChange = vi.fn();
+      const options: Array<readonly [string, string]> = [['alpha', 'Alpha'], ['alpine', 'Alpine'], ['beta', 'Beta']];
+      await act(async () => { render(<Dropdown label="Test" value="alpha" options={options} onChange={onChange} />); });
+      const combo = screen.getByRole('combobox', { name: 'Test' });
+      // Non-zero trigger rect (the file's placement pattern): jsdom's
+      // all-zero rect makes place() bail before committing a position,
+      // and the scroll-into-view effect is guarded on a committed
+      // placement — without this the effect can never run here.
+      combo.getBoundingClientRect = () => ({
+        x: 0, y: 10, left: 0, right: 120, top: 10, bottom: 42, width: 120, height: 32,
+        toJSON() { return {}; },
+      }) as DOMRect;
+      combo.focus();
+      await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
+      const opts = screen.getAllByRole('option');
+      // Opening calls it on the initially active (selected) option.
+      expect(calls.some((c) => c.el === opts[0] && (c.arg as { block?: string })?.block === 'nearest')).toBe(true);
+      calls.length = 0;
+      // An active-index change scrolls the NEW active option into view.
+      await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
+      expect(calls).toHaveLength(1);
+      expect(calls[0].el).toBe(opts[1]);
+      expect(calls[0].arg).toEqual({ block: 'nearest' });
+    } finally {
+      if (original) Element.prototype.scrollIntoView = original;
+      else delete (Element.prototype as unknown as Record<string, unknown>).scrollIntoView;
+    }
   });
 
   it('a stationary pointer does not steal the active option during keyboard navigation (mouseEnter guard)', async () => {

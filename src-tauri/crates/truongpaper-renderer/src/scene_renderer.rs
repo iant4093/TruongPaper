@@ -57,10 +57,10 @@ use crate::scene_assets::{material_texture_path, shader_stage_paths, MaterialFil
 use crate::scene_graph::{CameraState, SceneGraph, SceneLayer, SceneLayerKind};
 use crate::scene_math::PassMatrices;
 use crate::shader_preprocessor::{
-    compile_we_shader_pair, parse_matrix_dims, parse_uniform_comment_metadata,
-    preprocess_we_shader_pair, sampler2d_declarator_names, std140_scalar_align_and_size,
-    we_extra_sampler_slots, ReflectedUniformField, UniformCommentMetadata,
-    WE_SAMPLER_BINDING_OFFSET,
+    attribute_declarations, compile_we_shader_pair, joined_uniform_lines, parse_matrix_dims,
+    parse_uniform_comment_metadata, preprocess_we_shader_pair, sampler2d_declarator_names,
+    std140_scalar_align_and_size, we_extra_sampler_slots, ReflectedUniformField,
+    UniformCommentMetadata, WE_SAMPLER_BINDING_OFFSET,
 };
 use crate::sprite::{sprite_atlas_count, AtlasPacker, SpriteSheet};
 use crate::text::{
@@ -287,21 +287,28 @@ pub fn reflect_texture_slots(sources: &[&str]) -> Vec<u32> {
         }
     };
     for src in sources {
-        for line in src.lines() {
-            // Shared whitespace-flexible parser with the emitter and the extra-slot
-            // allocation, so a tab-aligned declaration reflects at the same slot it
-            // is emitted at (array samplers reflect under their base name, which is
-            // what the parser returns).
-            let Some(declared) = sampler2d_declarator_names(line) else {
-                continue;
-            };
-            for name in &declared {
-                if let Some(n) = name
-                    .strip_prefix("g_Texture")
-                    .and_then(|d| d.parse::<u32>().ok())
-                    .filter(|n| *n < 8)
-                {
-                    push(n, &mut slots);
+        // Joined uniform lines (wrapped declarations), split at
+        // statement boundaries: two sampler declarations sharing one
+        // physical line reflect both slots, like the translator's
+        // statement split emits them (the old per-line whole-line
+        // parse garbled the first name and reflected neither).
+        for line in joined_uniform_lines(src) {
+            for stmt in line.split(';') {
+                // Shared whitespace-flexible parser with the emitter and the extra-slot
+                // allocation, so a tab-aligned declaration reflects at the same slot it
+                // is emitted at (array samplers reflect under their base name, which is
+                // what the parser returns).
+                let Some(declared) = sampler2d_declarator_names(stmt) else {
+                    continue;
+                };
+                for name in &declared {
+                    if let Some(n) = name
+                        .strip_prefix("g_Texture")
+                        .and_then(|d| d.parse::<u32>().ok())
+                        .filter(|n| *n < 8)
+                    {
+                        push(n, &mut slots);
+                    }
                 }
             }
         }
@@ -323,29 +330,20 @@ pub struct VertexAttributeDecl {
 }
 
 /// Lists the vertex attributes of a preprocessed WE vertex shader in location order.
+/// Delegates to the preprocessor's attribute scan, which mirrors the
+/// translator's location assignment (precision/qualifier prefixes,
+/// grouped declarators, same-line remainders, matrix/array slot
+/// advancement) — the old `attribute `-prefix ordinal scan missed or
+/// mislocated `a_Position`/`a_TexCoord` in all of those shapes.
 pub fn vertex_attribute_locations(vertex_src: &str) -> Vec<VertexAttributeDecl> {
-    let mut out = Vec::new();
-    for line in vertex_src.lines() {
-        let Some(rest) = line.trim().strip_prefix("attribute ") else {
-            continue;
-        };
-        let decl = rest
-            .split("//")
-            .next()
-            .unwrap_or(rest)
-            .trim()
-            .trim_end_matches(';');
-        let mut parts = decl.split_whitespace();
-        let (Some(ty), Some(name)) = (parts.next(), parts.next()) else {
-            continue;
-        };
-        out.push(VertexAttributeDecl {
-            location: out.len() as u32,
-            glsl_type: ty.to_string(),
-            name: name.to_string(),
-        });
-    }
-    out
+    attribute_declarations(vertex_src)
+        .into_iter()
+        .map(|(location, glsl_type, name)| VertexAttributeDecl {
+            location,
+            glsl_type,
+            name,
+        })
+        .collect()
 }
 
 /// Maps WE attributes onto [`LayerVertex`]: `a_Position` (vec3) and `a_TexCoord` (vec2).
@@ -2578,6 +2576,12 @@ fn mp4_track_dims(data: &[u8]) -> (i32, i32) {
         if visited > 10_000 {
             break;
         }
+    }
+    // Inner-walk cap hit: the unvisited remainder could hold any track
+    // size, so charge worst-case dims instead of the partial best
+    // (mirroring `mp4_structural_dims`' caps).
+    if visited > 10_000 {
+        return (16384, 16384);
     }
     if area > 0 {
         return best;
@@ -6485,6 +6489,26 @@ impl SceneRenderer {
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Restores the scene snapshot into `full_frame` unconditionally
+    /// (scene contents, cleared stale flag): used after a group
+    /// refract transiently copied the group target over `full_frame`
+    /// for its backdrop, so later scene-sampling members (whose
+    /// refresh gate requires `into_scene`) still read the snapshot
+    /// taken at group entry instead of the partial group contents.
+    fn restore_scene_to_full_frame(&self, encoder: &mut wgpu::CommandEncoder) {
+        encoder.copy_texture_to_texture(
+            self.scene.texture.as_image_copy(),
+            self.full_frame.texture.as_image_copy(),
+            wgpu::Extent3d {
+                width: self.scene.width,
+                height: self.scene.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.full_frame_stale
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Copies the scene into `full_frame` unless it already holds the current scene.
     fn copy_scene_to_full_frame(&self, encoder: &mut wgpu::CommandEncoder) {
         if !self
@@ -7071,7 +7095,8 @@ impl SceneRenderer {
                         // into the same scratch for a composition group —
                         // refracting sets in a group execute against the
                         // group backdrop instead of being skipped.
-                        if std::ptr::eq(dest, &self.scene) {
+                        let into_scene = std::ptr::eq(dest, &self.scene);
+                        if into_scene {
                             self.copy_scene_to_full_frame(encoder);
                         } else {
                             self.copy_target_to_full_frame(encoder, dest);
@@ -7108,6 +7133,15 @@ impl SceneRenderer {
                             );
                             rp.draw_indexed(0..set.index_count, 0, 0..1);
                         });
+                        if !into_scene {
+                            // The group-so-far copy above transiently
+                            // replaced the scene snapshot in
+                            // `full_frame`; restore it so later
+                            // scene-sampling members (and the parent
+                            // group's `_rt_FullFrameBuffer` reads) see
+                            // the snapshot, not the partial group.
+                            self.restore_scene_to_full_frame(encoder);
+                        }
                         continue;
                     }
                     // Consecutive plain sets draw into the same target: one pass for the run.
@@ -7974,6 +8008,34 @@ mod hostile_size_tests {
             data.extend_from_slice(&8u32.to_be_bytes());
             data.extend_from_slice(b"free");
         }
+        assert_eq!(mp4_track_dims(&data), (16384, 16384));
+    }
+
+    #[test]
+    fn round21_mp4_inner_walk_cap_returns_worst_case_dims() {
+        // A linked tkhd is found first, but >10k filler boxes inside
+        // the same moov hit the inner visit cap: the unseen remainder
+        // could hold any track size, so worst-case dims are charged
+        // instead of the partial (640, 480) best.
+        let bx = |ty: &[u8; 4], payload: &[u8]| -> Vec<u8> {
+            let mut v = ((8 + payload.len()) as u32).to_be_bytes().to_vec();
+            v.extend(ty.iter().copied());
+            v.extend(payload.iter().copied());
+            v
+        };
+        let tkhd = |w: u32, h: u32| -> Vec<u8> {
+            let mut payload = vec![0u8; 84];
+            payload[76..80].copy_from_slice(&((w << 16) as u32).to_be_bytes());
+            payload[80..84].copy_from_slice(&((h << 16) as u32).to_be_bytes());
+            bx(b"tkhd", &payload)
+        };
+        let mut moov_payload = bx(b"trak", &tkhd(640, 480));
+        for _ in 0..10_001 {
+            moov_payload.extend_from_slice(&8u32.to_be_bytes());
+            moov_payload.extend_from_slice(b"free");
+        }
+        let mut data = bx(b"ftyp", b"isom\0\0\0\0");
+        data.extend(bx(b"moov", &moov_payload));
         assert_eq!(mp4_track_dims(&data), (16384, 16384));
     }
 

@@ -223,18 +223,28 @@ fn relaunch_after_update(app: &tauri::AppHandle) -> ! {
                 use std::process::{Command, Stdio};
 
                 let pid = std::process::id().to_string();
-                let script = "pid=\"$1\"; app=\"$2\"; i=0; \
+                // Forward the original process args (minus argv0) to the
+                // relaunched app via `open --args`, like `app.restart()`
+                // preserves `args_os` on Windows/Linux: dropping them lost
+                // `--autostart`, so an autostart launch relaunched into a
+                // focused Studio window instead of staying hidden.
+                let script = "pid=\"$1\"; app=\"$2\"; shift 2; i=0; \
                               while [ \"$i\" -lt 200 ] && kill -0 \"$pid\" 2>/dev/null; do \
                                 sleep 0.05; i=$((i + 1)); \
                               done; \
                               /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f \"$app\" >/dev/null 2>&1 || true; \
-                              /usr/bin/open \"$app\"";
+                              if [ \"$#\" -gt 0 ]; then \
+                                /usr/bin/open \"$app\" --args \"$@\"; \
+                              else \
+                                /usr/bin/open \"$app\"; \
+                              fi";
                 let spawned = Command::new("/bin/sh")
                     .arg("-c")
                     .arg(script)
                     .arg("--")
                     .arg(&pid)
                     .arg(&bundle_root)
+                    .args(std::env::args_os().skip(1))
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())

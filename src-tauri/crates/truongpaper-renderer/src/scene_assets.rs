@@ -246,11 +246,14 @@ impl ModelJsonFile {
         Ok(Self {
             material: get_string_or(v, "material", ""),
             puppet: get_str(v, "puppet").filter(|s| !s.is_empty()),
+            // Fractional declared sizes are invalid (like the
+            // scale/fit fields): truncating `100.9` to 100 silently
+            // overrode the texture-size fallback with a wrong size.
             width: get_number(v, "width")
-                .filter(|n| *n >= 0.0 && *n <= i32::MAX as f64)
+                .filter(|n| *n >= 0.0 && *n <= i32::MAX as f64 && n.fract() == 0.0)
                 .map(|n| n as i32),
             height: get_number(v, "height")
-                .filter(|n| *n >= 0.0 && *n <= i32::MAX as f64)
+                .filter(|n| *n >= 0.0 && *n <= i32::MAX as f64 && n.fract() == 0.0)
                 .map(|n| n as i32),
             autosize: get_bool(v, "autosize"),
             fullscreen: get_bool(v, "fullscreen"),
@@ -801,6 +804,18 @@ mod tests {
             crate::effect_chain::fbo_size_for_spec(100, 50, &spec),
             (25, 13)
         );
+    }
+
+    #[test]
+    fn round21_fractional_model_size_is_rejected_not_truncated() {
+        let m =
+            ModelJsonFile::from_json_str(r#"{"material":"m","width":100.9,"height":50}"#).unwrap();
+        assert_eq!(m.width, None, "fractional width must not truncate to 100");
+        assert_eq!(m.height, Some(50));
+        let m = ModelJsonFile::from_json_str(r#"{"material":"m","width":"200","height":25.0}"#)
+            .unwrap();
+        assert_eq!(m.width, Some(200));
+        assert_eq!(m.height, Some(25));
     }
 
     #[test]

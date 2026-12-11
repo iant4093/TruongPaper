@@ -287,6 +287,14 @@ pub struct SceneRuntime {
     layer_idx: Vec<Option<usize>>,
     /// Layer state the script context currently holds (last push or pull).
     synced: HashMap<String, LayerState>,
+    /// Layers whose script-side object was frozen by *another* script (the
+    /// wedger): when the re-strike syncs disabled the wedger, the victim
+    /// layer's `setField` keeps being rejected for the rest of the scene
+    /// (a freeze is irreversible), so its pushes are accepted as synced
+    /// instead of bailing every frame and stopping all scripts behind the
+    /// victim's still-enabled owner. Recorded in `push_layers` when a
+    /// non-owner slot is disabled by the failed-layer re-strikes.
+    wedged_layers: Vec<String>,
     /// Last value each slot produced (the script step only reports changes).
     slot_values: HashMap<String, String>,
     registered_slots: Vec<String>,
@@ -426,6 +434,7 @@ impl SceneRuntime {
             script_layers,
             layer_idx: Vec::new(),
             synced: HashMap::new(),
+            wedged_layers: Vec::new(),
             slot_values: HashMap::new(),
             failed_slots: Vec::new(),
             timer_active_slots: Vec::new(),
@@ -1721,33 +1730,61 @@ impl SceneRuntime {
             // engine's disable threshold — a sync that starts landing
             // (clean) stops mattering once its owner drains or the bound
             // runs out, and the push still bails below.
+            // Slots disabled before this re-strike: a slot drained by these
+            // strikes that does not own the failed layer is the wedger
+            // (another script froze the victim layer), handled below.
+            let disabled_before = self.disabled_slots.len();
             let failed_states: Vec<LayerState> = changed
                 .iter()
-                .filter(|s| failed.contains(&s.name))
+                // Already-wedged layers need no further strikes: their
+                // freezer is disabled and the freeze is irreversible, so
+                // re-striking only re-accuses the tombstoned wedger.
+                .filter(|s| failed.contains(&s.name) && !self.wedged_layers.contains(&s.name))
                 .cloned()
                 .collect();
-            for _ in 0..HANDLER_ERROR_STRIKES {
-                if self.engine.sync_layer_states(&failed_states).is_err() {
-                    self.strike_layer_exchange();
-                    break;
-                }
-                self.drop_disabled_slots(DisableContext::LayerExchange);
-                if failed
-                    .iter()
-                    .all(|name| !self.layer_has_enabled_owner(name))
-                {
-                    break;
+            if !failed_states.is_empty() {
+                for _ in 0..HANDLER_ERROR_STRIKES {
+                    if self.engine.sync_layer_states(&failed_states).is_err() {
+                        self.strike_layer_exchange();
+                        break;
+                    }
+                    self.drop_disabled_slots(DisableContext::LayerExchange);
+                    if failed
+                        .iter()
+                        .all(|name| !self.layer_has_enabled_owner(name))
+                    {
+                        break;
+                    }
                 }
             }
             self.drop_disabled_slots(DisableContext::LayerExchange);
+            let newly_disabled: Vec<String> = self
+                .disabled_slots
+                .get(disabled_before..)
+                .unwrap_or_default()
+                .to_vec();
             // Layers whose owner the strikes drained (a self-frozen layer's
             // owner *is* the wedger) are accepted as synced, exactly like
-            // the no-enabled-owner branch above; the rest still failed.
+            // the no-enabled-owner branch above. So are layers whose wedger
+            // the strikes drained while the victim's own owner stayed
+            // enabled: the victim's `setField` failure is attributed to the
+            // freezer (a non-owner slot disabled just now), and the freeze
+            // is irreversible, so marking the snapshot synced lets later
+            // pushes proceed (each is accepted the same way via
+            // `wedged_layers`) instead of bailing every frame behind the
+            // victim — only the rest still failed.
             let mut still_failed: Vec<String> = Vec::new();
             for name in &failed {
-                if self.layer_has_enabled_owner(name) {
+                let owner_enabled = self.layer_has_enabled_owner(name);
+                let wedger_disabled = newly_disabled
+                    .iter()
+                    .any(|slot| slot != name && !slot.starts_with(&format!("{name}/")));
+                if owner_enabled && !wedger_disabled && !self.wedged_layers.contains(name) {
                     still_failed.push(name.clone());
                 } else if let Some(s) = changed.iter().find(|s| &s.name == name) {
+                    if owner_enabled && wedger_disabled && !self.wedged_layers.contains(name) {
+                        self.wedged_layers.push(name.clone());
+                    }
                     self.synced.insert(name.clone(), s.clone());
                 }
             }
@@ -2881,6 +2918,58 @@ mod tests {
             rt.push_layers().is_ok(),
             "pushes no longer bail every frame once the freezer is drained"
         );
+    }
+
+    #[test]
+    fn frozen_by_another_script_layer_is_accepted_once_the_wedger_is_disabled() {
+        let t = TempDir::new("wedgervictim");
+        t.write(
+            "models/solid.json",
+            br#"{ "solidlayer": true, "width": 100, "height": 50 }"#,
+        );
+        t.write(
+            "scene.json",
+            br#"{
+            "general": { "orthogonalprojection": { "width": 1920, "height": 1080 } },
+            "objects": [
+              { "name": "Bad", "image": "models/solid.json", "origin": "0 0 0",
+                "alpha": { "script": "let done = false; let n = 1; export function update(v) { if (!done) { done = true; Object.freeze(thisScene.getLayer('Victim')); } return ++n; }", "value": 1 } },
+              { "name": "Victim", "image": "models/solid.json", "origin": "0 0 0",
+                "scale": { "script": "let n = 1; export function update(v) { return new Vec3(++n, ++n, ++n); }", "value": "1 1 1" } } ]
+        }"#,
+        );
+        let mut rt = SceneRuntime::load(&t.vfs(), "scene.json", None, MONITOR).unwrap();
+        assert_eq!(rt.script_slots().len(), 2, "{:?}", rt.script_slots());
+        // Bad freezes Victim's layer; every host push to Victim is then
+        // rejected. The re-strike syncs must disable the wedger (Bad), not
+        // the victim's owner, and the victim layer must then be accepted as
+        // synced so pushes stop bailing and Victim keeps stepping.
+        for _ in 0..10 {
+            step(&mut rt);
+        }
+        assert!(
+            !rt.script_slots().contains(&"Bad/alpha".to_string()),
+            "the freezing wedger slot must be disabled: {:?}",
+            rt.script_slots()
+        );
+        assert!(
+            rt.script_slots().contains(&"Victim/scale".to_string()),
+            "the victim owner stays registered: {:?}",
+            rt.script_slots()
+        );
+        assert!(
+            rt.push_layers().is_ok(),
+            "pushes no longer bail every frame once the wedger is drained"
+        );
+        let before = layer(&rt, "Victim").transform.scale.x;
+        step(&mut rt);
+        assert!(
+            layer(&rt, "Victim").transform.scale.x > before,
+            "the victim script keeps stepping after the wedger drained ({} -> {})",
+            before,
+            layer(&rt, "Victim").transform.scale.x
+        );
+        assert!(rt.push_layers().is_ok(), "later pushes stay accepted");
     }
 
     #[test]

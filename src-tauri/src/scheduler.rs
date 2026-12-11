@@ -1597,17 +1597,32 @@ impl RotationScheduler {
         // restore) that re-seed the index before a forced Next is applied
         // (see `live_schedule_state`).
         {
+            // All three registries (plus the drained-note set) update under
+            // one simultaneous hold, in the exact order `live_reset_snapshot`
+            // reads them (schedules -> pending restarts -> position prev ->
+            // drained notes; `MANUAL_NOTES` is never taken here). Updating
+            // them under separate sequential locks let a snapshot acquire
+            // the schedules after the first update but read the pending /
+            // position registries before their updates — a torn mix the
+            // snapshot presents as one instant. Holding every lock across
+            // every write makes the refresh atomic to any snapshot.
             let mut live = LIVE_SCHEDULES.lock();
+            let mut pending_restarts = LIVE_PENDING_PLAYLIST_RESTARTS.lock();
+            let mut position_prev = LIVE_POSITION_PREV.lock();
+            let mut drained_notes = LIVE_DRAINED_MANUAL_NOTES.lock();
             for (id, s) in &self.monitors {
                 mirror_live_schedule_locked(&mut live, id, s);
             }
-            drop(live);
-            *LIVE_PENDING_PLAYLIST_RESTARTS.lock() = self.pending_playlist_restarts.clone();
-            *LIVE_POSITION_PREV.lock() = self
+            *pending_restarts = self.pending_playlist_restarts.clone();
+            *position_prev = self
                 .position_prev
                 .iter()
                 .map(|(id, prev)| (id.clone(), prev.clone()))
                 .collect();
+            // This tick's drained notes have now been applied by `plan` and
+            // their effects are in the registries above: clear the window
+            // mirror so it cannot outlive the authoritative state.
+            drained_notes.clear();
         }
         out
     }
@@ -1789,6 +1804,22 @@ static LIVE_PENDING_PLAYLIST_RESTARTS: Mutex<std::collections::BTreeSet<String>>
 static LIVE_POSITION_PREV: Mutex<std::collections::BTreeMap<String, (String, usize)>> =
     parking_lot::const_mutex(std::collections::BTreeMap::new());
 
+/// Manual notes drained from `MANUAL_NOTES` during the current tick (as
+/// `(monitor_id, restart_playlist)`), mirrored by
+/// [`mirror_drained_manual_note`] so `live_reset_snapshot` keeps seeing a
+/// drained note's index effect (`manual_revert_index`) between the drain and
+/// the end-of-`plan` mirror refresh, which clears the set authoritatively
+/// under the same lock order the snapshot reads (see the plan-end mirror).
+/// Without it, a drained non-restart note vanishes from `MANUAL_NOTES` with
+/// no mirror left behind and controls' forced-Next simulation loses the
+/// pending revert. `None` (global) notes are not recorded: they match
+/// PhotoApi monitors only in `plan` and carry no playlist revert here.
+/// Lock order (with the other live mirrors): `LIVE_SCHEDULES` ->
+/// `LIVE_PENDING_PLAYLIST_RESTARTS` -> `MANUAL_NOTES` -> `LIVE_POSITION_PREV`
+/// -> this set (writers hold only a subsequence, in this order).
+static LIVE_DRAINED_MANUAL_NOTES: Mutex<std::collections::BTreeSet<(String, bool)>> =
+    parking_lot::const_mutex(std::collections::BTreeSet::new());
+
 fn mirror_live_schedule_locked(
     live: &mut std::collections::BTreeMap<String, LiveScheduleMirror>,
     monitor_id: &str,
@@ -1815,21 +1846,33 @@ fn mirror_live_schedule(monitor_id: &str, s: &MonitorSchedule) {
 /// mirror refresh `controls` would see neither the queued note
 /// (`queued_playlist_restart_pending` reads `MANUAL_NOTES`) nor the
 /// deferred restart in the live mirror, and its forced-Next simulation
-/// would miss the pending first-item reset. A `None` (global Photo API)
-/// note never carries a playlist restart, so only per-monitor restart
-/// notes are mirrored here; `plan` re-mirrors authoritatively afterwards
-/// (consuming the entry for monitors it applies the restart to this tick).
+/// would miss the pending first-item reset. A drained *non-restart* note is
+/// mirrored the same way (`LIVE_DRAINED_MANUAL_NOTES`): between the drain
+/// and the plan-end mirror its revert effect (`manual_revert_index`) would
+/// otherwise vanish entirely. A `None` (global Photo API) note is not
+/// mirrored (it never carries a playlist restart or revert); `plan`
+/// re-mirrors authoritatively afterwards (consuming the entry for monitors
+/// it applies the note to this tick, and clearing the drained set).
 fn mirror_drained_manual_note(note: &ManualNote) {
-    if !note.restart_playlist {
-        return;
-    }
     let Some(monitor_id) = &note.monitor_id else {
         return;
     };
-    LIVE_PENDING_PLAYLIST_RESTARTS
-        .lock()
-        .insert(monitor_id.clone());
+    // One simultaneous hold in the snapshot's lock order (schedules ->
+    // pending restarts -> drained notes): a snapshot either sees the whole
+    // drained-note mirror or none of it, never a mix.
     let mut live = LIVE_SCHEDULES.lock();
+    let mut pending_restarts = LIVE_PENDING_PLAYLIST_RESTARTS.lock();
+    let mut drained_notes = LIVE_DRAINED_MANUAL_NOTES.lock();
+    // Record every drained note for the snapshot window (see
+    // `LIVE_DRAINED_MANUAL_NOTES`): restart notes additionally set the
+    // restart flags below, but a non-restart note's only snapshot-visible
+    // effect — the `manual_revert_index` revert — would otherwise vanish
+    // with the note until the end-of-`plan` mirror.
+    drained_notes.insert((monitor_id.clone(), note.restart_playlist));
+    if !note.restart_playlist {
+        return;
+    }
+    pending_restarts.insert(monitor_id.clone());
     if let Some(mirror) = live.get_mut(monitor_id) {
         mirror.restart_playlist_pending = true;
     }
@@ -1932,6 +1975,7 @@ pub(crate) fn live_reset_snapshot(
     let entryless = LIVE_PENDING_PLAYLIST_RESTARTS.lock();
     let queued = MANUAL_NOTES.lock();
     let position_prev = LIVE_POSITION_PREV.lock();
+    let drained_notes = LIVE_DRAINED_MANUAL_NOTES.lock();
     let live_state = live.get(monitor_id).map(|mirror| LiveScheduleState {
         playlist_index: mirror.playlist_index,
         source_changed: mirror.source != *current_source,
@@ -1951,6 +1995,15 @@ pub(crate) fn live_reset_snapshot(
         Some(id) => routed_group.iter().any(|member| member == id),
         // Global notes match Photo API monitors only in `plan`.
         None => false,
+    }) || drained_notes.iter().any(|(id, restart)| {
+        // A note drained earlier this tick (already out of `MANUAL_NOTES`)
+        // counts exactly like its queued form above until the plan-end
+        // mirror clears the drained window.
+        if id == monitor_id {
+            !restart
+        } else {
+            routed_group.iter().any(|member| member == id)
+        }
     });
     let manual_revert_index = revert_note_queued.then(|| {
         position_prev
@@ -2004,8 +2057,14 @@ fn supervisor_pending_playlist_restarts() -> std::collections::BTreeSet<String> 
 }
 
 fn clear_live_playlist_indices() {
-    LIVE_SCHEDULES.lock().clear();
-    LIVE_POSITION_PREV.lock().clear();
+    // One hold in the snapshot's lock order, so a concurrent snapshot never
+    // sees one registry cleared and the next still populated.
+    let mut _live = LIVE_SCHEDULES.lock();
+    let mut _position_prev = LIVE_POSITION_PREV.lock();
+    let mut drained_notes = LIVE_DRAINED_MANUAL_NOTES.lock();
+    _live.clear();
+    _position_prev.clear();
+    drained_notes.clear();
     // `LIVE_PENDING_PLAYLIST_RESTARTS` is deliberately preserved across a
     // supervisor restart: the new scheduler seeds its deferred restarts
     // from it (see `run_loop`), and clearing it would lose restarts the
@@ -2952,7 +3011,13 @@ async fn run_tick(
         // manual/source takeover in that tick's `plan` then discards the
         // queued change wholesale, losing the confirmed advance from the
         // database while its item is on screen.
-        let manual_current = manual_generation_current_routed(&plan, None);
+        // Confirmation checks the plan's *current* routed membership (like
+        // `execute_plan`'s post-install check), not only the stamped group
+        // generations: a routed move outside the stamped group after the
+        // post-install check must not confirm (clear `position_prev`, persist
+        // the deferred advance) a plan whose span entry has moved.
+        let current_routed = state.host.routed_entry_id(&plan.monitor_id);
+        let manual_current = manual_generation_current_routed(&plan, Some(&current_routed));
         let executed_success = executed_success(&scheduler, &plan, &outcome, manual_current);
         let monitor_id = plan.monitor_id.clone();
         note_outcome(scheduler, plan, outcome, Instant::now(), manual_current);
@@ -3007,7 +3072,11 @@ async fn run_tick(
         return;
     }
     for (plan, outcome) in execute(app, plans, clone_photos).await {
-        let manual_current = manual_generation_current_routed(&plan, None);
+        // Current routed membership, as in the detached-outcome confirmation
+        // above (and `execute_plan`'s post-install check): `None` would miss
+        // a routed move outside the stamped group landing after that check.
+        let current_routed = state.host.routed_entry_id(&plan.monitor_id);
+        let manual_current = manual_generation_current_routed(&plan, Some(&current_routed));
         let executed_success = executed_success(&scheduler, &plan, &outcome, manual_current);
         let monitor_id = plan.monitor_id.clone();
         note_outcome(scheduler, plan, outcome, Instant::now(), manual_current);
@@ -3504,6 +3573,18 @@ async fn run_plan_with_timeout(
         drop(guard);
         outcome
     });
+    // A cloned-photo `NextPhoto` (see `execute_plan`) does no drawing in this
+    // task: it only defers the draw to `execute`'s cloned-draw phase. If the
+    // pre-checks above outlive the timeout, the timeout outcome must still
+    // carry `cloned_draw` so `execute` enters that phase and draws the clone;
+    // otherwise the watcher would later queue the deferred cloned outcome as
+    // a detached *success* without any draw ever happening (the rotation is
+    // silently lost while `position_prev`/timers record it shown). The
+    // detached watcher's own outcome is then suppressed below (still-running):
+    // the cloned-draw phase's outcome is the single authoritative recording.
+    let cloned_photo = clone_photos
+        && plan.action == RotationAction::NextPhoto
+        && plan.source == WallpaperSource::PhotoApi;
     match tokio::time::timeout(PLAN_TIMEOUT, &mut task).await {
         Ok(Ok(outcome)) => outcome,
         Ok(Err(err)) => {
@@ -3516,7 +3597,11 @@ async fn run_plan_with_timeout(
             );
             // Watcher: the rotation is never cancelled, and its eventual result is fed
             // back to the scheduler (retry on failure) instead of being dropped with
-            // the JoinHandle.
+            // the JoinHandle. For a cloned-photo plan the drawn outcome is
+            // recorded by `execute`'s cloned-draw phase (entered via the
+            // `cloned_draw` timeout outcome below), so the watcher's deferred
+            // outcome is suppressed as still-running instead of recording a
+            // second (hollow success) outcome for the same rotation.
             tokio::spawn(async move {
                 let outcome = match task.await {
                     Ok(outcome) => outcome,
@@ -3528,9 +3613,26 @@ async fn run_plan_with_timeout(
                         PLAN_FAILED
                     }
                 };
+                let outcome = if cloned_photo {
+                    PlanOutcome {
+                        cloned_draw: false,
+                        still_running: true,
+                        ..PlanOutcome::default()
+                    }
+                } else {
+                    outcome
+                };
                 queue_detached_outcome(watcher_plan, outcome);
             });
-            PLAN_STILL_RUNNING
+            if cloned_photo {
+                PlanOutcome {
+                    cloned_draw: true,
+                    still_running: true,
+                    ..PlanOutcome::default()
+                }
+            } else {
+                PLAN_STILL_RUNNING
+            }
         }
     }
 }

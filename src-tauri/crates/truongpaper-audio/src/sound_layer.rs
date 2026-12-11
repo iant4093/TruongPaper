@@ -1,7 +1,9 @@
 //! `scene.json` sound layer playback via `kira` 0.9 (spec section 7.3).
 //!
-//! Sound files are resolved through the Wallpaper Engine VFS (`WallpaperVfs`), decoded with
-//! `StaticSoundData::from_cursor` and played on an `AudioManager`. Planning (mode parsing, file
+//! Sound files are resolved through the Wallpaper Engine VFS (`WallpaperVfs`), decoded with a
+//! manually capped symphonia packet loop (mirroring kira's `from_cursor` conversion, but
+//! charging/aborting each decoded packet against the decoded-size budget BEFORE its frames
+//! are appended) and played on an `AudioManager`. Planning (mode parsing, file
 //! selection, VFS reads, volume math) is pure and separate from playback so it can be tested
 //! without an audio device; the player is generic over the kira backend for the same reason.
 
@@ -9,6 +11,7 @@ use kira::manager::backend::{Backend, DefaultBackend};
 use kira::manager::{AudioManager, AudioManagerSettings};
 use kira::sound::static_sound::{StaticSoundData, StaticSoundHandle};
 use kira::tween::Tween;
+use kira::Frame;
 use rand::seq::SliceRandom;
 use rand::Rng;
 use std::collections::HashMap;
@@ -102,38 +105,153 @@ fn le16(b: &[u8]) -> u16 {
     u16::from_le_bytes([b[0], b[1]])
 }
 
+/// Length of a leading ID3v2 tag (10-byte header + synchsafe size +
+/// optional 10-byte footer), or 0 when the stream does not start with
+/// one. Symphonia's probe treats ID3v2 as chained METADATA: it strips the
+/// tag and then searches for the audio format after it, so an ID3-prefixed
+/// FLAC/OGG starts decoding fine — recognition must strip the tag the
+/// same way instead of falling through to the `encoded * 8` fallback (or,
+/// for MP3, the `u64::MAX` stall verdict) at offset 0.
+fn id3v2_tag_len(bytes: &[u8]) -> usize {
+    if !bytes.starts_with(b"ID3") || bytes.len() < 10 {
+        return 0;
+    }
+    let size = ((bytes[6] as usize & 0x7F) << 21)
+        + ((bytes[7] as usize & 0x7F) << 14)
+        + ((bytes[8] as usize & 0x7F) << 7)
+        + (bytes[9] as usize & 0x7F);
+    let mut end = 10 + size;
+    if bytes[5] & 0x10 != 0 {
+        end += 10; // footer present flag
+    }
+    end.min(bytes.len())
+}
+
+/// Container kinds the symphonia probe can locate by signature search.
+#[derive(Clone, Copy, PartialEq)]
+enum ProbeKind {
+    Flac,
+    Ogg,
+    Wav,
+    Aiff,
+    Mp3,
+}
+
+/// Earliest probe-visible container signature starting within symphonia's
+/// 1 MiB probe search window (`PROBE_SEARCH_LIMIT` in symphonia-core:
+/// the probe scans byte-by-byte for a registered marker and instantiates
+/// that format reader at the marker, so a 256 KiB-1 MiB junk prefix before
+/// `fLaC`/`OggS`/an MPEG sync still decodes). MP3 candidates must be valid
+/// Layer III frame headers (a superset of the probe's 2-byte sync markers
+/// that also passes bitrate/sample-rate validation). RIFF/FORM count only
+/// with their WAVE/AIFF subtype at +8.
+fn probe_window_marker(slice: &[u8]) -> Option<(usize, ProbeKind)> {
+    const PROBE_SEARCH_LIMIT: usize = 1024 * 1024;
+    let limit = slice.len().min(PROBE_SEARCH_LIMIT);
+    let find = |needle: &[u8]| -> Option<usize> {
+        let end = limit.saturating_add(needle.len() - 1).min(slice.len());
+        slice[..end]
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .filter(|&pos| pos < limit)
+    };
+    let mut best: Option<(usize, ProbeKind)> = None;
+    let mut consider = |cand: Option<(usize, ProbeKind)>| {
+        if let Some(c) = cand {
+            if best.is_none_or(|(off, _)| c.0 < off) {
+                best = Some(c);
+            }
+        }
+    };
+    consider(find(b"fLaC").map(|o| (o, ProbeKind::Flac)));
+    consider(find(b"OggS").map(|o| (o, ProbeKind::Ogg)));
+    if let Some(o) = find(b"RIFF") {
+        if slice.get(o + 8..o + 12) == Some(b"WAVE") {
+            consider(Some((o, ProbeKind::Wav)));
+        }
+    }
+    if let Some(o) = find(b"FORM") {
+        if slice.get(o + 8..o + 12) == Some(b"AIFF") {
+            consider(Some((o, ProbeKind::Aiff)));
+        }
+    }
+    if let Some(o) = (0..limit).find(|&o| mp3_frame_header(slice, o).is_some()) {
+        consider(Some((o, ProbeKind::Mp3)));
+    }
+    best
+}
+
 /// Upper bound on the decoded frames size (in bytes) for an encoded sound,
 /// estimated BEFORE any decode from the container header/bytes, so a
-/// <=32 MiB low-bitrate file cannot expand to multi-GB frames inside
-/// `StaticSoundData::from_cursor` before the per-sound cap is consulted.
-/// WAV/MP3/FLAC bounds are exact frame counts; OGG/MP4 resolve duration
-/// from the container; AIFF reads its COMM/SSND counts. Unrecognized
-/// containers fall back to `encoded * 8` (the expansion ceiling of
-/// uncompressed PCM at 1 byte/sample — recognized compressed containers
-/// above never reach the fallback).
+/// <=32 MiB low-bitrate file cannot expand to multi-GB frames inside a
+/// decode before the per-sound cap is consulted. WAV/MP3/FLAC bounds are
+/// exact frame counts; OGG/MP4 resolve duration from the container; AIFF
+/// reads its COMM/SSND counts. Recognition mirrors symphonia's probe: a
+/// leading ID3v2 tag is stripped first, then the container signature must
+/// sit at offset 0 or within the probe's 1 MiB search window (junk-prefix
+/// bytes are charged as input bytes on top of the bound computed from the
+/// signature offset). Unrecognized containers fall back to `encoded * 8`
+/// (the expansion ceiling of uncompressed PCM at 1 byte/sample —
+/// recognized compressed containers above never reach the fallback, and
+/// no probe-visible signature in the window means the decoder's probe
+/// fails before expanding anything).
 fn decoded_size_bound(bytes: &[u8]) -> u64 {
-    if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WAVE") {
-        if let Some(bound) = wav_decoded_bound(bytes) {
-            return bound;
+    let start = id3v2_tag_len(bytes);
+    let slice = &bytes[start..];
+    let prefix = start as u64;
+    let fallback = (bytes.len() as u64).saturating_mul(DECODED_FRAME_BYTES);
+    if slice.starts_with(b"RIFF") && slice.get(8..12) == Some(b"WAVE") {
+        if let Some(bound) = wav_decoded_bound(slice) {
+            return bound.saturating_add(prefix);
         }
-    } else if bytes.starts_with(b"FORM") && bytes.get(8..12) == Some(b"AIFF") {
-        if let Some(bound) = aiff_decoded_bound(bytes) {
-            return bound;
+    } else if slice.starts_with(b"FORM") && slice.get(8..12) == Some(b"AIFF") {
+        if let Some(bound) = aiff_decoded_bound(slice) {
+            return bound.saturating_add(prefix);
         }
-    } else if bytes.starts_with(b"fLaC") {
+    } else if slice.starts_with(b"fLaC") {
         // Recognized compressed container: unparseable/unknown-length
         // headers fail closed instead of reaching the PCM fallback (a
         // crafted endless stream would otherwise be bounded by *8 while
         // expanding far past it).
-        return flac_decoded_bound(bytes).unwrap_or(u64::MAX);
-    } else if bytes.starts_with(b"OggS") {
-        return ogg_decoded_bound(bytes).unwrap_or(u64::MAX);
-    } else if bytes.len() >= 8 && &bytes[4..8] == b"ftyp" {
-        return mp4_decoded_bound(bytes).unwrap_or(u64::MAX);
-    } else if let Some(bound) = mp3_decoded_bound(bytes) {
-        return bound;
+        return flac_decoded_bound(slice)
+            .map(|b| b.saturating_add(prefix))
+            .unwrap_or(u64::MAX);
+    } else if slice.starts_with(b"OggS") {
+        return ogg_decoded_bound(slice)
+            .map(|b| b.saturating_add(prefix))
+            .unwrap_or(u64::MAX);
+    } else if slice.len() >= 8 && &slice[4..8] == b"ftyp" {
+        return mp4_decoded_bound(slice)
+            .map(|b| b.saturating_add(prefix))
+            .unwrap_or(u64::MAX);
     }
-    (bytes.len() as u64).saturating_mul(DECODED_FRAME_BYTES)
+    // Probe-window search: earliest signature within 1 MiB (mirrors the
+    // symphonia probe, which would find and decode from that offset).
+    if let Some((offset, kind)) = probe_window_marker(slice) {
+        let sub = &slice[offset..];
+        let charge = prefix.saturating_add(offset as u64);
+        return match kind {
+            ProbeKind::Flac => flac_decoded_bound(sub)
+                .map(|b| b.saturating_add(charge))
+                .unwrap_or(u64::MAX),
+            ProbeKind::Ogg => ogg_decoded_bound(sub)
+                .map(|b| b.saturating_add(charge))
+                .unwrap_or(u64::MAX),
+            ProbeKind::Mp3 => mp3_decoded_bound(sub)
+                .map(|b| b.saturating_add(charge))
+                .unwrap_or(u64::MAX),
+            ProbeKind::Wav => wav_decoded_bound(sub)
+                .map(|b| b.saturating_add(charge))
+                .unwrap_or(fallback),
+            ProbeKind::Aiff => aiff_decoded_bound(sub)
+                .map(|b| b.saturating_add(charge))
+                .unwrap_or(fallback),
+        };
+    }
+    if let Some(bound) = mp3_decoded_bound(slice) {
+        return bound.saturating_add(prefix);
+    }
+    fallback
 }
 
 fn wav_decoded_bound(bytes: &[u8]) -> Option<u64> {
@@ -630,10 +748,15 @@ fn mp3_frame_header(bytes: &[u8], pos: usize) -> Option<(usize, u64)> {
 }
 
 /// MP3 bound by walking frame headers (slice-only, no allocation): exact
-/// total samples when the walk reaches EOF (allowing a <=512 B trailing
-/// ID3v1 tag); a walk that stalls mid-stream refuses at `u64::MAX` -- the
-/// frames after the stall would otherwise be uncounted (crafted VBR with
-/// a high-bitrate first frame followed by a long low-bitrate tail).
+/// total samples over every frame header found. The walk RESYNCS like the
+/// symphonia demuxer: junk between frames (embedded tags, padding, a
+/// false sync) is scanned past byte-by-byte for the next valid header
+/// instead of stalling — a stall used to refuse at `u64::MAX` and discard
+/// legitimate layers whose sync the strict walk lost, while counting only
+/// ever OVER-counts a false sync (the safe direction, backed by the
+/// capped streaming decode). The walk refuses at `u64::MAX` as soon as the
+/// counted samples bust the per-sound cap (crafted VBR with a
+/// high-bitrate first frame followed by a long low-bitrate tail).
 fn mp3_decoded_bound(bytes: &[u8]) -> Option<u64> {
     // Skip an ID3v2 tag, then scan a bounded prefix for the first sync.
     let mut start = 0usize;
@@ -656,8 +779,7 @@ fn mp3_decoded_bound(bytes: &[u8]) -> Option<u64> {
         return None;
     }
     let mut samples: u64 = 0;
-    let mut reached_eof = false;
-    while pos < bytes.len() {
+    while pos + 4 <= bytes.len() {
         match mp3_frame_header(bytes, pos) {
             Some((frame_len, frame_samples)) => {
                 samples = samples.saturating_add(frame_samples);
@@ -668,20 +790,13 @@ fn mp3_decoded_bound(bytes: &[u8]) -> Option<u64> {
                     Some(next) if next > pos => pos = next,
                     _ => break,
                 }
-                if pos >= bytes.len() {
-                    reached_eof = true;
-                    break;
-                }
             }
-            None => break,
+            // Resync: byte-scan to the next valid frame header (like the
+            // demuxer), so junk/tags between frames do not stall the walk.
+            None => pos += 1,
         }
     }
-    let remaining = bytes.len().saturating_sub(pos);
-    if reached_eof || remaining <= 512 {
-        Some(samples.saturating_mul(DECODED_FRAME_BYTES))
-    } else {
-        Some(u64::MAX)
-    }
+    Some(samples.saturating_mul(DECODED_FRAME_BYTES))
 }
 
 fn fnv1a64(bytes: &[u8]) -> u64 {
@@ -965,6 +1080,128 @@ pub struct SceneSoundPlayer<B: Backend = DefaultBackend> {
     /// When the current pause began (inter-delay `next_at` deadlines shift by the
     /// paused duration on resume, so delays freeze instead of elapsing while paused).
     paused_since: Option<std::time::Instant>,
+}
+
+/// Appends one decoded packet's samples to `out` as kira stereo frames,
+/// mirroring kira's `load_frames_from_buffer` conversion (mono duplicated,
+/// stereo paired, anything else unsupported).
+fn append_decoded_frames<S>(
+    buffer: &symphonia::core::audio::AudioBuffer<S>,
+    out: &mut Vec<Frame>,
+) -> Result<(), String>
+where
+    S: symphonia::core::sample::Sample,
+    f32: symphonia::core::conv::FromSample<S>,
+{
+    use symphonia::core::{audio::Signal, conv::IntoSample};
+    match buffer.spec().channels.count() {
+        1 => {
+            out.extend(
+                buffer
+                    .chan(0)
+                    .iter()
+                    .map(|sample| Frame::from_mono((*sample).into_sample())),
+            );
+            Ok(())
+        }
+        2 => {
+            out.extend(
+                buffer
+                    .chan(0)
+                    .iter()
+                    .zip(buffer.chan(1).iter())
+                    .map(|(left, right)| Frame::new((*left).into_sample(), (*right).into_sample())),
+            );
+            Ok(())
+        }
+        _ => Err("unsupported channel configuration".to_string()),
+    }
+}
+
+/// Decodes `bytes` with a symphonia packet loop that charges every decoded
+/// packet's frames against `max_decoded_bytes` BEFORE converting/appending
+/// them, aborting (and dropping all frames) the moment the budget would be
+/// exceeded. This mirrors kira's `StaticSoundData::from_cursor` (same
+/// probe/codec selection and frame conversion) except the retained frames
+/// Vec is bounded packet-by-packet, so a forged-granule OGG (or any stream
+/// whose pre-decode bound undershot) cannot expand multi-GB before the
+/// per-sound cap is consulted — memory stays within the budget plus one
+/// decoded packet's buffer regardless of the encoded expansion ratio.
+fn decode_sound_capped(
+    bytes: &std::sync::Arc<[u8]>,
+    max_decoded_bytes: u64,
+) -> Result<StaticSoundData, String> {
+    use symphonia::core::{
+        audio::AudioBufferRef, errors::Error as SymphoniaError, io::MediaSourceStream,
+    };
+    let probe = symphonia::default::get_probe();
+    let codecs = symphonia::default::get_codecs();
+    let mss = MediaSourceStream::new(Box::new(Cursor::new(bytes.clone())), Default::default());
+    let mut format_reader = probe
+        .format(
+            &Default::default(),
+            mss,
+            &Default::default(),
+            &Default::default(),
+        )
+        .map_err(|e| e.to_string())?
+        .format;
+    let (track_id, sample_rate, mut decoder) = {
+        let track = format_reader
+            .default_track()
+            .ok_or_else(|| "no default track".to_string())?;
+        let sample_rate = track
+            .codec_params
+            .sample_rate
+            .ok_or_else(|| "unknown sample rate".to_string())?;
+        let decoder = codecs
+            .make(&track.codec_params, &Default::default())
+            .map_err(|e| e.to_string())?;
+        (track.id, sample_rate, decoder)
+    };
+    let mut frames: Vec<Frame> = Vec::new();
+    let mut decoded_bytes: u64 = 0;
+    loop {
+        match format_reader.next_packet() {
+            Ok(packet) => {
+                if packet.track_id() != track_id {
+                    continue;
+                }
+                let buffer = decoder.decode(&packet).map_err(|e| e.to_string())?;
+                let packet_bytes = (buffer.frames() as u64).saturating_mul(DECODED_FRAME_BYTES);
+                if decoded_bytes.saturating_add(packet_bytes) > max_decoded_bytes {
+                    return Err(format!(
+                        "decoded frames would exceed the {max_decoded_bytes}-byte budget"
+                    ));
+                }
+                decoded_bytes = decoded_bytes.saturating_add(packet_bytes);
+                match &buffer {
+                    AudioBufferRef::U8(b) => append_decoded_frames(b, &mut frames)?,
+                    AudioBufferRef::U16(b) => append_decoded_frames(b, &mut frames)?,
+                    AudioBufferRef::U24(b) => append_decoded_frames(b, &mut frames)?,
+                    AudioBufferRef::U32(b) => append_decoded_frames(b, &mut frames)?,
+                    AudioBufferRef::S8(b) => append_decoded_frames(b, &mut frames)?,
+                    AudioBufferRef::S16(b) => append_decoded_frames(b, &mut frames)?,
+                    AudioBufferRef::S24(b) => append_decoded_frames(b, &mut frames)?,
+                    AudioBufferRef::S32(b) => append_decoded_frames(b, &mut frames)?,
+                    AudioBufferRef::F32(b) => append_decoded_frames(b, &mut frames)?,
+                    AudioBufferRef::F64(b) => append_decoded_frames(b, &mut frames)?,
+                }
+            }
+            Err(SymphoniaError::IoError(error))
+                if error.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                break;
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Ok(StaticSoundData {
+        sample_rate,
+        frames: frames.into(),
+        settings: Default::default(),
+        slice: None,
+    })
 }
 
 impl SceneSoundPlayer<DefaultBackend> {
@@ -1307,7 +1544,9 @@ impl<B: Backend> SceneSoundPlayer<B> {
 
     /// Decodes (or reuses) the shared decoded form of one encoded file:
     /// first the pre-decode size bound ([`decoded_size_bound`]) rejects
-    /// over-cap expansions BEFORE any decode allocation, then the cache
+    /// over-cap expansions BEFORE any decode allocation, then a capped
+    /// streaming decode ([`decode_sound_capped`]) charges each packet
+    /// before appending it, then the cache
     /// returns the one shared `StaticSoundData` per distinct encoded file
     /// (keyed by content, with an arc-pointer fast path), charging the
     /// player's aggregate decoded budget once per distinct sound. The
@@ -1350,7 +1589,11 @@ impl<B: Backend> SceneSoundPlayer<B> {
             self.remember_decoded_ptr(ptr_key, bytes, key);
             return Some(data);
         }
-        let sound_data = match StaticSoundData::from_cursor(Cursor::new(bytes.clone())) {
+        // Capped streaming decode (not kira's unbounded `from_cursor`):
+        // each packet's frames are charged against the per-sound budget
+        // before being appended, so an undershot pre-decode bound still
+        // cannot retain multi-GB frames.
+        let sound_data = match decode_sound_capped(bytes, MAX_DECODED_SOUND_BYTES) {
             Ok(d) => d,
             Err(e) => {
                 tracing::warn!("Sound layer '{object_name}': cannot decode {path}: {e}");
@@ -2189,11 +2432,19 @@ mod tests {
             mp3.extend_from_slice(&frame);
         }
         assert_eq!(decoded_size_bound(&mp3), 100 * 1152 * 8);
-        // A walk stalling mid-stream (garbage after valid frames) refuses
-        // rather than undercounting the uncounted tail.
+        // Garbage after valid frames: the walk resyncs (demuxer-like) and
+        // counts only real frames — symphonia ends the stream at the
+        // garbage, so the counted frames are the whole decode. (The old
+        // stall-to-MAX verdict discarded legitimate layers over trailing
+        // junk/tags.)
         let mut stalled = mp3.clone();
         stalled.extend_from_slice(&vec![0x01u8; 8192]);
-        assert_eq!(decoded_size_bound(&stalled), u64::MAX);
+        assert_eq!(decoded_size_bound(&stalled), 100 * 1152 * 8);
+        // Junk BETWEEN frames likewise resyncs to the frames after it.
+        let mut with_gap = mp3.clone();
+        with_gap.extend_from_slice(&vec![0x01u8; 4096]);
+        with_gap.extend_from_slice(&mp3);
+        assert_eq!(decoded_size_bound(&with_gap), 200 * 1152 * 8);
         // Enough frames to bust the per-sound cap refuse during the walk.
         let mut huge = Vec::new();
         for _ in 0..30_000 {
@@ -2345,6 +2596,67 @@ mod tests {
         // Encoded size whose ratio charge busts the decoded cap rejects.
         let huge = ogg_page(1, 3_000_000);
         assert!(decoded_size_bound(&huge) > MAX_DECODED_SOUND_BYTES);
+    }
+
+    #[test]
+    fn junk_prefix_and_id3_are_recognised_like_the_probe() {
+        // ID3v2 helper: header + synchsafe size + payload of `payload` bytes.
+        fn id3_prefix(payload: usize) -> Vec<u8> {
+            let mut b = b"ID3".to_vec();
+            b.extend_from_slice(&[3, 0, 0]);
+            b.push(((payload >> 21) & 0x7F) as u8);
+            b.push(((payload >> 14) & 0x7F) as u8);
+            b.push(((payload >> 7) & 0x7F) as u8);
+            b.push((payload & 0x7F) as u8);
+            b.extend(vec![0u8; payload]);
+            b
+        }
+        // FLAC with a verified STREAMINFO total of 1_000_000.
+        let mut flac = b"fLaC".to_vec();
+        flac.extend_from_slice(&[0, 0, 0, 34]);
+        let mut streaminfo = vec![0u8; 34];
+        streaminfo[14..18].copy_from_slice(&1_000_000u32.to_be_bytes());
+        flac.extend_from_slice(&streaminfo);
+        let flac_bound = 1_000_000 * 8;
+        // 512 KiB junk prefix: symphonia's probe finds fLaC within its
+        // 1 MiB search window, so the FLAC bound (not encoded*8) applies,
+        // with the junk charged as input bytes.
+        let mut junky = vec![0u8; 512 * 1024];
+        junky.extend_from_slice(&flac);
+        assert_eq!(
+            decoded_size_bound(&junky),
+            flac_bound + 512 * 1024,
+            "junk-prefixed FLAC bound from the signature offset"
+        );
+        // ID3-prefixed FLAC: tag stripped, recognition retries at offset.
+        let id3 = id3_prefix(100);
+        let mut tagged = id3.clone();
+        tagged.extend_from_slice(&flac);
+        assert_eq!(
+            decoded_size_bound(&tagged),
+            flac_bound + id3.len() as u64,
+            "ID3-prefixed FLAC bound with tag charged"
+        );
+        // Junk-prefixed MP3 (sync after 300 KiB of zeros): probe-window
+        // recognition counts the frames from the sync offset.
+        let mut mp3_frame = vec![0u8; 384];
+        mp3_frame[..4].copy_from_slice(&[0xFF, 0xFB, 0x94, 0x00]);
+        let mut junk_mp3 = vec![0u8; 300 * 1024];
+        for _ in 0..10 {
+            junk_mp3.extend_from_slice(&mp3_frame);
+        }
+        assert_eq!(decoded_size_bound(&junk_mp3), 10 * 1152 * 8 + 300 * 1024);
+    }
+
+    #[test]
+    fn capped_decode_aborts_over_budget_and_decodes_within_it() {
+        let bytes: std::sync::Arc<[u8]> = std::sync::Arc::from(wav_bytes(8000));
+        // 8000 frames * 8 B = 64000 > budget: aborts during the packet loop
+        // instead of retaining past the cap.
+        assert!(decode_sound_capped(&bytes, 1000 * 8).is_err());
+        let ok = decode_sound_capped(&bytes, MAX_DECODED_SOUND_BYTES).unwrap();
+        assert_eq!(ok.sample_rate, 8000);
+        assert_eq!(ok.frames.len(), 8000);
     }
 
     #[test]

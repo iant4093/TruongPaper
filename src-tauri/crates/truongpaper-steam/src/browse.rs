@@ -3,7 +3,10 @@
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 
 use crate::{WorkshopPreview, WALLPAPER_ENGINE_APP_ID};
 
@@ -528,10 +531,18 @@ struct ForeignHtmlStack {
     counts: HashMap<usize, HashMap<String, usize>>,
     depth_totals: HashMap<usize, usize>,
     depths_sorted: bool,
+    /// Any-other end tags proven blocked by a SPECIAL element above their
+    /// match, keyed by (segment depth, tag). Cleared on EVERY stack
+    /// mutation (push/pop/truncate), so a verdict is only reused while the
+    /// stack is unchanged — the repeated-unmatched-end-tag attack (no
+    /// mutation between repeats) then costs one hash lookup, not a full
+    /// segment rescan with a linear SPECIAL lookup per element.
+    special_blocked: HashSet<(usize, String)>,
 }
 
 impl ForeignHtmlStack {
     fn push_entry(&mut self, name: String, depth: usize) {
+        self.special_blocked.clear();
         if self.depths.last().is_some_and(|&d| d > depth) {
             self.depths_sorted = false;
         }
@@ -576,6 +587,7 @@ impl ForeignHtmlStack {
     }
 
     fn pop_entry(&mut self) -> Option<String> {
+        self.special_blocked.clear();
         let name = self.open.pop()?;
         let depth = self.depths.pop().expect("depths parallel to open");
         Self::uncount_in(&mut self.counts, &mut self.depth_totals, &name, depth);
@@ -586,6 +598,7 @@ impl ForeignHtmlStack {
         if new_len >= self.open.len() {
             return;
         }
+        self.special_blocked.clear();
         // Disjoint field borrows: `open`/`depths` read while the indexes
         // are mutated, one removed entry at a time.
         for idx in new_len..self.open.len() {
@@ -652,6 +665,84 @@ impl ForeignHtmlStack {
             None
         }
     }
+}
+
+/// Per-name occurrence counts for the foreign-root stack (`foreign_stack`):
+/// existence of an end-tag match is an O(1) lookup here, so the repeated
+/// unmatched-end-tag scan (`</math>` after 400k `<svg>`) never rescans.
+/// The nearest-match `rposition` runs only when the name is present.
+fn foreign_name_count_inc(counts: &mut HashMap<String, usize>, name: &str) {
+    *counts.entry(name.to_string()).or_insert(0) += 1;
+}
+
+fn foreign_name_count_dec(counts: &mut HashMap<String, usize>, name: &str) {
+    if let Some(count) = counts.get_mut(name) {
+        *count -= 1;
+        if *count == 0 {
+            counts.remove(name);
+        }
+    }
+}
+
+fn foreign_stack_push(stack: &mut Vec<String>, counts: &mut HashMap<String, usize>, name: String) {
+    foreign_name_count_inc(counts, &name);
+    stack.push(name);
+}
+
+#[allow(dead_code)]
+fn foreign_stack_pop(
+    stack: &mut Vec<String>,
+    counts: &mut HashMap<String, usize>,
+) -> Option<String> {
+    let name = stack.pop()?;
+    foreign_name_count_dec(counts, &name);
+    Some(name)
+}
+
+fn foreign_stack_truncate(
+    stack: &mut Vec<String>,
+    counts: &mut HashMap<String, usize>,
+    new_len: usize,
+) {
+    if new_len >= stack.len() {
+        return;
+    }
+    for name in &stack[new_len..] {
+        foreign_name_count_dec(counts, name);
+    }
+    stack.truncate(new_len);
+}
+
+fn foreign_elem_push(
+    stack: &mut Vec<(String, u8, String)>,
+    counts: &mut HashMap<String, usize>,
+    entry: (String, u8, String),
+) {
+    foreign_name_count_inc(counts, &entry.0);
+    stack.push(entry);
+}
+
+fn foreign_elem_pop(
+    stack: &mut Vec<(String, u8, String)>,
+    counts: &mut HashMap<String, usize>,
+) -> Option<(String, u8, String)> {
+    let entry = stack.pop()?;
+    foreign_name_count_dec(counts, &entry.0);
+    Some(entry)
+}
+
+fn foreign_elem_truncate(
+    stack: &mut Vec<(String, u8, String)>,
+    counts: &mut HashMap<String, usize>,
+    new_len: usize,
+) {
+    if new_len >= stack.len() {
+        return;
+    }
+    for entry in &stack[new_len..] {
+        foreign_name_count_dec(counts, &entry.0);
+    }
+    stack.truncate(new_len);
 }
 
 fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
@@ -823,6 +914,11 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         // processed as HTML), while raw-text gating on the svg/math stack
         // alone stays on the safe side.
         let mut foreign_stack: Vec<String> = Vec::new();
+        // Per-name existence indexes for both foreign stacks (see
+        // `foreign_name_count_inc`): unmatched end tags are decided in
+        // O(1) instead of rescanning the whole stack per tag.
+        let mut foreign_counts: HashMap<String, usize> = HashMap::new();
+        let mut foreign_elem_counts: HashMap<String, usize> = HashMap::new();
         // Foreign elements currently open inside the foreign content
         // (svg/math roots plus their foreign descendants, e.g. `g`,
         // `circle`, `foreignObject`): the top is the current foreign node,
@@ -1119,6 +1215,13 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             if !stack.seg_has(depth, tag) {
                 return false;
             }
+            // Repeated blocked verdicts (match below a SPECIAL element,
+            // e.g. `</b>` with a `div` under 300k spans): the cache is
+            // cleared by every stack mutation, so a hit here is exact for
+            // the current stack and skips the rescan entirely.
+            if stack.special_blocked.contains(&(depth, tag.to_string())) {
+                return false;
+            }
             let start = stack.segment_start(depth);
             let mut idx = stack.open.len();
             while idx > start {
@@ -1127,7 +1230,10 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                     stack.truncate(idx);
                     return true;
                 }
-                if special.contains(&stack.open[idx].as_str()) {
+                // `special` is the sorted SPECIAL_HTML_TAGS table at every
+                // call site: binary search instead of a linear scan.
+                if special.binary_search(&stack.open[idx].as_str()).is_ok() {
+                    stack.special_blocked.insert((depth, tag.to_string()));
                     return false;
                 }
             }
@@ -1141,19 +1247,23 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         // popped roots are truncated with them.
         fn pop_foreign_ancestors_for_breakout(
             foreign_stack: &mut Vec<String>,
+            foreign_counts: &mut HashMap<String, usize>,
             foreign_elem_stack: &mut Vec<(String, u8, String)>,
+            foreign_elem_counts: &mut HashMap<String, usize>,
             foreign_html_stack: &mut ForeignHtmlStack,
         ) {
             while let Some((name, kind, _)) = foreign_elem_stack.last().cloned() {
                 if kind != 0 {
                     break;
                 }
-                foreign_elem_stack.pop();
+                foreign_elem_pop(foreign_elem_stack, foreign_elem_counts);
                 if name == "svg" || name == "math" {
                     if foreign_stack.last().is_some_and(|n| n == &name) {
-                        foreign_stack.pop();
-                    } else if let Some(pos) = foreign_stack.iter().rposition(|n| n == &name) {
-                        foreign_stack.truncate(pos);
+                        foreign_stack_pop(foreign_stack, foreign_counts);
+                    } else if foreign_counts.contains_key(&name) {
+                        if let Some(pos) = foreign_stack.iter().rposition(|n| n == &name) {
+                            foreign_stack_truncate(foreign_stack, foreign_counts, pos);
+                        }
                     }
                 }
             }
@@ -1805,8 +1915,16 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                             } else {
                                                 tname.clone()
                                             };
-                                            foreign_stack.push(tname.clone());
-                                            foreign_elem_stack.push((tname.clone(), 0, actual_ns));
+                                            foreign_stack_push(
+                                                &mut foreign_stack,
+                                                &mut foreign_counts,
+                                                tname.clone(),
+                                            );
+                                            foreign_elem_push(
+                                                &mut foreign_elem_stack,
+                                                &mut foreign_elem_counts,
+                                                (tname.clone(), 0, actual_ns),
+                                            );
                                         }
                                     } else if !foreign_stack.is_empty() {
                                         // Element inside foreign content in
@@ -1854,7 +1972,9 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                             if breakout && !below_html && !at_integration {
                                                 pop_foreign_ancestors_for_breakout(
                                                     &mut foreign_stack,
+                                                    &mut foreign_counts,
                                                     &mut foreign_elem_stack,
+                                                    &mut foreign_elem_counts,
                                                     &mut foreign_html_stack,
                                                 );
                                             }
@@ -1925,11 +2045,11 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                                 });
                                             let kind =
                                                 integration_kind(&parent_ns, &tname, encoding_html);
-                                            foreign_elem_stack.push((
-                                                tname.clone(),
-                                                kind,
-                                                parent_ns,
-                                            ));
+                                            foreign_elem_push(
+                                                &mut foreign_elem_stack,
+                                                &mut foreign_elem_counts,
+                                                (tname.clone(), kind, parent_ns),
+                                            );
                                         }
                                     } else if tname == "script" {
                                         template_nested = "script".to_string();
@@ -1961,21 +2081,33 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                         // scanner (per-root): ignored while an
                                         // HTML element of THIS root's subtree
                                         // is open inside it.
-                                        if let Some(pos) =
-                                            foreign_stack.iter().rposition(|n| n == &tname)
-                                        {
-                                            if !foreign_html_stack.has_depth(pos + 1) {
-                                                if let Some(hpos) =
-                                                    foreign_html_stack.first_depth_gt(pos)
-                                                {
-                                                    foreign_html_stack.truncate(hpos);
-                                                }
-                                                foreign_stack.truncate(pos);
-                                                if let Some(pos) = foreign_elem_stack
-                                                    .iter()
-                                                    .rposition(|(n, _, _)| n == &tname)
-                                                {
-                                                    foreign_elem_stack.truncate(pos);
+                                        if foreign_counts.contains_key(&tname) {
+                                            if let Some(pos) =
+                                                foreign_stack.iter().rposition(|n| n == &tname)
+                                            {
+                                                if !foreign_html_stack.has_depth(pos + 1) {
+                                                    if let Some(hpos) =
+                                                        foreign_html_stack.first_depth_gt(pos)
+                                                    {
+                                                        foreign_html_stack.truncate(hpos);
+                                                    }
+                                                    foreign_stack_truncate(
+                                                        &mut foreign_stack,
+                                                        &mut foreign_counts,
+                                                        pos,
+                                                    );
+                                                    if foreign_elem_counts.contains_key(&tname) {
+                                                        if let Some(pos) = foreign_elem_stack
+                                                            .iter()
+                                                            .rposition(|(n, _, _)| n == &tname)
+                                                        {
+                                                            foreign_elem_truncate(
+                                                                &mut foreign_elem_stack,
+                                                                &mut foreign_elem_counts,
+                                                                pos,
+                                                            );
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
@@ -1992,7 +2124,11 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                             .iter()
                                             .rposition(|(n, _, _)| n == "template")
                                         {
-                                            foreign_elem_stack.truncate(base + pos);
+                                            foreign_elem_truncate(
+                                                &mut foreign_elem_stack,
+                                                &mut foreign_elem_counts,
+                                                base + pos,
+                                            );
                                         } else {
                                             template_depth -= 1;
                                         }
@@ -2017,7 +2153,9 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                         {
                                             pop_foreign_ancestors_for_breakout(
                                                 &mut foreign_stack,
+                                                &mut foreign_counts,
                                                 &mut foreign_elem_stack,
+                                                &mut foreign_elem_counts,
                                                 &mut foreign_html_stack,
                                             );
                                             if tname == "p" {
@@ -2040,11 +2178,17 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                                 && tname != "p"
                                                 && !below_now
                                             {
-                                                if let Some(pos) = foreign_elem_stack
-                                                    .iter()
-                                                    .rposition(|(n, _, _)| n == &tname)
-                                                {
-                                                    foreign_elem_stack.truncate(pos);
+                                                if foreign_elem_counts.contains_key(&tname) {
+                                                    if let Some(pos) = foreign_elem_stack
+                                                        .iter()
+                                                        .rposition(|(n, _, _)| n == &tname)
+                                                    {
+                                                        foreign_elem_truncate(
+                                                            &mut foreign_elem_stack,
+                                                            &mut foreign_elem_counts,
+                                                            pos,
+                                                        );
+                                                    }
                                                 }
                                             }
                                         }
@@ -2101,12 +2245,24 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                             // Pop the matched FOREIGN template element (and
                             // anything above it): the HTML template stays
                             // open, and the end tag is consumed as a tag.
-                            foreign_elem_stack.truncate(base + pos);
+                            foreign_elem_truncate(
+                                &mut foreign_elem_stack,
+                                &mut foreign_elem_counts,
+                                base + pos,
+                            );
                             i = skip_tag_tail(i + raw_end.len());
                             continue;
                         }
-                        foreign_elem_stack.truncate(template_foreign_base);
-                        foreign_stack.truncate(template_root_base);
+                        foreign_elem_truncate(
+                            &mut foreign_elem_stack,
+                            &mut foreign_elem_counts,
+                            template_foreign_base,
+                        );
+                        foreign_stack_truncate(
+                            &mut foreign_stack,
+                            &mut foreign_counts,
+                            template_root_base,
+                        );
                         let html_keep = foreign_html_stack
                             .first_depth_gt(template_root_base)
                             .unwrap_or_else(|| foreign_html_stack.open.len());
@@ -2233,17 +2389,31 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                             // current node is foreign: while an HTML element
                             // of THIS root's subtree is still open, this end
                             // tag is ignored and the root stays open.
-                            if let Some(pos) = foreign_stack.iter().rposition(|n| n == &tag_name) {
-                                if !foreign_html_stack.has_depth(pos + 1) {
-                                    if let Some(hpos) = foreign_html_stack.first_depth_gt(pos) {
-                                        foreign_html_stack.truncate(hpos);
-                                    }
-                                    foreign_stack.truncate(pos);
-                                    if let Some(pos) = foreign_elem_stack
-                                        .iter()
-                                        .rposition(|(n, _, _)| n == &tag_name)
-                                    {
-                                        foreign_elem_stack.truncate(pos);
+                            if foreign_counts.contains_key(&tag_name) {
+                                if let Some(pos) =
+                                    foreign_stack.iter().rposition(|n| n == &tag_name)
+                                {
+                                    if !foreign_html_stack.has_depth(pos + 1) {
+                                        if let Some(hpos) = foreign_html_stack.first_depth_gt(pos) {
+                                            foreign_html_stack.truncate(hpos);
+                                        }
+                                        foreign_stack_truncate(
+                                            &mut foreign_stack,
+                                            &mut foreign_counts,
+                                            pos,
+                                        );
+                                        if foreign_elem_counts.contains_key(&tag_name) {
+                                            if let Some(pos) = foreign_elem_stack
+                                                .iter()
+                                                .rposition(|(n, _, _)| n == &tag_name)
+                                            {
+                                                foreign_elem_truncate(
+                                                    &mut foreign_elem_stack,
+                                                    &mut foreign_elem_counts,
+                                                    pos,
+                                                );
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -2265,7 +2435,9 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                             {
                                 pop_foreign_ancestors_for_breakout(
                                     &mut foreign_stack,
+                                    &mut foreign_counts,
                                     &mut foreign_elem_stack,
+                                    &mut foreign_elem_counts,
                                     &mut foreign_html_stack,
                                 );
                                 if tag_name == "p" {
@@ -2284,11 +2456,17 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                     &SPECIAL_HTML_TAGS,
                                 );
                                 if !matched && !below_html && tag_name != "br" && tag_name != "p" {
-                                    if let Some(pos) = foreign_elem_stack
-                                        .iter()
-                                        .rposition(|(n, _, _)| n == &tag_name)
-                                    {
-                                        foreign_elem_stack.truncate(pos);
+                                    if foreign_elem_counts.contains_key(&tag_name) {
+                                        if let Some(pos) = foreign_elem_stack
+                                            .iter()
+                                            .rposition(|(n, _, _)| n == &tag_name)
+                                        {
+                                            foreign_elem_truncate(
+                                                &mut foreign_elem_stack,
+                                                &mut foreign_elem_counts,
+                                                pos,
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -2334,8 +2512,16 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                         } else {
                             tag_name.clone()
                         };
-                        foreign_stack.push(tag_name.clone());
-                        foreign_elem_stack.push((tag_name.clone(), 0, actual_ns));
+                        foreign_stack_push(
+                            &mut foreign_stack,
+                            &mut foreign_counts,
+                            tag_name.clone(),
+                        );
+                        foreign_elem_push(
+                            &mut foreign_elem_stack,
+                            &mut foreign_elem_counts,
+                            (tag_name.clone(), 0, actual_ns),
+                        );
                     } else if tag_name == "svg" || tag_name == "math" {
                         // Self-closing svg/math pops IMMEDIATELY wherever
                         // it appears (incl. at/below an integration
@@ -2403,7 +2589,9 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                             if breakout && !below_html && !at_integration_point {
                                 pop_foreign_ancestors_for_breakout(
                                     &mut foreign_stack,
+                                    &mut foreign_counts,
                                     &mut foreign_elem_stack,
+                                    &mut foreign_elem_counts,
                                     &mut foreign_html_stack,
                                 );
                             }
@@ -2439,7 +2627,11 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                     foreign_stack.last().cloned().unwrap_or_default()
                                 });
                             let kind = integration_kind(&parent_ns, &tag_name, encoding_html);
-                            foreign_elem_stack.push((tag_name.clone(), kind, parent_ns));
+                            foreign_elem_push(
+                                &mut foreign_elem_stack,
+                                &mut foreign_elem_counts,
+                                (tag_name.clone(), kind, parent_ns),
+                            );
                         }
                     }
                     // Current-node check: an HTML element opened inside

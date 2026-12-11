@@ -197,13 +197,25 @@ export const MonitorsView: React.FC = () => {
     // A fresh check is authoritative again (the program may have changed since a grant).
     justTrustedRef.current.clear();
     const prevPending = prevPendingRef.current;
-    prevPendingRef.current = pendingUntrustedApplication;
-    const clearedPendingId = prevPending && pendingUntrustedApplication?.wallpaperId !== prevPending.wallpaperId
+    // Do NOT consume prevPendingRef at run start: a superseding run that
+    // starts before this run's checks settle would see the slot already
+    // advanced, compute clearedPendingId=null for the same clear, and
+    // publish the pre-trust false with no recheck loop — the label sticks
+    // "not trusted" forever. The ref only advances when a run COMMITS
+    // (below), so a superseded run leaves the clear for its successor to
+    // re-derive and recheck when its verdict lands.
+    const pendingAtStart = pendingUntrustedApplication;
+    const clearedPendingId = prevPending && pendingAtStart?.wallpaperId !== prevPending.wallpaperId
       ? prevPending.wallpaperId : null;
     const apps = wallpapers.filter((w) => w.type === 'application');
-    if (apps.length === 0) { setUntrustedApps(new Set()); return; }
+    if (apps.length === 0) {
+      prevPendingRef.current = pendingAtStart;
+      setUntrustedApps(new Set());
+      return;
+    }
     void Promise.allSettled(apps.map((w) => isApplicationTrusted(w.wallpaperId))).then((results) => {
       if (!alive || seq !== trustCheckSeq.current) return;
+      prevPendingRef.current = pendingAtStart;
       const next = new Set(apps.filter((_, i) => {
         if (justTrustedRef.current.has(apps[i].wallpaperId)) return false;
         const r = results[i]; return !r || r.status !== 'fulfilled' || r.value === false;
@@ -546,19 +558,75 @@ export const MonitorsView: React.FC = () => {
         if (myPos === -1) return true;
         return myPos > occupantPos;
       };
-      // Still-pending recheck for the verify pass: a queued entry only
-      // counts while a prompt is actually pending for this display — behind
-      // a live occupant, as the occupant, or in an exact park's replay. A
-      // queued entry with an empty slot and no exact park is a cleared /
-      // dismissed queue remnant (e.g. failed during replay and dropped),
-      // not a waiting display.
-      const queuedStillPending = (monitorId: string): boolean => {
-        if (!hasQueuedEntry(monitorId)) return false;
-        const slot = useAppStore.getState().pendingUntrustedApplication;
-        return !!slot || exactParkedIds.has(monitorId);
+      // The store queue's ACTUAL order (when exposed): monitor ids in
+      // queue-array order, matching this clone's source. Presence in that
+      // queue is itself the still-pending evidence — an entry stays queued
+      // behind a live occupant, behind a jump-ahead occupant that took the
+      // empty slot during a confirm replay, and behind a replaying
+      // (occupant-less) prompt alike.
+      const queuedParkIdsInOrder = (): string[] | null => {
+        const raw = queuedParkList();
+        if (!raw) return null;
+        const ids: string[] = [];
+        for (const entry of raw) {
+          try {
+            const pending = ((entry as { pending?: unknown } | null)?.pending ?? entry) as { monitorId?: unknown } | null;
+            if (pending && typeof pending === 'object' && typeof pending.monitorId === 'string'
+              && sourceMatchesSlot(pending) && !ids.includes(pending.monitorId)) ids.push(pending.monitorId);
+          } catch { /* skip malformed queue entries */ }
+        }
+        return ids;
       };
-      const stillPendingFor = (monitorId: string): boolean =>
-        isParkedFor(monitorId) || queuedStillPending(monitorId);
+      const queuedStillPending = (monitorId: string): boolean => hasQueuedEntry(monitorId);
+      // An exact park (this display WAS the slot occupant at park time)
+      // whose prompt has since been confirmed is occupant-less while its
+      // replay is in flight: it sits AHEAD of the queue, not behind the
+      // current occupant. Position by park time against the actual queue:
+      // the replay is still pending while the slot is empty, while an
+      // unrelated occupant holds it, or while the current occupant jumped
+      // ahead of entries parked between this display and the occupant
+      // (those entries are still in the actual queue — the queue has not
+      // drained past this display). When the queue is not drained past it
+      // and the occupant is a later exact park, the occupant took the
+      // empty slot during this replay (jump-ahead), which the park-time
+      // gap plus the occupant's own exact park identifies.
+      const exactReplayStillPending = (monitorId: string): boolean => {
+        if (!exactParkedIds.has(monitorId)) return false;
+        const slot = useAppStore.getState().pendingUntrustedApplication;
+        if (!slot) return true;
+        if (!sourceMatchesSlot(slot)) return true;
+        if (slot.monitorId === monitorId) return true;
+        const myPos = parkedOrder.indexOf(monitorId);
+        const occPos = parkedOrder.indexOf(slot.monitorId);
+        if (myPos < 0 || occPos < 0) return false;
+        const queueIds = queuedParkIdsInOrder();
+        if (queueIds !== null) {
+          return queueIds.some((id) => {
+            const p = parkedOrder.indexOf(id);
+            return p > myPos && p < occPos;
+          });
+        }
+        return exactParkedIds.has(slot.monitorId) && occPos > myPos + 1;
+      };
+      const stillPendingFor = (monitorId: string): boolean => {
+        if (isParkedFor(monitorId) || queuedStillPending(monitorId) || exactReplayStillPending(monitorId)) return true;
+        // Park-time fallbacks when the occupant assumption fails: a display
+        // parked AFTER a still-unresolved exact park is queued behind that
+        // replay (occupant-less slot), or behind a jump-ahead occupant
+        // that took the empty slot during it (parked before the occupant
+        // but after the replaying exact park — which the verify pass, in
+        // apply/park order, has already classified still-pending and kept
+        // in parkedIds).
+        const myPos = parkedOrder.indexOf(monitorId);
+        if (myPos <= 0) return false;
+        const behindUnresolvedExact = parkedOrder.slice(0, myPos)
+          .some((id) => exactParkedIds.has(id) && parkedIds.has(id));
+        if (!behindUnresolvedExact) return false;
+        const slot = useAppStore.getState().pendingUntrustedApplication;
+        if (!slot) return true;
+        if (!sourceMatchesSlot(slot)) return false;
+        return parkedOrder.indexOf(slot.monitorId) > myPos;
+      };
       // The real per-display backend errors, kept for the final tally: a
       // display still failing at re-verification must report its original
       // cause, not a synthesized "did not change".
@@ -580,7 +648,7 @@ export const MonitorsView: React.FC = () => {
             } else cloned += 1;
           }
           catch (err) {
-            if (err instanceof CancelledError && isParkedFor(monitorId)) {
+            if (err instanceof CancelledError && stillPendingFor(monitorId)) {
               parkedIds.add(monitorId);
               if (!parkedOrder.includes(monitorId)) parkedOrder.push(monitorId);
               if (useAppStore.getState().pendingUntrustedApplication?.monitorId === monitorId) exactParkedIds.add(monitorId);
@@ -639,17 +707,15 @@ export const MonitorsView: React.FC = () => {
             finalCloned += 1;
             parkedIds.delete(monitorId);
             exactParkedIds.delete(monitorId);
-          } else if (parkedIds.has(monitorId) && (stillPendingFor(monitorId)
+          } else if (parkedIds.has(monitorId) && stillPendingFor(monitorId)) {
+            // Still pending by actual queue order / park-time position:
+            // the occupant itself, an actually-queued entry (behind a live
+            // or jump-ahead occupant, or behind a replaying occupant-less
+            // prompt), or an exact park mid-replay ahead of the queue.
             // Just-confirmed replay in flight: confirming clears the slot
-            // (applySeq consumed) while the replay is still unsettled, so
-            // an exact-parked display with no slot occupant and no landing
-            // yet is mid-replay, not failed — it stays parked until the
-            // replay lands (or a successor prompt takes the slot). When the
-            // store's queued list IS exposed, that excuse holds only while
-            // a queued entry for this display still exists; an empty slot
-            // with no queued entry means the exact park has cleared.
-            || (exactParkedIds.has(monitorId) && !useAppStore.getState().pendingUntrustedApplication
-              && (queuedParkList() === null || hasQueuedEntry(monitorId))))) {
+            // while the replay is still unsettled, so that display stays
+            // parked until the replay lands (or a successor prompt takes
+            // the slot past it in the actual queue).
             // Still parked: its trust prompt is showing (or replaying) for it.
           } else {
             // Prompt settled/dismissed during the loop (or never parked):
@@ -752,7 +818,7 @@ export const MonitorsView: React.FC = () => {
                 flexDirection: 'column',
                 gap: 4,
                 padding: 8,
-                outline: selected ? '2px solid var(--accent-cyan)' : 'none',
+                outline: selected ? '2px solid var(--accent-cyan)' : undefined,
               }}
             >
               <strong style={{ fontSize: 12 }}>{monitorLabel(m)}</strong>

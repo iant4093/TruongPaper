@@ -164,7 +164,19 @@ function isReadingFlowContainer(el: Element): boolean {
         chosenImportant = important;
       }
     }
-    if (chosen !== null) return chosen !== '' && chosen !== 'normal';
+    // Only a VALID explicit inline value is authoritative: CSS-wide
+    // keywords (inherit/initial/unset/revert…), var()/calc() references,
+    // empty declarations (dropped at parse) and invalid values all fall
+    // through to the computed style, which resolves what the stylesheet
+    // actually applies. Treating any non-'normal' captured text as a
+    // reading-flow container misclassified all of those.
+    if (chosen !== null && chosen !== '') {
+      const tokens = chosen.split(/\s+/).filter(Boolean);
+      const validValues = new Set(['normal', 'columns', 'rows', 'flex', 'grid', 'source-order', 'visual']);
+      if (tokens.length > 0 && tokens.every((token) => validValues.has(token))) {
+        return chosen !== 'normal';
+      }
+    }
   } catch { /* fall through to computed style */ }
   try {
     if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
@@ -1293,6 +1305,77 @@ function tabbableIn(root: HTMLElement, includeForOrder?: HTMLElement | null): HT
   return ordered;
 }
 
+// Same-commit escape-layer pushes are batched and ordered by TREE
+// position, not effect order: layout effects run child-before-parent (and
+// sibling order is render order), so a nested child dialog's push landing
+// before its parent's made the PARENT top of the stack — Escape closed
+// the wrong dialog. The topmost layer must be the deepest / latest in
+// tree order, so pushes sort ascending by document position (parent
+// before child, earlier sibling before later) and the deepest/latest
+// lands last (top). The batch flushes on a microtask after the commit
+// (all layout effects have registered) and synchronously at the first
+// passive effect that needs its token.
+interface PendingEscapeLayer {
+  seq: number;
+  dialogRef: RefObject<HTMLElement | null>;
+  assign: (token: symbol) => void;
+  cancelled: boolean;
+}
+let pendingEscapeLayers: PendingEscapeLayer[] = [];
+let pendingEscapeSeq = 0;
+let escapeFlushScheduled = false;
+function composedDepth(el: Element | null): number {
+  let depth = 0;
+  let node: Element | null = el;
+  const seen = new Set<Element>();
+  while (node && !seen.has(node)) {
+    seen.add(node);
+    depth += 1;
+    node = composedParent(node);
+  }
+  return depth;
+}
+function compareEscapeTreeOrder(a: PendingEscapeLayer, b: PendingEscapeLayer): number {
+  const ea = a.dialogRef.current;
+  const eb = b.dialogRef.current;
+  if (ea && eb && ea !== eb) {
+    try {
+      const pos = ea.compareDocumentPosition(eb);
+      const disconnected = typeof Node !== 'undefined' ? Node.DOCUMENT_POSITION_DISCONNECTED : 1;
+      if (!(pos & disconnected)) {
+        if (pos & Node.DOCUMENT_POSITION_PRECEDING) return 1; // b precedes a: a sorts later (on top)
+        if (pos & Node.DOCUMENT_POSITION_FOLLOWING) return -1; // b follows a: a sorts earlier
+      }
+    } catch { /* fall through to depth/sequence */ }
+    const da = composedDepth(ea);
+    const db = composedDepth(eb);
+    if (da !== db) return da - db;
+  }
+  return a.seq - b.seq;
+}
+function flushPendingEscapeLayers(): void {
+  escapeFlushScheduled = false;
+  if (pendingEscapeLayers.length === 0) return;
+  const batch = pendingEscapeLayers;
+  pendingEscapeLayers = [];
+  const live = batch.filter((entry) => !entry.cancelled);
+  live.sort(compareEscapeTreeOrder);
+  for (const entry of live) entry.assign(pushEscapeLayer());
+}
+function queueEscapeLayer(
+  dialogRef: RefObject<HTMLElement | null>,
+  assign: (token: symbol) => void,
+): PendingEscapeLayer {
+  const entry: PendingEscapeLayer = { seq: pendingEscapeSeq++, dialogRef, assign, cancelled: false };
+  pendingEscapeLayers.push(entry);
+  if (!escapeFlushScheduled) {
+    escapeFlushScheduled = true;
+    if (typeof queueMicrotask === 'function') queueMicrotask(flushPendingEscapeLayers);
+    else void Promise.resolve().then(flushPendingEscapeLayers);
+  }
+  return entry;
+}
+
 export function useModalFocus(
   active: boolean,
   dialogRef: RefObject<HTMLElement | null>,
@@ -1302,25 +1385,30 @@ export function useModalFocus(
   // Read through a ref so a caller's inline function never re-runs the effect (and steals focus).
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
-  // The escape layer is pushed in a LAYOUT effect (during the commit,
-  // before any passive-effect layers of same-commit descendants — a
-  // passive push let a nested same-commit child's layer land first and
-  // this (parent) dialog wrongly end up on top of the escape stack).
+  // The escape layer registers in a LAYOUT effect (during the commit,
+  // before any passive-effect layers of same-commit descendants), but the
+  // push itself is batched and tree-ordered (see queueEscapeLayer above):
+  // effect order alone (child layout effects run before the parent's)
+  // still inverted nested same-commit dialogs, leaving the parent on top.
   // Everything else (initial focus, listeners, pop + opener restore) stays
   // in the passive effect below: a layout-effect cleanup's focus restore
   // is overridden by React's post-commit focus restoration to the
   // pre-commit element, while the passive cleanup's restore sticks. The
   // layout effect therefore does NOT pop on cleanup — the passive cleanup
-  // pops the token it captured (the stack order the layout push earned is
-  // preserved until then, and hasNewer checks see the still-present token).
+  // pops the token it captured (the stack order the batched push earned
+  // is preserved until then, and hasNewer checks see the still-present
+  // token). A queued-but-unflushed registration is cancelled on cleanup
+  // so a dialog unmounted before the flush never lands a phantom layer.
   const layerRef = useRef<symbol | null>(null);
   useLayoutEffect(() => {
     if (!active) return;
-    layerRef.current = pushEscapeLayer();
+    const pending = queueEscapeLayer(dialogRef, (token) => { layerRef.current = token; });
+    return () => { if (!layerRef.current) pending.cancelled = true; };
   }, [active, dialogRef, initialFocusRef]);
   useEffect(() => {
     if (!active) return;
     const previous = deepActiveElement(document) as HTMLElement | null;
+    flushPendingEscapeLayers();
     const layer = layerRef.current ?? pushEscapeLayer();
     const focusable = () => (dialogRef.current ? tabbableIn(dialogRef.current) : []);
     const initial = initialFocusRef?.current;
@@ -1335,8 +1423,20 @@ export function useModalFocus(
       if (event.key === 'Escape') {
         // Held-Escape auto-repeat: ignore repeats entirely. The first press
         // already closed the top layer; a repeat reaching THIS (underlying)
-        // modal is the same held press and must not close it too.
-        if (event.repeat) return;
+        // modal is the same held press and must not close it too. When this
+        // layer is NOW top (the layer above it was closed by the first
+        // press), the repeat must be SWALLOWED (prevent + stop) rather
+        // than returned bare: a bare return let the held press fall
+        // through to bubble listeners (e.g. the drawer's Escape handler)
+        // and close a layer it never should have reached.
+        if (event.repeat) {
+          if (isTopEscapeLayer(layer)) {
+            event.preventDefault();
+            event.stopPropagation();
+            event.stopImmediatePropagation();
+          }
+          return;
+        }
         // An Escape that ends (or is swallowed by) an IME composition must not
         // close the dialog out from under the composing user (keyCode 229 is the
         // composition keydown in engines that do not set isComposing). Shield
@@ -1455,7 +1555,16 @@ export function useModalFocus(
             target ??= event.shiftKey ? items[items.length - 1] : items[0];
           }
         }
-        target?.focus();
+        // Iframe-only dialog (no outer tabbable items, or the frame is
+        // its own sole neighbour): there is no outer target to step to —
+        // wrap into the frame's own opposite edge instead of
+        // preventDefault-ing the Tab and focusing nothing, which froze
+        // focus on the inner first/last item forever.
+        if (!target || target === iframeElement) {
+          (event.shiftKey ? innerItems[innerItems.length - 1] : innerItems[0])?.focus();
+          return;
+        }
+        target.focus();
         return;
       }
       // Resolve through open shadow roots first: `document.activeElement` stops at
@@ -1675,6 +1784,7 @@ export function useModalFocus(
       // the pre-dialog element here would steal focus out from under it.
       const newerOpen = hasNewerEscapeLayer(layer);
       popEscapeLayer(layer);
+      if (layerRef.current === layer) layerRef.current = null;
       if (!newerOpen && previous?.isConnected) previous.focus();
     };
   }, [active, dialogRef, initialFocusRef]);

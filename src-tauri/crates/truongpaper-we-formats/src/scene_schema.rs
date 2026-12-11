@@ -275,6 +275,22 @@ fn user_prop_value<'a>(
     }
 }
 
+/// Whether a present user value is USABLE as a bound value at all: not
+/// null, and not an array/object (a value-less project object reaches
+/// here verbatim via `user_prop_value`'s fallback). Array/object values
+/// can never satisfy a scalar condition nor coerce to a scalar — they are
+/// "no usable value", so conditional bindings must fall back to the
+/// binding default exactly like the explicit-null branch (and like the
+/// plain-name branches, where coercion/conversion failure already falls
+/// back), instead of reading as a definitive condition mismatch.
+fn usable_bound_value(value: &serde_json::Value) -> bool {
+    !value.is_null()
+        && !matches!(
+            value,
+            serde_json::Value::Array(_) | serde_json::Value::Object(_)
+        )
+}
+
 /// Whether a property value satisfies a binding `condition` string (a combo value such as `"2"`,
 /// or `"1"`/`"true"` for a checked bool). Numbers compare numerically, so `2.0` matches `"2"`.
 pub fn condition_matches(actual: &serde_json::Value, condition: &str) -> bool {
@@ -344,7 +360,7 @@ pub fn resolve_json_binding(
             name,
             condition: Some(cond),
         }) => user_prop_value(user_props, &name)
-            .filter(|v| !v.is_null())
+            .filter(|v| usable_bound_value(v))
             .map(|v| serde_json::Value::Bool(condition_matches(v, &cond)))
             .unwrap_or(default),
         None => default,
@@ -384,7 +400,8 @@ pub fn resolve_bound_bool(bound: &UserBoundValue<bool>, user_props: &UserPropert
                     // aligned with `resolve_bound_value` (null fails conversion there).
                     // Without this, `condition_matches(null, cond)` reads as false and
                     // silently overrides a `true` default.
-                    let Some(actual) = user_prop_value(user_props, name).filter(|v| !v.is_null())
+                    let Some(actual) =
+                        user_prop_value(user_props, name).filter(|v| usable_bound_value(v))
                     else {
                         return *value;
                     };
@@ -1961,6 +1978,13 @@ mod tests {
         assert!(resolve_bound_bool(&bound, &rain_str));
         let snow = parse_user_properties(r#"{ "weather_mode": 1 }"#).unwrap();
         assert!(!resolve_bound_bool(&bound, &snow));
+        // Present-but-unusable values (array, value-less project object)
+        // are "no value": fall back to the binding default (true), not a
+        // definitive condition mismatch (false).
+        let arr = parse_user_properties(r#"{ "weather_mode": [2] }"#).unwrap();
+        assert!(resolve_bound_bool(&bound, &arr));
+        let obj = parse_user_properties(r#"{ "weather_mode": { "type": "combo" } }"#).unwrap();
+        assert!(resolve_bound_bool(&bound, &obj));
 
         let no_cond: UserBoundValue<bool> =
             serde_json::from_value(json!({ "user": { "name": "flag" }, "value": true })).unwrap();
@@ -2107,6 +2131,10 @@ mod tests {
         );
         let cond = json!({"user": {"name": "m", "condition": "2"}, "value": false});
         assert_eq!(resolve_json_binding(&cond, &props), json!(true));
+        // Unusable (array) user value -> binding default, like explicit null.
+        props.insert("m".into(), json!(["2"]));
+        let cond_default = json!({"user": {"name": "m", "condition": "2"}, "value": true});
+        assert_eq!(resolve_json_binding(&cond_default, &props), json!(true));
         assert_eq!(
             resolve_json_binding(&json!("plain"), &props),
             json!("plain")

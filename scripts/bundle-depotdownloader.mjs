@@ -3,7 +3,7 @@
 // Pins live in depotdownloader-pins.mjs (shared with verify-depotdownloader.mjs):
 // the zip digest gates the download, and the extracted-executable digest gates
 // the copy into src-tauri/bin/ — both verified before anything is executed.
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -124,10 +124,57 @@ await downloadFile(releaseUrl, zipPath, zipSha256);
 assertFileSha256(zipPath, zipSha256, 'DepotDownloader zip');
 
 if (windows) {
+  // Fallback chain so a clean checkout works without a 7-Zip install
+  // (CI preinstalls 7-Zip, which hid the hard requirement): 7z → the
+  // Windows-inbox tar.exe (bsdtar handles zip) → PowerShell
+  // Expand-Archive. Each attempt must actually produce the executable;
+  // a missing/failing tool falls through to the next, and if none works
+  // the error names every tool tried instead of a bare spawn ENOENT.
+  const extractedPath = join(downloadsDir, exeName);
   const sevenZip = 'C:\\Program Files\\7-Zip\\7z.exe';
-  execFileSync(existsSync(sevenZip) ? sevenZip : '7z', ['e', zipPath, `-o${downloadsDir}`, exeName, '-y'], {
-    stdio: 'ignore',
-  });
+  const psQuote = (/** @type {string} */ p) => `'${p.replace(/'/g, "''")}'`;
+  /** @type {Array<{ label: string, run: () => void }>} */
+  const extractors = [
+    {
+      label: '7-Zip (7z)',
+      run: () => {
+        execFileSync(existsSync(sevenZip) ? sevenZip : '7z', ['e', zipPath, `-o${downloadsDir}`, exeName, '-y'], { stdio: 'ignore' });
+      },
+    },
+    {
+      label: 'Windows tar.exe (bsdtar)',
+      run: () => {
+        execFileSync('tar.exe', ['-xf', zipPath, '-C', downloadsDir, exeName], { stdio: 'ignore' });
+      },
+    },
+    {
+      label: 'PowerShell Expand-Archive',
+      run: () => {
+        const cmd = `Expand-Archive -LiteralPath ${psQuote(zipPath)} -DestinationPath ${psQuote(downloadsDir)} -Force`;
+        const res = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', cmd], { stdio: 'ignore' });
+        if (res.error) throw res.error;
+        if (res.status !== 0) throw new Error(`powershell.exe exited ${res.status}`);
+      },
+    },
+  ];
+  const failures = [];
+  let extracted = false;
+  for (const extractor of extractors) {
+    try {
+      extractor.run();
+    } catch (err) {
+      failures.push(`${extractor.label}: ${err instanceof Error ? err.message : String(err)}`);
+      continue;
+    }
+    if (existsSync(extractedPath)) { extracted = true; break; }
+    failures.push(`${extractor.label}: ran but did not produce ${extractedPath}`);
+  }
+  if (!extracted) {
+    throw new Error(
+      `[depotdownloader] Could not extract ${zipName} on Windows with any available tool (${failures.join('; ')}). ` +
+        'Install 7-Zip (https://www.7-zip.org/), or use a Windows install with tar.exe (Windows 10 1803+) / Windows PowerShell 5.1+, then re-run.',
+    );
+  }
 } else {
   execFileSync('unzip', ['-j', '-o', zipPath, exeName, '-d', downloadsDir], { stdio: 'ignore' });
 }

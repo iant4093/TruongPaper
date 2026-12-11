@@ -7,7 +7,7 @@ import { Save } from 'lucide-react';
 import { errorMessage, useAppStore } from '../store/useAppStore';
 import { toast } from '../store/feedback';
 import { capTrimmedLength, rustTrim } from '../lib/format';
-import { isAnyPlaylistsBusy, setPlaylistsBusy, usePlaylistsBusy } from './playlistsBusy';
+import { getPlaylistsBusyState, isAnyPlaylistsBusy, setPlaylistsBusy, usePlaylistsBusy } from './playlistsBusy';
 
 /** Save/apply REGISTER in the shared playlists-busy registry (not only
  *  consult it), so a playlist save/import/delete started from the view
@@ -39,6 +39,16 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
   // Unique mount token for this instance's busy claims (see registry above).
   const [busyToken] = useState(() => `preset-bar-${++presetBusyClaimSeq}`);
   const ownPresetClaims = (): number => presetBusyClaimsByToken.get(busyToken) ?? 0;
+  // Busy by OTHERS for the post-claim rechecks: after claimPresetBusy the
+  // "own === 0" shape is dead (our own claim makes the count never 0), so
+  // the recheck must count claims by OTHER tokens plus the import/delete
+  // registry flags (never set by preset claims). `savingDraft` alone
+  // cannot count here — our own claim holds it.
+  const busyByOthers = (): boolean => {
+    if (presetBusyClaimCount() - ownPresetClaims() > 0) return true;
+    const state = getPlaylistsBusyState();
+    return state.importingPlaylists || state.deletingPlaylist;
+  };
   const presets = useAppStore((s) => s.presetsByWallpaper[wallpaperId]) ?? [];
   const savePreset = useAppStore((s) => s.savePreset);
   const applyPreset = useAppStore((s) => s.applyPreset);
@@ -162,8 +172,10 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
       // A save snapshots the live wallpaper: chain it behind any pending apply
       // so it captures the applied state, not a mid-apply race.
       await applyChainRef.current;
-      // Busy by OTHERS only: our own claim holds the registry flag now.
-      if (ownPresetClaims() === 0 && isAnyPlaylistsBusy()) { setMsg('Saving, importing or deleting is in progress — try again in a moment.'); setMsgError(true); return; }
+      // Busy by OTHERS only (excluding our own claim, which holds the
+      // registry flag now): another bar's claim or an import/delete that
+      // started while this save queued in the chain.
+      if (busyByOthers()) { setMsg('Saving, importing or deleting is in progress — try again in a moment.'); setMsgError(true); return; }
       const preset = await savePreset(wallpaperId, submittedName);
       // Apply the completion only to fields the user has not touched during the flight.
       if (rustTrim(nameRef.current) === submittedName) setName('');
@@ -203,8 +215,9 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
         // A restore may have started while this apply queued behind another:
         // bail and roll the selection back so the same preset can be picked
         // again once the registry frees.
-        // Busy by OTHERS only: this apply's own claim holds the flag.
-        if (ownPresetClaims() === 0 && isAnyPlaylistsBusy()) {
+        // Busy by OTHERS only (excluding this apply's own claim, which
+        // holds the flag): a mid-queue restore/other claim must bail here.
+        if (busyByOthers()) {
           if (selectedRef.current === presetId) setSelected(appliedIdRef.current);
           return;
         }

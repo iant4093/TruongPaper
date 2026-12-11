@@ -176,6 +176,31 @@ describe('CaptionControls', () => {
     }
   });
 
+  it('settings=null with MULTIPLE displays: picker present, every part off AND disabled in All and per-display scopes', () => {
+    // Multi-monitor twin of the single-display null leg above: with >1
+    // displays the scope picker renders pre-load, but captionFor(null,*)
+    // is all-off in EVERY scope and the toggles stay disabled — switching
+    // scope must not enable or pre-check anything before settings land.
+    const onChange = vi.fn();
+    render(<CaptionControls settings={null} monitors={two} onChange={onChange} />);
+    const boxesOffAndDisabled = () => {
+      for (const name of ['Time and date', 'Album name', /^Camera settings/]) {
+        const box = screen.getByRole('checkbox', { name }) as HTMLInputElement;
+        expect(box.checked, String(name)).toBe(false);
+        expect(box.disabled, String(name)).toBe(true);
+      }
+    };
+    expect(screen.getByRole('combobox', { name: 'Caption display' })).toBeTruthy();
+    boxesOffAndDisabled();
+    // Switching scope to a single display pre-load changes nothing:
+    // still all-off and disabled (captionFor(null, 'B') is all-off, no
+    // own override exists to show).
+    fireEvent.click(screen.getByRole('combobox', { name: 'Caption display' }));
+    fireEvent.click(screen.getByRole('option', { name: 'Right' }));
+    boxesOffAndDisabled();
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
   it('starts with every part off when the settings carry no caption fields', () => {
     render(<CaptionControls settings={{} as AppSettings} monitors={[two[0]]} onChange={vi.fn()} />);
     expect((screen.getByRole('checkbox', { name: 'Time and date' }) as HTMLInputElement).checked).toBe(false);

@@ -245,6 +245,56 @@ describe('store → invoke() contract', () => {
     expect(useAppStore.getState().pendingUntrustedApplication).toBeNull();
   });
 
+  it('trust queue PROMOTION: a second park queued behind the occupant surfaces when the occupant settles (seq/tombstone rechecks pass)', async () => {
+    // Fresh ids (closure seq/tombstone residue cannot be reset test-side).
+    const appA = 'workshop:trust-queue-promote-92j-a';
+    const appB = 'workshop:trust-queue-promote-92j-b';
+    const monA = 'MQ1-92j';
+    const monB = 'MQ2-92j';
+    useAppStore.setState({
+      monitors: [
+        { monitorId: monA, userPaused: false, activeSource: { kind: 'photo_api' } } as never,
+        { monitorId: monB, userPaused: false, activeSource: { kind: 'photo_api' } } as never,
+      ],
+      wallpapers: [
+        { wallpaperId: appA, title: 'Queue App A', type: 'application', userProperties: {}, adjustments: {} } as never,
+        { wallpaperId: appB, title: 'Queue App B', type: 'application', userProperties: {}, adjustments: {} } as never,
+      ],
+    });
+    const trusted = new Set<string>();
+    invokeMock.mockImplementation(async (cmd: string, args?: never) => {
+      const a = (args ?? {}) as { wallpaperId?: string };
+      if (cmd === 'application_is_trusted') return trusted.has(a.wallpaperId ?? '');
+      if (cmd === 'application_fingerprint') return a.wallpaperId === appA ? 'fp-queue-a-92j' : 'fp-queue-b-92j';
+      if (cmd === 'application_set_trusted') { trusted.add(a.wallpaperId ?? ''); return null; }
+      if (cmd === 'monitors_list') return [
+        { monitorId: monA, userPaused: false, activeSource: { kind: 'workshop', wallpaperId: appA }, activeWallpaperId: appA },
+        { monitorId: monB, userPaused: false, activeSource: { kind: 'workshop', wallpaperId: appB }, activeWallpaperId: appB },
+      ];
+      return responses[cmd] ?? null;
+    });
+    // Park A on monA (occupant), then park B on monB: B must QUEUE behind
+    // A (different monitor) — the visible slot stays A, B is not shown.
+    await expect(useAppStore.getState().applyMonitorSource(monA, { kind: 'workshop', wallpaperId: appA }))
+      .rejects.toMatchObject({ name: 'CancelledError' });
+    expect(useAppStore.getState().pendingUntrustedApplication).toMatchObject({ wallpaperId: appA, monitorId: monA });
+    await expect(useAppStore.getState().applyMonitorSource(monB, { kind: 'workshop', wallpaperId: appB }))
+      .rejects.toMatchObject({ name: 'CancelledError' });
+    expect(useAppStore.getState().pendingUntrustedApplication).toMatchObject({ wallpaperId: appA, monitorId: monA });
+    // The occupant settles via a successful confirm (trust recorded bound
+    // to A's fp, parked apply replayed): freeing the slot must PROMOTE
+    // the queued head B — its applySeq is still monB's latest and it is
+    // not tombstoned, so the promotion rechecks pass and B surfaces.
+    await useAppStore.getState().confirmApplicationTrust(appA);
+    expect(useAppStore.getState().pendingUntrustedApplication).toMatchObject({
+      wallpaperId: appB,
+      monitorId: monB,
+      fingerprint: 'fp-queue-b-92j',
+      expectedFingerprint: 'fp-queue-b-92j',
+    });
+    expect(useAppStore.getState().pendingUntrustedApplication?.applySeq).toBeTypeOf('number');
+  });
+
   it('applyMonitorSource probe-parks a locally-unknown Application (list miss + readable fingerprint); confirm replays the apply', async () => {
     const appId = 'workshop:trust-probe-92a';
     useAppStore.setState({
@@ -353,6 +403,7 @@ describe('store → invoke() contract', () => {
   it('confirmApplicationTrust generic failure RESTORES the pending prompt (same fingerprint) for retry', async () => {
     const appId = 'workshop:trust-confirm-generic-92e';
     useAppStore.setState({
+      monitors: [{ monitorId: 'M1', userPaused: false, activeSource: { kind: 'photo_api' } } as never],
       pendingUntrustedApplication: {
         wallpaperId: appId, monitorId: 'M1', source: { kind: 'workshop', wallpaperId: appId },
         fingerprint: 'fp-generic-92e', expectedFingerprint: 'fp-generic-92e',
@@ -424,6 +475,7 @@ describe('store → invoke() contract', () => {
   it('confirmApplicationTrust changed-since- reviewed REFRESHES the parked fingerprint and re-surfaces the prompt for the new bytes', async () => {
     const appId = 'workshop:trust-confirm-changed-92f';
     useAppStore.setState({
+      monitors: [{ monitorId: 'M1', userPaused: false, activeSource: { kind: 'photo_api' } } as never],
       pendingUntrustedApplication: {
         wallpaperId: appId, monitorId: 'M1', source: { kind: 'workshop', wallpaperId: appId },
         fingerprint: 'fp-old-92f', expectedFingerprint: 'fp-old-92f',
@@ -487,6 +539,23 @@ describe('store → invoke() contract', () => {
     // The action's own command first, then the photo-status refresh that
     // brings the queue/history/cache counters back in sync.
     expect(calls()).toEqual([[cmd, expectedArgs], ['photo_get_status', undefined]]);
+  });
+
+  it('best-effort refresh failure: photo_get_status rejecting AFTER a landed mutation does not reject the rotate wrapper (and rotate never re-executes)', async () => {
+    // refreshPhotoStatusBestEffort (useAppStore.ts): the mutation already
+    // succeeded, so a failing status refresh must be swallowed — rejecting
+    // here would make callers retry and rotate TWICE.
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'photo_get_status') throw new Error('status backend down');
+      return responses[cmd] ?? null;
+    });
+    await expect(useAppStore.getState().rotateNextPhoto('M1')).resolves.toBeUndefined();
+    // Exactly one rotate, exactly one (failed) refresh attempt — no retry
+    // of either, so the photo advances once, not twice.
+    expect(calls()).toEqual([
+      ['photo_rotate_next', { monitorId: 'M1' }],
+      ['photo_get_status', undefined],
+    ]);
   });
 
   it('PropertyInspector local updates do not invoke the backend', () => {

@@ -101,6 +101,13 @@ describe('PhotoSchemeColorControls', () => {
     rerender(<PhotoSchemeColorControls settings={settings({ photoSchemeColor: '#abc' })} onChange={onChange} />);
     expect(screen.getByRole('combobox', { name: 'Windows color for photos' }).textContent).toContain('Don’t change');
     expect(screen.queryByRole('button', { name: /^Color(:|$)/ })).toBeNull();
+    // Guard pin: picking Custom FROM the 3-digit stored value starts at
+    // the Windows blue — '#abc' is not a stored custom color to expand
+    // ('#AABBCC') or to seed the picker with.
+    onChange.mockClear();
+    await pick('Custom color');
+    expect(onChange).toHaveBeenCalledWith({ photoSchemeColor: '#0078D4' });
+    expect(onChange).not.toHaveBeenCalledWith({ photoSchemeColor: '#AABBCC' });
     // Stored 5/7/8-digit hex (round-20 #96): only EXACTLY 6 digits is a
     // stored custom color ('#12345678' is NOT an stored RGBA shorthand
     // here) — every other length reads Unchanged, with or without '#'.

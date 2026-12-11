@@ -268,6 +268,11 @@ jobs:
           # and `gh release create` would fail "already exists". Reuse it:
           # clobber-upload this run's assets and refresh title/notes/latest
           # so a retry completes the original release instead of failing.
+          # `gh release create` uploads assets into a DRAFT and only then
+          # publishes it, so a publish killed mid-upload leaves an orphan
+          # draft; the edit path must pass --draft=false (publish the draft,
+          # per `gh release edit --help`) alongside --latest, otherwise the
+          # draft can never become latest and its links stay stale.
           if gh release view "v${VERSION}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "Release v${VERSION} already exists (rerun after partial publish); reusing it with --clobber upload."
             gh release upload "v${VERSION}" release-assets/* \
@@ -277,6 +282,7 @@ jobs:
               --repo "$GITHUB_REPOSITORY" \
               --title "TruongPaper ${VERSION}" \
               --notes-file release-body.md \
+              --draft=false \
               --latest
           else
             gh release create "v${VERSION}" release-assets/* \

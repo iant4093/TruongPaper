@@ -73,6 +73,21 @@ const PARTIAL_RETRY_MAX: Duration = Duration::from_secs(30);
 fn next_partial_retry_delay(current: Duration) -> Duration {
     (current * 2).min(PARTIAL_RETRY_MAX)
 }
+
+/// Photo-decode retry delay for the `attempt`-th consecutive failure (0-based):
+/// the same 2 s doubling-to-30 s schedule as [`next_partial_retry_delay`], so a
+/// permanently corrupt photo backs off (2, 4, 8, 16, 30, 30...) instead of
+/// re-decoding and warning every [`PARTIAL_RETRY_INITIAL`] forever. The attempt
+/// counter resets on a successful decode (see `finish_photo`).
+fn photo_retry_delay(attempt: u32) -> Duration {
+    let mut delay = PARTIAL_RETRY_INITIAL;
+    // Four doublings reach the cap (2 -> 4 -> 8 -> 16 -> 30); further attempts
+    // stay capped, so never iterate more than that.
+    for _ in 0..attempt.min(4) {
+        delay = next_partial_retry_delay(delay);
+    }
+    delay
+}
 /// Age after which other threads re-query the shared monitor list.
 const LIVE_MONITORS_TTL: Duration = Duration::from_secs(5);
 /// Largest offscreen scene target edge.
@@ -3663,9 +3678,14 @@ struct MonitorRenderer {
     preview_retry_pending: bool,
     /// A photo decode failed for the current generation (`finish_photo`):
     /// when this comes due the sync pass forgets the synced generation so
-    /// `sync_content` re-submits the decode (paced, like the partial-retry
-    /// backoff) instead of stranding the failure forever.
+    /// `sync_content` re-submits the decode (paced, with exponential backoff
+    /// per [`photo_retry_delay`]) instead of stranding the failure forever.
     photo_retry_at: Option<Instant>,
+    /// Consecutive photo-decode failures for the current decode chain: the
+    /// next failure's delay is `photo_retry_delay(photo_retry_attempt)`.
+    /// Reset on a successful decode and on a genuinely new generation (not on
+    /// a backoff retry, which forgets the synced generation as `None`).
+    photo_retry_attempt: u32,
 }
 
 /// Renderer state that survives a surface rebuild of an unchanged display.
@@ -3693,6 +3713,9 @@ struct Carry {
     /// rebuild must not drop it or the failure strands until a generation
     /// change.
     photo_retry_at: Option<Instant>,
+    /// Consecutive photo-decode failures carried across the rebuild (see
+    /// `MonitorRenderer::photo_retry_attempt`).
+    photo_retry_attempt: u32,
 }
 
 /// Prefers an sRGB swapchain format (photos are uploaded as `Rgba8UnormSrgb`).
@@ -3811,6 +3834,7 @@ impl MonitorRenderer {
             overlay_text: None,
             preview_retry_pending: false,
             photo_retry_at: None,
+            photo_retry_attempt: 0,
         })
     }
 
@@ -3831,6 +3855,7 @@ impl MonitorRenderer {
             load_failed,
             preview_retry_pending,
             photo_retry_at,
+            photo_retry_attempt,
             ..
         } = self;
         Carry {
@@ -3847,6 +3872,7 @@ impl MonitorRenderer {
             load_failed,
             preview_retry_pending,
             photo_retry_at,
+            photo_retry_attempt,
         }
     }
 
@@ -3864,6 +3890,7 @@ impl MonitorRenderer {
         self.load_failed = carry.load_failed;
         self.preview_retry_pending = carry.preview_retry_pending;
         self.photo_retry_at = carry.photo_retry_at;
+        self.photo_retry_attempt = carry.photo_retry_attempt;
         self.dirty = true;
     }
 
@@ -4134,10 +4161,29 @@ impl MonitorRenderer {
                 // become ready, and retrying for it would spin the loop.
                 self.preview_retry_pending =
                     crate::wallpaper_webview::preview_reveal_pending(label);
+                if !self.preview_retry_pending {
+                    // The reveal window is gone for good (the label can never
+                    // become ready): clear the failure/retry state here too.
+                    // The clears below this early return are unreachable on
+                    // this path, and a stale `photo_retry_at` would keep the
+                    // `photo_retry_due` idle term true on every 250 ms pass
+                    // forever — spinning the loop the pending flag exists to
+                    // avoid.
+                    self.load_failed = false;
+                    self.photo_retry_at = None;
+                    self.photo_retry_attempt = 0;
+                }
                 return;
             }
         }
         self.preview_retry_pending = false;
+        // A genuinely new generation (a previous synced generation is being
+        // replaced, as opposed to a backoff retry, which forgot it as `None`)
+        // starts a fresh decode chain: reset the failure counter. A retry
+        // forgets the generation, so it must keep the counter escalating.
+        if self.generation.is_some() {
+            self.photo_retry_attempt = 0;
+        }
         self.generation = Some(generation);
         self.dirty = true;
         self.load_failed = false;
@@ -4373,15 +4419,22 @@ impl MonitorRenderer {
                 tracing::warn!("{err}");
                 // Lets the outgoing Web/Video window go instead of covering the desktop.
                 self.load_failed = true;
-                // Arm the paced decode retry: the sync pass forgets the
-                // synced generation when it comes due so `sync_content`
-                // re-submits this decode (a transient read/decode failure
-                // must not strand the generation failed forever).
-                self.photo_retry_at = Some(Instant::now() + PARTIAL_RETRY_INITIAL);
+                // Arm the paced decode retry with exponential backoff (2 s
+                // doubling to the 30 s cap, like the partial-rebuild and
+                // supervisor schedules): the sync pass forgets the synced
+                // generation when it comes due so `sync_content` re-submits
+                // this decode (a transient read/decode failure must not
+                // strand the generation failed forever), while a permanently
+                // corrupt photo backs off instead of re-decoding and warning
+                // every 2 s forever. The counter resets on success below.
+                let delay = photo_retry_delay(self.photo_retry_attempt);
+                self.photo_retry_attempt = self.photo_retry_attempt.saturating_add(1);
+                self.photo_retry_at = Some(Instant::now() + delay);
                 return;
             }
         };
         self.photo_retry_at = None;
+        self.photo_retry_attempt = 0;
         let label = if done.preview {
             "webview_preview"
         } else {
@@ -6800,6 +6853,17 @@ mod tests {
             seen.push(d.as_secs());
         }
         assert_eq!(seen, vec![1, 2, 4, 8, 16, 30, 30]);
+    }
+
+    #[test]
+    fn photo_retry_delay_escalates_and_caps_like_the_partial_schedule() {
+        let seen: Vec<u64> = (0..7).map(|a| photo_retry_delay(a).as_secs()).collect();
+        assert_eq!(seen, vec![2, 4, 8, 16, 30, 30, 30]);
+        assert_eq!(
+            photo_retry_delay(u32::MAX),
+            PARTIAL_RETRY_MAX,
+            "huge attempt counts stay capped without iterating"
+        );
     }
 
     #[test]

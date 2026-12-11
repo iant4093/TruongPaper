@@ -8,7 +8,7 @@ use crate::local_sync::{
 };
 use anyhow::{bail, ensure, Context, Result};
 use std::fs;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 /// Largest source (sum of file sizes) that will be copied.
 pub const MAX_IMPORT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
@@ -444,9 +444,36 @@ fn remove_dangling_link(path: &Path) -> bool {
     fs::remove_dir(path).is_ok()
 }
 
+/// Validates a folder name destined for `<local_root>/<folder>`: it must be
+/// a single `Normal` path component (non-empty, no separators, no `.`/`..`,
+/// no root/prefix) AND the joined destination must sit strictly inside
+/// `local_root` (its parent is exactly `local_root`). Filename-derived
+/// names are untrusted: `.previous` -> folder `""` joins to `local_root`
+/// itself and `..previous` -> folder `".."` joins to its PARENT, so an
+/// unvalidated recovery `remove_entry_tree(dest)` would delete the whole
+/// library (or its parent) before restoring the aside copy. Returns `None`
+/// for any such name; callers fail closed / skip the entry untouched.
+fn validated_import_dest(local_root: &Path, folder: &str) -> Option<PathBuf> {
+    if folder.is_empty() {
+        return None;
+    }
+    let mut components = Path::new(folder).components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(name)), None) if name.to_str() == Some(folder) => {}
+        _ => return None,
+    }
+    let dest = local_root.join(folder);
+    if dest.parent() != Some(local_root) {
+        return None;
+    }
+    Some(dest)
+}
+
 fn install(staging: &Path, local_root: &Path, folder: &str) -> Result<DiscoveredWorkshopWallpaper> {
     let _guard = install_lock().lock();
-    let dest = local_root.join(folder);
+    let Some(dest) = validated_import_dest(local_root, folder) else {
+        bail!("Invalid import folder name; refusing to install");
+    };
     // A dangling symlink at dest occupies the name while `exists()` reports
     // it absent: without unlinking the link itself, the staging rename onto
     // it fails on every reimport. Do this BEFORE the marker/previous logic
@@ -611,7 +638,25 @@ fn video_header_matches(path: &Path, ext: &str) -> Result<bool> {
     let Some(mut f) = open_regular_file(path) else {
         return Ok(false);
     };
-    let n = f.read(&mut head)?;
+    // Fill the sniff buffer with a loop: a single `read` may return short
+    // counts on SMB/NFS/FUSE mounts, and a valid BMFF header arriving in
+    // <8-byte reads must not be rejected as unrecognised. `Interrupted`
+    // retries are bounded so a pathological reader cannot spin here.
+    let mut n = 0usize;
+    let mut interrupted = 0usize;
+    while n < head.len() {
+        match f.read(&mut head[n..]) {
+            Ok(0) => break,
+            Ok(m) => {
+                n += m;
+                interrupted = 0;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted && interrupted < 32 => {
+                interrupted += 1;
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
     let is_bmff = n >= 8
         && [
             b"ftyp".as_slice(),
@@ -971,7 +1016,18 @@ pub fn scan_local_root(local_root: &Path) -> Vec<DiscoveredWorkshopWallpaper> {
                     continue;
                 };
                 let aside = entry.path();
-                let dest = local_root.join(folder);
+                // The folder is filename-derived and untrusted (`..previous`
+                // -> `..`, `.previous` -> ``): validate before ANY dest use
+                // (the broken-dest branch below deletes `dest` before
+                // restoring). An invalid name skips this entry entirely —
+                // aside copy and marker stay untouched (fail closed).
+                let Some(dest) = validated_import_dest(local_root, folder) else {
+                    tracing::warn!(
+                        "skipping stranded previous import {} with invalid folder name",
+                        aside.display()
+                    );
+                    continue;
+                };
                 let marker = local_root.join(format!(".{folder}.installing"));
                 let mut keep_marker = false;
                 // A dangling symlink at dest reports `exists() == false`
@@ -1068,7 +1124,13 @@ pub fn scan_local_root(local_root: &Path) -> Vec<DiscoveredWorkshopWallpaper> {
                     .strip_prefix('.')
                     .and_then(|n| n.strip_suffix(".installing"))
                 {
-                    let dest_path = local_root.join(folder);
+                    // Same filename-derived validation: an invalid folder
+                    // (`..installing`, `.installing`) must not steer the
+                    // dest/aside probes outside the local root — skip the
+                    // marker entirely (left untouched).
+                    let Some(dest_path) = validated_import_dest(local_root, folder) else {
+                        continue;
+                    };
                     let dest_present = fs::symlink_metadata(&dest_path)
                         .is_ok_and(|m| !(m.file_type().is_symlink() && !dest_path.exists()));
                     let aside_present =
@@ -1171,6 +1233,44 @@ mod tests {
         assert_eq!(a.wallpaper_id, b.wallpaper_id);
         assert_eq!(scan_local_root(&root).len(), 1);
         assert_eq!(scan_local_root(&root)[0].wallpaper_id, a.wallpaper_id);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn recovery_skips_previous_folders_with_invalid_parsed_names() {
+        // `....previous` parses to folder `..` (dest = the library's
+        // PARENT) and `.previous` parses to `` (dest = the library root
+        // itself). With a crash marker present and a broken dest, the old
+        // code removed `dest` before restoring — deleting the parent /
+        // the whole library. Invalid names must be skipped untouched.
+        let base = tmp("badprevious");
+        let root = base.join("local");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(base.join("sentinel.txt"), b"keep me").unwrap();
+        fs::write(root.join("librarykeep.txt"), b"keep me too").unwrap();
+        // folder .. case: aside `....previous`, marker `...installing`.
+        let aside_parent = root.join("....previous");
+        fs::create_dir_all(&aside_parent).unwrap();
+        fs::write(root.join("...installing"), b"installing").unwrap();
+        // folder empty case: aside `.previous`, marker `..installing`.
+        let aside_root = root.join(".previous");
+        fs::create_dir_all(&aside_root).unwrap();
+        fs::write(root.join("..installing"), b"installing").unwrap();
+        let _ = scan_local_root(&root);
+        assert_eq!(
+            fs::read(base.join("sentinel.txt")).unwrap(),
+            b"keep me",
+            "parent of the library must survive"
+        );
+        assert_eq!(
+            fs::read(root.join("librarykeep.txt")).unwrap(),
+            b"keep me too",
+            "library root must survive"
+        );
+        assert!(aside_parent.is_dir(), "invalid aside left untouched");
+        assert!(aside_root.is_dir(), "invalid aside left untouched");
+        assert!(root.join("...installing").exists(), "marker left untouched");
+        assert!(root.join("..installing").exists(), "marker left untouched");
         let _ = fs::remove_dir_all(&base);
     }
 

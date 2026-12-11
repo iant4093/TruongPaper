@@ -4,12 +4,18 @@ import { expect, it, vi } from 'vitest';
 
 const preload = readFileSync(new URL('../src-tauri/src/web-wallpaper-playback.js', import.meta.url), 'utf8');
 
-function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boolean; withEvent?: boolean; injectedToken?: string; withPreExistingShadow?: boolean; withPreExistingClosedShadow?: boolean; withWebkitAudioContext?: boolean; audioContextState?: string; withPreExistingIframe?: boolean; nullDocumentElement?: boolean } = {}) {
+function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boolean; withEvent?: boolean; injectedToken?: string; withPreExistingShadow?: boolean; withPreExistingClosedShadow?: boolean; withWebkitAudioContext?: boolean; audioContextState?: string; withPreExistingIframe?: boolean; nullDocumentElement?: boolean; withIdleCallback?: boolean } = {}) {
   const pending = new Map<number, (time: number) => void>();
   let next = 0;
   class Media extends EventTarget {
     paused = true;
     ended = false;
+    // Real Element.isConnected (round-21 #98): the in-document fixtures
+    // start connected; detached/pool legs flip it to false to simulate
+    // SPA removal / never-connected pool voices. Without the field the
+    // preload's everConnected/prune branches (which key off
+    // `isConnected === true/false`) could never execute faithfully.
+    isConnected = true;
     // Real element tagName: the playing fixture is a <video>, the idle
     // fixture is promoted to <audio> below (harness selector fidelity).
     tagName = 'VIDEO';
@@ -476,8 +482,35 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
   class FakeWebkitAudioContext extends FakeAudioContext {}
   // Instrumented native frame functions: the preload binds these at load
   // time, so tests can prove which native handle it cancelled.
-  const nativeRequest = (callback: (time: number) => void) => { pending.set(++next, callback); return next; };
+  // Faithful native signature check (round-21 #98): a real
+  // requestAnimationFrame throws a TypeError SYNCHRONOUSLY for a
+  // non-function callback — the preload's delegate branch
+  // (`return requestFrame(callback)`) depends on exactly that throw
+  // propagating to the page. A permissive fake accepted null silently.
+  const nativeRequest = (callback: (time: number) => void) => {
+    if (typeof callback !== 'function') {
+      throw new TypeError("Failed to execute 'requestAnimationFrame' on 'Window': parameter 1 is not of type 'Function'.");
+    }
+    pending.set(++next, callback); return next;
+  };
   const nativeCancel = vi.fn((handle: number) => { pending.delete(handle); });
+  // Native idle-callback pair (round-21 #98): only exposed on win when
+  // opts.withIdleCallback, so default pages exercise the preload's
+  // rAF-fallback path and opt-in pages exercise the genuine native path
+  // (options forwarded, platform-supplied deadline delivered verbatim,
+  // native handles cancelled on pause/cancel by identity). Same
+  // faithful non-function TypeError as the real platform.
+  const pendingIdle = new Map<number, { cb: (deadline: unknown) => void; options: unknown }>();
+  let nextIdleHandle = 1000;
+  const nativeIdleRequest = vi.fn((cb: (deadline: unknown) => void, options?: unknown) => {
+    if (typeof cb !== 'function') {
+      throw new TypeError("Failed to execute 'requestIdleCallback' on 'Window': parameter 1 is not of type 'Function'.");
+    }
+    const handle = ++nextIdleHandle;
+    pendingIdle.set(handle, { cb, options });
+    return handle;
+  });
+  const nativeIdleCancel = vi.fn((handle: number) => { pendingIdle.delete(handle); });
   const win = {
     requestAnimationFrame: nativeRequest,
     cancelAnimationFrame: nativeCancel,
@@ -497,6 +530,10 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
   };
   if (opts.withWebkitAudioContext) {
     (win as unknown as Record<string, unknown>).webkitAudioContext = FakeWebkitAudioContext;
+  }
+  if (opts.withIdleCallback) {
+    (win as unknown as Record<string, unknown>).requestIdleCallback = nativeIdleRequest;
+    (win as unknown as Record<string, unknown>).cancelIdleCallback = nativeIdleCancel;
   }
   const rootChildren: unknown[] = [];
   // Document-level iframe fakes (selector-aware below): tests push frame
@@ -705,7 +742,7 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
   // prepends the host token); `raw` above bypasses it with explicit tokens.
   return {
     win: (opts.rawWindow ? win : sandboxWindow) as unknown as typeof win, playing, idle, animation, reveal, AudioNode, root, clock, wall, date, timeout, interval,
-    nativeRequest, nativeCancel, raw, hostToken, timerHandles, clearTimeoutNative, clearIntervalNative,
+    nativeRequest, nativeCancel, nativeIdleRequest, nativeIdleCancel, pendingIdle, Media, raw, hostToken, timerHandles, clearTimeoutNative, clearIntervalNative,
     // Live native rAF pending map: lets a test capture a native frame
     // callback BEFORE pause cancels its handle, then deliver it stale.
     pendingFrames: pending,
@@ -810,6 +847,169 @@ it('SMIL insertion while paused: a newly inserted <svg> is paused by the observe
   expect(late.unpauseCalls).toBe(1);
 });
 
+it('rIC NATIVE path (sandbox pair exposed): options forward verbatim, the platform deadline is delivered by identity, cancel reaches the native handle', () => {
+  const p = page(true, { withIdleCallback: true });
+  const { win } = p;
+  const ric = (win as unknown as Record<string, unknown>).requestIdleCallback as (cb: (d: unknown) => void, o?: unknown) => number;
+  const cic = (win as unknown as Record<string, unknown>).cancelIdleCallback as (id: number) => void;
+  const seen: Array<{ deadline: unknown; receiver: unknown }> = [];
+  const cb = vi.fn(function (this: unknown, deadline: unknown) { seen.push({ deadline, receiver: this }); });
+  const id = ric(cb, { timeout: 123 });
+  expect(typeof id).toBe('number');
+  // Exactly one native schedule, options object forwarded BY IDENTITY.
+  expect(p.nativeIdleRequest).toHaveBeenCalledTimes(1);
+  const options = { timeout: 456 };
+  const id2 = ric(cb, options);
+  expect(p.nativeIdleRequest.mock.calls[1][1]).toBe(options);
+  expect(p.pendingIdle.size).toBe(2);
+  // Deliver the SECOND natively with a platform deadline: the page
+  // callback receives THAT object (identity), this === window.
+  const platformDeadline = { didTimeout: false, timeRemaining: () => 7 };
+  const [handle2] = [...p.pendingIdle.keys()].slice(-1);
+  const entry2 = p.pendingIdle.get(handle2)!;
+  entry2.cb(platformDeadline);
+  expect(cb).toHaveBeenCalledTimes(1);
+  expect(seen[0].deadline).toBe(platformDeadline);
+  expect(seen[0].receiver).toBe(win);
+  // Cancel the first: the NATIVE cancel receives its native handle, and
+  // a stale native delivery afterwards never reaches the page callback.
+  const [handle1] = [...p.pendingIdle.keys()];
+  const staleCb = p.pendingIdle.get(handle1)!.cb;
+  cic(id);
+  expect(p.nativeIdleCancel).toHaveBeenCalledWith(handle1);
+  expect(p.pendingIdle.has(handle1)).toBe(false);
+  staleCb(platformDeadline);
+  expect(cb).toHaveBeenCalledTimes(1);
+  void id2;
+});
+
+it('rIC FALLBACK path (no native pair): synthetic deadline counts down from the frame budget; options.timeout beats a throttled frame', () => {
+  const p = page();
+  const { win } = p;
+  const ric = (win as unknown as Record<string, unknown>).requestIdleCallback as (cb: (d: { didTimeout: boolean; timeRemaining: () => number }) => void, o?: unknown) => number;
+  const deadlines: Array<{ didTimeout: boolean; timeRemaining: () => number }> = [];
+  const cb = vi.fn((deadline: { didTimeout: boolean; timeRemaining: () => number }) => { deadlines.push(deadline); });
+  ric(cb);
+  // No native pair: scheduled through the captured native rAF (one
+  // pending native frame), NOT delivered synchronously.
+  expect(cb).not.toHaveBeenCalled();
+  expect(p.pendingFrames.size).toBeGreaterThan(0);
+  p.frame(100);
+  expect(cb).toHaveBeenCalledTimes(1);
+  expect(deadlines[0].didTimeout).toBe(false);
+  // Deadline budget: frame timestamp (100) + 50ms; timeRemaining reads
+  // the (fake) native performance clock live — 50 at clock 0 (clamped),
+  // counting down as the clock advances, floored at 0. A constant-50
+  // fake deadline would fail the countdown legs.
+  p.clock.t = 120;
+  expect(deadlines[0].timeRemaining()).toBe(30);
+  p.clock.t = 149;
+  expect(deadlines[0].timeRemaining()).toBe(1);
+  p.clock.t = 500;
+  expect(deadlines[0].timeRemaining()).toBe(0);
+  // Timeout race: a fallback entry with {timeout} whose frame never
+  // arrives is delivered by the NATIVE timer with didTimeout=true and
+  // timeRemaining()===0 — and the losing frame is cancelled.
+  const cb2 = vi.fn((deadline: { didTimeout: boolean; timeRemaining: () => number }) => { deadlines.push(deadline); });
+  ric(cb2, { timeout: 30 });
+  const [timerHandle, timerEntry] = p.latestTimer()!;
+  expect(timerEntry.delay).toBe(30);
+  p.fireTimerHandle(timerHandle);
+  expect(cb2).toHaveBeenCalledTimes(1);
+  expect(deadlines.at(-1)!.didTimeout).toBe(true);
+  expect(deadlines.at(-1)!.timeRemaining()).toBe(0);
+  // The frame that lost the race was cancelled natively: delivering
+  // frames now must not re-call either callback.
+  p.frame(200);
+  expect(cb).toHaveBeenCalledTimes(1);
+  expect(cb2).toHaveBeenCalledTimes(1);
+});
+
+it('rIC pause-freeze-thaw (fallback): queued while paused (native frame cancelled, timeout budget not consumed), delivered once at thaw', () => {
+  const p = page();
+  const { win } = p;
+  const ric = (win as unknown as Record<string, unknown>).requestIdleCallback as (cb: (d: { didTimeout: boolean; timeRemaining: () => number }) => void, o?: unknown) => number;
+  const cb = vi.fn();
+  ric(cb, { timeout: 30 });
+  const [handleBeforePause, entryBeforePause] = p.latestTimer()!;
+  expect(entryBeforePause.delay).toBe(30);
+  win.__truongpaper_set_paused(true);
+  // Paused: the native frame and the timeout timer are both stood down.
+  expect(p.pendingFrames.size).toBe(0);
+  expect(p.timerHandles.has(handleBeforePause)).toBe(false);
+  // A stale timeout-task delivery (captured before the pause) is
+  // generation-invalidated: not delivered, not consumed.
+  (entryBeforePause.cb as () => void)();
+  expect(cb).not.toHaveBeenCalled();
+  p.frame(1000);
+  expect(cb).not.toHaveBeenCalled();
+  win.__truongpaper_set_paused(false);
+  // Thaw reschedules via a fresh native frame AND re-arms the timeout:
+  // the paused stretch consumed none of the 30ms budget.
+  expect(p.pendingFrames.size).toBeGreaterThan(0);
+  const [, entryAfterThaw] = p.latestTimer()!;
+  expect(entryAfterThaw.delay).toBe(30);
+  p.frame(200);
+  expect(cb).toHaveBeenCalledTimes(1);
+  expect((cb.mock.calls[0][0] as { didTimeout: boolean }).didTimeout).toBe(false);
+});
+
+it('rIC pause-freeze-thaw (native): pause cancels the native handle, stale native delivery is held, thaw reschedules natively and delivers', () => {
+  const p = page(true, { withIdleCallback: true });
+  const { win } = p;
+  const ric = (win as unknown as Record<string, unknown>).requestIdleCallback as (cb: (d: unknown) => void, o?: unknown) => number;
+  const cb = vi.fn();
+  ric(cb);
+  const [handle1, entry1] = [...p.pendingIdle.entries()][0];
+  const staleCb = entry1.cb;
+  win.__truongpaper_set_paused(true);
+  expect(p.nativeIdleCancel).toHaveBeenCalledWith(handle1);
+  expect(p.pendingIdle.size).toBe(0);
+  // Stale native delivery while paused: held queued, NOT delivered.
+  staleCb({ didTimeout: false, timeRemaining: () => 9 });
+  expect(cb).not.toHaveBeenCalled();
+  win.__truongpaper_set_paused(false);
+  // Thaw reschedules natively (a NEW native call/handle).
+  expect(p.nativeIdleRequest).toHaveBeenCalledTimes(2);
+  expect(p.pendingIdle.size).toBe(1);
+  const [handle2, entry2] = [...p.pendingIdle.entries()][0];
+  expect(handle2).not.toBe(handle1);
+  const platformDeadline = { didTimeout: false, timeRemaining: () => 3 };
+  entry2.cb(platformDeadline);
+  expect(cb).toHaveBeenCalledTimes(1);
+  expect(cb.mock.calls[0][0]).toBe(platformDeadline);
+});
+
+it('non-function callbacks: rAF delegates to the native (TypeError propagates, nothing queued); rIC throws its own TypeError without a native pair and delegates with one', () => {
+  const p = page();
+  const { win } = p;
+  const raf = win.requestAnimationFrame as unknown as (cb: unknown) => number;
+  // Delegate branch: a non-function goes straight to the captured native
+  // requestFrame, whose faithful TypeError surfaces synchronously and
+  // NO preload frame entry is queued (pendingFrames gains nothing).
+  expect(() => raf(null)).toThrow(TypeError);
+  expect(() => raf(null)).toThrow(/parameter 1 is not of type 'Function'/);
+  expect(() => raf(undefined)).toThrow(TypeError);
+  expect(p.pendingFrames.size).toBe(0);
+  // rIC without a native pair: the preload throws the platform-shaped
+  // TypeError itself.
+  const ric = (win as unknown as Record<string, unknown>).requestIdleCallback as (cb: unknown, o?: unknown) => number;
+  // (The preload throws from inside the vm sandbox, so its TypeError is
+  // cross-realm: instanceof fails — pin name + message instead.)
+  let ricError: unknown;
+  try { ric(null); } catch (err) { ricError = err; }
+  expect((ricError as Error)?.name).toBe('TypeError');
+  expect(String((ricError as Error)?.message)).toMatch(/requestIdleCallback.*parameter 1 is not of type 'Function'/);
+  expect(() => ric('nope')).toThrow(/parameter 1 is not of type 'Function'/);
+  // With a native pair: the non-function DELEGATES to native (which
+  // throws its own TypeError) — the preload must not queue an entry.
+  const p2 = page(true, { withIdleCallback: true });
+  const ric2 = (p2.win as unknown as Record<string, unknown>).requestIdleCallback as (cb: unknown, o?: unknown) => number;
+  expect(() => ric2(null)).toThrow(TypeError);
+  expect(p2.nativeIdleRequest).toHaveBeenCalledTimes(1); // the delegate call itself
+  expect(p2.pendingIdle.size).toBe(0);
+});
+
 it('SMIL page-call wraps (SVGSVGElement exposed): a page unpauseAnimations() while host-paused re-pauses; a setCurrentTime seek while paused becomes the thaw record', () => {
   const p = page();
   const { win } = p;
@@ -854,6 +1054,39 @@ it('SMIL page-call wraps (SVGSVGElement exposed): a page unpauseAnimations() whi
   win.__truongpaper_set_paused(false);
   expect(svg.unpauseCalls).toBe(unpauseCallsBeforePagePause); // thaw left it alone
   expect(svg.animationsPaused()).toBe(true); // the page's own pause stands
+});
+
+it('SMIL stepper restart: a page unpauseAnimations() while UNPAUSED (rate≠1) restarts the self-terminated rate stepper', () => {
+  const p = page();
+  const { win } = p;
+  const svg = p.makeSvg(0);
+  p.documentSvgs.push(svg);
+  // Rate-change path starts the stepper (an SVG must already be found).
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 });
+  // Stepper running at rate 2: each 100ms frame steps the timeline by
+  // dt*(rate-1) = 0.1s.
+  p.frame(0);
+  p.frame(100);
+  expect(svg.setTimeCalls).toHaveLength(1);
+  expect(svg.setTimeCalls[0]).toBeCloseTo(0.1, 10);
+  // The PAGE pauses SMIL itself (host NOT paused): the stepper filters
+  // paused timelines out and self-terminates (no reschedule).
+  svg.pauseAnimations();
+  expect(svg.animationsPaused()).toBe(true);
+  const callsAtSelfTerminate = svg.setTimeCalls.length;
+  p.frame(200);
+  p.frame(300);
+  expect(svg.setTimeCalls).toHaveLength(callsAtSelfTerminate); // dead, no stepping
+  // PAGE unpause while host-unpaused: the wrap's unconditional
+  // syncSmilRateStepper() must restart the stepper — frames step again
+  // (first frame only re-arms the clock baseline, second steps).
+  svg.unpauseAnimations();
+  expect(svg.animationsPaused()).toBe(false);
+  p.frame(1000);
+  expect(svg.setTimeCalls).toHaveLength(callsAtSelfTerminate); // baseline frame: no step yet
+  p.frame(1100);
+  expect(svg.setTimeCalls.length).toBeGreaterThan(callsAtSelfTerminate);
+  expect(svg.setTimeCalls.at(-1)).toBeCloseTo(0.2, 10);
 });
 
 it('SMIL shadow-tree collection: SVGs in wired shadow roots (attachShadow-created, nested, and pre-existing) pause/resume with the document SVG', () => {
@@ -1819,6 +2052,103 @@ it('timeline/startTime assignment while paused is trapped: re-pauses and rate-sy
   anim.startTime = 10;
   expect(anim.playState).toBe('running');
   expect(anim.playbackRate).toBe(2); // prototype rate trap re-synced to host rate 2
+});
+
+it('prototype-level seek traps isolated: a NEVER-SWEPT animation (no per-instance traps) is still re-paused + rate-synced on seek while host-paused', () => {
+  const p = page();
+  const { win } = p;
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 });
+  // Obtained without any wrap/sweep: constructed directly, never in
+  // document.getAnimations(), never el.animate()'d.
+  const stray = new p.FakeAnimation();
+  expect(stray.playState).toBe('running');
+  win.__truongpaper_set_paused(true);
+  // The pause sweep cannot reach it (not collected): still running,
+  // and NO per-instance traps exist on it.
+  expect(stray.playState).toBe('running');
+  expect(Object.hasOwn(stray, 'currentTime')).toBe(false);
+  expect(Object.hasOwn(stray, 'startTime')).toBe(false);
+  expect(Object.hasOwn(stray, 'timeline')).toBe(false);
+  // A seek assignment restarts it natively — only the PROTOTYPE-level
+  // trap (installed at preload load) can catch it: re-pause + rate-sync.
+  stray.currentTime = 4200;
+  expect(stray.currentTime).toBe(4200); // native seek landed
+  expect(stray.playState).toBe('paused');
+  expect(stray.playbackRate).toBe(2);
+  // startTime/timeline assignments likewise (reset to running first via
+  // the native play(), which is not the mechanism under test here).
+  stray.play();
+  stray.startTime = 250;
+  expect(stray.playState).toBe('paused');
+  expect(stray.playbackRate).toBe(2);
+  stray.play();
+  const timeline = { currentTime: 0 };
+  stray.timeline = timeline;
+  expect(stray.playState).toBe('paused');
+  // Unpaused assignments pass through untouched (no re-pause).
+  win.__truongpaper_set_paused(false);
+  stray.play();
+  stray.currentTime = 99;
+  expect(stray.currentTime).toBe(99);
+  expect(stray.playState).toBe('running');
+});
+
+it('Media isConnected legs: SPA removal while paused parks intent (thaw must not replay the detached ghost); a same-pause move restores it; was-playing moves re-track; never-connected pool media is never pruned', async () => {
+  const p = page();
+  const { win, playing } = p;
+  const observer = p.mutationObservers[0];
+  const fireRecords = (records: unknown[]) => observer.cb(records as never);
+  await playing.play();
+  expect(playing.paused).toBe(false);
+  expect(playing.isConnected).toBe(true);
+  win.__truongpaper_set_paused(true);
+  expect(playing.paused).toBe(true); // host pause recorded the intent
+  // SPA REMOVAL while paused: disconnect + removal record parks the
+  // resume intent OUT of playingMedia (dropRemovedMediaNodes)…
+  playing.isConnected = false;
+  fireRecords([{ target: p.root, removedNodes: [playing], addedNodes: [] }]);
+  // …so the thaw must NOT replay the detached ghost.
+  win.__truongpaper_set_paused(false);
+  expect(playing.paused).toBe(true);
+  // Reinsertion AFTER the thaw: the parked intent restores and resumes
+  // now (reattachDetachedMedia's thaw-already-passed leg).
+  playing.isConnected = true;
+  fireRecords([{ target: p.root, addedNodes: [playing], removedNodes: [] }]);
+  expect(playing.paused).toBe(false);
+  // MOVE-WHILE-PAUSED leg: pause again, remove + reinsert within the
+  // same paused stretch — the thaw then resumes it (intent restored
+  // into playingMedia while still paused).
+  win.__truongpaper_set_paused(true);
+  expect(playing.paused).toBe(true);
+  playing.isConnected = false;
+  fireRecords([{ target: p.root, removedNodes: [playing], addedNodes: [] }]);
+  playing.isConnected = true;
+  fireRecords([{ target: p.root, addedNodes: [playing], removedNodes: [] }]);
+  expect(playing.paused).toBe(true); // still frozen until thaw
+  win.__truongpaper_set_paused(false);
+  expect(playing.paused).toBe(false); // resumed by the restored intent
+  // WAS-PLAYING move: removed + reinserted while actually playing (no
+  // host pause, no deferred intent) — the was-playing park must
+  // re-track it so later host pauses reach it again.
+  playing.isConnected = false;
+  fireRecords([{ target: p.root, removedNodes: [playing], addedNodes: [] }]);
+  playing.isConnected = true;
+  fireRecords([{ target: p.root, addedNodes: [playing], removedNodes: [] }]);
+  win.__truongpaper_set_paused(true);
+  expect(playing.paused).toBe(true); // re-tracked: the sweep reaches it
+  win.__truongpaper_set_paused(false);
+  expect(playing.paused).toBe(false);
+  // POOL leg: never-connected media (isConnected=false from birth, a
+  // detached `new Audio()` voice) is NEVER pruned as DOM media — it is
+  // pause-swept and thaw-resumed like any tracked playing element.
+  const pool = new p.Media();
+  pool.isConnected = false;
+  await pool.play();
+  expect(pool.paused).toBe(false);
+  win.__truongpaper_set_paused(true);
+  expect(pool.paused).toBe(true);
+  win.__truongpaper_set_paused(false);
+  expect(pool.paused).toBe(false); // resumed despite never connecting
 });
 
 it('document sweeps reach untracked autoplay media via querySelectorAll only — volume-synced, but never play()-tracked for resume replay', async () => {

@@ -814,27 +814,7 @@ fn toggle_tray_popover(app: &AppHandle, tray_rect: Rect, paired_down: Option<std
     // conversion untouched: size in points, position = target physical / target scale
     // (the scale `monitor_from_point` above resolved logically). Elsewhere (Windows)
     // Physical is exact in virtual-screen pixels.
-    let apply_placement = |window: &WebviewWindow| {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        {
-            let _ = window.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
-                POPOVER_WIDTH,
-                POPOVER_HEIGHT,
-            )));
-            let _ = window.set_position(Position::Logical(tauri::LogicalPosition::new(
-                f64::from(target_x) / scale,
-                f64::from(target_y) / scale,
-            )));
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        {
-            let _ = window.set_size(tauri::Size::Physical(popover_size));
-            let _ = window.set_position(Position::Physical(PhysicalPosition::new(
-                target_x, target_y,
-            )));
-        }
-    };
-    apply_placement(&popover);
+    apply_popover_placement(&popover, target_x, target_y, scale, popover_size);
     match popover.show() {
         Ok(()) => {
             *LAST_SHOW.lock() = Some((std::time::Instant::now(), 0));
@@ -843,23 +823,84 @@ fn toggle_tray_popover(app: &AppHandle, tray_rect: Rect, paired_down: Option<std
         Err(err) => {
             // A failed show must not be a silent no-op click: log it, tear
             // the (presumably broken) window down and rebuild + place +
-            // show once more before giving up.
+            // show once more before giving up. `close()` only *queues* the
+            // destruction (it runs on a later main-thread turn), so an
+            // immediate `popover_window` returns the same closing window by
+            // label and showing it races the queued close: the window is
+            // destroyed right after the show and the click looks like a
+            // no-op (the next click works). Defer the rebuild instead:
+            // poll on a timer task until the closing window has actually
+            // left the registry, then build + place + show a fresh window
+            // on the main thread. If the label is still present when the
+            // poll budget runs out, give up (the next click retries)
+            // rather than ever showing the closing handle.
             tracing::warn!("tray popover: show failed ({err}); rebuilding once");
             let _ = popover.close();
             POPOVER_SHOWN.fetch_add(1, Ordering::AcqRel);
-            if let Some(fresh) = popover_window(app) {
-                apply_placement(&fresh);
-                match fresh.show() {
-                    Ok(()) => {
-                        *LAST_SHOW.lock() = Some((std::time::Instant::now(), 0));
-                        let _ = fresh.set_focus();
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                for _ in 0..100 {
+                    if app.get_webview_window(POPOVER_LABEL).is_none() {
+                        break;
                     }
-                    Err(err) => {
-                        tracing::warn!("tray popover: rebuilt show also failed: {err}");
-                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                 }
-            }
+                let main_app = app.clone();
+                let _ = app.run_on_main_thread(move || {
+                    let app = &main_app;
+                    if app.get_webview_window(POPOVER_LABEL).is_some() {
+                        tracing::warn!(
+                            "tray popover: closing window still present; \
+                             not showing its handle, next click retries"
+                        );
+                        return;
+                    }
+                    if let Some(fresh) = popover_window(app) {
+                        apply_popover_placement(&fresh, target_x, target_y, scale, popover_size);
+                        match fresh.show() {
+                            Ok(()) => {
+                                *LAST_SHOW.lock() = Some((std::time::Instant::now(), 0));
+                                let _ = fresh.set_focus();
+                            }
+                            Err(err) => {
+                                tracing::warn!("tray popover: rebuilt show also failed: {err}");
+                            }
+                        }
+                    }
+                });
+            });
         }
+    }
+}
+
+/// Places `window` at the computed tray-popover position/size. macOS and Linux take
+/// Logical values (see the call site in `toggle_tray_popover`); elsewhere Physical is
+/// exact in virtual-screen pixels.
+#[allow(unused_variables)]
+fn apply_popover_placement(
+    window: &WebviewWindow,
+    target_x: i32,
+    target_y: i32,
+    scale: f64,
+    popover_size: PhysicalSize<u32>,
+) {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let _ = window.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
+            POPOVER_WIDTH,
+            POPOVER_HEIGHT,
+        )));
+        let _ = window.set_position(Position::Logical(tauri::LogicalPosition::new(
+            f64::from(target_x) / scale,
+            f64::from(target_y) / scale,
+        )));
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = window.set_size(tauri::Size::Physical(popover_size));
+        let _ = window.set_position(Position::Physical(PhysicalPosition::new(
+            target_x, target_y,
+        )));
     }
 }
 

@@ -20,7 +20,7 @@ import { useAppStore } from '../../store/useAppStore';
 import { confirmAction, toast } from '../../store/feedback';
 import { parseImportLink } from '../../lib/importLinks';
 import { ALL_DISPLAYS, captionFor, captionOverrides, captionPatch, followDefaultCaptionPatch, hasOwnCaption } from '../../lib/photoCaption';
-import { FIT_MODE_HINT, FIT_MODE_LABEL, GB, MB, OFFLINE_NOTICE, PHOTO_POOL_OPTIONS, PHOTO_ROTATION_INTERVALS, formatBytes, formatOfflinePhotoCount, offlinePhotosForDisplay, photoAlbumTitle, photoPreviewSrc, plural, safeAlbumUrl } from '../../lib/format';
+import { FIT_MODE_HINT, FIT_MODE_LABEL, GB, MB, OFFLINE_NOTICE, PHOTO_POOL_OPTIONS, PHOTO_ROTATION_INTERVALS, formatBytes, formatOfflinePhotoCount, offlinePhotosForDisplay, photoAlbumTitle, photoPreviewSrc, plural, rustTrim, safeAlbumUrl } from '../../lib/format';
 import type { AppSettings, FitMode, MonitorInfo, PhotoCaptionParts, PhotoItem, PhotoStatus, SavedAlbum } from '../../types/ipc';
 import { Badge, SectionTitle, SegmentedControl, Thumb, ToggleRow, ViewHeader, cardGrid } from '../ui';
 import { Dropdown } from '../Dropdown';
@@ -175,7 +175,7 @@ export const PhotoSchemeColorControls: React.FC<{
   // 6-digit hex is a stored custom color ('#abc' reads as Unchanged — the
   // 3-digit expansion normalizeHex offers for picker input must not pose
   // as a stored fixed color here).
-  const trimmed = raw.trim();
+  const trimmed = rustTrim(raw);
   const isSixDigitHex = /^#?[0-9a-f]{6}$/i.test(trimmed);
   const mode = trimmed.toLowerCase() === 'auto' ? 'auto' : isSixDigitHex ? 'custom' : '';
   const turnedOff = settings?.adjustWindowsColor === false;
@@ -690,7 +690,7 @@ export const PhotosApiView: React.FC = () => {
           </div>
         </div>
       ) : (
-        <div className="view-subtitle">No photo on this display yet.</div>
+        <div className="view-subtitle">{photoStatus === null ? 'Loading…' : 'No photo on this display yet.'}</div>
       )}
 
 
@@ -803,7 +803,7 @@ export const PhotosApiView: React.FC = () => {
                   <Thumb src={album.coverThumbnailUrl} alt={album.title} height={110} lazy />
                   <div style={{ display: 'flex', gap: 6, marginTop: 8 }}>
                     <Badge>{album.category}</Badge>
-                    <Badge tone="muted">{album.imageCount} photos</Badge>
+                    <Badge tone="muted">{plural(album.imageCount, 'photo')}</Badge>
                   </div>
                   <div style={{ fontWeight: 600, marginTop: 6 }}>{album.title}</div>
                   <button
@@ -900,7 +900,7 @@ export const PhotosApiView: React.FC = () => {
           : <p className="saved-album-hint">Loading saved albums…</p>}
 
       <section ref={favoritesSection} className="photo-favorites" aria-labelledby="photo-favorites-title">
-        <h3 className="section-title" id="photo-favorites-title">Favorites{favorites.length ? ` · ${favorites.length}` : ''}</h3>
+        <h3 className="section-title" id="photo-favorites-title">Favorites{photoStatus !== null && favorites.length ? ` · ${favorites.length}` : ''}</h3>
         <p className="photo-section-description">Kept on disk and mixed into rotation.</p>
         {favorites.length ? (
           <div style={cardGrid}>
@@ -921,12 +921,12 @@ export const PhotosApiView: React.FC = () => {
               </PhotoTile>
             ))}
           </div>
-        ) : <div className="view-subtitle">No favorites yet.</div>}
+        ) : <div className="view-subtitle">{photoStatus === null ? 'Loading…' : 'No favorites yet.'}</div>}
         <ShowMore shown={favoritesShown} total={favorites.length} onMore={() => setFavoritesShown((n) => n + TILE_PAGE)} />
       </section>
 
       {/* Up Next Queue */}
-      <SectionTitle>{formatOfflinePhotoCount(queue.length)}</SectionTitle>
+      <SectionTitle>{photoStatus === null ? 'Loading…' : formatOfflinePhotoCount(queue.length)}</SectionTitle>
       <div style={cardGrid}>
         {queue.slice(0, queueShown).map((photo, idx) => (
           <PhotoTile key={photo.id} photo={photo}>
@@ -952,9 +952,11 @@ export const PhotosApiView: React.FC = () => {
         ))}
         {queue.length === 0 && (
           <div style={{ fontSize: 13, color: 'var(--text-muted)' }}>
-            {settings?.skipMismatchedOrientation ?? true
-              ? 'No new photos for this display yet.'
-              : 'No new photos yet.'}
+            {photoStatus === null
+              ? 'Loading…'
+              : settings?.skipMismatchedOrientation ?? true
+                ? 'No new photos for this display yet.'
+                : 'No new photos yet.'}
           </div>
         )}
       </div>
@@ -1020,10 +1022,10 @@ export const PhotosApiView: React.FC = () => {
             options={downloadsOptions}
             onChange={(photoDownloadsPerDay) => void runPhotoAction(() => saveSettings({ photoDownloadsPerDay }), 'Saved')} />
           <span className="view-subtitle">
-            {settings === null
-              ? 'Loading settings…'
+            {settings === null || photoStatus === null
+              ? 'Loading…'
               : downloadsPerDay > 0
-                ? `New photos downloaded per day; after that, photos on disk keep rotating. ${photoStatus?.downloadsToday ?? 0} of ${downloadsPerDay} today.`
+                ? `New photos downloaded per day; after that, photos on disk keep rotating. ${photoStatus.downloadsToday} of ${downloadsPerDay} today.`
                 : 'Every rotation can download a new photo. Unlimited uses more of the photographer’s bandwidth.'}
           </span>
           <span className="view-subtitle">
@@ -1042,11 +1044,13 @@ export const PhotosApiView: React.FC = () => {
         </div>
 
         <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 12 }}>
-          {plural(photoStatus?.historyCount ?? 0, 'photo')} shown, {plural(photoStatus?.blacklistCount ?? 0, 'photo')} hidden
+          {photoStatus === null
+            ? 'Loading…'
+            : <>{plural(photoStatus.historyCount, 'photo')} shown, {plural(photoStatus.blacklistCount, 'photo')} hidden</>}
         </div>
 
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          <button type="button" className="button button-primary" disabled={photoStatus?.isRefilling || photoActionPending} onClick={() => void runPhotoAction(async () => {
+          <button type="button" className="button button-primary" disabled={!photoStatus || photoStatus?.isRefilling || photoActionPending} onClick={() => void runPhotoAction(async () => {
             const beforeStatus = useAppStore.getState().photoStatus;
             const before = beforeStatus?.downloadsToday ?? 0;
             await triggerPhotoRefill();

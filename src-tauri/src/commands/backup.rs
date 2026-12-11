@@ -23,9 +23,17 @@ pub const MAX_BACKUP_BYTES: u64 = 10 * 1024 * 1024;
 pub struct BackupSummary {
     pub settings: bool,
     /// The backup's hotkeys could not be applied (invalid/clashing) and were skipped while
-    /// the rest of the settings applied.
+    /// the rest of the settings applied. Only set when a hotkey field
+    /// (`nextHotkey`/`pauseHotkey`) present in the backup was actually dropped.
     #[serde(default)]
     pub hotkeys_skipped: bool,
+    /// The backup's launch-at-login entry could not be registered and was
+    /// skipped while the rest of the settings applied. Only set when
+    /// `launchAtLogin` present in the backup was actually dropped; distinct
+    /// from `hotkeys_skipped` so the UI never reports dropped autostart as
+    /// skipped shortcuts (or vice versa).
+    #[serde(default)]
+    pub autostart_skipped: bool,
     pub playlists: usize,
     pub favorites: usize,
     pub wallpapers: usize,
@@ -1326,6 +1334,7 @@ pub async fn backup_export(
     let summary = BackupSummary {
         settings: true,
         hotkeys_skipped: false,
+        autostart_skipped: false,
         playlists: backup.playlists.len(),
         favorites: backup.favorites.len(),
         wallpapers: backup.library_index.len(),
@@ -1515,11 +1524,25 @@ pub async fn backup_import(
                     {
                         Ok(()) => {
                             summary.settings = true;
-                            summary.hotkeys_skipped =
-                                dropped.iter().any(|key| effective.contains_key(*key));
+                            // Report each skipped field accurately: only a
+                            // dropped hotkey field counts as skipped hotkeys;
+                            // a retry that dropped only launchAtLogin must
+                            // surface as skipped autostart, not shortcuts.
+                            summary.hotkeys_skipped = dropped.iter().any(|key| {
+                                (*key == "nextHotkey" || *key == "pauseHotkey")
+                                    && effective.contains_key(*key)
+                            });
+                            summary.autostart_skipped = dropped.contains(&"launchAtLogin")
+                                && effective.contains_key("launchAtLogin");
                             if summary.hotkeys_skipped {
                                 tracing::warn!(
                                     "backup import: settings applied {label}; the dropped hotkey(s) kept their current values"
+                                );
+                            }
+                            if summary.autostart_skipped {
+                                tracing::warn!(
+                                    "backup import: settings applied {label}; the dropped \
+                                     launch-at-login entry kept its current value"
                                 );
                             }
                             break;

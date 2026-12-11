@@ -58,7 +58,7 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 
-function renderInspector(values: Record<string, string | number | boolean>, usedProject: ProjectJsonSchema = project, installDir?: string, active = true) {
+function renderInspector(values: Record<string, string | number | boolean>, usedProject: ProjectJsonSchema = project, installDir?: string, active = true, onWriteError?: (error: unknown) => void) {
   const onPropertyChange = vi.fn();
   const onAdjustmentChange = vi.fn();
   const element = (activeProp: boolean) => (
@@ -70,6 +70,7 @@ function renderInspector(values: Record<string, string | number | boolean>, used
       adjustments={adjustments}
       onPropertyChange={onPropertyChange}
       onAdjustmentChange={onAdjustmentChange}
+      onWriteError={onWriteError}
       active={activeProp}
     />
   );
@@ -740,6 +741,41 @@ describe('<PropertyInspector />', () => {
     });
   });
 
+  it('coalesced write failure dedupe: many ticks in one failed batch report onWriteError ONCE; a later distinct failure reports again', async () => {
+    const writeError = new Error('backend write down');
+    const onWriteError = vi.fn();
+    try {
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === 'monitor_update_property') throw writeError;
+        return null;
+      });
+      renderInspector({ enable_rain: true, mode: 0 }, project, undefined, true, onWriteError);
+      const slider = screen.getByRole('slider', { name: 'Rain Speed' });
+      // Three ticks coalesce into ONE pending write (last-write-wins) with
+      // three waiters; flushing rejects all three with the SAME error.
+      fireEvent.change(slider, { target: { value: '1.2' } });
+      fireEvent.change(slider, { target: { value: '1.5' } });
+      fireEvent.change(slider, { target: { value: '1.8' } });
+      expect(invokeMock).not.toHaveBeenCalled();
+      fireEvent.pointerUp(slider); // flush → the single coalesced write fails
+      await vi.waitFor(() => expect(onWriteError).toHaveBeenCalledTimes(1));
+      await act(async () => {});
+      // Deduped: exactly one report (with the error), exactly one backend
+      // write — per-tick reporting would fire three recoveries here.
+      expect(onWriteError).toHaveBeenCalledTimes(1);
+      expect(onWriteError).toHaveBeenCalledWith(writeError);
+      expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'monitor_update_property')).toHaveLength(1);
+      // The batch marker clears after the batch: a LATER distinct failure
+      // (even reusing the same error object) reports again.
+      fireEvent.change(slider, { target: { value: '0.5' } });
+      fireEvent.pointerUp(slider);
+      await vi.waitFor(() => expect(onWriteError).toHaveBeenCalledTimes(2));
+      expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'monitor_update_property')).toHaveLength(2);
+    } finally {
+      invokeMock.mockImplementation(async (_cmd: string, _args?: unknown): Promise<unknown> => null);
+    }
+  });
+
   it('flushes a deferred slider write when the inspector unmounts', async () => {
     const { unmount } = renderInspector({ enable_rain: true, mode: 2, caption: 'hi' });
     const slider = screen.getByRole('slider', { name: 'Rain Speed' });
@@ -996,6 +1032,70 @@ describe('<PropertyInspector />', () => {
     expect(screen.queryByText('Framing')).toBeNull();
     expect(screen.queryByRole('combobox', { name: 'Scene fit mode' })).toBeNull();
     video.unmount();
+  });
+
+  it('markdown mailto QUERY is rejected (no headers smuggled into a mail client), while a bare single-recipient mailto links', () => {
+    // markdownLinkHref mailto arm: `mailto:[^@\s,;?%\/\\#]+@[^@\s,;?%\/\\#]+$`
+    // — a query (?subject=…) makes the href null, so the label renders as
+    // PLAIN text (no anchor). The bare form is a real anchor.
+    const mailProject = {
+      title: 'Mail Links', type: 'scene', file: 'scene.json',
+      general: {
+        properties: {
+          with_query: { type: 'bool', text: '[Mail](mailto:a@b.com?subject=hi)', order: 0, value: true },
+          bare: { type: 'bool', text: '[Plain](mailto:a@b.com)', order: 1, value: true },
+        },
+      },
+    } as unknown as ProjectJsonSchema;
+    const { container } = renderInspector({}, mailProject);
+    const anchors = [...container.querySelectorAll('a')];
+    expect(anchors.map((a) => a.getAttribute('href'))).toEqual(['mailto:a@b.com']);
+    expect(screen.getByText('Mail')).toBeTruthy(); // rendered as plain label text
+    expect(screen.getByText('Plain')).toBeTruthy();
+  });
+
+  it('markdown bounds: an oversized crafted label degrades to literal plain text (no strong/anchor elements, no hang)', () => {
+    // renderMarkdownLite caps at 4096 chars: past the cap the raw text
+    // renders literally — a 5000-char **…** span must NOT become <strong>
+    // and a bracket flood must NOT become links (or rescan quadratically /
+    // overflow the stack on crafted project.json).
+    const crafted = {
+      title: 'Crafted', type: 'scene', file: 'scene.json',
+      general: {
+        properties: {
+          big_bold: { type: 'bool', text: `**${'x'.repeat(5000)}**`, order: 0, value: true },
+          big_brackets: { type: 'bool', text: `${'['.repeat(6000)}label](https://example.com)`, order: 1, value: true },
+        },
+      },
+    } as unknown as ProjectJsonSchema;
+    const { container } = renderInspector({}, crafted);
+    expect(container.querySelector('strong')).toBeNull();
+    expect(container.querySelector('a')).toBeNull();
+    const fieldText = [...container.querySelectorAll('.property-field')].map((el) => el.textContent ?? '');
+    expect(fieldText.some((t) => t.startsWith('**xxx'))).toBe(true);
+    expect(fieldText.some((t) => t.startsWith('[[['))).toBe(true);
+  });
+
+  it('a crafted prop own `key` field does NOT override the authoritative map key (read/write use the map key)', () => {
+    // sortedProperties spreads the prop FIRST and assigns the map key
+    // LAST ({...prop, key}): a project.json prop carrying its own bogus
+    // `key` must not redirect reads/writes to that forged key.
+    const forged = {
+      title: 'Forged Key', type: 'scene', file: 'scene.json',
+      general: {
+        properties: {
+          real_key: { type: 'bool', text: 'Real Prop', order: 0, value: true, key: 'evil_key' },
+        },
+      },
+    } as unknown as ProjectJsonSchema;
+    const { onPropertyChange } = renderInspector({ real_key: true, evil_key: false }, forged);
+    const box = screen.getByRole('checkbox', { name: 'Real Prop' }) as HTMLInputElement;
+    // Reads the MAP key's stored value (true), not the forged key's (false)…
+    expect(box.checked).toBe(true);
+    // …and writes go to the map key, never the forged one.
+    fireEvent.click(box);
+    expect(onPropertyChange).toHaveBeenCalledWith('real_key', false);
+    expect(onPropertyChange).not.toHaveBeenCalledWith('evil_key', expect.anything());
   });
 
   it('image-type property renders prop.image (https) as an <img>; a non-loadable path renders the placeholder', () => {

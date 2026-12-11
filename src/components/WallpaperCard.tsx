@@ -482,7 +482,7 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
         {/* Clicking a tile does nothing: the highlight always marks what is on screen. It stays
             focusable for arrow-key moves, and Enter/Space set it as the wallpaper. */}
         <div ref={tileRef} className="wallpaper-select" data-grid-select="" tabIndex={tabIndex} role="button"
-          aria-disabled={!canApply || active || !!applying} aria-keyshortcuts="Enter Space"
+          aria-disabled={!canApply || active || !!applying || removing} aria-keyshortcuts="Enter Space"
           aria-label={`${title}${badge ? `, ${badge}` : ''}${active ? ', current wallpaper' : ''}`}
           onKeyDown={(event) => {
             const isSpace = event.key === ' ';
@@ -498,6 +498,7 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
             // Held-down repeat must not machine-gun applies: only the
             // initial Enter/Space press activates the tile.
             if (event.repeat) return;
+            if (removing || isWallpaperRemoving(id)) return;
             if (canApply && !active && !applying) onApply(id);
           }}>
           {thumb}{chips}
@@ -526,7 +527,7 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
         <div className="wallpaper-title" title={title}>{title}</div>
         <div className="wallpaper-meta">{kind}{audioReactive && <AudioLines size={12} aria-label="Reacts to sound" />}</div>
         <div className="wallpaper-actions">
-          <button ref={applyRef} type="button" className="button wallpaper-apply" disabled={!canApply || active || applying}
+          <button ref={applyRef} type="button" className="button wallpaper-apply" disabled={!canApply || active || applying || removing}
             aria-label={`${active ? 'Currently using' : applying ? 'Applying' : 'Set as wallpaper:'} ${title}`}
             onFocus={() => { applyHadFocusRef.current = true; pointerAwayRef.current = false; applyAwayRef.current = false; starHadFocusRef.current = false; }}
             onBlur={(event) => {
@@ -535,7 +536,7 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
               const next = event.relatedTarget as Node | null;
               if (next && !event.currentTarget.closest('.wallpaper-card')?.contains(next) && !inModal(next)) applyHadFocusRef.current = false;
             }}
-            onClick={() => onApply(id)}>
+            onClick={() => { if (removing || isWallpaperRemoving(id)) return; onApply(id); }}>
             {active ? <><Check size={13} />Current</> : applying ? 'Applying…' : 'Set as wallpaper'}
           </button>
           {onDetails && (
@@ -576,7 +577,7 @@ const DownloadCardBase: React.FC<DownloadCardProps> = ({
 }) => {
   const pct = Math.max(0, Math.min(100, Math.round(percent)));
   return (
-    <article className={`wallpaper-card is-downloading${failed ? ' is-failed' : ''}`} aria-busy={!failed}>
+    <article className={`wallpaper-card is-downloading${failed ? ' is-failed' : ''}`} aria-busy={!failed} data-workshop-id={workshopId}>
       <div className="wallpaper-media">
         {/* Focusable for arrow-key moves through the grid; there is nothing to apply yet. */}
         <div className="wallpaper-select" data-grid-select="" tabIndex={tabIndex} role="img"

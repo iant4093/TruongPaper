@@ -65,7 +65,7 @@ import { closeSync, existsSync, fstatSync, mkdtempSync, openSync, readFileSync, 
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { archForTargetTriple, assertSidecarExecutableOnHost, hostTargetTriple, pinForTarget, sha256Bytes } from './depotdownloader-pins.mjs';
+import { ASSETS_BY_TARGET, assertSidecarExecutableOnHost, effectiveHostTargetTriple, hostTargetTriple, pinForTarget, sha256Bytes } from './depotdownloader-pins.mjs';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const isMac = process.platform === 'darwin';
@@ -90,15 +90,25 @@ const packagedReleaseDir = process.env.TRUONGPAPER_PACKAGED_RELEASE_DIR
 // that names it — the configured target triple above AND a triple segment
 // in the packaged path (release.mjs passes target/<triple>/release for
 // cross builds) — and compared against this host. Host arch prefers any
-// arm64 indication (rustc host triple or process.arch) so a Rosetta-hosted
-// x64 Node on an arm64 machine is not falsely rejected: the kernel CPU,
-// which execs the sidecar, is arm64 there.
+// arm64 indication (rustc host triple, process.arch, or a Rosetta
+// translation probe via effectiveHostTargetTriple) so a Rosetta-hosted
+// x64 Node AND x64 rustc on an arm64 machine are not falsely rejected: the
+// kernel CPU, which execs the sidecar, is arm64 there, and the mandatory
+// spawn below stays authoritative for that case.
 {
-  const pathTriple = packagedReleaseDir.split(/[\\/]/).find((seg) => archForTargetTriple(seg) !== null && seg.includes('-')) ?? null;
-  const hostCandidates = [hostTargetTriple(), hostTargetTriple(process.platform, process.arch)].filter(Boolean);
-  const effectiveHostTriple = hostCandidates.find((h) => archForTargetTriple(h) === 'arm64')
-    ?? hostTargetTriple(process.platform, process.arch)
-    ?? hostTargetTriple();
+  // Exact target-dir segment only: the segment immediately after a literal
+  // `target` segment, equal to a known triple. A loose prefix match would
+  // mistake unrelated ancestors (e.g. an `arm64-builder/` home directory,
+  // or `x86_64-tools/`) for a Cargo target segment and falsely reject a
+  // valid native build. Fallback when there is no `target` anchor: a path
+  // segment exactly equal to a known triple anywhere (never a prefix).
+  const segments = packagedReleaseDir.split(/[\\/]/);
+  const targetIdx = segments.indexOf('target');
+  const anchored = targetIdx >= 0 ? segments[targetIdx + 1] : undefined;
+  const pathTriple = (anchored && Object.hasOwn(ASSETS_BY_TARGET, anchored) ? anchored : null)
+    ?? segments.find((seg) => Object.hasOwn(ASSETS_BY_TARGET, seg))
+    ?? null;
+  const effectiveHostTriple = effectiveHostTargetTriple();
   assertSidecarExecutableOnHost(pathTriple ?? target, effectiveHostTriple);
   if (pathTriple && pathTriple !== target) {
     assertSidecarExecutableOnHost(target, effectiveHostTriple);

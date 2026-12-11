@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ContextMenu, contextMenuItems } from '../src/components/ContextMenu';
 import { popEscapeLayer, pushEscapeLayer } from '../src/lib/escapeStack';
 import { useAppStore } from '../src/store/useAppStore';
+import { useFeedback } from '../src/store/feedback';
 
 const initialStoreState = useAppStore.getState();
 
@@ -712,6 +713,166 @@ describe('context menu', () => {
     } finally {
       window.getSelection()?.removeAllRanges();
       div.remove();
+    }
+  });
+
+  it('clipboard FAILURE paths: readText reject toasts, missing/rejecting writeText toasts on copy, empty paste is a no-op, throwing execCommand still inserts via fallback', async () => {
+    const byLabel = (items: ReturnType<typeof contextMenuItems>, label: string) => items.find((i) => i.label === label)!;
+    const restoreClipboard = () => {
+      // Restore a benign stub so no later test inherits a rejecting or
+      // blown-away clipboard mock.
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: vi.fn(async () => {}), readText: vi.fn(async () => '') } });
+    };
+    const toasts = () => useFeedback.getState().toasts;
+    try {
+      // 1) Paste: readText REJECTS → 'Could not paste' toast, value intact.
+      useFeedback.setState({ toasts: [] });
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: vi.fn(async () => {}), readText: vi.fn(async () => { throw new Error('clipboard denied'); }) } });
+      const field1 = document.createElement('input');
+      field1.value = 'hello';
+      document.body.appendChild(field1);
+      try {
+        field1.focus();
+        field1.setSelectionRange(1, 3);
+        await byLabel(contextMenuItems(field1, actions()), 'Paste').run();
+        expect(toasts()).toEqual([expect.objectContaining({ tone: 'error', message: expect.stringContaining('Could not paste') })]);
+        expect(toasts()[0].message).toContain('clipboard denied');
+        expect(field1.value).toBe('hello');
+      } finally { field1.remove(); }
+
+      // 2) Copy (non-field selection): navigator.clipboard UNDEFINED →
+      // 'Could not copy: Clipboard is unavailable' (no synchronous throw).
+      useFeedback.setState({ toasts: [] });
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined });
+      const div = document.createElement('div');
+      div.textContent = 'hello selection';
+      document.body.appendChild(div);
+      const range = document.createRange();
+      range.selectNodeContents(div);
+      window.getSelection()?.removeAllRanges();
+      window.getSelection()?.addRange(range);
+      try {
+        await byLabel(contextMenuItems(div, actions()), 'Copy').run();
+        expect(toasts()).toEqual([expect.objectContaining({ tone: 'error', message: expect.stringContaining('Could not copy') })]);
+        expect(toasts()[0].message).toContain('Clipboard is unavailable');
+      } finally {
+        window.getSelection()?.removeAllRanges();
+        div.remove();
+      }
+
+      // 3) Copy: writeText REJECTS → 'Could not copy' toast with the error.
+      useFeedback.setState({ toasts: [] });
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: vi.fn(async () => { throw new Error('write denied'); }), readText: vi.fn(async () => '') } });
+      const div2 = document.createElement('div');
+      div2.textContent = 'copy me';
+      document.body.appendChild(div2);
+      const range2 = document.createRange();
+      range2.selectNodeContents(div2);
+      window.getSelection()?.removeAllRanges();
+      window.getSelection()?.addRange(range2);
+      try {
+        await byLabel(contextMenuItems(div2, actions()), 'Copy').run();
+        expect(toasts()).toEqual([expect.objectContaining({ tone: 'error', message: expect.stringContaining('Could not copy') })]);
+        expect(toasts()[0].message).toContain('write denied');
+      } finally {
+        window.getSelection()?.removeAllRanges();
+        div2.remove();
+      }
+
+      // 4) Paste with an EMPTY clipboard: exact no-op — the current
+      // selection is NOT deleted (insertText('') would have removed it)
+      // and execCommand is never called.
+      useFeedback.setState({ toasts: [] });
+      const exec = vi.fn(() => true);
+      Object.defineProperty(document, 'execCommand', { configurable: true, value: exec });
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: vi.fn(async () => {}), readText: vi.fn(async () => '') } });
+      const field2 = document.createElement('input');
+      field2.value = 'hello';
+      document.body.appendChild(field2);
+      try {
+        field2.focus();
+        field2.setSelectionRange(1, 3);
+        await byLabel(contextMenuItems(field2, actions()), 'Paste').run();
+        expect(field2.value).toBe('hello');
+        expect(field2.selectionStart).toBe(1);
+        expect(field2.selectionEnd).toBe(3);
+        expect(exec).not.toHaveBeenCalled();
+        expect(toasts()).toEqual([]);
+      } finally { field2.remove(); }
+
+      // 5) execCommand THROWS (not just returns false): insertText catches
+      // and the setRangeText fallback still inserts + fires input.
+      useFeedback.setState({ toasts: [] });
+      const throwingExec = vi.fn(() => { throw new Error('execCommand exploded'); });
+      Object.defineProperty(document, 'execCommand', { configurable: true, value: throwingExec });
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: vi.fn(async () => {}), readText: vi.fn(async () => 'XYZ') } });
+      const field3 = document.createElement('input');
+      field3.value = 'hello';
+      document.body.appendChild(field3);
+      try {
+        field3.focus();
+        field3.setSelectionRange(1, 3);
+        let inputEvents = 0;
+        field3.addEventListener('input', () => { inputEvents += 1; });
+        await byLabel(contextMenuItems(field3, actions()), 'Paste').run();
+        expect(throwingExec).toHaveBeenCalledWith('insertText', false, 'XYZ');
+        expect(field3.value).toBe('hXYZlo');
+        expect(inputEvents).toBe(1);
+        expect(toasts()).toEqual([]);
+      } finally {
+        field3.remove();
+        delete (document as unknown as Record<string, unknown>).execCommand;
+      }
+    } finally {
+      restoreClipboard();
+      useFeedback.setState({ toasts: [] });
+    }
+  });
+
+  it('editable-target matrix: search inputs and textareas are editable; checkbox/range/file are excluded', () => {
+    // editableTarget (ContextMenu.tsx): HTMLTextAreaElement always;
+    // HTMLInputElement only for TEXT_INPUT_TYPES (text/search/url/email/
+    // tel/password/number/''). Everything else gets NO editing entries —
+    // only the wallpaper controls.
+    const labelsOf = (el: HTMLElement) => contextMenuItems(el, actions()).map((i) => i.label);
+    const editing = ['Cut', 'Copy', 'Paste', 'Select all'];
+    const controls = ['Next wallpaper', 'Pause all', 'Settings'];
+
+    const search = document.createElement('input');
+    search.type = 'search';
+    search.value = 'hello';
+    document.body.appendChild(search);
+    try {
+      search.focus();
+      search.setSelectionRange(1, 3);
+      const items = contextMenuItems(search, actions());
+      expect(items.map((i) => i.label)).toEqual([...editing, ...controls]);
+      expect(items.find((i) => i.label === 'Cut')!.disabled).toBeFalsy();
+      expect(items.find((i) => i.label === 'Copy')!.disabled).toBeFalsy();
+      expect(items.find((i) => i.label === 'Paste')!.disabled).toBeFalsy();
+    } finally { search.remove(); }
+
+    const textarea = document.createElement('textarea');
+    textarea.value = 'hello';
+    document.body.appendChild(textarea);
+    try {
+      textarea.focus();
+      textarea.setSelectionRange(1, 3);
+      const items = contextMenuItems(textarea, actions());
+      expect(items.map((i) => i.label)).toEqual([...editing, ...controls]);
+      expect(items.find((i) => i.label === 'Cut')!.disabled).toBeFalsy();
+      expect(items.find((i) => i.label === 'Copy')!.disabled).toBeFalsy();
+      expect(items.find((i) => i.label === 'Paste')!.disabled).toBeFalsy();
+    } finally { textarea.remove(); }
+
+    for (const type of ['checkbox', 'range', 'file']) {
+      const excluded = document.createElement('input');
+      excluded.type = type;
+      if (type !== 'file') excluded.value = 'hello'; // file values are unsettable
+      document.body.appendChild(excluded);
+      try {
+        expect(labelsOf(excluded), type).toEqual(controls);
+      } finally { excluded.remove(); }
     }
   });
 

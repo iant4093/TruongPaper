@@ -74,6 +74,60 @@
     }
     return false;
   }
+  // Was-playing park, the sibling of `detachedResumeMedia` above: an
+  // element removed (or moved) while actually PLAYING — no deferred/
+  // host-paused intent, so it never enters `playingMedia` — used to lose
+  // all tracking in `dropRemovedMediaNodes`/`pruneDetachedMedia` and,
+  // on a same-batch reinsertion (appendChild move, shadow-tree content
+  // included), never re-entered `activeMedia`: every later pause/volume/
+  // rate sweep missed it and it sounded through host pauses until the
+  // page happened to play/pause it again. Parking the was-playing state
+  // here (WeakRefs, same lifetime rules as the resume park) lets the
+  // reinsertion restore tracking regardless of any parked resume intent.
+  const detachedPlayingMedia = new Set();
+  function liveDetachedPlaying() {
+    const live = [];
+    for (const ref of [...detachedPlayingMedia]) {
+      const element = derefDetachedResume(ref);
+      if (!element) {
+        detachedPlayingMedia.delete(ref);
+        continue;
+      }
+      live.push(element);
+    }
+    return live;
+  }
+  function parkDetachedPlaying(element) {
+    if (!element) return;
+    for (const ref of [...detachedPlayingMedia]) {
+      const live = derefDetachedResume(ref);
+      if (!live) {
+        detachedPlayingMedia.delete(ref);
+        continue;
+      }
+      if (live === element) return;
+    }
+    detachedPlayingMedia.add(detachedResumeRef(element));
+  }
+  function unparkDetachedPlaying(element) {
+    for (const ref of [...detachedPlayingMedia]) {
+      if (derefDetachedResume(ref) === element) detachedPlayingMedia.delete(ref);
+    }
+  }
+  function hasDetachedPlaying(element) {
+    for (const ref of detachedPlayingMedia) {
+      if (derefDetachedResume(ref) === element) return true;
+    }
+    return false;
+  }
+  // Actually playing right now (not merely tracked/deferred): a deferred
+  // page play under a host pause is tracked in `activeMedia` but its
+  // native `paused` is true, and a page-paused element can still sit in
+  // `activeMedia` until its pause event lands — only `paused === false`
+  // (and not ended) is a was-playing removal.
+  function isActivelyPlaying(element) {
+    try { return element.ended !== true && element.paused === false; } catch { return false; }
+  }
   // Elements observed connected at some point (WeakSet: membership only,
   // never iterated; entries die with their elements). This is the line
   // between pool audio (never connected: always keep tracking) and DOM
@@ -90,6 +144,10 @@
   function clearDeferredPlay(element) {
     playingMedia.delete(element);
     unparkDetachedResume(element);
+    // A page pause/resource reset also withdraws a was-playing park:
+    // a later reinsertion must not resurrect playback the page stopped
+    // while the element was detached.
+    unparkDetachedPlaying(element);
   }
   const runningAnimations = new Set();
   const activeMedia = new Set();
@@ -351,7 +409,10 @@
   // `detachedResumeMedia` and a reinsertion (a page move: remove +
   // append elsewhere, possibly while still paused) restores it via
   // `restoreDetachedMediaNodes`/`pruneDetachedMedia` below. An element
-  // removed with no such intent simply leaves tracking, as before.
+  // removed while playing (no deferred intent) parks its was-playing
+  // state in `detachedPlayingMedia` instead, so a same-batch move
+  // re-tracks it on reinsertion; an element removed with neither
+  // simply leaves tracking, as before.
   // `dropRemovedMediaNodes` walks each removed subtree (the element
   // itself, descendants, and shadow-tree content) for tracked media;
   // `pruneDetachedMedia` catches disconnections no record delivered by
@@ -380,9 +441,11 @@
           // media, then park any paused intent for a reinsertion.
           try { everConnectedMedia.add(cur); } catch {}
           const hadIntent = playingMedia.has(cur);
+          const wasPlaying = !hadIntent && isActivelyPlaying(cur);
           playingMedia.delete(cur);
           activeMedia.delete(cur);
           if (hadIntent) parkDetachedResume(cur);
+          else if (wasPlaying) parkDetachedPlaying(cur);
         }
       } catch {}
       try { if (cur.shadowRoot) stack.push(cur.shadowRoot); } catch {}
@@ -392,13 +455,31 @@
       } catch {}
     }
   }
-  // A detached-resume element is back in a tree: re-track it and restore
-  // its intent. While still host-paused that means rejoining
-  // `playingMedia` for the thaw; if the thaw already passed while it was
-  // detached (it is still in the host-paused state), resume it now.
-  // An ended element's intent is spent either way.
+  // A detached-resume (or was-playing) element is back in a tree:
+  // re-track it and restore its intent. While still host-paused that
+  // means rejoining `playingMedia` for the thaw (a was-playing element
+  // still sounding is frozen by `pauseMedia`, which records that same
+  // intent); if the thaw already passed while it was detached, resume
+  // it now. A was-playing element still natively playing needs tracking
+  // only (no play call). An ended element's intent is spent either way.
+  // Final connectedness is verified here and again immediately before
+  // any play(): an element appended and removed in the same task is
+  // disconnected by the time its records deliver, and starting it would
+  // loop audibly off-DOM while strong-held in `activeMedia` — so a
+  // disconnected restore keeps only a paused-intent park (for a later
+  // genuine reinsertion) and drops the was-playing park.
   function reattachDetachedMedia(element) {
+    try {
+      if (element.isConnected === false) {
+        unparkDetachedPlaying(element);
+        return;
+      }
+    } catch {}
+    const hadResume = hasDetachedResume(element);
+    const hadPlaying = hasDetachedPlaying(element);
+    if (!hadResume && !hadPlaying) return;
     unparkDetachedResume(element);
+    unparkDetachedPlaying(element);
     noteMediaConnected(element);
     try { everConnectedMedia.add(element); } catch {}
     trackMedia(element);
@@ -408,8 +489,18 @@
         return;
       }
       if (paused) {
-        playingMedia.add(element);
+        if (hadResume) {
+          playingMedia.add(element);
+        } else if (hadPlaying) {
+          if (element.paused === false) pauseMedia(element);
+          else playingMedia.add(element);
+        }
       } else if (element.paused) {
+        if (element.isConnected === false) {
+          activeMedia.delete(element);
+          if (hadResume) parkDetachedResume(element);
+          return;
+        }
         try {
           element.play()?.catch(() => { if (element.paused) activeMedia.delete(element); });
         } catch {
@@ -428,7 +519,18 @@
       const cur = stack.pop();
       if (!cur || (typeof cur !== 'object' && typeof cur !== 'function') || seen.has(cur)) continue;
       seen.add(cur);
-      try { if (hasDetachedResume(cur)) reattachDetachedMedia(cur); } catch {}
+      try {
+        if (hasDetachedResume(cur) || hasDetachedPlaying(cur)) {
+          // Final connectedness, like the prune leg below: an element
+          // appended + removed in the same task has a stale insertion
+          // record in this batch but is disconnected by delivery time.
+          // Never restore tracking or play() it here (reattach also
+          // re-checks before any play); a paused-intent park survives
+          // for a later genuine reinsertion, a was-playing park drops.
+          if (cur.isConnected !== false) reattachDetachedMedia(cur);
+          else unparkDetachedPlaying(cur);
+        }
+      } catch {}
       try { if (cur.shadowRoot) stack.push(cur.shadowRoot); } catch {}
       try {
         const kids = cur.children ?? cur.childNodes;
@@ -442,6 +544,16 @@
     for (const element of liveDetachedResumes()) {
       try {
         if (element && element.isConnected === true) reattachDetachedMedia(element);
+      } catch {}
+    }
+    // Was-playing parks whose element is connected again (the same
+    // missed-record backstop as the resume leg above): re-track a
+    // moved playing element even if its insertion record was drained
+    // or missed. A finally-disconnected element is left parked here;
+    // only a record-proven appended+removed restore drops the park.
+    for (const element of liveDetachedPlaying()) {
+      try {
+        if (element && element.isConnected !== false) reattachDetachedMedia(element);
       } catch {}
     }
     for (const set of [playingMedia, activeMedia]) {
@@ -458,9 +570,11 @@
           // sweep or the thaw reaches it.
           if (element.isConnected === false && everConnectedMedia.has(element)) {
             const hadIntent = playingMedia.has(element);
+            const wasPlaying = !hadIntent && isActivelyPlaying(element);
             playingMedia.delete(element);
             activeMedia.delete(element);
             if (hadIntent) parkDetachedResume(element);
+            else if (wasPlaying) parkDetachedPlaying(element);
           }
         } catch {}
       }

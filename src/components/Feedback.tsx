@@ -834,11 +834,22 @@ export const StatusBanner: React.FC = () => {
         bannerFocusHeldForRef.current = null;
       }
     };
+    // Wheel-away (ToastItem parity): scrolling away during an Undo flight
+    // (focus stranded on <body> by the disable, a wheel move fires no
+    // focusin/pointerdown outside) must cancel the failure refocus below.
+    const onWheel = (event: Event) => {
+      if (!(event.target instanceof Node && slot()?.contains(event.target))) {
+        bannerFocusHeldRef.current = false;
+        bannerFocusHeldForRef.current = null;
+      }
+    };
     document.addEventListener('focusin', onFocusIn);
     document.addEventListener('pointerdown', onPointerDown, true);
+    document.addEventListener('wheel', onWheel, true);
     return () => {
       document.removeEventListener('focusin', onFocusIn);
       document.removeEventListener('pointerdown', onPointerDown, true);
+      document.removeEventListener('wheel', onWheel, true);
     };
   }, []);
   // Last known pointer position (window-level, so a cursor already resting

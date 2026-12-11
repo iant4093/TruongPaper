@@ -1,5 +1,6 @@
 import { Dropdown } from './components/Dropdown';
-import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from './lib/escapeStack';
 import { Gamepad2, Images, LayoutGrid, ListMusic, Monitor, Settings as SettingsIcon } from 'lucide-react';
 import { ContextMenu } from './components/ContextMenu';
 import { DetailsDrawer } from './components/DetailsDrawer';
@@ -276,6 +277,54 @@ export const App: React.FC = () => {
   });
   const steamModalOpen = useAppStore((s) => s.authModalOpen);
   const previewWorkshopId = useAppStore((s) => s.inspectedWorkshop?.workshopId ?? null);
+  // The preview boundary key must stay stable while the modal's exit
+  // animation is pending: `previewOpen` (useEverTrue) keeps
+  // WorkshopPreviewModal mounted after close precisely so its internal
+  // AnimatePresence can play the exit, and a key change to 'closed' at
+  // close remounted the whole subtree, killing that exit before it ran.
+  // The key therefore only rotates once the exit has completed (or a
+  // latched boundary error is being reset by a fresh open).
+  const [previewBoundaryKey, setPreviewBoundaryKey] = useState('preview:episode-0');
+  const previewBoundarySeqRef = useRef(0);
+  const previewExitPendingRef = useRef(false);
+  const previewBoundaryDirtyRef = useRef(false);
+  const previewErroredCloseRef = useRef(false);
+  const prevPreviewWorkshopIdRef = useRef<string | null>(previewWorkshopId);
+  const previewWorkshopIdRef = useRef(previewWorkshopId);
+  previewWorkshopIdRef.current = previewWorkshopId;
+  const rotatePreviewBoundaryKey = useCallback(() => {
+    previewBoundarySeqRef.current += 1;
+    setPreviewBoundaryKey(`preview:episode-${previewBoundarySeqRef.current}`);
+  }, []);
+  useEffect(() => {
+    const prevId = prevPreviewWorkshopIdRef.current;
+    prevPreviewWorkshopIdRef.current = previewWorkshopId;
+    if (prevId && !previewWorkshopId) {
+      if (previewErroredCloseRef.current) {
+        // The boundary latched an error and its cleanup closed the
+        // preview: no AnimatePresence exit will ever complete (children
+        // already unmounted), so the exit is not pending — the next
+        // open rotates the key to reset the latch.
+        previewErroredCloseRef.current = false;
+        previewExitPendingRef.current = false;
+        previewBoundaryDirtyRef.current = true;
+      } else {
+        previewExitPendingRef.current = true;
+      }
+    } else if (!prevId && previewWorkshopId && previewBoundaryDirtyRef.current) {
+      previewBoundaryDirtyRef.current = false;
+      rotatePreviewBoundaryKey();
+    }
+    // A->B while open and null->open while an exit is pending keep the
+    // same key: no remount mid-open, no remount away from a live exit.
+  }, [previewWorkshopId, rotatePreviewBoundaryKey]);
+  const handlePreviewExitComplete = useCallback(() => {
+    previewExitPendingRef.current = false;
+    // A preview opened during the exit re-entered the same AnimatePresence
+    // child; only a genuinely closed modal rotates the boundary key.
+    if (previewWorkshopIdRef.current) return;
+    rotatePreviewBoundaryKey();
+  }, [rotatePreviewBoundaryKey]);
   const closeSteamAuthModal = useAppStore((s) => s.closeSteamAuthModal);
   const closeWorkshopPreview = useAppStore((s) => s.closeWorkshopPreview);
   // One error toast per modal failure episode: a failed lazy chunk also throws
@@ -376,10 +425,30 @@ export const App: React.FC = () => {
     }, 3000);
     return () => { cancelled = true; cancelAnimationFrame(frame); observer?.disconnect(); window.clearTimeout(timer); };
   }, [activeTab, detailsOpen]);
+  // The drawer is a layer in the shared escape stack (under any modal
+  // opened over it): its Escape handler only acts while it is the top
+  // layer, so one press never closes both a modal and the drawer beneath.
+  const drawerEscapeLayerRef = useRef<symbol | null>(null);
+  useLayoutEffect(() => {
+    if (!showInspector) return;
+    const layer = pushEscapeLayer();
+    drawerEscapeLayerRef.current = layer;
+    return () => {
+      popEscapeLayer(layer);
+      if (drawerEscapeLayerRef.current === layer) drawerEscapeLayerRef.current = null;
+    };
+  }, [showInspector]);
   useEffect(() => {
     if (!showInspector) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !event.defaultPrevented && !event.isComposing && event.keyCode !== 229) closeDetails();
+      if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+      // Held-Escape auto-repeat: the first press already closed whatever
+      // was on top; repeats of that same held press must not cascade
+      // into closing the drawer underneath a modal it just closed.
+      if (event.repeat) return;
+      const layer = drawerEscapeLayerRef.current;
+      if (layer && !isTopEscapeLayer(layer)) return;
+      closeDetails();
     };
     document.addEventListener('keydown', onKeyDown);
     return () => document.removeEventListener('keydown', onKeyDown);
@@ -449,18 +518,21 @@ export const App: React.FC = () => {
   return (
     <div className={`app-window-frame studio-shell${nativeMacTitlebar ? ' native-titlebar' : ''}${windowsCaption ? ' windows-caption' : ''}`}>
       {/* Each lazy modal gets its own boundary, so a failed chunk loses only that modal. */}
-      {/* Keyed by the modal-open state: closing/reopening (or a different preview)
-          remounts the boundary, resetting a latched error. */}
+      {/* Steam is keyed by its open state (no exit animation to preserve).
+          The preview boundary key stays stable while its exit animation is
+          pending and only rotates after the exit completes (see the
+          previewBoundaryKey state above), resetting a latched error for
+          the next episode without remounting away a live exit. */}
       <ModalErrorBoundary key={`steam:${steamModalOpen ? 'open' : 'closed'}`}
         onError={(err) => reportModalError('steam', err, closeSteamAuthModal)}>
         <Suspense fallback={null}>
           {authOpen && <><SteamAuthModal /><ModalLoadSuccess onSuccess={clearSteamModalErrorEpisode} /></>}
         </Suspense>
       </ModalErrorBoundary>
-      <ModalErrorBoundary key={`preview:${previewWorkshopId ?? 'closed'}`}
-        onError={(err) => reportModalError('preview', err, closeWorkshopPreview)}>
+      <ModalErrorBoundary key={previewBoundaryKey}
+        onError={(err) => { previewErroredCloseRef.current = true; reportModalError('preview', err, closeWorkshopPreview); }}>
         <Suspense fallback={null}>
-          {previewOpen && <><WorkshopPreviewModal /><ModalLoadSuccess onSuccess={clearPreviewModalErrorEpisode} /></>}
+          {previewOpen && <><WorkshopPreviewModal onExitComplete={handlePreviewExitComplete} /><ModalLoadSuccess onSuccess={clearPreviewModalErrorEpisode} /></>}
         </Suspense>
       </ModalErrorBoundary>
       <FeedbackHost floatingToasts={false} />

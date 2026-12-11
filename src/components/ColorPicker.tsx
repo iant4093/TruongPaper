@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../lib/escapeStack';
 
 type Hsl = { hue: number; saturation: number; lightness: number };
@@ -42,8 +42,11 @@ export function hslToHex({ hue, saturation, lightness }: Hsl): string {
   return `#${channel(0)}${channel(8)}${channel(4)}`.toUpperCase();
 }
 
-export function ColorPicker({ label, value, onChange, disabled = false }: {
-  label: string;
+export function ColorPicker({ label, labelText, value, onChange, disabled = false }: {
+  /** Visible label (may be rendered markdown); `labelText` is its plain-text
+   *  form for the trigger's aria-label when `label` is not a string. */
+  label: ReactNode;
+  labelText?: string;
   value: string;
   onChange: (hex: string) => void;
   disabled?: boolean;
@@ -163,7 +166,7 @@ export function ColorPicker({ label, value, onChange, disabled = false }: {
         type="button"
         className="property-color button"
         id={`${id}-trigger`}
-        aria-label={`${label}: ${open ? preview : current}`}
+        aria-label={`${labelText ?? (typeof label === 'string' ? label : '')}: ${open ? preview : current}`}
         aria-expanded={open}
         aria-controls={open ? `${id}-picker` : undefined}
         disabled={disabled}

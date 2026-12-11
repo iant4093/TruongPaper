@@ -17,7 +17,7 @@ import { copyFileSync, existsSync, readFileSync, readdirSync, renameSync, statSy
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { archForTargetTriple, assertSidecarExecutableOnHost, hostTargetTriple } from './depotdownloader-pins.mjs';
+import { assertSidecarExecutableOnHost, effectiveHostTargetTriple, hostTargetTriple } from './depotdownloader-pins.mjs';
 
 /** @param {string} message @returns {never} */
 function fail(message) {
@@ -1160,15 +1160,15 @@ const isWindowsTarget = targetTriple.includes('windows');
 // Cross-arch fail-fast BEFORE bundling/building (round-20 #4): an arm64
 // target on an x86_64 host (or any target for a different OS) can never
 // pass verify-depotdownloader.mjs's mandatory startup spawn. Prefer any
-// arm64 host indication (rustc triple or process.arch) so a Rosetta-hosted
-// x64 Node on arm64 hardware is not falsely rejected; the x86_64-on-arm64
+// arm64 host indication (rustc triple, process.arch, or a Rosetta
+// translation probe via effectiveHostTargetTriple — sysctl
+// sysctl.proc_translated=1 covers the both-x86_64 Node/rustc-under-Rosetta
+// case where neither other candidate exists) so a Rosetta-hosted x64
+// Node on arm64 hardware is not falsely rejected; the x86_64-on-arm64
 // direction stays allowed here (Rosetta/emulation may run it) and the
 // verifier's same-arch spawn remains mandatory either way.
 {
-  const hostCandidates = [hostTargetTriple(), hostTargetTriple(process.platform, process.arch)].filter(Boolean);
-  const effectiveHostTriple = hostCandidates.find((h) => archForTargetTriple(h) === 'arm64')
-    ?? hostTargetTriple(process.platform, process.arch)
-    ?? hostTargetTriple();
+  const effectiveHostTriple = effectiveHostTargetTriple();
   try {
     assertSidecarExecutableOnHost(targetTriple, effectiveHostTriple);
   } catch (err) {

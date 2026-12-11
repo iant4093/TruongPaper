@@ -137,7 +137,7 @@ mod platform {
                     // kCGSSessionOnConsoleKey: this session is the one on the
                     // physical console (fast-user-switching leaves it unset
                     // while another session owns the console).
-                    (b"CGSSessionOnConsole\0".as_slice(), &mut on_console),
+                    (b"kCGSSessionOnConsoleKey\0".as_slice(), &mut on_console),
                 ] {
                     // kCFStringEncodingUTF8
                     let key = CFStringCreateWithCString(

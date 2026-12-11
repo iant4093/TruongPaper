@@ -205,6 +205,129 @@ mod platform {
         let _: *mut AnyObject = msg_send![token, retain];
     }
 
+    // Objective-C runtime class creation for the deliver-immediately lock
+    // observer below: a selector-based observer needs a real class
+    // implementing the selectors, and no existing NSObject method maps to
+    // lock/unlock.
+    #[link(name = "objc", kind = "dylib")]
+    extern "C" {
+        fn objc_getClass(name: *const std::ffi::c_char) -> *mut std::ffi::c_void;
+        fn objc_allocateClassPair(
+            superclass: *mut std::ffi::c_void,
+            name: *const std::ffi::c_char,
+            extra_bytes: usize,
+        ) -> *mut std::ffi::c_void;
+        fn class_addMethod(
+            cls: *mut std::ffi::c_void,
+            name: objc2::runtime::Sel,
+            imp: *mut std::ffi::c_void,
+            types: *const std::ffi::c_char,
+        ) -> u8;
+        fn objc_registerClassPair(cls: *mut std::ffi::c_void);
+        fn class_createInstance(cls: *mut std::ffi::c_void, extra_bytes: usize) -> *mut AnyObject;
+    }
+
+    unsafe extern "C" fn screen_is_locked(
+        _this: *mut AnyObject,
+        _cmd: objc2::runtime::Sel,
+        _note: *mut AnyObject,
+    ) {
+        emit("pause", "lock");
+    }
+
+    unsafe extern "C" fn screen_is_unlocked(
+        _this: *mut AnyObject,
+        _cmd: objc2::runtime::Sel,
+        _note: *mut AnyObject,
+    ) {
+        emit("resume", "lock");
+    }
+
+    /// Process-lifetime lock-observer instance (created once from
+    /// [`super::platform::start`]'s single call path; the distributed
+    /// center does not retain its selector observers, so the instance is
+    /// deliberately leaked like the block-observer tokens above).
+    ///
+    /// # Safety
+    /// Plain libobjc class allocation/registration calls; the methods are
+    /// plain C functions taking (self, _cmd, note) as `v@:@` declares.
+    unsafe fn lock_observer_instance() -> Option<*mut AnyObject> {
+        use std::ffi::c_char;
+        let superclass = objc_getClass(b"NSObject\0".as_ptr() as *const c_char);
+        if superclass.is_null() {
+            return None;
+        }
+        let cls = objc_allocateClassPair(
+            superclass,
+            b"TruongPaperLockObserver\0".as_ptr() as *const c_char,
+            0,
+        );
+        if cls.is_null() {
+            return None;
+        }
+        // `v@:@`: void return, self, _cmd, the notification argument.
+        let types = b"v@:@\0".as_ptr() as *const c_char;
+        let locked_imp = screen_is_locked as *const () as usize as *mut std::ffi::c_void;
+        let unlocked_imp = screen_is_unlocked as *const () as usize as *mut std::ffi::c_void;
+        if class_addMethod(cls, objc2::sel!(screenIsLocked:), locked_imp, types) == 0
+            || class_addMethod(cls, objc2::sel!(screenIsUnlocked:), unlocked_imp, types) == 0
+        {
+            return None;
+        }
+        objc_registerClassPair(cls);
+        let instance = class_createInstance(cls, 0);
+        if instance.is_null() {
+            return None;
+        }
+        let _: *mut AnyObject = msg_send![instance, retain];
+        Some(instance)
+    }
+
+    /// Registers the distributed lock/unlock observers with
+    /// `NSNotificationSuspensionBehaviorDeliverImmediately` (value 4, per
+    /// the SDK's `NSDistributedNotificationCenter.h`, which also declares
+    /// `addObserver:selector:name:object:suspensionBehavior:`).
+    ///
+    /// The plain block observers used elsewhere default to suspension
+    /// behavior `Coalesce` on the distributed center (the cover-method
+    /// default the same header documents), and AppKit automatically
+    /// suspends distributed delivery while the app is inactive — the
+    /// common state for a wallpaper host — so a lock landing while
+    /// inactive could be coalesced away and the locked state missed
+    /// until the next transition. There is no local NSWorkspace lock
+    /// notification to back these up with (the workspace center carries
+    /// sleep/display/session notifications only), so
+    /// deliver-immediately — documented as delivered irrespective of
+    /// suspension — is the backup. Returns `false` when the observer
+    /// class/instance cannot be created, leaving the caller to fall back
+    /// to the block observers.
+    ///
+    /// # Safety
+    /// `center` must be a valid `NSDistributedNotificationCenter`.
+    unsafe fn observe_lock_unlock_deliver_immediately(center: *mut AnyObject) -> bool {
+        let Some(observer) = lock_observer_instance() else {
+            return false;
+        };
+        let nil: *mut AnyObject = std::ptr::null_mut();
+        // NSNotificationSuspensionBehaviorDeliverImmediately (NSUInteger).
+        const DELIVER_IMMEDIATELY: usize = 4;
+        for (name, selector) in [
+            ("com.apple.screenIsLocked", objc2::sel!(screenIsLocked:)),
+            ("com.apple.screenIsUnlocked", objc2::sel!(screenIsUnlocked:)),
+        ] {
+            let name = NSString::from_str(name);
+            let () = msg_send![
+                center,
+                addObserver: observer,
+                selector: selector,
+                name: &*name,
+                object: nil,
+                suspensionBehavior: DELIVER_IMMEDIATELY
+            ];
+        }
+        true
+    }
+
     pub fn start() {
         // SAFETY: plain AppKit/Foundation class messages with correctly typed arguments; the
         // notification centers copy the blocks.
@@ -228,8 +351,15 @@ mod platform {
 
             let distributed: *mut AnyObject =
                 msg_send![class!(NSDistributedNotificationCenter), defaultCenter];
-            observe(distributed, "com.apple.screenIsLocked", "pause", "lock");
-            observe(distributed, "com.apple.screenIsUnlocked", "resume", "lock");
+            // Lock/unlock: deliver-immediately selector observers (see
+            // `observe_lock_unlock_deliver_immediately`) — the plain block
+            // observers coalesce-suspend while this app is inactive and
+            // lock state would be missed. Block observers remain only as
+            // the fallback when the observer class cannot be created.
+            if !observe_lock_unlock_deliver_immediately(distributed) {
+                observe(distributed, "com.apple.screenIsLocked", "pause", "lock");
+                observe(distributed, "com.apple.screenIsUnlocked", "resume", "lock");
+            }
             // Fast-user-switching session-switch notifications. The documented
             // postings are `NSWorkspaceSessionDidResignActiveNotification` /
             // `NSWorkspaceSessionDidBecomeActiveNotification` on the

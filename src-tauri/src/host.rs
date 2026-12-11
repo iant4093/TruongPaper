@@ -2127,9 +2127,14 @@ impl WallpaperHost {
 
     /// Monitors currently showing `wallpaper_id`.
     pub fn monitors_showing(&self, wallpaper_id: &str) -> Vec<(String, MonitorRuntime)> {
+        // Key on the landed stamp, not the pending `wallpaper_id`: a paired
+        // `set_source` overwrites `wallpaper_id` before its runtime lands, so
+        // during that window the monitor still shows the old runtime (and
+        // must be enumerated for it — forwarding / delete-switch otherwise
+        // skip the live old scene and misreport the incoming one as shown).
         self.monitors_snapshot()
             .into_iter()
-            .filter(|(_, rt)| rt.wallpaper_id.as_deref() == Some(wallpaper_id))
+            .filter(|(_, rt)| rt.runtime_wallpaper_id.as_deref() == Some(wallpaper_id))
             .collect()
     }
 
@@ -2291,7 +2296,10 @@ impl WallpaperHost {
         let mut monitors = self.monitors.lock();
         let mut affected = Vec::new();
         for (id, rt) in monitors.iter_mut() {
-            if rt.wallpaper_id.as_deref() != Some(wallpaper_id) {
+            // Landed stamp, as in `monitors_showing`: a pending paired
+            // `set_source` must not route this wallpaper's properties into
+            // the still-live previous runtime's descriptor.
+            if rt.runtime_wallpaper_id.as_deref() != Some(wallpaper_id) {
                 continue;
             }
             let pre = SpanSourceSnapshot::of(rt);
@@ -2672,6 +2680,7 @@ impl WallpaperHost {
         // Stash -> monitors across mutation + both refreshes (see
         // `refresh_clobbered_written_locked`).
         let mut stash = self.clobbered_span_source.lock();
+        let mut monitors = self.monitors.lock();
         // Pending-photo dependencies: span sources of still-pending stash
         // entries whose written snapshot is a pending photo — a Photo API
         // source, or a Playlist source whose pending item is a photo draw
@@ -2681,17 +2690,25 @@ impl WallpaperHost {
         // `active` is still `None` (first photo) or the previous runtime
         // (scene -> photo), while `set_source` already installed the photo
         // fields on them.
+        //
+        // The entry's `written` must still match the live source entry
+        // (source + fields): a superseded pending photo whose write no
+        // longer stands on the source (a direct scene apply landed
+        // meanwhile) must not classify the live scene entry as a pending
+        // photo and overwrite its fit/uniforms.
         let pending_photo_sources: std::collections::HashSet<String> = stash
             .iter()
-            .filter(|(_, entry)| {
+            .filter(|(key, entry)| {
                 !entry.landed
                     && (entry.written.source == WallpaperSource::PhotoApi
                         || (matches!(entry.written.source, WallpaperSource::Playlist { .. })
                             && entry.written.wallpaper_id.is_none()))
+                    && monitors
+                        .get(&key.0)
+                        .is_some_and(|rt| entry.written.matches(rt))
             })
             .map(|(key, _)| key.0.clone())
             .collect();
-        let mut monitors = self.monitors.lock();
         let mut affected = Vec::new();
         for (id, rt) in monitors.iter_mut() {
             let is_photo = matches!(rt.active, ActiveRuntime::Photo { .. });
@@ -2756,23 +2773,33 @@ impl WallpaperHost {
         );
         // Pending entries whose written snapshot is a pending photo (Photo
         // API, or a playlist photo draw) but whose span source was not itself
-        // updated above (no live entry, or its fields already moved on):
-        // their `written` is materialized onto the target (or installed by
-        // the pending photo's landing) with no guard, so the fit/transition
-        // globals must refresh there too, or the pending photo lands at the
-        // previous defaults. `previous` snapshots that are themselves photo
-        // snapshots (Photo API source, playlist photo draw, or a live Photo
-        // runtime) carry the same globals; a restore must not revert them.
+        // updated above (no live entry at all — the `written` is still
+        // materialized onto the target with no guard, so the globals must
+        // refresh there): their `written` is materialized onto the target (or
+        // installed by the pending photo's landing) with no guard, so the
+        // fit/transition globals must refresh there too, or the pending photo
+        // lands at the previous defaults. A superseded entry whose `written`
+        // no longer matches a live source entry is not treated as a pending
+        // photo here either (as above): the live entry's own fields stand.
+        // `previous` snapshots that are themselves photo snapshots (Photo API
+        // source, playlist photo draw, or a live Photo runtime) carry the
+        // same globals; a restore must not revert them.
         let (from_fit, to_fit, transition_mode) = (
             fit.to_renderer() as u32,
             fit.to_renderer() as u32,
             transition.to_renderer() as u32,
         );
-        for (_, entry) in stash.iter_mut() {
+        for (key, entry) in stash.iter_mut() {
             let written_is_pending_photo = entry.written.source == WallpaperSource::PhotoApi
                 || (matches!(entry.written.source, WallpaperSource::Playlist { .. })
                     && entry.written.wallpaper_id.is_none());
             if entry.landed || !written_is_pending_photo {
+                continue;
+            }
+            if monitors
+                .get(&key.0)
+                .is_some_and(|rt| !entry.written.matches(rt))
+            {
                 continue;
             }
             entry.written.uniforms.from_fit_mode = from_fit;

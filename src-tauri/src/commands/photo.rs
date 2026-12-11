@@ -272,7 +272,7 @@ impl PhotoServiceState {
             state.host.wake();
         }
         let source = if let Some(state) = app.try_state::<AppState>() {
-            let source = set_photo_host_source(&state, monitor_id)?;
+            let (source, _installed_transition) = set_photo_host_source(&state, monitor_id)?;
             set_host_caption(app, &state, item);
             let path = PathBuf::from(&item.file_path);
             crate::commands::updater::ensure_not_updater_shutdown()?;
@@ -806,8 +806,9 @@ fn unshow_photo(
             // back to the previous one. `set_photo_host_source` re-reads the DB
             // source (callers roll the DB back before unshowing) and re-installs
             // it on the routed entry with the photo defaults.
-            let restored =
-                set_photo_host_source(&state, monitor_id).unwrap_or(WallpaperSource::PhotoApi);
+            let restored = set_photo_host_source(&state, monitor_id)
+                .map(|(source, _transition)| source)
+                .unwrap_or(WallpaperSource::PhotoApi);
             install_unshow_fallback_runtime(host, monitor_id, &routed_at_check, &restored);
             restored
         }
@@ -978,13 +979,28 @@ pub(crate) fn drop_cached_photos_without_camera_settings(
         .into_iter()
         .map(|(id, rel)| (id, app_data_dir.join(rel)))
         .filter(|(_, path)| {
+            // Confinement is checked separately from the EXIF read:
+            // `read_exif_line_in` returning `None` conflates "no EXIF"
+            // with confinement-refused (a symlinked cache root, a stored
+            // rel path escaping the root, a same-named file outside it).
+            // Only a confined file with genuinely no EXIF line is stale;
+            // an unconfined file is skipped here and re-checked before
+            // any delete below, never dropped on the refused read alone.
             path.exists()
+                && crate::photo_caption::is_confined_cache_path(path, &photos_root)
                 && crate::photo_caption::read_exif_line_in(path, Some(&photos_root)).is_none()
         })
         .collect();
     let mut dropped = 0;
     let mut removal_failed = false;
     for (id, path) in stale {
+        // Re-verify canonical containment immediately before claiming the
+        // row for deletion: a path swapped (or a root component replaced
+        // by a symlink) since the filter above must not be deleted, and
+        // must not be claimed at all.
+        if !crate::photo_caption::is_confined_cache_path(&path, &photos_root) {
+            continue;
+        }
         let claimed = {
             let conn = db.lock();
             if list_displayed_photo_ids(&conn).map_err(e)?.contains(&id) {
@@ -1002,8 +1018,13 @@ pub(crate) fn drop_cached_photos_without_camera_settings(
         if claimed {
             // `false` covers a surviving preview/kept sibling even when the
             // final itself is gone — the final-only `exists()` check below
-            // cannot see that, so gate on the removal result as well.
-            let removed = remove_cached_photo_files_retry(&path);
+            // cannot see that, so gate on the removal result as well. The
+            // containment re-check is part of the gate: a swap landing
+            // between the claim above and this delete reads as a removal
+            // failure (row restored, retry next launch) instead of
+            // deleting whatever now sits at the path outside the root.
+            let removed = crate::photo_caption::is_confined_cache_path(&path, &photos_root)
+                && remove_cached_photo_files_retry(&path);
             if !removed || path.exists() {
                 // Removal failed (locked file, permissions, surviving
                 // sibling): restore the row and leave the once-flag unset
@@ -3919,6 +3940,56 @@ mod tests {
             Ok(0)
         );
         assert!(present("on-screen"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_photos_outside_the_cache_root_are_not_dropped() {
+        // Confinement-refused must not read as EXIF-less: a stored rel path
+        // outside `wallpapers/photos` (same non-EXIF bytes) is skipped, its
+        // row stays present, and the file outside the root survives.
+        let (state, dir) = temp_state("camera-settings-unconfined");
+        std::fs::create_dir_all(dir.join("wallpapers/photos")).unwrap();
+        std::fs::create_dir_all(dir.join("elsewhere")).unwrap();
+        let rel_path = "elsewhere/plain.jpg";
+        std::fs::write(dir.join(rel_path), TINY_PNG).unwrap();
+        {
+            let conn = state.db.lock();
+            upsert_cached_photo(
+                &conn,
+                &NewCachedPhoto {
+                    id: "outside".into(),
+                    rel_path: rel_path.into(),
+                    album_slug: "album".into(),
+                    album_url: "https://example.com/album".into(),
+                    featured: false,
+                    fallback_used: false,
+                    width: 1,
+                    height: 1,
+                    bytes: TINY_PNG.len() as u64,
+                    downloaded_at: 1,
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            drop_cached_photos_without_camera_settings(&state.db, &dir),
+            Ok(0)
+        );
+        let present: i64 = state
+            .db
+            .lock()
+            .query_row(
+                "SELECT file_present FROM photos_cache WHERE id = 'outside'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(present, 1, "unconfined rows are never claimed for dropping");
+        assert!(
+            dir.join(rel_path).exists(),
+            "a file outside the cache root must not be deleted"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

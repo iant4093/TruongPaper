@@ -627,6 +627,13 @@ export function legacyAlbumsToMigrate(local: SavedAlbum[], backend: SavedAlbum[]
   }
   return localList.filter((a) => {
     if (!a || typeof a.albumSlug !== 'string') return false;
+    // A present non-string `displayName` (other than null, which the backend
+    // `Option<String>` reads as absent) can never succeed: `photo_add_album`
+    // rejects it on every launch, `failed` stays set, and the migrated flag
+    // is never written — an endless retry loop. Drop the malformed entry
+    // like a non-string slug instead (the migration then completes).
+    const legacyDisplayName: unknown = (a as { displayName?: unknown }).displayName;
+    if (legacyDisplayName !== undefined && legacyDisplayName !== null && typeof legacyDisplayName !== 'string') return false;
     const backendAlbum = backendBySlug.get(a.albumSlug);
     if (!backendAlbum) return true;
     return a.isEnabled === false && backendAlbum.isEnabled !== false;
@@ -1214,6 +1221,11 @@ export const useAppStore = create<AppState>((set, get) => {
         // doomed `photo_add_album` network+limiter attempt forever.
         // Retryable failures (offline/budget) still set `failed` below.
         if (typeof album.albumSlug !== 'string' || parseCanonicalAlbumSlug(album.albumSlug) === null) continue;
+        // Defense in depth (see `legacyAlbumsToMigrate`): a present non-string
+        // displayName is a permanent rejection, never a retryable failure —
+        // skip it as migrated-skip so the flag can still be written.
+        const migrationDisplayName: unknown = (album as { displayName?: unknown }).displayName;
+        if (migrationDisplayName !== undefined && migrationDisplayName !== null && typeof migrationDisplayName !== 'string') continue;
         try {
           await invoke<SavedAlbum>('photo_add_album', { urlOrSlug: album.albumSlug, displayName: album.displayName });
           if (album.isEnabled === false) await invoke('photo_toggle_album', { albumSlug: album.albumSlug, enabled: false });
@@ -1251,16 +1263,37 @@ export const useAppStore = create<AppState>((set, get) => {
       } catch { /* storage unavailable */ }
       if (legacy.length > 0) {
         // Guarded landing like `loadAll`'s albums slice: capture `albumsSeq` at
-        // fetch start and DISCARD the snapshot if an add/toggle/remove landed
-        // during the flight (its local list is fresher than this pre-action
-        // read and must not be overwritten by it). The migration's own adds do
-        // not bump the seq (no local landing in the loop above), so only a
-        // genuine user action during the flight trips the guard.
-        const startAlbumsSeq = albumsSeq;
-        try {
-          const listedAlbums = await invoke<SavedAlbum[]>('photo_list_albums');
-          if (albumsSeq === startAlbumsSeq) setSavedAlbums(listedAlbums);
-        } catch { /* next refresh */ }
+        // fetch start and never land the snapshot over an add/toggle/remove
+        // that landed during the flight (that local list is fresher than this
+        // pre-action read). The migration's own adds do not bump the seq (no
+        // local landing in the loop above), so only a genuine user action
+        // during the flight trips the guard.
+        // A user album op landing during the reload flight bumps `albumsSeq`
+        // and makes this snapshot stale — but discarding it outright loses
+        // the albums THIS migration just added (they are not in the user's
+        // fresher local list), so they would stay missing until a reload.
+        // Reload again instead: the next read carries both the migrated
+        // albums and the user's op. Bounded retries, then merge the last
+        // snapshot's albums over the current list as a fallback.
+        let lastListedAlbums: SavedAlbum[] | null = null;
+        for (let reloadAttempt = 0; reloadAttempt < 4; reloadAttempt += 1) {
+          const startAlbumsSeq = albumsSeq;
+          try {
+            const listedAlbums = await invoke<SavedAlbum[]>('photo_list_albums');
+            if (!Array.isArray(listedAlbums)) break;
+            lastListedAlbums = listedAlbums;
+            if (albumsSeq === startAlbumsSeq) {
+              setSavedAlbums(listedAlbums);
+              lastListedAlbums = null;
+              break;
+            }
+          } catch { break; }
+        }
+        if (lastListedAlbums) {
+          let mergedAlbums = get().savedAlbums;
+          for (const album of lastListedAlbums) mergedAlbums = upsertSavedAlbum(mergedAlbums, album);
+          setSavedAlbums(mergedAlbums);
+        }
       }
     } catch {
       // Any other migration error (a payload/argument shape the guards above
@@ -1432,7 +1465,10 @@ export const useAppStore = create<AppState>((set, get) => {
         // captured by settingsStale above, but a write started by a
         // subscriber during the publish set must not let this pre-write
         // snapshot overwrite confirmed values under its own seq.
-        if (!settingsStale) noteConfirmedSettings(startSettingsSeq, settings);
+        // Landed epoch: this publish is fresher than any settings consumption
+        // re-read that started before it, so bump `settingsLandedSeq` (the
+        // consumption `stillCurrent` guard reads it) alongside confirming.
+        if (!settingsStale) { settingsLandedSeq += 1; noteConfirmedSettings(startSettingsSeq, settings); }
         // This authoritative snapshot actually landed for wallpapers: ids it carries
         // spend any earlier delete tombstone (a discarded/stale snapshot spends none).
         if (!wallpapersStale) spendDeletedWallpaperTombstones(wallpapers.map((w) => w.wallpaperId), deleteInFlightAtLoadStart);
@@ -1558,7 +1594,9 @@ export const useAppStore = create<AppState>((set, get) => {
       if (photoStatusSeq === startPhotoSeq) photoStatusSeq += 1;
       if (refreshLiveSeq === startLiveSeq) refreshLiveSeq += 1;
       relaunchInvalidatedRefreshLive();
-      if (!settingsStale) noteConfirmedSettings(startSettingsSeq, settings);
+      // Landed epoch, like the light path: bump so a consumption re-read
+      // started before this publish cannot overwrite it after the fact.
+      if (!settingsStale) { settingsLandedSeq += 1; noteConfirmedSettings(startSettingsSeq, settings); }
       if (!wallpapersStale) spendDeletedWallpaperTombstones(wallpapers.map((w) => w.wallpaperId), deleteInFlightAtLoadStart);
       emitSelectedMonitorRepairIfChanged(selectedBeforeLanding, selectedWasKnownBeforeLanding);
       // Monitor-removal / supersede landing (same rule as the light path):
@@ -2259,7 +2297,10 @@ export const useAppStore = create<AppState>((set, get) => {
               }
               return;
             }
-            if (settingsWriteConfirmedSeq > seqAtArrival) {
+            if (settingsWriteConfirmedSeq > seqAtArrival || arrivalSeq <= publishedSettingsSeq) {
+              // Also drop when a NEWER settings event already published:
+              // this older deferred payload must never republish over it
+              // (and poison the rollback target via `noteConfirmedSettings`).
               publishedSettingsSeq = Math.max(publishedSettingsSeq, arrivalSeq);
               return;
             }
@@ -2496,6 +2537,11 @@ export const useAppStore = create<AppState>((set, get) => {
       setSavedAlbums(
         get().savedAlbums.map((a) => (a.albumSlug === albumSlug ? { ...a, isEnabled: enabled } : a))
       );
+      // Refresh status like the other photo mutations: the backend refill
+      // emit cannot be relied on here (it is refused+swallowed during the
+      // updater install window), so the toggle's status change would
+      // otherwise never land locally.
+      await refreshPhotoStatusBestEffort();
     },
 
     removeAlbum: async (albumSlug) => {
@@ -3621,6 +3667,10 @@ export const useAppStore = create<AppState>((set, get) => {
         // write whose UPDATE itself failed never landed, so it keeps the
         // no-read/no-publish fast path and simply rejects.)
         if (updateLanded || seq === settingsSeq) {
+          // Landed evidence captured BEFORE this re-read advances the
+          // confirmed seq itself (see the resolve decision below).
+          const confirmedSeqBeforeRollbackRead = settingsWriteConfirmedSeq;
+          const landedSeqBeforeRollbackRead = settingsLandedSeq;
           try {
             const settings = await invoke<AppSettings>('settings_get');
             // Seq-ordered like the success read: this rollback read may complete
@@ -3638,7 +3688,7 @@ export const useAppStore = create<AppState>((set, get) => {
             // as-is. (Canonicalizing the re-read too would collapse
             // distinct invalid values onto the same default and falsely
             // resolve a write that never landed.)
-            rollbackShowsIntended = Object.entries(partial).every(([key, intended]) => {
+            const rollbackValuesMatch = Object.entries(partial).every(([key, intended]) => {
               if (intended === undefined) return true;
               const actual = (settings as unknown as Record<string, unknown>)[key];
               const canonical = canonicalizeSettingsPatchValue(key, intended);
@@ -3653,6 +3703,31 @@ export const useAppStore = create<AppState>((set, get) => {
               }
               return jsonValueEqual(actual, canonical);
             });
+            // Landed evidence, NOT value-equality alone, decides resolve:
+            // - the write's own `settings_update` invoke must have been
+            //   ACCEPTED (`updateLanded`). A REJECTED write whose intended
+            //   value merely equals the already-stored one (a same-value
+            //   hotkey save the backend refused) must still reject — the
+            //   stored==intended coincidence proves nothing landed.
+            // - a LANDED write that a NEWER write on the same field has
+            //   since superseded must still resolve even though the re-read
+            //   now shows the newer value, not this write's intended one:
+            //   this write landed (and was then overwritten), so rejecting
+            //   it would be a false failure.
+            // Only a landed write with no superseding evidence needs the
+            // canonical value match above. Superseding evidence (all read
+            // against state captured BEFORE this re-read, which just
+            // advanced `settingsWriteConfirmedSeq` to at least `seq`):
+            // a newer local write started (`seq !== settingsSeq`), a
+            // confirmed seq already at/past this write (a newer write's
+            // read, or a landed `settings://changed` attributed to this
+            // seq), or a fresher settings landing during the re-read
+            // (event/load) that overwrote this write's field afterwards.
+            rollbackShowsIntended = updateLanded
+              && (rollbackValuesMatch
+                || seq !== settingsSeq
+                || confirmedSeqBeforeRollbackRead >= seq
+                || settingsLandedSeq !== landedSeqBeforeRollbackRead);
             // Recheck AFTER the re-read resolves: a newer write that started while
             // this rollback read was in flight owns the settings now, and publishing
             // this stale rollback would overwrite its (newer) optimistic value.
@@ -3690,7 +3765,14 @@ export const useAppStore = create<AppState>((set, get) => {
           const consumedPayload = queuedSettingsPayload;
           const consumedWriteSeq = queuedSettingsWriteSeq;
           const settingsSeqAtConsume = settingsSeq;
-          const stillCurrent = () => settingsSeq === settingsSeqAtConsume && settingsChangedSeq === consumedSeq;
+          const settingsLandedSeqAtConsume = settingsLandedSeq;
+          // `settingsLandedSeq` belongs in the guard: a `loadAll` publishing
+          // its settings snapshot during this consumption re-read bumps it
+          // (see the load publishes), and that fresher snapshot must not be
+          // overwritten by this older re-read/fallback landing after it.
+          const stillCurrent = () => settingsSeq === settingsSeqAtConsume
+            && settingsChangedSeq === consumedSeq
+            && settingsLandedSeq === settingsLandedSeqAtConsume;
           const clearIfOurs = () => {
             if (queuedSettingsChangedSeq === consumedSeq) {
               queuedSettingsChangedSeq = 0;

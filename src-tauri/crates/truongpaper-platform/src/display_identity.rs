@@ -206,13 +206,26 @@ fn stable_tail_segments(path: &str) -> Option<String> {
 /// segment in every such panel's primary hash (not only while a collision
 /// is currently present) keeps the id deterministic per adapter and
 /// stable when a same-`UID` sibling on another adapter is unplugged.
+/// When no adapter segment parses (the `UID` is the first/only tail
+/// subcomponent the adapter parser can see), the bare `UID` must not be
+/// used either: identical panels on different adapters would collide in
+/// their primary id and the survivor would be renamed on unplug. Append
+/// a deterministic discriminator instead — a hash of the raw instance
+/// tail segment string — so any raw-tail distinction the parser dropped
+/// (segments after the `UID`, unusual orderings) still separates panels,
+/// and the suffix is never the bare per-adapter `UID` alone.
 /// `None` when the path carries no `UID` segment.
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 fn uid_with_adapter_suffix(path: &str) -> Option<String> {
     let uid = stable_device_path_suffix(path)?;
     match adapter_device_path_segment(path) {
         Some(adapter) if !adapter.is_empty() => Some(format!("{adapter}:{uid}")),
-        _ => Some(uid),
+        _ => {
+            let raw_tail = device_path_instance_tail(path)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| path.trim().to_string());
+            Some(format!("{uid}:{}", tail_hash(&raw_tail)))
+        }
     }
 }
 
@@ -920,6 +933,30 @@ mod tests {
         };
         assert_ne!(id_of(path_a), id_of(path_b));
         assert_eq!(id_of(path_a), id_of(path_a));
+        // No adapter segment parses (`UID` first in the tail): never the
+        // bare per-adapter `UID` alone, and a raw-tail distinction the
+        // adapter parser dropped (segments after the `UID`) separates
+        // panels deterministically.
+        let bare_a = r"\\?\DISPLAY#DEL41B8#UID4352&AAAA#{}";
+        let bare_b = r"\\?\DISPLAY#DEL41B8#UID4352&BBBB#{}";
+        assert_eq!(
+            adapter_device_path_segment(bare_a),
+            None,
+            "precondition: no parsed adapter segment"
+        );
+        let bare_suffix_a = uid_with_adapter_suffix(bare_a).unwrap();
+        assert_ne!(bare_suffix_a, "UID4352");
+        assert!(bare_suffix_a.starts_with("UID4352:"), "{bare_suffix_a}");
+        assert_eq!(uid_with_adapter_suffix(bare_a).unwrap(), bare_suffix_a);
+        assert_ne!(
+            uid_with_adapter_suffix(bare_a),
+            uid_with_adapter_suffix(bare_b)
+        );
+        // A `UID`-only tail is likewise never bare.
+        assert_ne!(
+            uid_with_adapter_suffix(r"\\?\DISPLAY#DEL41B8#UID4352#{}").as_deref(),
+            Some("UID4352")
+        );
         // No-`UID` primary: stable tail segments beyond the adapter segment,
         // plus that adapter segment (same segment `UID` panels carry).
         // The child enumerator (`0`) after the adapter segment rotates on

@@ -5,7 +5,7 @@
 use chrono::{DateTime, Local};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{BTreeMap, HashMap};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use truongpaper_core::{get_setting, set_setting, AppSettings, PhotoCaptionParts};
 use truongpaper_renderer::OverlayText;
@@ -247,6 +247,13 @@ pub struct CameraSettings {
     pub f_number: Option<f64>,
     pub exposure_s: Option<f64>,
     pub iso: Option<u32>,
+    /// Exact EXIF rationals `(numerator, denominator)` behind `f_number` /
+    /// `exposure_s`, kept alongside the `f64` values: formatting the binary
+    /// `f64` misrounds exact decimal halves (95/100 is stored as
+    /// 0.94999… and formatted to "0.9" instead of the half-up "1.0"), so
+    /// [`CameraSettings::line`] rounds from these instead whenever present.
+    pub f_number_rational: Option<(u32, u32)>,
+    pub exposure_rational: Option<(u32, u32)>,
 }
 
 impl CameraSettings {
@@ -260,13 +267,33 @@ impl CameraSettings {
             parts.push(format!("{}mm", f.round() as i64));
         }
         if let Some(n) = self.f_number.filter(|n| *n > 0.0) {
-            parts.push(format!("f/{}", trim_decimal(n)));
+            // Round from the exact EXIF rational when present (see
+            // `f_number_rational`): the `f64` for 95/100 formats as 0.9.
+            let shown = self
+                .f_number_rational
+                .filter(|(num, den)| *num > 0 && *den > 0)
+                .map(|(num, den)| format_rational_tenths(num, den))
+                .unwrap_or_else(|| trim_decimal(n));
+            parts.push(format!("f/{shown}"));
         }
         if let Some(t) = self.exposure_s.filter(|t| *t > 0.0) {
+            let rational = self
+                .exposure_rational
+                .filter(|(num, den)| *num > 0 && *den > 0);
             parts.push(if t < 1.0 {
-                format!("1/{}s", (1.0 / t).round() as i64)
+                // `1/t` is `den/num`; round that half-up in integers from
+                // the exact rational (floor((2*den + num) / (2*num))).
+                let denom_s = rational
+                    .map(|(num, den)| {
+                        ((2 * u64::from(den) + u64::from(num)) / (2 * u64::from(num))).to_string()
+                    })
+                    .unwrap_or_else(|| ((1.0 / t).round() as i64).to_string());
+                format!("1/{denom_s}s")
             } else {
-                format!("{}s", trim_decimal(t))
+                let shown = rational
+                    .map(|(num, den)| format_rational_tenths(num, den))
+                    .unwrap_or_else(|| trim_decimal(t));
+                format!("{shown}s")
             });
         }
         if let Some(iso) = self.iso.filter(|i| *i > 0) {
@@ -321,9 +348,43 @@ fn title_case_brand(brand: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Formats `value` rounded half-up to one decimal place, dropping a
+/// trailing `.0` (`0.95` -> `"1"`, `6.3` -> `"6.3"`, `2.5` -> `"2.5"`).
+/// This is the `f64`-only fallback for settings built without an exact
+/// rational: it scales by 10 and rounds in `f64` first instead of
+/// formatting the binary value directly — `format!("{:.1}", 0.95)` sees
+/// the stored 0.94999… and rounds down to 0.9, while `0.95 * 10.0` lands
+/// exactly on 9.5 and rounds half-up to 10. Values the caller parsed from
+/// EXIF carry their rational and never reach this (see
+/// `f_number_rational`).
 fn trim_decimal(v: f64) -> String {
-    let s = format!("{:.1}", v);
-    s.strip_suffix(".0").map(str::to_string).unwrap_or(s)
+    let tenths = (v * 10.0).round();
+    if !tenths.is_finite() || tenths.abs() > 9.0e15 {
+        let s = format!("{:.1}", v);
+        return s.strip_suffix(".0").map(str::to_string).unwrap_or(s);
+    }
+    let sign = if tenths < 0.0 { "-" } else { "" };
+    let tenths = tenths.abs() as u64;
+    if tenths % 10 == 0 {
+        format!("{sign}{}", tenths / 10)
+    } else {
+        format!("{sign}{}.{}", tenths / 10, tenths % 10)
+    }
+}
+
+/// Formats the exact rational `num/den` rounded half-up to one decimal
+/// place, dropping a trailing `.0` — integer arithmetic only, so exact
+/// decimal halves round up (`95/100` -> `"1"`, `125/100` -> `"1.3"`).
+/// `den` must be non-zero (callers filter).
+fn format_rational_tenths(num: u32, den: u32) -> String {
+    let (num, den) = (u64::from(num), u64::from(den));
+    // Rounded tenths count: floor(10*num/den + 1/2) = floor((20*num + den) / (2*den)).
+    let tenths = (20 * num + den) / (2 * den);
+    if tenths % 10 == 0 {
+        (tenths / 10).to_string()
+    } else {
+        format!("{}.{}", tenths / 10, tenths % 10)
+    }
 }
 
 /// The caption line for a photo file, or `None` without EXIF.
@@ -348,7 +409,7 @@ pub fn read_exif_line_in(path: &Path, photos_root: Option<&Path>) -> Option<Stri
         Some(root) => confined_cache_path_in(path, root)?,
         None => confined_cache_path_in(path, PINNED_PHOTOS_ROOT.get()?)?,
     };
-    let file = open_nonblocking(&confined)?;
+    let mut file = open_nonblocking(&confined)?;
     let metadata = file.metadata().ok()?;
     if !metadata.is_file() {
         return None;
@@ -367,9 +428,12 @@ pub fn read_exif_line_in(path: &Path, photos_root: Option<&Path>) -> Option<Stri
     if !crate::photo_preview::windows_link_count(&file).is_some_and(|links| links <= 1) {
         return None;
     }
-    let mut head = Vec::new();
-    file.take(256 * 1024).read_to_end(&mut head).ok()?;
-    parse_jpeg_exif(&head).and_then(|s| s.line())
+    // Walk the JPEG segment headers from the opened file (seeking over
+    // segment bodies) instead of reading a fixed-size head: a valid JPEG
+    // whose EXIF APP1 sits beyond the first 256 KiB — large ICC/PS APP
+    // segments first — still gets its caption. The walk is bounded in
+    // total scanned bytes and segment count; see `exif_settings_from_jpeg`.
+    exif_settings_from_jpeg(&mut file).and_then(|s| s.line())
 }
 
 /// The app-data photos root pinned at first use (by the preview server and the
@@ -432,6 +496,16 @@ fn confined_cache_path_in(path: &Path, root: &Path) -> Option<std::path::PathBuf
     (canon.parent() == Some(root.as_path())).then_some(canon)
 }
 
+/// Whether `path` passes the same canonical confinement
+/// [`read_exif_line_in`] applies before opening (a direct child of the
+/// no-follow-walked cache `root`). Callers that treat "no EXIF line" as a
+/// reason to *act* on the file (drop a stale cache entry) must check this
+/// separately: confinement-refused also reads as `None`, and acting on
+/// that `None` would delete files outside the cache root.
+pub(crate) fn is_confined_cache_path(path: &Path, photos_root: &Path) -> bool {
+    confined_cache_path_in(path, photos_root).is_some()
+}
+
 /// Opens `path` for reading without following any symlink component (fd-relative
 /// `openat` walk on Unix, final-path verification on Windows — see
 /// `photo_preview::open_no_follow_sync`), so a swapped-in symlink is refused rather
@@ -439,6 +513,85 @@ fn confined_cache_path_in(path: &Path, root: &Path) -> Option<std::path::PathBuf
 /// the descriptor (regular files ignore `O_NONBLOCK`).
 fn open_nonblocking(path: &Path) -> Option<std::fs::File> {
     crate::photo_preview::open_no_follow_sync(path).ok()
+}
+
+/// Total bytes the EXIF segment walk may scan (headers + skipped/read
+/// bodies) before giving up. Generous next to real metadata (an EXIF APP1
+/// is at most ~64 KiB; preceding ICC/PS APP segments are the only way it
+/// sits deep in the file), and the walk seeks over bodies, so reaching
+/// the bound costs seeks, not reads.
+const MAX_EXIF_HEADER_SCAN: u64 = 16 * 1024 * 1024;
+/// Segment-count cap for the walk, on top of the byte bound: a crafted
+/// file of minimal-length segments must not loop unboundedly either.
+const MAX_JPEG_HEADER_SEGMENTS: usize = 8192;
+
+/// Finds the EXIF APP1 segment of a JPEG by walking segment headers from
+/// `reader` (seeking over non-EXIF bodies), bounded by
+/// [`MAX_EXIF_HEADER_SCAN`] total scanned bytes and
+/// [`MAX_JPEG_HEADER_SEGMENTS`] segments. Mirrors the slice walk in
+/// [`parse_jpeg_exif`]: SOI required, 0xFF fill bytes skipped, standalone
+/// markers (TEM/RSTn/SOI) carry no length, SOS/EOI end the search, an
+/// APP1 body not starting `Exif\0\0` (e.g. XMP) is skipped like any other.
+fn exif_settings_from_jpeg<R: Read + Seek>(reader: &mut R) -> Option<CameraSettings> {
+    let mut soi = [0u8; 2];
+    reader.read_exact(&mut soi).ok()?;
+    if soi != [0xFF, 0xD8] {
+        return None;
+    }
+    let mut scanned: u64 = 2;
+    for _ in 0..MAX_JPEG_HEADER_SEGMENTS {
+        // Segment prefix: 0xFF, then any 0xFF fill bytes, then the marker code.
+        let marker = loop {
+            let mut byte = [0u8; 1];
+            reader.read_exact(&mut byte).ok()?;
+            scanned += 1;
+            if scanned > MAX_EXIF_HEADER_SCAN {
+                return None;
+            }
+            if byte[0] != 0xFF {
+                return None;
+            }
+            let mut code = [0u8; 1];
+            reader.read_exact(&mut code).ok()?;
+            scanned += 1;
+            if scanned > MAX_EXIF_HEADER_SCAN {
+                return None;
+            }
+            if code[0] != 0xFF {
+                break code[0];
+            }
+        };
+        if marker == 0xD8 || (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
+            continue; // Standalone markers carry no length field.
+        }
+        if marker == 0xDA || marker == 0xD9 {
+            return None; // Image data starts (or the file ends): no EXIF before it.
+        }
+        let mut len_bytes = [0u8; 2];
+        reader.read_exact(&mut len_bytes).ok()?;
+        scanned += 2;
+        let len = u64::from(u16::from_be_bytes(len_bytes));
+        // The length includes its own 2 bytes; below that the segment is
+        // malformed (the slice walk's range check rejects it too).
+        let body_len = len.checked_sub(2)?;
+        scanned += body_len;
+        if scanned > MAX_EXIF_HEADER_SCAN {
+            return None;
+        }
+        if marker == 0xE1 {
+            // APP1 bodies are at most 65533 bytes: buffer this one whole
+            // (the previous head-read did the same) and hand its EXIF
+            // payload to the TIFF parser, skipping non-EXIF APP1s (XMP).
+            let mut body = vec![0u8; body_len as usize];
+            reader.read_exact(&mut body).ok()?;
+            if body.starts_with(b"Exif\0\0") {
+                return parse_tiff(&body[6..]);
+            }
+        } else {
+            reader.seek(SeekFrom::Current(body_len as i64)).ok()?;
+        }
+    }
+    None
 }
 
 /// Finds the EXIF APP1 segment of a JPEG and reads the camera settings.
@@ -559,6 +712,14 @@ impl Tiff<'_> {
     }
 
     fn rational(&self, typ: u16, count: u32, entry: usize) -> Option<f64> {
+        self.rational_pair(typ, count, entry)
+            .map(|(n, d)| n as f64 / d as f64)
+    }
+
+    /// The exact `(numerator, denominator)` of a RATIONAL/SRATIONAL entry,
+    /// so caption formatting can round from the stored integers instead of
+    /// a binary `f64` approximation of them.
+    fn rational_pair(&self, typ: u16, count: u32, entry: usize) -> Option<(u32, u32)> {
         if typ != 5 && typ != 10 {
             return None;
         }
@@ -566,8 +727,8 @@ impl Tiff<'_> {
             return None;
         }
         let at = self.value_at(typ, count, entry)?;
-        let (n, d) = (self.u32(at)? as f64, self.u32(at + 4)? as f64);
-        (d != 0.0).then(|| n / d)
+        let (n, d) = (self.u32(at)?, self.u32(at + 4)?);
+        (d != 0).then_some((n, d))
     }
 
     fn integer(&self, typ: u16, count: u32, entry: usize) -> Option<u32> {
@@ -604,8 +765,14 @@ fn parse_tiff(data: &[u8]) -> Option<CameraSettings> {
     if let Some(ifd) = exif_ifd {
         for (tag, typ, count, entry) in tiff.entries(ifd as usize) {
             match tag {
-                0x829A => out.exposure_s = tiff.rational(typ, count, entry),
-                0x829D => out.f_number = tiff.rational(typ, count, entry),
+                0x829A => {
+                    out.exposure_rational = tiff.rational_pair(typ, count, entry);
+                    out.exposure_s = out.exposure_rational.map(|(n, d)| n as f64 / d as f64);
+                }
+                0x829D => {
+                    out.f_number_rational = tiff.rational_pair(typ, count, entry);
+                    out.f_number = out.f_number_rational.map(|(n, d)| n as f64 / d as f64);
+                }
                 0x8827 => out.iso = tiff.integer(typ, count, entry),
                 0x920A => out.focal_length_mm = tiff.rational(typ, count, entry),
                 _ => {}
@@ -751,6 +918,75 @@ pub(crate) mod tests {
             settings.line().as_deref(),
             Some("Canon EOS R7 · 12mm · f/6.3 · 1/125s · ISO 100")
         );
+    }
+
+    #[test]
+    fn exif_app1_beyond_256kib_of_app_segments_is_found() {
+        // Large ICC-style APP2 segments first push the APP1 past 256 KiB:
+        // the old fixed-size head read missed it (and the photo was then
+        // cached as EXIF-less). The segment walk seeks over the bodies.
+        let sample = sample_exif();
+        let mut jpeg = vec![0xFF, 0xD8];
+        for _ in 0..5 {
+            jpeg.extend_from_slice(&[0xFF, 0xE2]);
+            jpeg.extend_from_slice(&(60_000u16 + 2).to_be_bytes());
+            jpeg.resize(jpeg.len() + 60_000, b'x');
+        }
+        assert!(jpeg.len() > 256 * 1024);
+        jpeg.extend_from_slice(&sample[2..]);
+        let mut cursor = std::io::Cursor::new(jpeg);
+        let settings = exif_settings_from_jpeg(&mut cursor).unwrap();
+        assert_eq!(
+            settings.line().as_deref(),
+            Some("Canon EOS R7 · 12mm · f/6.3 · 1/125s · ISO 100")
+        );
+
+        // The segment-count cap bounds a crafted file of minimal-length
+        // segments before it can walk forever to a late APP1.
+        let mut crafted = vec![0xFF, 0xD8];
+        for _ in 0..(MAX_JPEG_HEADER_SEGMENTS + 16) {
+            crafted.extend_from_slice(&[0xFF, 0xE0, 0, 2]);
+        }
+        crafted.extend_from_slice(&sample[2..]);
+        let mut cursor = std::io::Cursor::new(crafted);
+        assert!(exif_settings_from_jpeg(&mut cursor).is_none());
+    }
+
+    #[test]
+    fn f_number_and_exposure_round_half_up_from_exact_rationals() {
+        // 95/100 stored as f64 is 0.94999…: formatting it directly yields
+        // f/0.9. The exact rational rounds half-up to f/1.
+        let s = CameraSettings {
+            f_number: Some(95.0 / 100.0),
+            f_number_rational: Some((95, 100)),
+            ..Default::default()
+        };
+        assert_eq!(s.line().as_deref(), Some("f/1"));
+        let s = CameraSettings {
+            f_number: Some(63.0 / 10.0),
+            f_number_rational: Some((63, 10)),
+            ..Default::default()
+        };
+        assert_eq!(s.line().as_deref(), Some("f/6.3"));
+        // Exposure at/above 1s rounds from its rational too (1.25s -> 1.3s),
+        // and a sub-second exposure's reciprocal denominator likewise.
+        let s = CameraSettings {
+            exposure_s: Some(125.0 / 100.0),
+            exposure_rational: Some((125, 100)),
+            ..Default::default()
+        };
+        assert_eq!(s.line().as_deref(), Some("1.3s"));
+        let s = CameraSettings {
+            exposure_s: Some(1.0 / 40.0),
+            exposure_rational: Some((1, 40)),
+            ..Default::default()
+        };
+        assert_eq!(s.line().as_deref(), Some("1/40s"));
+        // The f64-only fallback scales-and-rounds instead of formatting
+        // the binary value directly.
+        assert_eq!(trim_decimal(0.95), "1");
+        assert_eq!(trim_decimal(6.3), "6.3");
+        assert_eq!(trim_decimal(4.0), "4");
     }
 
     #[test]

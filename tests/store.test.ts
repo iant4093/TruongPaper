@@ -3164,8 +3164,10 @@ describe('round-9 landing/tombstone race pins', () => {
   it('park-time existence gate: monitor gone during the fingerprint await QUEUES (not occupies); replug + occupant settle promotes it', async () => {
     const appA = 'workshop:trust-park-gate-92k-a';
     const appB = 'workshop:trust-park-gate-92k-b';
+    const appC = 'workshop:trust-park-gate-92k-c';
     const monA = 'MP1-92k';
     const monB = 'MP2-92k';
+    const monC = 'MP3-92k';
     useAppStore.setState({
       monitors: [
         { monitorId: monA, userPaused: false, activeSource: { kind: 'photo_api' } } as never,
@@ -3180,11 +3182,15 @@ describe('round-9 landing/tombstone race pins', () => {
     let releaseFpB!: () => void;
     const fpBGate = new Promise<void>((resolve) => { releaseFpB = resolve; });
     let fpBStarted = false;
+    let releaseFpC!: () => void;
+    const fpCGate = new Promise<void>((resolve) => { releaseFpC = resolve; });
+    let fpCStarted = false;
     invokeMock.mockImplementation(async (cmd: string, args?: never) => {
       const a = (args ?? {}) as { wallpaperId?: string };
       if (cmd === 'application_is_trusted') return trusted.has(a.wallpaperId ?? '');
       if (cmd === 'application_fingerprint') {
         if (a.wallpaperId === appB) { fpBStarted = true; await fpBGate; return 'fp-park-gate-b-92k'; }
+        if (a.wallpaperId === appC) { fpCStarted = true; await fpCGate; return 'fp-park-gate-c-92k'; }
         return 'fp-park-gate-a-92k';
       }
       if (cmd === 'application_set_trusted') { trusted.add(a.wallpaperId ?? ''); return null; }
@@ -3221,6 +3227,41 @@ describe('round-9 landing/tombstone race pins', () => {
     expect(useAppStore.getState().pendingUntrustedApplication).toMatchObject({
       wallpaperId: appB, monitorId: monB, fingerprint: 'fp-park-gate-b-92k',
     });
+    // EMPTY-SLOT twin (round-25): the legs above cannot catch a deleted
+    // park-time existence gate — B queued behind A via the different-monitor
+    // path regardless of the gate. Settle B so the slot is EMPTY, then park C
+    // on a monitor unplugged during its fingerprint await: with no occupant
+    // to queue behind, a missing gate would let C OCCUPY the slot for a gone
+    // display (a stranded dead prompt). The gate must queue-and-drop it:
+    // slot stays empty, no prompt.
+    await useAppStore.getState().confirmApplicationTrust(appB);
+    expect(useAppStore.getState().pendingUntrustedApplication).toBeNull();
+    useAppStore.setState({
+      monitors: [
+        { monitorId: monA, userPaused: false, activeSource: { kind: 'photo_api' } } as never,
+        { monitorId: monB, userPaused: false, activeSource: { kind: 'photo_api' } } as never,
+        { monitorId: monC, userPaused: false, activeSource: { kind: 'photo_api' } } as never,
+      ],
+      wallpapers: [
+        { wallpaperId: appA, title: 'Park Gate App A', type: 'application', userProperties: {}, adjustments: {} } as never,
+        { wallpaperId: appB, title: 'Park Gate App B', type: 'application', userProperties: {}, adjustments: {} } as never,
+        { wallpaperId: appC, title: 'Park Gate App C', type: 'application', userProperties: {}, adjustments: {} } as never,
+      ],
+    });
+    expect(useAppStore.getState().pendingUntrustedApplication).toBeNull();
+    const cApply = useAppStore.getState().applyMonitorSource(monC, { kind: 'workshop', wallpaperId: appC });
+    const cAssert = expect(cApply).rejects.toMatchObject({ name: 'CancelledError' });
+    await vi.waitFor(() => expect(fpCStarted).toBe(true));
+    // monC unplugged DURING the fingerprint await, into an EMPTY slot.
+    useAppStore.setState({
+      monitors: [
+        { monitorId: monA, userPaused: false, activeSource: { kind: 'photo_api' } } as never,
+        { monitorId: monB, userPaused: false, activeSource: { kind: 'photo_api' } } as never,
+      ],
+    });
+    releaseFpC();
+    await cAssert;
+    expect(useAppStore.getState().pendingUntrustedApplication).toBeNull();
   });
 
   it('importLocalWallpaper pending-write merge: re-importing a PRESENT wallpaper preserves a debounced edit in flight', async () => {

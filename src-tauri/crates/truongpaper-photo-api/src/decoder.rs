@@ -434,12 +434,13 @@ fn gif_subframe_retained_bytes<R: BufRead + Seek>(
     let mut budget = 1usize << 20;
     loop {
         if budget == 0 {
-            // Exhaustion fails the subframe bound closed at the cap
-            // AND still returns the extension bytes counted so far:
-            // discarding them (0) bypassed the inspect path's
-            // pre-construction GIF gate, letting `GifDecoder::new`
-            // grow the XMP/ICC Vecs before any post-check.
-            return (MAX_DECODE_BYTES, extension_total(xmp_peak, icc_peak));
+            // Exhaustion fails BOTH charges closed at the cap: returning
+            // only the extension bytes counted so far let ~1M tiny
+            // sub-blocks burn the budget before a large XMP/ICC app
+            // extension, leaving `gif_extension_bytes` under the
+            // inspect gate while `GifDecoder::new` then grew the Vecs
+            // to their 50 MB caps. `u64::MAX` fails every gate closed.
+            return (MAX_DECODE_BYTES, u64::MAX);
         }
         budget -= 1;
         let mut sep = [0u8; 1];
@@ -473,7 +474,9 @@ fn gif_subframe_retained_bytes<R: BufRead + Seek>(
                 let mut first_sub_block = true;
                 loop {
                     if budget == 0 {
-                        return (MAX_DECODE_BYTES, extension_total(xmp_peak, icc_peak));
+                        // Budget exhaustion fails closed regardless of
+                        // the bytes counted so far (see the outer loop).
+                        return (MAX_DECODE_BYTES, u64::MAX);
                     }
                     budget -= 1;
                     let mut sz = [0u8; 1];
@@ -2318,8 +2321,24 @@ pub fn encode_photo_preview(path: &Path) -> PhotoApiResult<Vec<u8>> {
     let mut decoder = reader
         .into_decoder()
         .map_err(|e| PhotoApiError::Decode(e.to_string()))?;
-    check_decoder_limits(&decoder, &prescan)?;
+    let retained_peak = check_decoder_limits(&decoder, &prescan)?;
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    // Charge the thumbnail destination BEFORE `from_decoder` allocates:
+    // `thumbnail(800, 800)` allocates its destination while the near-cap
+    // decoded source is still alive, so retained peak + dest bytes must
+    // fit the budget (the old flow discarded the retained peak here).
+    let src_dims = decoder.dimensions();
+    if src_dims.0.max(src_dims.1) > 800 {
+        let (tw, th) = planned_fit_dims(src_dims.0, src_dims.1, 800, 800);
+        let dest_bytes = u64::from(tw)
+            .saturating_mul(u64::from(th))
+            .saturating_mul(u64::from(decoder.color_type().bytes_per_pixel()).max(1));
+        if retained_peak.saturating_add(dest_bytes) > MAX_DECODE_BYTES {
+            return Err(PhotoApiError::Rejected(format!(
+                "image decodes to over {MAX_DECODE_BYTES} retained bytes, over the {MAX_DECODE_BYTES}-byte limit"
+            )));
+        }
+    }
     let mut image =
         DynamicImage::from_decoder(decoder).map_err(|e| PhotoApiError::Decode(e.to_string()))?;
     // Shrunk first, rotated after: the 800 px box is square, so the order does not change the
@@ -2844,6 +2863,28 @@ mod tests {
         let (subframe, _) =
             gif_subframe_retained_bytes(&mut Cursor::new(&gif), 0, Some(gif.len() as u64));
         assert_eq!(subframe, 100 * 100 * 4 + 100);
+    }
+
+    #[test]
+    fn gif_prescan_budget_exhaustion_fails_extension_charge_closed() {
+        // ~1.1M tiny sub-blocks burn the prescan iteration budget
+        // before any XMP/ICC extension is counted: the extension
+        // charge must fail closed at u64::MAX (not the counted-so-far
+        // bytes), so the inspect gate rejects before GifDecoder grows
+        // its Vecs.
+        let mut gif = b"GIF89a".to_vec();
+        gif.extend_from_slice(&100u16.to_le_bytes());
+        gif.extend_from_slice(&100u16.to_le_bytes());
+        gif.extend_from_slice(&[0, 0, 0]);
+        gif.extend_from_slice(&[0x21, 0x01]);
+        for _ in 0..1_100_000 {
+            gif.extend_from_slice(&[1, b'x']);
+        }
+        gif.push(0);
+        let (subframe, extension) =
+            gif_subframe_retained_bytes(&mut Cursor::new(&gif), 0, Some(gif.len() as u64));
+        assert_eq!(subframe, MAX_DECODE_BYTES);
+        assert_eq!(extension, u64::MAX);
     }
 
     #[test]

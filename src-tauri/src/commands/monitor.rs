@@ -1280,8 +1280,20 @@ fn is_loadable_companion_name(name: &str) -> bool {
 /// manifest text itself is fingerprint-bound), .ps1xml type/format data and
 /// .psc1 script catalogs, .cdxml command-discovery documents and .pssc
 /// session-configuration files (both can redirect a PowerShell host to
-/// script/binary entry points) — .vbs/.vbe and .js/.jse Windows Script Host,
-/// .wsf/.wsh WSH files, and .hta HTML applications).
+/// script/binary entry points), .psrc PowerShell role-capability files
+/// (FunctionDefinitions/ScriptsToProcess/VisibleExternalCommands can each
+/// name script/binary entry points a host loads) — .vbs/.vbe and .js/.jse
+/// Windows Script Host, .wsf/.wsh WSH files, and .hta HTML applications —
+/// plus the loader-redirect text files: .manifest external assembly
+/// manifests (the loader reads the manifest beside the exe, and its
+/// contents can redirect loading), .config (subsumes the `<exe>.config`
+/// form: .NET binder redirects — assembly binding redirects and file/http
+/// `codeBase` entries in `<exe>.config` name the assemblies the binder
+/// loads, so the config text is fingerprint-bound; this classifier is
+/// name-only and cannot compare stems against the exe, so any sibling
+/// `.config` is bound — over-inclusion only hashes a file, never executes
+/// it), and .msc MMC console files (a PATHEXT executable extension: the
+/// console XML names snap-ins a host loads).
 /// Every name classified here is both hashed into the fingerprint by the
 /// companion walk and fail-closed when found under a skipped folder by the
 /// skipped-dir probe — the two call sites share this one classification.
@@ -1298,6 +1310,9 @@ fn is_executable_companion_name(name: &str) -> bool {
         || lower.ends_with(".psc1")
         || lower.ends_with(".cdxml")
         || lower.ends_with(".pssc")
+        || lower.ends_with(".psrc")
+        || lower.ends_with(".manifest")
+        || lower.ends_with(".config")
         || lower.ends_with(".vbs")
         || lower.ends_with(".vbe")
         || lower.ends_with(".js")
@@ -1305,6 +1320,7 @@ fn is_executable_companion_name(name: &str) -> bool {
         || lower.ends_with(".wsf")
         || lower.ends_with(".wsh")
         || lower.ends_with(".hta")
+        || lower.ends_with(".msc")
 }
 
 /// Whether leading `bytes` identify loadable code by magic, regardless of
@@ -3686,10 +3702,15 @@ pub(crate) fn forward_adjustments(
 }
 
 /// Updates the source assignment and fit mode for the photo about to be shown.
+/// Returns the installed source and the transition actually installed with it
+/// (`transition_for(source)`: a playlist's own transition when the persisted
+/// source is a playlist, else the global setting) so callers' `wallpaper://changed`
+/// payloads report the transition that was installed, not an entry-time global
+/// snapshot taken before the source was known.
 pub(crate) fn set_photo_host_source(
     state: &AppState,
     monitor_id: &str,
-) -> Result<WallpaperSource, String> {
+) -> Result<(WallpaperSource, IpcTransitionType), String> {
     // Creation-time seeding: the `set_source` below may be the first touch of this
     // entry (runtime-first reconnect), and the host would create it with defaults.
     seed_persisted_pause_volume(state, monitor_id);
@@ -3710,7 +3731,7 @@ pub(crate) fn set_photo_host_source(
         .host
         .set_source(monitor_id, source.clone(), None, uniforms);
     state.host.set_transition_secs(monitor_id, secs);
-    Ok(source)
+    Ok((source, transition))
 }
 
 /// Shows the monitor's current photo, or draws one from the queue. `draw_new` always draws the
@@ -3729,7 +3750,6 @@ pub(crate) async fn show_photo(
     crate::commands::updater::ensure_not_updater_shutdown()?;
     let _photo_guard = crate::commands::photo::PhotoApplyGuard::new();
     state.host.wake();
-    let (_, transition) = settings_modes(state);
     let current = if draw_new {
         None
     } else {
@@ -3769,7 +3789,7 @@ pub(crate) async fn show_photo(
             } else {
                 crate::commands::photo::decode_for_desktop(&state.host, &path).await
             };
-            let source = set_photo_host_source(state, monitor_id)?;
+            let (source, transition) = set_photo_host_source(state, monitor_id)?;
             crate::commands::photo::set_host_caption(app, state, &item);
             let routed_now = state.host.route_apply(monitor_id, true);
             let on_screen_now = state.host.monitor(&routed_now).is_some_and(|rt| {
@@ -3844,21 +3864,47 @@ pub(crate) async fn show_photo(
                 tracing::warn!("no photo available for {monitor_id} yet: {err}");
                 if let Some(item) = current_any.filter(|item| Path::new(&item.file_path).exists()) {
                     let path = PathBuf::from(&item.file_path);
-                    let decoded =
-                        crate::commands::photo::decode_for_desktop(&state.host, &path).await;
-                    let source = set_photo_host_source(state, monitor_id)?;
+                    // Same on-screen guard as the main branch above: the failed
+                    // rotate left the current photo installed, and decoding +
+                    // `set_photo`-ing it again would replay its transition on
+                    // every failed restore. Check the routed entry before the
+                    // decode (skip it when already on screen) and re-check
+                    // after `set_photo_host_source` (a concurrent apply may
+                    // have replaced it during the decode).
+                    let routed = state.host.route_apply(monitor_id, true);
+                    let on_screen = state.host.monitor(&routed).is_some_and(|rt| {
+                        rt.active
+                            == ActiveRuntime::Photo {
+                                path: Some(path.clone()),
+                            }
+                    });
+                    let decoded = if on_screen {
+                        None
+                    } else {
+                        crate::commands::photo::decode_for_desktop(&state.host, &path).await
+                    };
+                    let (source, transition) = set_photo_host_source(state, monitor_id)?;
                     crate::commands::photo::set_host_caption(app, state, &item);
-                    crate::commands::updater::ensure_not_updater_shutdown()?;
-                    crate::accent::photo_shown(app, monitor_id, &path, decoded.as_deref());
-                    let decoded_keep = decoded.clone();
-                    let path_keep = path.clone();
-                    state.host.set_photo(monitor_id, path, decoded);
-                    crate::accent::photo_installed(
-                        app,
-                        monitor_id,
-                        &path_keep,
-                        decoded_keep.as_deref(),
-                    );
+                    let routed_now = state.host.route_apply(monitor_id, true);
+                    let on_screen_now = state.host.monitor(&routed_now).is_some_and(|rt| {
+                        rt.active
+                            == ActiveRuntime::Photo {
+                                path: Some(path.clone()),
+                            }
+                    });
+                    if !on_screen_now {
+                        crate::commands::updater::ensure_not_updater_shutdown()?;
+                        crate::accent::photo_shown(app, monitor_id, &path, decoded.as_deref());
+                        let decoded_keep = decoded.clone();
+                        let path_keep = path.clone();
+                        state.host.set_photo(monitor_id, path, decoded);
+                        crate::accent::photo_installed(
+                            app,
+                            monitor_id,
+                            &path_keep,
+                            decoded_keep.as_deref(),
+                        );
+                    }
                     // Like every other apply path: tell listeners what is on screen now.
                     let _ = app.emit(
                         EVENT_WALLPAPER_CHANGED,
@@ -3899,7 +3945,7 @@ pub(crate) async fn show_photo(
                     db::set_monitor_source(&state.db.lock(), monitor_id, &rollback_source)?;
                     return Err(err);
                 }
-                let source = set_photo_host_source(state, monitor_id)?;
+                let (source, transition) = set_photo_host_source(state, monitor_id)?;
                 state.host.ensure_photo_runtime(monitor_id);
                 // Completion check on the routed entry (where `ensure_photo_runtime`
                 // installs in span mode), not the target's own entry.
@@ -4110,6 +4156,39 @@ pub(crate) async fn apply_source(
     }
 }
 
+/// Snapshot-consistent drawn entry for `monitors_list`: `captured_routed` is
+/// the routed (span-source) entry id captured in the initial snapshot pass
+/// alongside `host_snapshot` — the one live `routed_entry_id` read that pass
+/// needs, since the span source itself is not part of the monitors snapshot.
+/// The pin/eligibility half of the routing decision is then re-derived from
+/// the snapshot itself (mirroring `routed_entry_id`'s decision table and
+/// `lock_screen::still_current_route`): a snapshot entry for this monitor
+/// pinned to its own Web/Video/Application runtime draws per-display, the
+/// captured span source counts only when its snapshot entry is
+/// span-eligible (Photo/Scene), otherwise the monitor's own entry.
+/// Re-reading live routing per monitor instead would pair a fresh span
+/// attribution with runtime/volume/source fields from the earlier snapshot
+/// when a span toggle or apply lands mid-list.
+fn snapshot_routed_id(
+    host_snapshot: &HashMap<String, crate::host::MonitorRuntime>,
+    monitor_id: &str,
+    captured_routed: &str,
+) -> String {
+    if captured_routed == monitor_id {
+        return monitor_id.to_string();
+    }
+    if host_snapshot
+        .get(monitor_id)
+        .is_some_and(|rt| crate::desktop_host::span_unsupported(&rt.active))
+    {
+        return monitor_id.to_string();
+    }
+    match host_snapshot.get(captured_routed) {
+        Some(rt) if rt.active.span_eligible() => captured_routed.to_string(),
+        _ => monitor_id.to_string(),
+    }
+}
+
 /// The `(active_source, active_wallpaper_id)` `monitors_list` reports for a
 /// display: those of the entry actually drawn (`routed_id` — the span
 /// source for a spanned secondary, the display itself otherwise), exactly
@@ -4179,6 +4258,17 @@ pub async fn monitors_list(
     let live = live_monitors(&app);
     let host_snapshot: HashMap<String, crate::host::MonitorRuntime> =
         state.host.monitors_snapshot().into_iter().collect();
+    // Captured in the same initial snapshot pass: the routed (span-source)
+    // entry id for every connected display, taken once up front. The
+    // per-monitor loop below derives each display's drawn entry from this
+    // capture + the snapshot (`snapshot_routed_id`) instead of re-reading
+    // live routing per monitor, which could mix a fresh span attribution
+    // with snapshot runtime/source/volume fields when an apply lands
+    // mid-list.
+    let routed_ids: HashMap<String, String> = live
+        .iter()
+        .map(|m| (m.id.clone(), state.host.routed_entry_id(&m.id)))
+        .collect();
     let mut seeded: Vec<(String, bool, Option<f32>)> = Vec::new();
     let mut out = Vec::with_capacity(live.len());
     for m in live {
@@ -4213,7 +4303,10 @@ pub async fn monitors_list(
         // the routed source has no persisted volume — never to this
         // secondary's own persisted value, which would attribute the wrong
         // display's volume to a source that moved mid-list.
-        let routed_id = state.host.routed_entry_id(&m.id);
+        let routed_id = routed_ids
+            .get(&m.id)
+            .map(|captured| snapshot_routed_id(&host_snapshot, &m.id, captured))
+            .unwrap_or_else(|| m.id.clone());
         let routed_volume = if routed_id != m.id {
             let routed_persisted = persisted_volumes
                 .get(&routed_id)
@@ -5220,15 +5313,49 @@ mod tests {
         // Script-host companions (launchable via powershell/wscript/cscript/
         // mshta by the main process) are bound the same way.
         for ext in [
-            "ps1", "psm1", "psd1", "ps1xml", "psc1", "cdxml", "pssc", "vbs", "vbe", "js", "jse",
-            "wsf", "wsh", "hta",
+            "ps1",
+            "psm1",
+            "psd1",
+            "ps1xml",
+            "psc1",
+            "cdxml",
+            "pssc",
+            "psrc",
+            "vbs",
+            "vbe",
+            "js",
+            "jse",
+            "wsf",
+            "wsh",
+            "hta",
+            "manifest",
+            "exe.config",
+            "config",
+            "msc",
         ] {
             std::fs::write(root.join(format!("script.{ext}")), b"script-v1").unwrap();
         }
         let with_scripts = application_fingerprint_for_exe(&file).unwrap();
         for ext in [
-            "ps1", "psm1", "psd1", "ps1xml", "psc1", "cdxml", "pssc", "vbs", "vbe", "js", "jse",
-            "wsf", "wsh", "hta",
+            "ps1",
+            "psm1",
+            "psd1",
+            "ps1xml",
+            "psc1",
+            "cdxml",
+            "pssc",
+            "psrc",
+            "vbs",
+            "vbe",
+            "js",
+            "jse",
+            "wsf",
+            "wsh",
+            "hta",
+            "manifest",
+            "exe.config",
+            "config",
+            "msc",
         ] {
             assert!(
                 with_scripts.contains(&format!("script.{ext}=")),

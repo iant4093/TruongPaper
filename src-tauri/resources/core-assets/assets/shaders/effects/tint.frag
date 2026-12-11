@@ -1,5 +1,5 @@
 // TruongPaper clean-room implementation of the stock "tint" effect interface.
-// [COMBO] {"material":"ui_editor_properties_blend_mode","combo":"BLENDMODE","type":"imageblending","default":0}
+// [COMBO] {"material":"ui_editor_properties_blend_mode","combo":"BLENDMODE","type":"imageblending","default":30}
 
 #include "common_blending.h"
 

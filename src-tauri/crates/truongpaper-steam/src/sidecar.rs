@@ -329,8 +329,13 @@ impl StdoutParser {
         // " 42.68% ..." progress
         if let Some(pct_idx) = line.find('%') {
             if let Some(num) = line[..pct_idx].split_whitespace().last() {
+                // Reject non-finite percents (a zero-total depot prints
+                // `NaN%` from 0/0, which would serialize as null) and
+                // clamp the rest into 0..=100.
                 if let Ok(pct) = num.parse::<f32>() {
-                    out.push(SidecarEvent::ProgressPercent(pct));
+                    if pct.is_finite() {
+                        out.push(SidecarEvent::ProgressPercent(pct.clamp(0.0, 100.0)));
+                    }
                 }
             }
         }
@@ -348,6 +353,14 @@ impl StdoutParser {
 /// Translate known failures into user-facing text. Raw output can contain
 /// Steam account names or authentication challenges, so never return it to the UI.
 fn download_failure(output: &str) -> Option<&'static str> {
+    download_failure_inner(output, false)
+}
+
+/// `ignore_depot_info` scopes the depot-info latch (below) to download
+/// runs: on `-manifest-only` sign-in runs a single failed GetDepotInfo
+/// is non-fatal (the run still exits 0 with the token saved), so those
+/// failures must not fail the whole sign-in.
+fn download_failure_inner(output: &str, ignore_depot_info: bool) -> Option<&'static str> {
     let output = output.to_ascii_lowercase();
     if output.contains("is not available from this account") {
         Some("Steam says this account does not have access to Wallpaper Engine. Use a Steam account that owns it.")
@@ -355,12 +368,18 @@ fn download_failure(output: &str) -> Option<&'static str> {
         || output.contains("access token was rejected")
         || output.contains("unable to login to steam3: expired")
         || output.contains("unable to login to steam3: invalidpassword")
+        || output.contains("failed to authenticate with steam")
     {
         Some("Sign in to Steam again. The saved Steam session is missing or expired.")
     } else if output.contains("read-only file system")
         || output.contains("unauthorizedaccessexception")
         || output.contains("failed to save account settings")
         || output.contains("unable to create install directories")
+        || output.contains("failed to allocate file")
+        || output.contains("failed to resize file")
+        || output.contains("failed to allocate")
+        || output.contains("failed to resize")
+        || (output.contains("contentdownloader") && output.contains("access denied"))
     {
         Some("The Steam downloader could not write its files. Check that TruongPaper can write to its app data folder.")
     } else if output.contains("unable to locate manifest id for published file")
@@ -375,7 +394,14 @@ fn download_failure(output: &str) -> Option<&'static str> {
         // DepotDownloader 3.4.0 logs these GetDepotInfo failures (verified in
         // the pinned binary's strings) but still exits 0, so without mapping
         // them the run would report Completed having downloaded nothing.
-        Some("Steam did not provide the depot information needed for this download. Try again later or sign in again.")
+        // On `-manifest-only` sign-in runs the same single failure is
+        // non-fatal (exit 0, token saved): scope the latch to download
+        // runs so the whole sign-in (and account save) does not fail.
+        if ignore_depot_info {
+            None
+        } else {
+            Some("Steam did not provide the depot information needed for this download. Try again later or sign in again.")
+        }
     } else {
         None
     }
@@ -399,7 +425,7 @@ fn stdout_line_is_file_progress(line: &str) -> bool {
         if trimmed[..pct_idx]
             .split_whitespace()
             .last()
-            .is_some_and(|num| num.parse::<f32>().is_ok())
+            .is_some_and(|num| num.parse::<f32>().is_ok_and(f32::is_finite))
         {
             return true;
         }
@@ -428,9 +454,10 @@ async fn handle_stdout_line(
     parser: &mut StdoutParser,
     failure: &mut Option<&'static str>,
     event_tx: &mpsc::Sender<SidecarEvent>,
+    ignore_depot_info: bool,
 ) {
     if !stdout_line_is_file_progress(line) {
-        *failure = failure.or_else(|| download_failure(line));
+        *failure = failure.or_else(|| download_failure_inner(line, ignore_depot_info));
     }
     // The license list arrives after the account is logged in. A bare
     // "Done!" can also mean the transport connected, especially on retry.
@@ -452,10 +479,24 @@ async fn handle_stdout_line(
 /// trailing newline, so it is detected on the unterminated tail; when `password` is given it is
 /// answered once on `stdin` (and never logged or echoed into events).
 pub async fn pump_stdout<R, W>(
+    stdout: R,
+    event_tx: &mpsc::Sender<SidecarEvent>,
+    password: Option<&str>,
+    stdin: &Mutex<Option<W>>,
+) -> std::io::Result<Option<&'static str>>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    pump_stdout_inner(stdout, event_tx, password, stdin, false).await
+}
+
+async fn pump_stdout_inner<R, W>(
     mut stdout: R,
     event_tx: &mpsc::Sender<SidecarEvent>,
     password: Option<&str>,
     stdin: &Mutex<Option<W>>,
+    ignore_depot_info: bool,
 ) -> std::io::Result<Option<&'static str>>
 where
     R: AsyncRead + Unpin,
@@ -482,6 +523,7 @@ where
                 &mut parser,
                 &mut failure,
                 event_tx,
+                ignore_depot_info,
             )
             .await;
         }
@@ -512,7 +554,14 @@ where
     }
     if !pending.is_empty() {
         let line = String::from_utf8_lossy(&pending).into_owned();
-        handle_stdout_line(&line, &mut parser, &mut failure, event_tx).await;
+        handle_stdout_line(
+            &line,
+            &mut parser,
+            &mut failure,
+            event_tx,
+            ignore_depot_info,
+        )
+        .await;
     }
     for ev in parser.finish() {
         let _ = event_tx.send(ev).await;
@@ -538,11 +587,26 @@ async fn shutdown_stdin<W: AsyncWrite + Unpin>(stdin: &Mutex<Option<W>>) {
 /// `two_fa_rx`, and writes `"<code>\n"` to `stdin`. With `codes_enabled` false the prompt
 /// is never emitted (nobody can answer it); stdin is shut down so the child unblocks.
 pub async fn pump_stderr<R, W>(
+    stderr: R,
+    stdin: &Mutex<Option<W>>,
+    two_fa_rx: &mut mpsc::Receiver<String>,
+    event_tx: &mpsc::Sender<SidecarEvent>,
+    codes_enabled: bool,
+) -> Option<&'static str>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    pump_stderr_inner(stderr, stdin, two_fa_rx, event_tx, codes_enabled, false).await
+}
+
+async fn pump_stderr_inner<R, W>(
     mut stderr: R,
     stdin: &Mutex<Option<W>>,
     two_fa_rx: &mut mpsc::Receiver<String>,
     event_tx: &mpsc::Sender<SidecarEvent>,
     codes_enabled: bool,
+    ignore_depot_info: bool,
 ) -> Option<&'static str>
 where
     R: AsyncRead + Unpin,
@@ -567,7 +631,10 @@ where
         // not be cleared or trimmed away before it is checked.
         let (prompt, window_snapshot) = scanner.push_with_window(&buf[..n]);
         if failure.is_none() {
-            failure = download_failure(&String::from_utf8_lossy(&window_snapshot));
+            failure = download_failure_inner(
+                &String::from_utf8_lossy(&window_snapshot),
+                ignore_depot_info,
+            );
         }
         let Some(mut prompt) = prompt else { continue };
         if drain_only {
@@ -615,8 +682,9 @@ where
                                     let (interim_prompt, window_snapshot) =
                                         scanner.push_with_window(&buf[..n]);
                                     if failure.is_none() {
-                                        failure = download_failure(
+                                        failure = download_failure_inner(
                                             &String::from_utf8_lossy(&window_snapshot),
+                                            ignore_depot_info,
                                         );
                                     }
                                     if let Some(p) = interim_prompt {
@@ -2457,7 +2525,10 @@ where
     E: AsyncRead + Unpin,
     I: AsyncWrite + Unpin,
 {
-    drive_streams_inner(stdout, stderr, stdin, password, two_fa_rx, event_tx, true).await
+    drive_streams_inner(
+        stdout, stderr, stdin, password, two_fa_rx, event_tx, true, false,
+    )
+    .await
 }
 
 /// `drive_streams` with an explicit prompt policy: `codes_enabled` false (no 2FA codes
@@ -2470,6 +2541,7 @@ async fn drive_streams_inner<O, E, I>(
     two_fa_rx: &mut mpsc::Receiver<String>,
     event_tx: &mpsc::Sender<SidecarEvent>,
     codes_enabled: bool,
+    ignore_depot_info: bool,
 ) -> std::io::Result<Option<&'static str>>
 where
     O: AsyncRead + Unpin,
@@ -2478,8 +2550,15 @@ where
 {
     let stdin = Mutex::new(Some(stdin));
     let (out, err) = tokio::join!(
-        pump_stdout(stdout, event_tx, password, &stdin),
-        pump_stderr(stderr, &stdin, two_fa_rx, event_tx, codes_enabled)
+        pump_stdout_inner(stdout, event_tx, password, &stdin, ignore_depot_info),
+        pump_stderr_inner(
+            stderr,
+            &stdin,
+            two_fa_rx,
+            event_tx,
+            codes_enabled,
+            ignore_depot_info
+        )
     );
     Ok(out?.or(err))
 }
@@ -2526,6 +2605,10 @@ pub async fn run_depot_downloader_sidecar(
     // kill that the entry await above already passed.
     await_pending_kills().await;
     let owned_args = args_with_unique_login_id(args);
+    // `-manifest-only` sign-in runs (QR/password): a failed GetDepotInfo
+    // there is non-fatal (exit 0, token saved), so the depot-info
+    // failure latch is scoped to download runs only.
+    let ignore_depot_info = owned_args.iter().any(|a| a == "-manifest-only");
     let mut cmd = Command::new(sidecar_bin);
     cmd.current_dir(working_dir)
         .args(&owned_args)
@@ -2582,14 +2665,34 @@ pub async fn run_depot_downloader_sidecar(
     let streams = async move {
         let driven = match (stdin, two_fa_rx) {
             (Some(stdin), Some(mut codes)) => {
-                drive_streams(stdout, stderr, stdin, pw, &mut codes, &stream_tx).await
+                drive_streams_inner(
+                    stdout,
+                    stderr,
+                    stdin,
+                    pw,
+                    &mut codes,
+                    &stream_tx,
+                    true,
+                    ignore_depot_info,
+                )
+                .await
             }
             (Some(stdin), None) => {
                 let (unused, mut codes) = mpsc::channel(1);
                 drop(unused);
                 // No codes channel: never emit Need2Fa; pump_stderr shuts stdin down on
                 // a prompt so the blocked child can exit instead of hanging the run.
-                drive_streams_inner(stdout, stderr, stdin, pw, &mut codes, &stream_tx, false).await
+                drive_streams_inner(
+                    stdout,
+                    stderr,
+                    stdin,
+                    pw,
+                    &mut codes,
+                    &stream_tx,
+                    false,
+                    ignore_depot_info,
+                )
+                .await
             }
             (None, _) => {
                 let (unused, mut codes) = mpsc::channel(1);
@@ -2602,6 +2705,7 @@ pub async fn run_depot_downloader_sidecar(
                     &mut codes,
                     &stream_tx,
                     false,
+                    ignore_depot_info,
                 )
                 .await
             }
@@ -2948,6 +3052,44 @@ mod tests {
                 .is_some()
         );
         assert_eq!(download_failure("Downloaded 3 files"), None);
+        // Manifest-only sign-in runs ignore the depot-info latch (the
+        // single failure is non-fatal there: exit 0, token saved).
+        assert_eq!(
+            download_failure_inner("No valid depot key for 431961, unable to download.", true),
+            None
+        );
+        assert!(download_failure_inner(
+            "No valid depot key for 431961, unable to download.",
+            false
+        )
+        .is_some());
+        // Stderr auth-failure spelling maps to sign-in-again guidance.
+        let auth = download_failure("Failed to authenticate with Steam: AccessDenied").unwrap();
+        assert!(auth.contains("Sign in to Steam again"), "{auth}");
+        // Allocate/resize write failures map to write-failure guidance.
+        let write = download_failure(
+            "ContentDownloaderException: Failed to allocate file '/tmp/x.bin': Access denied",
+        )
+        .unwrap();
+        assert!(write.contains("could not write"), "{write}");
+        let write2 = download_failure("Failed to resize file '/tmp/x.bin': Access denied").unwrap();
+        assert!(write2.contains("could not write"), "{write2}");
+    }
+
+    #[test]
+    fn stdout_parser_rejects_non_finite_and_clamps_percent() {
+        let mut parser = StdoutParser::new();
+        // Zero-total depot prints NaN% (0/0): no event (would serialize null).
+        assert!(parser.feed_line("NaN% depots/431961/x.bin").is_empty());
+        assert!(parser.feed_line("inf% depots/431961/x.bin").is_empty());
+        assert_eq!(
+            parser.feed_line("150% depots/431961/x.bin"),
+            vec![SidecarEvent::ProgressPercent(100.0)]
+        );
+        assert_eq!(
+            parser.feed_line("-5% depots/431961/x.bin"),
+            vec![SidecarEvent::ProgressPercent(0.0)]
+        );
     }
 
     #[test]

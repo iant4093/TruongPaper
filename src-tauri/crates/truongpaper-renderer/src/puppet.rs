@@ -358,6 +358,16 @@ fn parse_mdla(
     let mut resync_memo: std::collections::HashMap<usize, Option<usize>> =
         std::collections::HashMap::new();
     let mut exact_resyncs: Vec<(usize, usize)> = Vec::new();
+    // Certified no-anchor ranges `[start, end)` (merged, in order): a
+    // scan whose anchored pass exhausted its whole window without
+    // meeting one mode anchor proves no anchor starts in that range, so
+    // a later resync starting inside it resumes its anchored search at
+    // the range end instead of re-scanning the full 4 MB window per
+    // clip (non-exact results — empty/unknown-mode successors found by
+    // the fallback — otherwise paid that scan for every clip). Starts
+    // only move forward, so at most the last range can contain the next
+    // start and the merged ranges stay O(1) to consult.
+    let mut no_anchor_ranges: Vec<(usize, usize)> = Vec::new();
     for a in 0..anim_num {
         let mut id = 0i32;
         while id == 0 {
@@ -434,8 +444,22 @@ fn parse_mdla(
                 {
                     Some(p)
                 } else {
-                    let (found, exact) = find_next_header_inner(bytes, tracks_end);
+                    let skip_until = no_anchor_ranges
+                        .last()
+                        .filter(|&&(a, b)| a <= tracks_end && tracks_end < b)
+                        .map(|&(_, b)| b)
+                        .unwrap_or(tracks_end);
+                    let (found, exact, certified_end) =
+                        find_next_header_inner_skip(bytes, tracks_end, skip_until);
                     resync_memo.insert(tracks_end, found);
+                    if certified_end > tracks_end {
+                        match no_anchor_ranges.last_mut() {
+                            Some(last) if tracks_end <= last.1 => {
+                                last.1 = last.1.max(certified_end);
+                            }
+                            _ => no_anchor_ranges.push((tracks_end, certified_end)),
+                        }
+                    }
                     if exact {
                         if let Some(p) = found {
                             exact_resyncs.push((tracks_end, p));
@@ -1253,12 +1277,29 @@ fn find_next_header(bytes: &[u8], from: usize) -> Option<usize> {
 /// next header sits ~30 bytes ahead do not each rescan and re-sort
 /// the whole remaining window.
 fn find_next_header_inner(bytes: &[u8], from: usize) -> (Option<usize>, bool) {
+    let (found, exact, _) = find_next_header_inner_skip(bytes, from, from);
+    (found, exact)
+}
+
+/// [`find_next_header_inner`] with a certified no-anchor prefix: bytes
+/// in `[from, skip_until)` are already proven to start no mode anchor
+/// (a previous scan exhausted that range anchor-free), so the anchored
+/// search resumes at `skip_until` instead of re-scanning it — the
+/// fallback and candidate logic are unchanged. The third result is the
+/// certified no-anchor end for this call's window (`end` when the
+/// anchored pass exhausted the window meeting no anchor, else 0);
+/// `[from, certified)` is then anchor-free for the caller's memo.
+fn find_next_header_inner_skip(
+    bytes: &[u8],
+    from: usize,
+    skip_until: usize,
+) -> (Option<usize>, bool, usize) {
     let end = bytes
         .len()
         .saturating_sub(24)
         .min(from.saturating_add(MAX_HEADER_SCAN));
     if from >= end {
-        return (None, false);
+        return (None, false, 0);
     }
     // Anchored scan first: a real clip header's mode string (`loop\0`/`single\0`/
     // `mirror\0`, case-insensitive) sits a name-length after the id+unk pair, so the
@@ -1283,7 +1324,12 @@ fn find_next_header_inner(bytes: &[u8], from: usize) -> (Option<usize>, bool) {
     let mut last_nul: Option<usize> = None;
     let mut control_searched_to = from;
     let mut last_control: Option<usize> = None;
-    let mut i = from;
+    // Resumed scans seed the monotonic NUL/control cursors backwards
+    // from the first anchor past the skipped range (below) instead of
+    // walking the whole skipped prefix forwards per anchor.
+    let mut seed_pending = skip_until > from;
+    let mut had_anchor = false;
+    let mut i = from.max(skip_until);
     // Streaming exact-header tracking (see the per-anchor batch test
     // below): candidates are exact-checked as each anchor generates
     // them, and once an exact candidate is found *and* the anchor
@@ -1318,6 +1364,7 @@ fn find_next_header_inner(bytes: &[u8], from: usize) -> (Option<usize>, bool) {
                 continue;
             }
         };
+        had_anchor = true;
         let batch_start = candidates.len();
         // The name cstr ends just before the mode; walk back to its preceding
         // NUL (or `from`) for the name start, then the header is 8 bytes
@@ -1336,6 +1383,30 @@ fn find_next_header_inner(bytes: &[u8], from: usize) -> (Option<usize>, bool) {
         } else {
             name_end
         };
+        if seed_pending {
+            // First anchor past a skipped no-anchor range: seed both
+            // cursors with the last NUL/control before `search_end`
+            // (one backward pass; the name terminator sits a
+            // name-length back) — exactly the state the forward cursors
+            // would have reached, without re-walking the skipped range.
+            seed_pending = false;
+            let mut z = search_end;
+            while z > from {
+                z -= 1;
+                let b = bytes[z];
+                if last_nul.is_none() && b == 0 {
+                    last_nul = Some(z);
+                }
+                if last_control.is_none() && (b < 0x20 || b == 0x7f) {
+                    last_control = Some(z);
+                }
+                if last_nul.is_some() && last_control.is_some() {
+                    break;
+                }
+            }
+            nul_searched_to = search_end;
+            control_searched_to = search_end;
+        }
         if nul_searched_to < search_end {
             if let Some(z) = bytes[nul_searched_to..search_end]
                 .iter()
@@ -1444,12 +1515,26 @@ fn find_next_header_inner(bytes: &[u8], from: usize) -> (Option<usize>, bool) {
         }
         i += anchor_len;
     }
+    // No-anchor certification for the caller's range memo: the anchored
+    // pass exhausted the window (no early exact exit, no candidate-cap
+    // break) and met no anchor in `[max(from, skip_until), anchor_end]`;
+    // with the caller's certified prefix that makes `[from, end)`
+    // anchor-free.
+    let certified_no_anchor = if !early_exact_exit
+        && !had_anchor
+        && i > anchor_end
+        && candidates.len() < MAX_CANDIDATES
+    {
+        end
+    } else {
+        0
+    };
     if early_exact_exit {
         if let Some(p) = stream_best_exact {
             if let Some(q) = nonanchored_header_before(bytes, from, p) {
-                return (Some(q), false);
+                return (Some(q), false, certified_no_anchor);
             }
-            return (Some(p), true);
+            return (Some(p), true, certified_no_anchor);
         }
     }
     candidates.sort_unstable();
@@ -1496,9 +1581,9 @@ fn find_next_header_inner(bytes: &[u8], from: usize) -> (Option<usize>, bool) {
     }
     if let Some(p) = best_exact {
         if let Some(q) = nonanchored_header_before(bytes, from, p) {
-            return (Some(q), false);
+            return (Some(q), false, certified_no_anchor);
         }
-        return (Some(p), true);
+        return (Some(p), true, certified_no_anchor);
     }
     let mut best: Option<(i32, usize)> = None;
     for p in candidates {
@@ -1510,9 +1595,9 @@ fn find_next_header_inner(bytes: &[u8], from: usize) -> (Option<usize>, bool) {
     }
     if let Some((_, p)) = best {
         if let Some(q) = nonanchored_header_before(bytes, from, p) {
-            return (Some(q), false);
+            return (Some(q), false, certified_no_anchor);
         }
-        return (Some(p), false);
+        return (Some(p), false, certified_no_anchor);
     }
     // Fallback for headers with an unusual/empty mode string the anchors miss: a
     // byte scan with a cheap bounded prefilter (id > 0 and short name/mode cstrings)
@@ -1586,7 +1671,7 @@ fn find_next_header_inner(bytes: &[u8], from: usize) -> (Option<usize>, bool) {
             }
         }
     }
-    (best.map(|(_, p)| p), false)
+    (best.map(|(_, p)| p), false, certified_no_anchor)
 }
 
 fn sane_or(v: f32, fallback: f32) -> f32 {

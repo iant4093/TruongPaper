@@ -1502,14 +1502,22 @@ describe('<SteamAuthModal />', () => {
       expect(useAppStore.getState().steamSigningIn).toBe(true);
       await act(async () => { listeners.get('steam-auth://qr-matrix')!({ payload: { matrix: [[true]] } } as never); });
       expect(useAppStore.getState().qrMatrix).toEqual([[true]]);
-      // Matrix-or-settle are the only qrGenerated sources: with a matrix
-      // present the canvas replaces the button; clearing it via a fresh
-      // (rejected) attempt is covered by the rejected-QR leg. Here pin
-      // that the matrix itself flipped the generated latch by rejecting
-      // the pending login afterwards and seeing "New QR code" — a latch
-      // that only keyed off settle-on-QR without the matrix source would
-      // still pass via the settle, so instead assert the canvas leg:
       expect(document.querySelector('canvas')).toBeTruthy();
+      expect(screen.queryByRole('button', { name: 'Show QR code' })).toBeNull();
+      // qrGenerated latch isolation: the canvas above keys off qrMatrix, not
+      // qrGenerated, and the settle effect (signing-in true→false ON THE QR
+      // TAB) is the OTHER latch source — asserting either alone would let
+      // deleting the matrix→setQrGenerated effect (SteamAuthModal.tsx:43)
+      // pass. So: leave the QR tab (settle effect is tab-gated and cannot
+      // latch from the password tab), clear the matrix, settle signing-in
+      // THERE, then return — the button must read "New QR code" only if the
+      // matrix arrival itself latched qrGenerated. (fireEvent drives the
+      // disabled tab buttons; React receives the clicks.)
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Username and code' })); });
+      await act(async () => { useAppStore.setState({ qrMatrix: null }); });
+      await act(async () => { useAppStore.setState({ steamSigningIn: false }); });
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Steam app (QR)' })); });
+      expect(screen.getByRole('button', { name: 'New QR code' })).toBeTruthy();
       expect(screen.queryByRole('button', { name: 'Show QR code' })).toBeNull();
     } finally { unlisten(); }
   });

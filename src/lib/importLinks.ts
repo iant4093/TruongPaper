@@ -34,11 +34,21 @@ function parseSteamWorkshopIdDepth(raw: string, depth: number): string | null {
   if (normalized) return normalized;
 
   const lowered = trimmed.toLowerCase();
+  // Scheme detection looks only at the scheme position (mirrors
+  // `workshop_id.rs`): a `://` later in the query/fragment (e.g.
+  // `?searchtext=https://...` on a scheme-less link) must not suppress the
+  // `https://` prefix — `includes('://')` anywhere sent such links to
+  // `new URL()` as relative references, which always throw.
+  const schemeColon = trimmed.indexOf('://');
+  const hasScheme = schemeColon >= 0
+    && !/[/?#]/.test(trimmed.slice(0, schemeColon));
+  const schemeLessHost = lowered.startsWith('steamcommunity.com/')
+    || lowered.startsWith('www.steamcommunity.com/');
   let candidate: string;
-  if (trimmed.includes('://')) {
-    candidate = trimmed;
-  } else if (lowered.startsWith('steamcommunity.com/') || lowered.startsWith('www.steamcommunity.com/')) {
+  if (schemeLessHost && !hasScheme) {
     candidate = `https://${trimmed}`;
+  } else if (hasScheme) {
+    candidate = trimmed;
   } else {
     return null;
   }

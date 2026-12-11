@@ -179,6 +179,12 @@ export const AllWallpapersView: React.FC<{
   const favoriteAwayRef = useRef<Map<string, boolean>>(new Map());
   const favoriteInFlightRef = useRef<Set<string>>(new Set());
   const favoriteCardElRef = useRef<Map<string, Element | null>>(new Map());
+  // Latest pointerdown-inside-card per wallpaper id (root pointer capture
+  // below): a WKWebView star click never focuses, so at favorite initiation
+  // activeElement may be <body> (or an unrelated earlier focus) and only
+  // this record proves the press landed in that wallpaper's card. Recorded
+  // on every root pointerdown, not only for flights already in progress.
+  const favoritePointerCardRef = useRef(new Map<string, Element>());
   useEffect(() => {
     // Live-card resolution: the card element captured at initiation goes
     // stale when the virtualized grid remounts the tile (a new DOM node
@@ -309,12 +315,13 @@ export const AllWallpapersView: React.FC<{
       target instanceof Element && !!target.closest?.('.wallpaper-card.is-downloading');
     const clearIfOutside = (event: Event) => {
       if (!insideDownloadCard(event.target)) { downloadCardHadFocusRef.current = false; focusedDownloadIdRef.current = null; return; }
-      // Focus returning via a POINTERDOWN inside the card (a mouse press
-      // on a non-focusable part, or a WKWebView button click that never
-      // focuses) fires no focusin: re-establish the had-focus/focused-id
-      // records and clear the stale away entry here, keyed by the LIVE
-      // card the event landed in (refreshing the captured element).
-      if (event.type === 'pointerdown' && event.target instanceof Element) {
+      // Returning to the card via a POINTERDOWN, WHEEL or TOUCHMOVE inside
+      // it (a mouse press on a non-focusable part, a WKWebView button click
+      // that never focuses, or scrolling back over the card) fires no
+      // focusin: re-establish the had-focus/focused-id records and clear
+      // the stale away entry here, keyed by the LIVE card the event landed
+      // in (refreshing the captured element) — like the Steam twin.
+      if ((event.type === 'pointerdown' || event.type === 'wheel' || event.type === 'touchmove') && event.target instanceof Element) {
         const card = event.target.closest('.wallpaper-card.is-downloading');
         const id = card?.getAttribute('data-workshop-id');
         if (card && id) {
@@ -460,6 +467,32 @@ export const AllWallpapersView: React.FC<{
     if (!hadFocusAtInitiation) return;
     requestAnimationFrame(() => {
       if (workshopId !== undefined && downloadAwayByIdRef.current.get(workshopId)) return;
+      // Same focused-id / other-in-flight guard as the transition effect
+      // above: this flight's settle for card A must not steal focus while
+      // the user is mid-flight on card B (B's own settle owns that
+      // recovery). A focused id whose card is no longer mounted is stale
+      // and does not block; a merely-focused (not in-flight) other card
+      // whose focus was blurred away does not block either — the
+      // initiation capture for THIS flight already accounted for it, and
+      // focus is back on <body> for this settle to reclaim.
+      if (workshopId !== undefined) {
+        let focusedId = focusedDownloadIdRef.current;
+        if (focusedId && focusedId !== workshopId) {
+          const downloadsNow = useAppStore.getState().downloadsById;
+          const escaped = focusedId.replace(/["\\]/g, '\\$&');
+          if (!downloadsNow[focusedId] || downloadsNow[focusedId].state === 'completed'
+            || !document.querySelector(`.wallpaper-card[data-workshop-id="${escaped}"]`)) {
+            focusedDownloadIdRef.current = null;
+            focusedId = null;
+          }
+        }
+        if (focusedId && focusedId !== workshopId
+          && downloadInFlightRef.current.has(focusedId)
+          && !downloadAwayByIdRef.current.get(focusedId)) return;
+        for (const other of downloadInFlightRef.current) {
+          if (other !== workshopId && !downloadAwayByIdRef.current.get(other)) return;
+        }
+      }
       if (document.activeElement === document.body) searchRef.current?.focus();
     });
   }, []);
@@ -468,8 +501,16 @@ export const AllWallpapersView: React.FC<{
   // had card focus).
   const beginDownloadFlight = useCallback((workshopId: string) => {
     const activeAtStart = document.activeElement;
+    const derived = activeAtStart instanceof Element ? activeAtStart.closest('.wallpaper-card.is-downloading') : null;
+    // Prefer the card the pointerdown tracker already captured for this id:
+    // in WKWebView the initiating click never focuses, so the
+    // activeElement-derived card is null and overwriting with it would
+    // lose the pointerdown card (the null fallback then reads EVERY card
+    // as inside this flight). A stale detached capture still enables the
+    // live-resolution refresh in insideCardFor.
+    const existing = downloadCardElRef.current.get(workshopId) ?? null;
     downloadCardElRef.current.set(workshopId,
-      activeAtStart instanceof Element ? activeAtStart.closest('.wallpaper-card.is-downloading') : null);
+      existing?.isConnected ? existing : (derived ?? existing));
     downloadAwayByIdRef.current.delete(workshopId);
     downloadInFlightRef.current.add(workshopId);
   }, []);
@@ -558,7 +599,12 @@ export const AllWallpapersView: React.FC<{
     // settle whose initiation actually had focus inside a card may reclaim
     // lost focus — a programmatic/unfocused initiation must not steal it.
     const activeAtStart = document.activeElement;
-    const cardEl = activeAtStart instanceof Element ? activeAtStart.closest('.wallpaper-card') : null;
+    const activeCardEl = activeAtStart instanceof Element ? activeAtStart.closest('.wallpaper-card') : null;
+    // WKWebView star clicks never focus: fall back to the card this
+    // wallpaper's latest root pointerdown landed in (recorded by
+    // refreshLiveCardEls whether or not a flight existed yet).
+    const pointerCardEl = favoritePointerCardRef.current.get(id) ?? null;
+    const cardEl = pointerCardEl ?? activeCardEl;
     const hadFocusAtInitiation = !!cardEl;
     // New write cycle for THIS wallpaper: a stale away record from before it
     // must not block this settle's recovery (away moves DURING the flight
@@ -610,8 +656,12 @@ export const AllWallpapersView: React.FC<{
   // was actually lost to <body>) — never steal it from elsewhere.
   const dismissDownloadCard = useCallback((workshopId: string) => {
     const active = document.activeElement;
-    const insideCard = active instanceof HTMLElement
-      && !!active.closest?.('.wallpaper-card.is-downloading, .wallpaper-card.is-failed');
+    const insideCard = (active instanceof HTMLElement
+      && !!active.closest?.('.wallpaper-card.is-downloading, .wallpaper-card.is-failed'))
+      // WKWebView mouse clicks never focus the button, so activeElement
+      // proves nothing: consult the pointerdown/focus had-focus records
+      // for THIS card instead (set by the tracker above on the press).
+      || (downloadCardHadFocusRef.current && focusedDownloadIdRef.current === workshopId);
     dismissDownload(workshopId);
     if (insideCard) requestAnimationFrame(() => {
       if (document.activeElement === document.body) searchRef.current?.focus();
@@ -622,11 +672,20 @@ export const AllWallpapersView: React.FC<{
   // stale (detached). Root focus/pointer capture resolves the event's own
   // card root (data-workshop-id / data-wallpaper-id) and refreshes any
   // in-flight favorite/download record captured for that id.
-  const refreshLiveCardEls = useCallback((event: { target: EventTarget | null }) => {
+  const refreshLiveCardEls = useCallback((event: { target: EventTarget | null; type?: string }) => {
     const card = event.target instanceof HTMLElement ? event.target.closest?.('.wallpaper-card') : null;
-    if (!card) return;
+    if (!card) {
+      // A pointer press outside every card supersedes any earlier
+      // pointerdown-inside record for the favorite initiation check.
+      if (event.type === 'pointerdown') favoritePointerCardRef.current.clear();
+      return;
+    }
     const id = card.getAttribute('data-workshop-id') ?? card.getAttribute('data-wallpaper-id');
     if (!id) return;
+    // Record the press for the favorite path even when no flight exists
+    // yet (initiation reads it — see `favorite`); existing flights refresh
+    // as before.
+    if (event.type === 'pointerdown') favoritePointerCardRef.current.set(id, card);
     if (favoriteCardElRef.current.has(id)) favoriteCardElRef.current.set(id, card);
     if (downloadCardElRef.current.has(id)) downloadCardElRef.current.set(id, card);
   }, []);
@@ -650,10 +709,21 @@ export const AllWallpapersView: React.FC<{
   const offlineRetryFlightRef = useRef(0);
   const [offlineRetrying, setOfflineRetrying] = useState(false);
   const offlineRetryAwayRef = useRef(false);
+  // Had-focus record for the offline Retry: a WKWebView mouse click on it
+  // never focuses it (activeElement stays <body> or an earlier focus), so
+  // the click handler cannot rely on activeElement alone. A pointerdown
+  // (or focusin) inside the notice sets this; outside moves clear it.
+  const offlineRetryHadFocusRef = useRef(false);
   useEffect(() => {
     const insideNotice = (target: EventTarget | null) =>
       target instanceof Element && !!target.closest?.('.offline-notice');
     const onAway = (event: Event) => {
+      if (event.type === 'pointerdown' || event.type === 'focusin') {
+        offlineRetryHadFocusRef.current = insideNotice(event.target);
+      } else if (!insideNotice(event.target)
+        && (event.type === 'wheel' || event.type === 'touchmove' || event.type === 'scroll')) {
+        offlineRetryHadFocusRef.current = false;
+      }
       if (!offlineRetryInFlightRef.current) return;
       // Returning INSIDE the notice clears a stale away record (the sticky
       // flag otherwise kept the retry's settle recovery cancelled forever).
@@ -667,6 +737,7 @@ export const AllWallpapersView: React.FC<{
       if (key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== 'ArrowUp' && key !== 'ArrowDown'
         && key !== 'PageDown' && key !== 'PageUp' && key !== 'Home' && key !== 'End' && key !== ' ' && key !== 'Spacebar') return;
       if (document.activeElement !== document.body && event.target !== document.body) return;
+      offlineRetryHadFocusRef.current = false;
       onAway(event);
     };
     document.addEventListener('pointerdown', onAway, true);
@@ -710,6 +781,14 @@ export const AllWallpapersView: React.FC<{
       target instanceof Element ? (target.closest?.('[data-focus-block]')?.getAttribute('data-focus-block') ?? null) : null;
     const clearExcept = (event: Event) => {
       const block = blockOf(event.target);
+      // A pointer PRESS inside a block counts as that block holding focus
+      // (WKWebView clicks never focus, so onFocusCapture alone would miss
+      // it and the block's later unmount would strand focus on <body>).
+      if (event.type === 'pointerdown') {
+        if (block === 'empty') emptyHadFocusRef.current = true;
+        else if (block === 'load-failed') loadFailedHadFocusRef.current = true;
+        else if (block === 'soft-failed') softFailedHadFocusRef.current = true;
+      }
       if (block !== 'empty') emptyHadFocusRef.current = false;
       if (block !== 'load-failed') loadFailedHadFocusRef.current = false;
       if (block !== 'soft-failed') softFailedHadFocusRef.current = false;
@@ -802,7 +881,12 @@ export const AllWallpapersView: React.FC<{
   // different card's settle recovery (focusedId !== settling id).
   const handleDownloadCardUnmount = useCallback((workshopId: string) => {
     if (focusedDownloadIdRef.current === workshopId) focusedDownloadIdRef.current = null;
-    downloadCardElRef.current.delete(workshopId);
+    // Keep the captured card element while this download's flight is
+    // active: deleting it mid-flight defeats insideCardFor's
+    // live-resolution (a remounted card's events would then read as
+    // "inside" via the null fallback, on ANY card). The flight's own
+    // endDownloadFlight cleanup deletes it once the flight settles.
+    if (!downloadInFlightRef.current.has(workshopId)) downloadCardElRef.current.delete(workshopId);
   }, []);
 
   // Stable across renders that don't change what a tile shows, so memoized cards can skip.
@@ -846,7 +930,7 @@ export const AllWallpapersView: React.FC<{
               // alone would re-enable Retry during a store-level refill).
               if (offlineRetryInFlightRef.current || useAppStore.getState().photoStatus?.isRefilling) return;
               const flight = ++offlineRetryFlightRef.current;
-              const hadFocus = document.activeElement === event.currentTarget;
+              const hadFocus = document.activeElement === event.currentTarget || offlineRetryHadFocusRef.current;
               offlineRetryInFlightRef.current = true;
               setOfflineRetrying(true);
               offlineRetryAwayRef.current = false;

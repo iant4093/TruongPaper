@@ -6,6 +6,7 @@ import { ClipboardPaste, Copy, Pause, Play, Scissors, Settings, SkipForward, Tex
 import { useAppStore } from '../store/useAppStore';
 import { toast } from '../store/feedback';
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../lib/escapeStack';
+import { endPlaybackNext, tryBeginPlaybackNext } from './SourceDetails';
 
 export interface ContextMenuItem {
   label: string;
@@ -307,7 +308,17 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
       const paused = s.monitors.length > 0 && s.monitors.every((m) => m.userPaused);
       const items = contextMenuItems(event.target, {
         canNext: !!monitor && (kind === 'photo_api' || kind === 'playlist'),
-        next: () => { if (monitor) s.playbackNext(monitor.monitorId).catch((err) => toast.error(err, 'Could not go to the next one')); },
+        next: () => {
+          if (!monitor) return;
+          // Shared per-monitor Next claim (SourceDetails registry): a Next
+          // already in flight from the drawer/PlaybackBar must not be
+          // double-advanced by this menu.
+          const claim = tryBeginPlaybackNext(monitor.monitorId);
+          if (claim === null) return;
+          s.playbackNext(monitor.monitorId)
+            .catch((err) => toast.error(err, 'Could not go to the next one'))
+            .finally(() => endPlaybackNext(monitor.monitorId, claim));
+        },
         paused,
         togglePause: () => { s.setPlaybackPaused(!paused).catch((err) => toast.error(err, 'Could not change playback')); },
         openSettings: onOpenSettings,
@@ -414,20 +425,36 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
     // the menu); only a highlighted item actually runs.
     if (event.key === 'Enter' || event.key === ' ' || event.key === 'Spacebar') {
       event.preventDefault();
+      // Held-key auto-repeat must not re-activate: the first press already
+      // ran and closed+restored focus to the opener, so a repeat landing
+      // there would activate the opener (double action).
+      if (event.repeat) return;
       if (highlight >= 0) run(menu.items[highlight]);
     }
+  };
+  // A REAL pointer move ends keyboard ownership AND syncs the highlight to
+  // the row being entered: clearing the flag alone left the keyboard row
+  // highlighted, so the following mouseenter (same batch, stale closure)
+  // was ignored and Enter ran the keyboard row instead of the hovered one.
+  const syncHighlightFromPointer = (event: React.PointerEvent | React.MouseEvent) => {
+    setKeyboardActive(false);
+    const row = (event.target as Element | null)?.closest?.('li[data-menu-index]');
+    if (!row) return;
+    const idx = Number(row.getAttribute('data-menu-index'));
+    if (!Number.isInteger(idx) || idx < 0 || idx >= menu.items.length) return;
+    setHighlight(menu.items[idx].disabled ? -1 : idx);
   };
   return (
     <ul ref={listRef} role="menu" aria-label="Context menu" tabIndex={-1} className="dropdown-menu context-menu"
       aria-activedescendant={highlight >= 0 ? `context-menu-item-${highlight}` : undefined}
       data-keyboard-active={keyboardActive || undefined}
-      onPointerMove={() => setKeyboardActive(false)} onMouseMove={() => setKeyboardActive(false)}
+      onPointerMove={syncHighlightFromPointer} onMouseMove={syncHighlightFromPointer}
       style={{ left: menu.x, top: menu.y }} onKeyDown={onKeyDown}>
       {menu.items.map((item, i) => (
         <React.Fragment key={item.label}>
           {/* Text editing above, wallpaper controls below. */}
           {item.label === 'Next wallpaper' && i > 0 && <li role="separator" className="context-menu-separator" />}
-          <li id={`context-menu-item-${i}`} role="menuitem" aria-disabled={item.disabled || undefined}
+          <li id={`context-menu-item-${i}`} data-menu-index={i} role="menuitem" aria-disabled={item.disabled || undefined}
             className={`${i === highlight ? 'is-highlighted' : ''}${item.disabled ? ' is-disabled' : ''}`}
             onMouseEnter={() => { if (!keyboardActive) setHighlight(item.disabled ? -1 : i); }}
             onClick={() => run(item)}>

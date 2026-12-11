@@ -216,6 +216,10 @@ pub fn layout_text(
     );
     let lines = lines_of(text);
     let line_h = finite_or(metrics.line_height(), 0.0).max(0.0);
+    // Freeze the ascent once per layout: `FontMetrics::ascent` re-derives
+    // the scaled face (mvar deltas on variable fonts) on every call, so
+    // per-line calls paid that per line of text.
+    let ascent = finite_or(metrics.ascent(), 0.0);
     let block_h = lines.len() as f32 * line_h;
     let max_pad = if style.inset_padding {
         sane_padding(style.padding)
@@ -249,7 +253,7 @@ pub fn layout_text(
             LaidOutLine {
                 text: (*line).to_string(),
                 x,
-                baseline: top + i as f32 * line_h + finite_or(metrics.ascent(), 0.0),
+                baseline: top + i as f32 * line_h + ascent,
                 width,
             }
         })
@@ -300,6 +304,12 @@ pub struct FontMetrics<'a> {
     advance_cache: std::cell::RefCell<HashMap<char, f32>>,
     /// Memoised `kern` results by char pair.
     kern_cache: std::cell::RefCell<HashMap<(char, char), f32>>,
+    /// Frozen vertical metrics: `as_scaled` re-parses variation deltas
+    /// (mvar/gvar phantoms on variable fonts) per call, and layout asked
+    /// per line — freeze each once per instance instead.
+    ascent_cache: std::cell::Cell<Option<f32>>,
+    descent_cache: std::cell::Cell<Option<f32>>,
+    line_gap_cache: std::cell::Cell<Option<f32>>,
 }
 
 impl<'a> FontMetrics<'a> {
@@ -311,6 +321,9 @@ impl<'a> FontMetrics<'a> {
             scale_factor: 1.0,
             advance_cache: std::cell::RefCell::new(HashMap::new()),
             kern_cache: std::cell::RefCell::new(HashMap::new()),
+            ascent_cache: std::cell::Cell::new(None),
+            descent_cache: std::cell::Cell::new(None),
+            line_gap_cache: std::cell::Cell::new(None),
         }
     }
 
@@ -332,6 +345,9 @@ impl<'a> FontMetrics<'a> {
             scale_factor: factor,
             advance_cache: std::cell::RefCell::new(HashMap::new()),
             kern_cache: std::cell::RefCell::new(HashMap::new()),
+            ascent_cache: std::cell::Cell::new(None),
+            descent_cache: std::cell::Cell::new(None),
+            line_gap_cache: std::cell::Cell::new(None),
         }
     }
 }
@@ -372,13 +388,28 @@ impl TextMetrics for FontMetrics<'_> {
         adv
     }
     fn ascent(&self) -> f32 {
-        self.font.as_scaled(self.scale).ascent()
+        if let Some(v) = self.ascent_cache.get() {
+            return v;
+        }
+        let v = self.font.as_scaled(self.scale).ascent();
+        self.ascent_cache.set(Some(v));
+        v
     }
     fn descent(&self) -> f32 {
-        self.font.as_scaled(self.scale).descent()
+        if let Some(v) = self.descent_cache.get() {
+            return v;
+        }
+        let v = self.font.as_scaled(self.scale).descent();
+        self.descent_cache.set(Some(v));
+        v
     }
     fn line_gap(&self) -> f32 {
-        self.font.as_scaled(self.scale).line_gap()
+        if let Some(v) = self.line_gap_cache.get() {
+            return v;
+        }
+        let v = self.font.as_scaled(self.scale).line_gap();
+        self.line_gap_cache.set(Some(v));
+        v
     }
     fn kern(&self, left: char, right: char) -> f32 {
         if let Some(&k) = self.kern_cache.borrow().get(&(left, right)) {
@@ -481,12 +512,11 @@ pub fn native_bitmap_size(
         text,
         style.padding,
     );
-    if !valid(w) {
-        w = mw;
-    }
-    if !valid(h) {
-        h = mh;
-    }
+    // Either dim invalid: fall back to the grown/measured box for BOTH
+    // dims — the valid dim grows from the measured text instead of
+    // keeping a stale layer size the (longer) text overflows.
+    w = if valid(w) { w.max(mw) } else { mw };
+    h = if valid(h) { h.max(mh) } else { mh };
     (raw(w), raw(h))
 }
 
@@ -584,7 +614,7 @@ pub fn rasterize(
     let mut fallback_cache: HashMap<char, Option<&'static FontRef<'static>>> = HashMap::new();
     for line in layout_text(&metrics, text, (width as f32, height as f32), style) {
         let mut x = line.x;
-        let mut prev: Option<ab_glyph::GlyphId> = None;
+        let mut prev: Option<char> = None;
         for c in line.text.chars() {
             let fb_cached = match fallback_cache.get(&c) {
                 Some(v) => *v,
@@ -609,7 +639,11 @@ pub fn rasterize(
                 };
                 prev = None;
                 let glyph = id.with_scale_and_position(fscale, point(x, line.baseline));
-                let adv = fs.h_advance(id);
+                // Through the `FontMetrics` cache, not a bare
+                // `fs.h_advance` per occurrence: on a variable font
+                // without `hvar` each raw call recomputes gvar phantoms,
+                // and this runs before the raster-budget gate below.
+                let adv = metrics.advance(c);
                 x += adv;
                 // Budget exhausted: skip the outline parse/raster entirely
                 // (for zero-advance repeats and for advancing glyphs alike):
@@ -640,11 +674,15 @@ pub fn rasterize(
                 }
             };
             if let Some(p) = prev {
-                x += scaled.kern(p, id);
+                // Cached per char pair in `FontMetrics` (see the fallback
+                // branch): a bare `scaled.kern`/`h_advance` per occurrence
+                // recomputed gvar phantoms on variable fonts lacking
+                // `hvar`, before any budget gate could stop it.
+                x += metrics.kern(p, c);
             }
-            prev = Some(id);
+            prev = Some(c);
             let glyph = id.with_scale_and_position(metrics.scale, point(x, line.baseline));
-            let adv = scaled.h_advance(id);
+            let adv = metrics.advance(c);
             x += adv;
             // Budget exhausted: skip the outline parse for every glyph —
             // zero-advance repeats, kern-cancelled repeats (`adv + kern ==
@@ -2914,12 +2952,13 @@ fn cff2_region_scalar_zero(
 ) -> f32 {
     let mut scalar = 1.0f32;
     for i in 0..coords_len {
-        let Some(record) = region_index
-            .checked_mul(axis_count)
-            .and_then(|r| r.checked_add(i))
-        else {
-            return 0.0;
-        };
+        // Mirror ttf-parser's `evaluate_region`, which computes the
+        // record index in `u16` (wrapping in release): an out-of-range
+        // region index wraps onto an early record (e.g. peak-0, scalar 1)
+        // instead of reading past the region list as usize math would.
+        let record = (region_index as u16)
+            .wrapping_mul(axis_count as u16)
+            .wrapping_add(i as u16) as usize;
         let Some(at) = record
             .checked_mul(6)
             .and_then(|o| regions_start.checked_add(4)?.checked_add(o))

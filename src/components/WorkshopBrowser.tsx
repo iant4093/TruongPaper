@@ -16,6 +16,12 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
   const [query, setQuery] = useState(DEFAULT_QUERY);
   const [input, setInput] = useState('');
   const [data, setData] = useState<WorkshopBrowsePage | null>(null);
+  // Last successful page/total, PRESERVED across browse errors: the error
+  // path below clears `data` (so a stale page never poses as the failed
+  // query's results), but the pager must stay available on error so the
+  // user can STEP BACK from a deterministically failing page (e.g. a
+  // page beyond the last) instead of Retry-ing the same page forever.
+  const [lastGoodPager, setLastGoodPager] = useState<{ page: number; totalPages: number } | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
@@ -122,12 +128,23 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
     let cancelled = false;
     setLoading(true); setError(null);
     void invoke<WorkshopBrowsePage>('steam_browse_workshop', { query }).then((page) => {
-      if (!cancelled) { setData(page); setLoading(false); }
+      if (!cancelled) {
+        setData(page); setLoading(false);
+        // Remember the last good pagination (retained across a later
+        // error, and across a beyond-last success that reports no pages:
+        // stepping back from there needs a total to render against).
+        setLastGoodPager((prev) => (page.totalPages > 1
+          ? { page: page.page, totalPages: page.totalPages }
+          : page.page > 1 && page.items.length === 0 && prev && prev.totalPages > 1 ? prev
+            : { page: page.page, totalPages: page.totalPages }));
+      }
     }, (err) => {
       // Clear the previous successful page on error: keeping it made the
-      // pager total (and tag groups) pose as the FAILED query's, with a
-      // stale totalPages from different filters. With data undefined the
-      // pager/results-info hide and the error banner's Retry owns recovery.
+      // results/tag groups pose as the FAILED query's, with a stale
+      // totalPages from different filters. The PAGINATION survives via
+      // lastGoodPager (set on success, untouched here), so Previous can
+      // step back from the failed page; Retry alone would loop forever
+      // on a deterministic failure such as a page beyond the last.
       if (!cancelled) { setData(null); setError(String(err)); setLoading(false); }
     });
     return () => { cancelled = true; };
@@ -270,10 +287,18 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
   const displayedPage = data ? (error ? query.page : data.page) : query.page;
   useEffect(() => { setJumpDraft(String(displayedPage)); }, [displayedPage]);
   const flushedJumpPage = (() => {
-    if (!data || !jumpDraft.trim()) return null;
+    if (!data || data.totalPages < 1 || !jumpDraft.trim()) return null;
     const wanted = Math.round(Number(jumpDraft));
     return Number.isFinite(wanted) ? Math.min(data.totalPages, Math.max(1, wanted)) : null;
   })();
+  // Pager total: the live page's when it has one, else the last good
+  // success's (on error `data` is cleared). The pager renders from the
+  // preserved total so step-back survives an error; Previous steps from
+  // the FAILED query page (`displayedPage` falls back to `query.page`
+  // with no data), never from a stale last-good page number.
+  const pagerTotalPages = data && data.totalPages > 1 ? data.totalPages : (lastGoodPager?.totalPages ?? data?.totalPages ?? 1);
+  const showPager = !!lastGoodPager && lastGoodPager.totalPages > 1
+    && (!data || data.totalPages > 1 || query.page > 1);
   const paginationBasePage = flushedJumpPage ?? displayedPage;
   const stepPage = (delta: number) => changePage(paginationBasePage + delta);
   // Tabbing OUT of the pager from a Prev/Next button (either direction)
@@ -360,7 +385,7 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
       {loading && Array.from({ length: cols * 2 }, (_, i) => <div className="workshop-skeleton card" key={i}><div /><span /></div>)}
     </div>
     {!loading && !error && data?.items.length === 0 && <div className="workshop-empty">No wallpapers match these filters. Try a different search or clear the filters.</div>}
-    {data && data.totalPages > 1 && <div className="workshop-pagination">
+    {showPager && <div className="workshop-pagination">
       {/* On error the pagination reflects the failed query page (e.g. page 1 after
           a filter change), not the stale last-good data.page. Previous steps back
           from the FAILED page under the current filters (clamped at 1), so it can
@@ -371,8 +396,8 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
           the loading-disable it triggers) from pre-empting the click —
           the click handler flushes the typed page first, then steps. */}
       <button className="button" aria-label="Previous Workshop page" disabled={loading || paginationBasePage <= 1} onMouseDown={(e) => e.preventDefault()} onBlur={commitJumpIfLeavingPager} onClick={() => stepPage(-1)}><ChevronLeft size={15} />Previous</button>
-      <PageJump page={error ? query.page : data.page} totalPages={data.totalPages} disabled={loading || !!error} onGo={changePage} value={jumpDraft} onValueChange={setJumpDraft} />
-      <button className="button" aria-label="Next Workshop page" disabled={loading || !!error || paginationBasePage >= data.totalPages} onMouseDown={(e) => e.preventDefault()} onBlur={commitJumpIfLeavingPager} onClick={() => stepPage(1)}>Next<ChevronRight size={15} /></button>
+      <PageJump page={error || !data ? query.page : data.page} totalPages={pagerTotalPages} disabled={loading || !!error} onGo={changePage} value={jumpDraft} onValueChange={setJumpDraft} />
+      <button className="button" aria-label="Next Workshop page" disabled={loading || !!error || paginationBasePage >= pagerTotalPages} onMouseDown={(e) => e.preventDefault()} onBlur={commitJumpIfLeavingPager} onClick={() => stepPage(1)}>Next<ChevronRight size={15} /></button>
     </div>}
   </div>;
 };

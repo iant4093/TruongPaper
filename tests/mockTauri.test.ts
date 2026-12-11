@@ -3590,6 +3590,10 @@ describe('createMockBackend (browser preview)', () => {
     expect(secondShown).not.toBe(firstShown);
     expect(status().cachedBytes).toBe(cachedOver);
     const queueIdsBeforeRefill = new Set(status().unusedQueue.map((p) => p.id));
+    // Capture the favorite id BEFORE the refill: asserting `toContain` with an
+    // id re-read from the post-refill result would be tautological (it cannot
+    // fail even if the favorite was evicted and another took its place).
+    const favoriteId = status().favoritePhotos[0].id;
     // A refill DOWNLOAD commits new rows; each commit evicts the pooled
     // candidate. Proof a download committed: a brand-new queued id.
     backend.handle('photo_trigger_refill');
@@ -3601,7 +3605,7 @@ describe('createMockBackend (browser preview)', () => {
     // survive untouched.
     expect(() => backend.handle('photo_set_favorite', { photoId: firstShown, favorite: true })).toThrow(/not downloaded/);
     expect(status().currentPhotoByMonitor['DISPLAY-1']!.id).toBe(secondShown);
-    expect(status().favoritePhotos.map((p) => p.id)).toContain(status().favoritePhotos[0].id);
+    expect(status().favoritePhotos.map((p) => p.id)).toContain(favoriteId);
     expect(backend.handle('photo_set_favorite', { photoId: secondShown, favorite: true })).toBeNull();
   });
 

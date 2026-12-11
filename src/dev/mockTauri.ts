@@ -1021,6 +1021,15 @@ export function createMockBackend(
         && monitor.activeWallpaperId === null
         && (currentByMonitor[monitor.monitorId] ?? null) === null;
       if (!isEmptyPhotoDisplay) continue;
+      // Drawn-entry attribution (Rust `empty_photo_displays`:
+      // `routed_entry_id(id) == id`): a stranded empty entry whose display
+      // actually draws a DIFFERENT (span-source) entry is stale leftovers
+      // — the drawn runtime is the source's (listed under the source id),
+      // so rotating this entry would draw over a photo already showing.
+      // `routedDrawId` is the mock's `routed_entry_id`: under a missing/
+      // `None`-active span source it falls back to the display's own id,
+      // so a genuinely stranded own entry still draws.
+      if (routedDrawId(monitor.monitorId) !== monitor.monitorId) continue;
       try { rotate(monitor.monitorId, true); } catch { /* still no photo to draw */ }
     }
   };
@@ -1144,10 +1153,21 @@ export function createMockBackend(
       // entry, so a spanned secondary passes only when the source entry
       // itself holds a photo runtime.
       const landedMonitor = monitors.find((m) => m.monitorId === landedId);
+      // Rust `photo_runtime_on_drawn_entry`: a Photo runtime on the routed
+      // entry counts; when the routed entry is MISSING or present-but-
+      // `None`-active (a `none` span source has nothing span-eligible of
+      // its own installed), the display draws its OWN entry instead, so an
+      // own Photo runtime counts exactly like a routed one. Without the
+      // fallback a spanned secondary under a none span wrongly rejects.
+      const ownKind: string = monitor.activeSource.kind;
+      const ownPhotoRuntime = monitor.activeWallpaperId === null
+        && (ownKind === 'photo_api' || ownKind === 'playlist');
+      const routedPhotoRuntime = !!landedMonitor && landedMonitor.activeWallpaperId === null
+        && (landedMonitor.activeSource.kind === 'photo_api' || landedMonitor.activeSource.kind === 'playlist');
+      const routedMissingOrNone = !landedMonitor || landedMonitor.activeSource.kind === 'none';
       const photoRuntime = landedId === monitorId
         ? monitor.activeWallpaperId === null
-        : !!landedMonitor && landedMonitor.activeWallpaperId === null
-          && (landedMonitor.activeSource.kind === 'photo_api' || landedMonitor.activeSource.kind === 'playlist');
+        : routedPhotoRuntime || (routedMissingOrNone && ownPhotoRuntime);
       if (!photoRuntime) throw new Error('No monitor is showing the Photos API source');
     }
     // The picked photo must match the active filter like the backend: featured-only
@@ -1480,8 +1500,11 @@ export function createMockBackend(
     if (item.kind === 'workshop') {
       const wallpaper = findWallpaper(item.wallpaperId);
       // A Workshop item replaces the photo runtime: no photo is on screen any more.
-      retireDisplayPhoto(landedId);
-      currentByMonitor = { ...currentByMonitor, [landedId]: null };
+      // The assignment retired/cleared is the REQUESTED monitor's carrier
+      // row (Rust clears the logical monitor's assignment), never the
+      // routed span-source entry's — the source keeps its own assignment.
+      retireDisplayPhoto(monitorId);
+      currentByMonitor = { ...currentByMonitor, [monitorId]: null };
       monitors = monitors.map((m) => (m.monitorId === monitorId || m.monitorId === landedId
         ? { ...m, activeSource: source, activeWallpaperId: item.wallpaperId } : m));
       // Rust `show_library_wallpaper` uses `transition_for`, which prefers the
@@ -2281,7 +2304,14 @@ export function createMockBackend(
       steps.forEach((pct, i) => {
         schedule(() => {
           if (updaterShutdownRequested || record.cancelled || activeDownloads.get(workshopId) !== record) return;
-          if (pct === 100 && !deletingWallpaperIds.has(wallpaperId) && !wallpapers.some((w) => w.workshopId === workshopId)) {
+          // Tombstoned mid-flight (a delete of this id landed after the
+          // download started): Rust refuses the commit — the command
+          // rejects with "being deleted" and the outer handler emits an
+          // ERROR-state progress (0%, error detail), never a 100%
+          // completed. Mirror the observable progress here: no library
+          // row, no completed emit.
+          const tombstonedAtCommit = pct === 100 && deletingWallpaperIds.has(wallpaperId);
+          if (pct === 100 && !tombstonedAtCommit && !wallpapers.some((w) => w.workshopId === workshopId)) {
             wallpapers = [
               ...wallpapers,
               {
@@ -2303,12 +2333,22 @@ export function createMockBackend(
             // Stored as '{}' adjustments backend-side: fitMode resolves at read.
             fitModeUnsetWallpaperIds.add(wallpaperId);
           }
-          emitEvent('steam-download://progress', {
-            workshopId,
-            title: preview.title,
-            progressPercent: pct,
-            state: pct === 100 ? 'completed' : 'downloading',
-          });
+          if (tombstonedAtCommit) {
+            emitEvent('steam-download://progress', {
+              workshopId,
+              title: preview.title,
+              progressPercent: 0,
+              state: 'error',
+              error: 'This wallpaper is being deleted; please try downloading it again in a moment',
+            });
+          } else {
+            emitEvent('steam-download://progress', {
+              workshopId,
+              title: preview.title,
+              progressPercent: pct,
+              state: pct === 100 ? 'completed' : 'downloading',
+            });
+          }
           if (pct === 100) activeDownloads.delete(workshopId);
         }, 350 * (i + 1));
       });
@@ -2450,7 +2490,13 @@ export function createMockBackend(
       const path = args.path;
       const contents = args.contents;
       if (!rustTrim(path)) throw new Error('Choose a file for the playlists');
-      if (new TextEncoder().encode(contents).length > 10 * 1024 * 1024) throw new Error('Playlist export is larger than 10 MB');
+      // Rust `check_playlist_export` caps at `MAX_PLAYLIST_EXPORT_BYTES`
+      // (5 MiB) and reports the byte count — the importer accepts at most
+      // that, so a larger export would be unwritable elsewhere.
+      const exportBytes = new TextEncoder().encode(contents).length;
+      if (exportBytes > 5 * 1024 * 1024) {
+        throw new Error(`Playlist export is larger than 5 MB (${exportBytes} bytes); the playlist importer accepts at most 5 MB, so it was not written`);
+      }
       let parsed: unknown;
       try {
         parsed = JSON.parse(contents);
@@ -2673,8 +2719,11 @@ export function createMockBackend(
         // never the routed source).
         const effectiveMonitorId = routedApplyId(monitorId, target.type === 'scene');
         // A direct Workshop apply replaces the photo runtime on this display.
-        retireDisplayPhoto(effectiveMonitorId);
-        currentByMonitor = { ...currentByMonitor, [effectiveMonitorId]: null };
+        // Retire/clear the REQUESTED monitor's photo assignment (Rust
+        // clears the logical monitor's row), not the routed span-source
+        // entry's — span routing moves the INSTALL, not the assignment.
+        retireDisplayPhoto(monitorId);
+        currentByMonitor = { ...currentByMonitor, [monitorId]: null };
         monitors = monitors.map((m) => m.monitorId === monitorId || m.monitorId === effectiveMonitorId
           ? { ...m, activeSource: source, activeWallpaperId: source.wallpaperId } : m);
         playlistIndexByMonitor.delete(effectiveMonitorId);

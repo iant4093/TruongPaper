@@ -186,7 +186,14 @@ export const DetailsDrawer: React.FC<{
     // The settle effect clears the record itself when it finally runs
     // (its key/monitor context check rejects cross-selection pairing).
     if (applyModalSuppressedRef.current || externalCurrentRef.current) return;
-    if (prev.key !== selectionKey || prev.monitorId !== monitor.id) applyHadFocusRef.current = false;
+    if (prev.key !== selectionKey || prev.monitorId !== monitor.id) {
+      // A monitor switch reuses the same Apply button node: when it still
+      // HOLDS focus the record is live, not stale — wiping it here lost the
+      // settle/external-flip recovery for a button the user is still on.
+      // Re-derive from the element instead of blanket-clearing.
+      const btn = applyBtnRef.current;
+      applyHadFocusRef.current = !!btn && document.activeElement === btn;
+    }
   }, [selectionKey, monitor.id]);
   // Favorite toggle: guarded by the shared pending registry (a card star
   // write in flight disables this toggle and vice versa).

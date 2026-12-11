@@ -238,6 +238,15 @@ fn find_id3v2_in_window(slice: &[u8], search_limit: usize) -> Option<usize> {
 /// - Extensible fmt with bits-per-coded-sample == 0: symphonia's
 ///   extensible PCM-subtype match hits `unreachable!()` on 0 during
 ///   probe construction, before any graceful error path.
+/// - ANY fmt tag whose symphonia consumption differs from the declared
+///   length (audited against symphonia-format-riff's per-tag readers):
+///   PCM/IEEE consume exactly 16, 18 or 40 bytes; ADPCM consumes
+///   18 + cbSize; extensible consumes 40; A-law/µ-law require a
+///   declared 18 but then skip `extra_size` MORE bytes (so extra > 0
+///   consumes past the chunk — a rate-0 fmt hiding at that offset would
+///   be parsed by symphonia and missed by a declared-length walk);
+///   unsupported tags (MP3 etc.) consume only the 16-byte core before
+///   erroring. Mismatch fails closed here.
 fn wav_any_fmt_zero_rate(bytes: &[u8]) -> bool {
     let mut pos = 12usize;
     while pos + 8 <= bytes.len() {
@@ -246,54 +255,100 @@ fn wav_any_fmt_zero_rate(bytes: &[u8]) -> bool {
         if id == b"data" {
             break;
         }
-        if id == b"fmt " && chunk_len >= 4 {
+        if id == b"fmt " {
+            // Symphonia rejects fmt chunks shorter than the 16-byte core.
+            if chunk_len < 16 {
+                return true;
+            }
             if let Some(rate) = bytes.get(pos + 12..pos + 16) {
                 if le32(rate) == 0 {
                     return true;
                 }
             }
             // Format tag at fmt-data offset 0 (chunk data starts pos+8).
-            if chunk_len >= 2 {
-                if let Some(tag_bytes) = bytes.get(pos + 8..pos + 10) {
-                    match le16(tag_bytes) {
-                        // MS/IMA ADPCM: symphonia consumes the 16-byte
-                        // WAVEFORMATEX core + cbSize field (2) + cbSize
-                        // extra bytes. Declared != consumed desyncs its
-                        // chunk walk.
-                        0x0002 | 0x0011 => {
-                            let extra = bytes
-                                .get(pos + 8 + 16..pos + 8 + 18)
-                                .map(le16)
-                                .map(usize::from);
-                            match extra {
-                                Some(extra) if chunk_len == 18 + extra => {}
-                                _ => return true,
-                            }
+            if let Some(tag_bytes) = bytes.get(pos + 8..pos + 10) {
+                match le16(tag_bytes) {
+                    // PCM / IEEE float: symphonia consumes the declared
+                    // length only for 16 (core), 18 (core + cbSize) or
+                    // 40 (core + 24 extension bytes); anything else is
+                    // malformed in its reader — fail closed.
+                    0x0001 | 0x0003 => {
+                        if !matches!(chunk_len, 16 | 18 | 40) {
+                            return true;
                         }
-                        // WAVE_FORMAT_EXTENSIBLE: symphonia consumes
-                        // exactly 40 bytes (core + cbSize/valid-bits/
-                        // channel-mask/GUID = 24); bits-per-coded-sample
-                        // (fmt-data offset 14) of 0 reaches its
-                        // `unreachable!()` on the PCM subtype path.
-                        0xFFFE => {
-                            if chunk_len >= 16 {
-                                if let Some(bits) = bytes.get(pos + 8 + 14..pos + 8 + 16) {
-                                    if le16(bits) == 0 {
-                                        return true;
-                                    }
-                                }
-                            }
-                            if chunk_len != 40 {
+                    }
+                    // MS/IMA ADPCM: symphonia consumes the 16-byte
+                    // WAVEFORMATEX core + cbSize field (2) + cbSize
+                    // extra bytes. Declared != consumed desyncs its
+                    // chunk walk.
+                    0x0002 | 0x0011 => {
+                        let extra = bytes
+                            .get(pos + 8 + 16..pos + 8 + 18)
+                            .map(le16)
+                            .map(usize::from);
+                        match extra {
+                            Some(extra) if chunk_len == 18 + extra => {}
+                            _ => return true,
+                        }
+                    }
+                    // WAVE_FORMAT_EXTENSIBLE: symphonia consumes
+                    // exactly 40 bytes (core + cbSize/valid-bits/
+                    // channel-mask/GUID = 24); bits-per-coded-sample
+                    // (fmt-data offset 14) of 0 reaches its
+                    // `unreachable!()` on the PCM subtype path.
+                    0xFFFE => {
+                        if let Some(bits) = bytes.get(pos + 8 + 14..pos + 8 + 16) {
+                            if le16(bits) == 0 {
                                 return true;
                             }
                         }
-                        _ => {}
+                        if chunk_len != 40 {
+                            return true;
+                        }
+                    }
+                    // A-law / µ-law: symphonia requires declared length
+                    // exactly 18, reads the extra_size field, then skips
+                    // `extra_size` further bytes — consuming PAST the
+                    // declared chunk whenever extra_size > 0.
+                    0x0006 | 0x0007 => {
+                        if chunk_len != 18 {
+                            return true;
+                        }
+                        let extra = bytes.get(pos + 8 + 16..pos + 8 + 18).map(le16);
+                        match extra {
+                            Some(0) => {}
+                            _ => return true,
+                        }
+                    }
+                    // Any other tag (MP3 0x0055 and friends): symphonia
+                    // consumes only the 16-byte core, then errors
+                    // unsupported. Declared != 16 is a desync shape —
+                    // fail closed rather than walk past a hidden fmt.
+                    _ => {
+                        if chunk_len != 16 {
+                            return true;
+                        }
                     }
                 }
             }
         }
-        match pos.checked_add(8).and_then(|p| p.checked_add(chunk_len)) {
-            Some(next) => pos = next + (chunk_len & 1),
+        // Advance like symphonia's ChunksReader: one alignment pad for
+        // an odd declared length — plus, for LIST chunks, the inner
+        // list reader's own finish pad (its length is declared - 4,
+        // odd exactly when the declared length is odd), which symphonia
+        // consumes IN ADDITION to the top-level alignment pad. A
+        // single-pad walk lands one byte early after an odd LIST and
+        // misses the fmt symphonia parses next.
+        let mut pad = chunk_len & 1;
+        if id == b"LIST" {
+            pad += chunk_len & 1;
+        }
+        match pos
+            .checked_add(8)
+            .and_then(|p| p.checked_add(chunk_len))
+            .and_then(|p| p.checked_add(pad))
+        {
+            Some(next) => pos = next,
             None => return false,
         }
     }
@@ -481,8 +536,19 @@ fn wav_decoded_bound(bytes: &[u8]) -> Option<u64> {
             }
             _ => {}
         }
-        match pos.checked_add(8).and_then(|p| p.checked_add(chunk_len)) {
-            Some(next) => pos = next + (chunk_len & 1),
+        // LIST chunks consume TWO pads in symphonia when odd (inner
+        // finish pad + top-level alignment pad) — mirror
+        // `wav_any_fmt_zero_rate` so the data chunk is found.
+        let mut pad = chunk_len & 1;
+        if &bytes[pos..pos + 4] == b"LIST" {
+            pad += chunk_len & 1;
+        }
+        match pos
+            .checked_add(8)
+            .and_then(|p| p.checked_add(chunk_len))
+            .and_then(|p| p.checked_add(pad))
+        {
+            Some(next) => pos = next,
             None => return None,
         }
     }
@@ -833,27 +899,36 @@ fn vorbis_lookup1_values_checked(entries: u32, dimensions: u16) -> Option<u32> {
     (lo <= u128::from(entries) && hi > u128::from(entries)).then_some(value)
 }
 
-/// The first reassembled Ogg packet starting with the Vorbis setup
-/// signature (`\x05vorbis`), walking pages sequentially (continuation
-/// packets reassembled). Bounded by the input length.
-fn ogg_first_setup_packet(bytes: &[u8]) -> Option<Vec<u8>> {
+/// Whether ANY reassembled Ogg packet starting with the Vorbis setup
+/// signature (`\x05vorbis`) declares dangerous codebooks, walking
+/// pages sequentially (continuation packets reassembled) through the
+/// whole stream — including chained streams after the first, whose
+/// pages follow the first stream's EOS page. Checking only the first
+/// setup packet missed a dangerous second setup packet (or one in a
+/// chained stream) that symphonia would build during probing/decode.
+/// Bounded by the input length and a cap on setup packets examined.
+fn ogg_any_setup_packet_dangerous(bytes: &[u8], max_alloc: u64) -> bool {
+    const MAX_SETUP_PACKETS: usize = 64;
     let mut pos = 0usize;
     let mut packet: Vec<u8> = Vec::new();
+    let mut setup_packets = 0usize;
     while pos + 27 <= bytes.len() && &bytes[pos..pos + 4] == b"OggS" {
         let continued = bytes[pos + 5] & 0x01 != 0;
         let seg_count = bytes[pos + 26] as usize;
         let seg_start = pos + 27;
         let body_start = seg_start + seg_count;
         if body_start > bytes.len() {
-            return None;
+            break;
         }
         let page_len: usize = bytes[seg_start..body_start]
             .iter()
             .map(|&n| n as usize)
             .sum();
-        let body_end = body_start.checked_add(page_len)?;
+        let Some(body_end) = body_start.checked_add(page_len) else {
+            break;
+        };
         if body_end > bytes.len() {
-            return None;
+            break;
         }
         if !continued {
             packet.clear();
@@ -865,14 +940,19 @@ fn ogg_first_setup_packet(bytes: &[u8]) -> Option<Vec<u8>> {
             p += seg;
             if seg < 255 {
                 if packet.starts_with(b"\x05vorbis") {
-                    return Some(packet);
+                    setup_packets += 1;
+                    if setup_packets > MAX_SETUP_PACKETS
+                        || vorbis_setup_packet_codebooks_dangerous(&packet, max_alloc)
+                    {
+                        return true;
+                    }
                 }
                 packet.clear();
             }
         }
         pos = body_end;
     }
-    None
+    false
 }
 
 /// Whether a Vorbis setup header's codebooks would make symphonia
@@ -906,9 +986,13 @@ fn vorbis_setup_codebooks_dangerous(bytes: &[u8], max_alloc: u64) -> bool {
             _ => return false,
         }
     };
-    let Some(packet) = ogg_first_setup_packet(ogg) else {
-        return false;
-    };
+    ogg_any_setup_packet_dangerous(ogg, max_alloc)
+}
+
+/// Whether ONE Vorbis setup packet's codebooks are dangerous (see
+/// [`vorbis_setup_codebooks_dangerous`]): checks every codebook's
+/// lookup-1 root and the summed allocation estimate.
+fn vorbis_setup_packet_codebooks_dangerous(packet: &[u8], max_alloc: u64) -> bool {
     let mut br = LsbBitReader {
         data: &packet[7..],
         pos: 0,
@@ -978,8 +1062,13 @@ fn vorbis_setup_codebooks_dangerous(bytes: &[u8], max_alloc: u64) -> bool {
             }
         }
         // Every codebook retains per-entry vecs (codeword lengths +
-        // builder values) once constructed.
-        estimated = estimated.saturating_add(u64::from(entries).saturating_mul(5));
+        // builder values, ~5 B/entry) AND the Huffman decoding LUT
+        // symphonia builds for it (`Codebook<Entry32x32>` table entries
+        // at 8 B, expanded per block — ~12 B/entry at depth-17 codes).
+        // The LUT is built for lookup-0 codebooks too (they have no VQ
+        // table to inflate the estimate), so charge it for every
+        // codebook: 17 B/entry here plus the VQ table below when present.
+        estimated = estimated.saturating_add(u64::from(entries).saturating_mul(17));
         if estimated > max_alloc {
             return true;
         }
@@ -1544,6 +1633,12 @@ pub struct SceneSoundPlayer<B: Backend = DefaultBackend> {
     /// counterpart of the encoded cache in `plan_scene_sounds`. Bounded in
     /// aggregate by [`MAX_DECODED_PLAN_BYTES`].
     decoded_cache: HashMap<DecodedKey, (StaticSoundData, u64)>,
+    /// Cache keys in least-recently-used order (front = LRU): touched
+    /// on every hit/insert so eviction can drop the least-recent
+    /// UNREFERENCED entries when a new decode would exceed the
+    /// aggregate plan budget, instead of refusing every later sound
+    /// forever (the cache previously only emptied at `stop_all`).
+    decoded_cache_lru: Vec<DecodedKey>,
     /// Encoded-arc pointer -> (weak encoded arc, cache key), so repeat
     /// plays from the same plan arcs skip the content hash. The weak arc
     /// is the ABA guard: a freed `Arc` whose address is recycled by a
@@ -1719,6 +1814,7 @@ impl<B: Backend> SceneSoundPlayer<B> {
             layers: Vec::new(),
             finished_singles: Vec::new(),
             decoded_cache: HashMap::new(),
+            decoded_cache_lru: Vec::new(),
             decoded_by_ptr: HashMap::new(),
             decoded_cache_bytes: 0,
             master_volume: 1.0,
@@ -2042,6 +2138,37 @@ impl<B: Backend> SceneSoundPlayer<B> {
             .insert(ptr_key, (std::sync::Arc::downgrade(bytes), key));
     }
 
+    /// Marks a cache entry most-recently-used (LRU order maintenance).
+    fn touch_decoded_cache(&mut self, key: &DecodedKey) {
+        self.decoded_cache_lru.retain(|k| k != key);
+        self.decoded_cache_lru.push(key.clone());
+    }
+
+    /// Evicts least-recently-used UNREFERENCED cache entries until an
+    /// incoming decode of `incoming` bytes fits the aggregate plan
+    /// budget (or nothing evictable remains). An entry is unreferenced
+    /// when the cache holds the only other reference to its frames
+    /// (`Arc::strong_count == 1`): entries a playing layer still holds
+    /// via its backend handle are kept, so eviction never pulls the
+    /// decoded form out from under a live sound — it only reclaims
+    /// sounds nothing is playing any more.
+    fn evict_decoded_cache_for(&mut self, incoming: u64) {
+        while self.decoded_cache_bytes.saturating_add(incoming) > MAX_DECODED_PLAN_BYTES {
+            let Some(victim_pos) = self.decoded_cache_lru.iter().position(|key| {
+                self.decoded_cache
+                    .get(key)
+                    .is_some_and(|(data, _)| std::sync::Arc::strong_count(&data.frames) == 1)
+            }) else {
+                break;
+            };
+            let victim = self.decoded_cache_lru.remove(victim_pos);
+            if let Some((_, bytes)) = self.decoded_cache.remove(&victim) {
+                self.decoded_cache_bytes = self.decoded_cache_bytes.saturating_sub(bytes);
+            }
+            self.decoded_by_ptr.retain(|_, (_, k)| k != &victim);
+        }
+    }
+
     /// Decodes (or reuses) the shared decoded form of one encoded file:
     /// first the pre-decode size bound ([`decoded_size_bound`]) rejects
     /// over-cap expansions BEFORE any decode allocation, then a capped
@@ -2071,7 +2198,9 @@ impl<B: Backend> SceneSoundPlayer<B> {
                 .is_some_and(|upgraded| std::sync::Arc::ptr_eq(&upgraded, bytes));
             if same_arc && key.0 == path && key.1 == bytes.len() as u64 {
                 if let Some((data, _)) = self.decoded_cache.get(&key) {
-                    return Some(data.clone());
+                    let data = data.clone();
+                    self.touch_decoded_cache(&key);
+                    return Some(data);
                 }
             }
             self.decoded_by_ptr.remove(&ptr_key);
@@ -2086,6 +2215,7 @@ impl<B: Backend> SceneSoundPlayer<B> {
         let key: DecodedKey = (path.to_string(), bytes.len() as u64, fnv1a64(bytes));
         if let Some((data, _)) = self.decoded_cache.get(&key) {
             let data = data.clone();
+            self.touch_decoded_cache(&key);
             self.remember_decoded_ptr(ptr_key, bytes, key);
             return Some(data);
         }
@@ -2111,6 +2241,10 @@ impl<B: Backend> SceneSoundPlayer<B> {
             );
             return None;
         }
+        // Reclaim least-recent unreferenced entries first: cumulative
+        // decodes over the plan budget must not permanently refuse new
+        // sounds while idle cache entries hold the budget.
+        self.evict_decoded_cache_for(decoded_bytes);
         if self.decoded_cache_bytes.saturating_add(decoded_bytes) > MAX_DECODED_PLAN_BYTES {
             tracing::warn!(
                 "Sound layer '{object_name}': {path} would exceed the aggregate decoded budget ({MAX_DECODED_PLAN_BYTES} bytes); skipping"
@@ -2120,6 +2254,7 @@ impl<B: Backend> SceneSoundPlayer<B> {
         self.decoded_cache_bytes = self.decoded_cache_bytes.saturating_add(decoded_bytes);
         self.decoded_cache
             .insert(key.clone(), (sound_data.clone(), decoded_bytes));
+        self.touch_decoded_cache(&key);
         self.remember_decoded_ptr(ptr_key, bytes, key);
         Some(sound_data)
     }
@@ -2382,6 +2517,7 @@ impl<B: Backend> SceneSoundPlayer<B> {
         // shared decoded cache (with its aggregate budget) resets with it.
         self.finished_singles.clear();
         self.decoded_cache.clear();
+        self.decoded_cache_lru.clear();
         self.decoded_by_ptr.clear();
         self.decoded_cache_bytes = 0;
     }
@@ -3268,6 +3404,90 @@ mod tests {
     }
 
     #[test]
+    fn wav_alaw_mulaw_and_generic_fmt_desync_and_odd_list_are_rejected() {
+        fn chunk(out: &mut Vec<u8>, id: &[u8; 4], data: &[u8]) {
+            out.extend_from_slice(id);
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(data);
+            if data.len() % 2 == 1 {
+                out.push(0);
+            }
+        }
+        fn fmt_data(tag: u16, bits: u16, total_len: usize, rate: u32) -> Vec<u8> {
+            let mut f = vec![0u8; total_len];
+            f[0..2].copy_from_slice(&tag.to_le_bytes());
+            f[2..4].copy_from_slice(&1u16.to_le_bytes());
+            f[4..8].copy_from_slice(&rate.to_le_bytes());
+            f[8..12].copy_from_slice(&rate.to_le_bytes());
+            f[12..14].copy_from_slice(&2u16.to_le_bytes());
+            f[14..16].copy_from_slice(&bits.to_le_bytes());
+            f
+        }
+        fn wav_with_chunks(chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+            let mut body = b"WAVE".to_vec();
+            for (id, data) in chunks {
+                chunk(&mut body, id, data);
+            }
+            let mut b = b"RIFF".to_vec();
+            b.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            b.extend_from_slice(&body);
+            b
+        }
+        // A-law/µ-law with extra_size > 0: symphonia skips past the
+        // declared 18-byte chunk into the following bytes — desync.
+        for tag in [0x0006u16, 0x0007u16] {
+            let mut alaw = fmt_data(tag, 16, 18, 8000);
+            alaw[16..18].copy_from_slice(&8u16.to_le_bytes());
+            let w = wav_with_chunks(&[(b"fmt ", &alaw), (b"data", &[])]);
+            assert!(declared_zero_sample_rate(&w), "tag {tag:#x} extra>0");
+            assert_eq!(decoded_size_bound(&w), u64::MAX);
+            let ok = fmt_data(tag, 16, 18, 8000);
+            let w = wav_with_chunks(&[(b"fmt ", &ok), (b"data", &[])]);
+            assert!(!declared_zero_sample_rate(&w), "tag {tag:#x} extra=0");
+        }
+        // Generic desync: PCM declared 20 (symphonia consumes 16/18/40
+        // only) and an MP3-format tag declared 18 (core-only consumption).
+        let pcm20 = fmt_data(0x0001, 16, 20, 8000);
+        assert!(declared_zero_sample_rate(&wav_with_chunks(&[
+            (b"fmt ", &pcm20),
+            (b"data", &[])
+        ])));
+        let mp3 = fmt_data(0x0055, 16, 18, 8000);
+        assert!(declared_zero_sample_rate(&wav_with_chunks(&[
+            (b"fmt ", &mp3),
+            (b"data", &[])
+        ])));
+        // Odd LIST: symphonia consumes TWO pads (inner finish + top
+        // alignment); the rate-0 fmt after both pads must be seen.
+        let zero_fmt = fmt_data(0x0001, 16, 16, 0);
+        let mut odd = b"RIFF".to_vec();
+        odd.extend_from_slice(&0u32.to_le_bytes());
+        odd.extend_from_slice(b"WAVE");
+        chunk(&mut odd, b"LIST", b"INFOx"); // 5 bytes: chunk() adds ONE pad
+        odd.push(0); // second pad (symphonia's inner finish pad)
+        chunk(&mut odd, b"fmt ", &zero_fmt);
+        chunk(&mut odd, b"data", &[]);
+        let odd_size = (odd.len() - 8) as u32;
+        odd[4..8].copy_from_slice(&odd_size.to_le_bytes());
+        assert!(declared_zero_sample_rate(&odd), "rate-0 fmt after odd LIST");
+        // Same odd LIST with a normal-rate fmt: no false positive, and
+        // the decoded bound still finds the data chunk (4 B / 2 B = 2
+        // frames * 8 B/frame = 16).
+        let ok_fmt = fmt_data(0x0001, 16, 16, 8000);
+        let mut odd_ok = b"RIFF".to_vec();
+        odd_ok.extend_from_slice(&0u32.to_le_bytes());
+        odd_ok.extend_from_slice(b"WAVE");
+        chunk(&mut odd_ok, b"LIST", b"INFOx");
+        odd_ok.push(0);
+        chunk(&mut odd_ok, b"fmt ", &ok_fmt);
+        chunk(&mut odd_ok, b"data", &[0, 0, 0, 0]);
+        let odd_ok_size = (odd_ok.len() - 8) as u32;
+        odd_ok[4..8].copy_from_slice(&odd_ok_size.to_le_bytes());
+        assert!(!declared_zero_sample_rate(&odd_ok));
+        assert_eq!(decoded_size_bound(&odd_ok), 16);
+    }
+
+    #[test]
     fn vorbis_setup_codebooks_are_prevalidated() {
         struct BitWriter {
             bytes: Vec<u8>,
@@ -3353,6 +3573,21 @@ mod tests {
             MAX_DECODED_SOUND_BYTES
         ));
         assert!(vorbis_setup_codebooks_dangerous(&setup_packet(2, 4), 16));
+        // EVERY setup packet is checked: a dangerous SECOND setup
+        // packet (here in a chained stream page) is caught even when
+        // the first setup packet is benign.
+        let mut chained = setup_packet(2, 4);
+        chained.extend_from_slice(&setup_packet(0, 1));
+        assert!(vorbis_setup_codebooks_dangerous(
+            &chained,
+            MAX_DECODED_SOUND_BYTES
+        ));
+        let mut two_benign = setup_packet(2, 4);
+        two_benign.extend_from_slice(&setup_packet(2, 4));
+        assert!(!vorbis_setup_codebooks_dangerous(
+            &two_benign,
+            MAX_DECODED_SOUND_BYTES
+        ));
         // Non-Vorbis bytes are untouched by the validator.
         assert!(!vorbis_setup_codebooks_dangerous(
             &wav_bytes(16),
@@ -3803,5 +4038,32 @@ mod tests {
             0.0,
         );
         assert_eq!(player.play_plans(vec![mk("One"), fresh]), 1);
+    }
+
+    #[test]
+    fn decoded_cache_evicts_unreferenced_lru_entries_when_over_plan() {
+        let mut player = mock_player();
+        // An idle (unreferenced) entry holding the fake-full budget:
+        // a fresh decode must evict it instead of being refused.
+        let old_bytes: std::sync::Arc<[u8]> = std::sync::Arc::from(wav_bytes(64));
+        let old_data = decode_sound_capped(&old_bytes, MAX_DECODED_SOUND_BYTES).unwrap();
+        let old_size = std::mem::size_of_val(&*old_data.frames) as u64;
+        let old_key: DecodedKey = (
+            "old.wav".to_string(),
+            old_bytes.len() as u64,
+            fnv1a64(&old_bytes),
+        );
+        player.decoded_cache_bytes = MAX_DECODED_PLAN_BYTES;
+        player
+            .decoded_cache
+            .insert(old_key.clone(), (old_data, old_size));
+        player.decoded_cache_lru.push(old_key.clone());
+        let fresh: std::sync::Arc<[u8]> = std::sync::Arc::from(wav_bytes(32));
+        let handle = player.play_candidate_bytes("Fresh", "fresh.wav", &fresh, 1.0, 1.0);
+        assert!(handle.is_some(), "fresh sound admitted after LRU eviction");
+        assert!(
+            !player.decoded_cache.contains_key(&old_key),
+            "least-recent unreferenced entry evicted"
+        );
     }
 }

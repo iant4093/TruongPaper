@@ -68,7 +68,14 @@ fn write_marker(new_dir: &Path, old_dir: &Path) -> std::io::Result<()> {
         Err(err) => return Err(err),
     };
     use std::io::Write as _;
-    let written = file.write_all(format!("{}\n", old_dir.display()).as_bytes());
+    // Sync the temp file's bytes before the rename and the parent directory
+    // after it: without the file sync a power loss can land an empty/
+    // partial marker, and without the directory sync the rename itself can
+    // vanish — either stranding stored paths at the old root with no marker
+    // to resume the migration from.
+    let written = file
+        .write_all(format!("{}\n", old_dir.display()).as_bytes())
+        .and_then(|()| file.sync_all());
     drop(file);
     if let Err(err) = written {
         let _ = std::fs::remove_file(&tmp);
@@ -78,6 +85,14 @@ fn write_marker(new_dir: &Path, old_dir: &Path) -> std::io::Result<()> {
         // A leftover marker from an abandoned attempt: replace it and retry once.
         let _ = std::fs::remove_file(marker_path(new_dir));
         std::fs::rename(&tmp, marker_path(new_dir)).map_err(|_| err)?;
+    }
+    // Sync the parent directory so the rename is durable (see above).
+    // Windows has no directory-sync equivalent reachable from std (the
+    // file sync above is its commit point there), so this is Unix-only,
+    // matching the backup writer in `commands::backup`.
+    #[cfg(unix)]
+    {
+        std::fs::File::open(new_dir)?.sync_all()?;
     }
     Ok(())
 }
@@ -345,19 +360,36 @@ fn canonical_dir_string(path: &Path) -> String {
 /// the old root (the form the deleting-set key canonicalizes to) never
 /// prefix-match the supplied spelling alone. Returns `value` untouched
 /// when nothing matches.
+///
+/// Both branches normalize first (the lexical-normalize + under-root check
+/// `marker_suffix_after_rewrite` applies on its third branch) and rewrite
+/// only when the normalized form still sits under an old root: a
+/// `..`-escaping tail (`<old>\..\other\w`) lexically resolves *outside*
+/// the old root, so it stays untouched verbatim instead of being
+/// prefix-rewritten to `<new>\..\other\w` and later normalized onto a
+/// sibling of the new root that was never under the old one.
 fn rewrite_dir_prefix(value: &str, olds: &[String], new: &str) -> String {
-    for old in olds {
-        let rewritten = path_with_new_prefix(value, old, new);
-        if rewritten != value {
-            return rewritten;
+    let lexical = lexical_normalize_dir(value);
+    if olds.iter().any(|old| dir_is_under_root(&lexical, old)) {
+        for old in olds {
+            let rewritten = path_with_new_prefix(&lexical, old, new);
+            if rewritten != lexical {
+                return rewritten;
+            }
         }
     }
     let canonical_value = canonical_dir_string(Path::new(value));
     if canonical_value != value {
-        for old in olds {
-            let rewritten = path_with_new_prefix(&canonical_value, old, new);
-            if rewritten != canonical_value {
-                return rewritten;
+        let canonical_lexical = lexical_normalize_dir(&canonical_value);
+        if olds
+            .iter()
+            .any(|old| dir_is_under_root(&canonical_lexical, old))
+        {
+            for old in olds {
+                let rewritten = path_with_new_prefix(&canonical_lexical, old, new);
+                if rewritten != canonical_lexical {
+                    return rewritten;
+                }
             }
         }
     }
@@ -2344,5 +2376,37 @@ mod tests {
             "no marker is written through the symlink"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rewrite_dir_prefix_normalizes_tail_before_rewriting() {
+        let old = r"C:\old\app";
+        let new = r"C:\new\app";
+        let olds = vec![old.to_string()];
+        // A `..` escaping the old root: lexically outside it, so the value
+        // stays untouched verbatim — never prefix-rewritten and then
+        // normalized onto a sibling under the new root.
+        let escaping = format!(r"{old}\..\other\w");
+        assert_eq!(rewrite_dir_prefix(&escaping, &olds, new), escaping);
+        let escaping_deeper = format!(r"{old}\sub\..\..\other\w");
+        assert_eq!(
+            rewrite_dir_prefix(&escaping_deeper, &olds, new),
+            escaping_deeper
+        );
+        // An internal `..` that stays under the old root rewrites the
+        // normalized form.
+        assert_eq!(
+            rewrite_dir_prefix(&format!(r"{old}\sub\..\w"), &olds, new),
+            format!(r"{new}\w")
+        );
+        // Plain rewrites, the root itself, and already-new values behave
+        // as before.
+        assert_eq!(
+            rewrite_dir_prefix(&format!(r"{old}\w"), &olds, new),
+            format!(r"{new}\w")
+        );
+        assert_eq!(rewrite_dir_prefix(old, &olds, new), new);
+        let already_new = format!(r"{new}\w");
+        assert_eq!(rewrite_dir_prefix(&already_new, &olds, new), already_new);
     }
 }

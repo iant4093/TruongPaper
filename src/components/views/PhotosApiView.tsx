@@ -206,10 +206,10 @@ export const PhotoSchemeColorControls: React.FC<{
 /** Long lists show this many tiles first. */
 const TILE_PAGE = 60;
 
-const ShowMore: React.FC<{ shown: number; total: number; onMore: () => void }> = ({ shown, total, onMore }) =>
+const ShowMore: React.FC<{ shown: number; total: number; onMore: () => void; settleKey: string }> = ({ shown, total, onMore, settleKey }) =>
   total > shown ? (
     <div style={{ marginTop: 10 }}>
-      <button type="button" className="button" onClick={onMore}>Show more ({total - shown})</button>
+      <button type="button" className="button" data-settle-key={settleKey} onClick={onMore}>Show more ({total - shown})</button>
     </div>
   ) : null;
 
@@ -263,18 +263,46 @@ export const PhotosApiView: React.FC = () => {
   const settleFocusKeyRef = useRef<string | null>(null);
   const settleElForKey = (key: string): HTMLElement | null =>
     photosRootRef.current?.querySelector<HTMLElement>(`[data-settle-key="${key.replace(/["\\]/g, '\\$&')}"]`) ?? null;
-  const prevPhotoPendingRef = useRef(photoActionPending);
+  const focusPhotosHeading = () => photosRootRef.current?.querySelector<HTMLElement>('h2[tabindex="-1"]')?.focus();
+  // Controls disabled solely by a refill (isRefilling) drop focus the same
+  // way pending-disabled ones do, so the settle watch and the away
+  // listeners must treat a refill as pending too — otherwise a refill-only
+  // disable strands focus on <body> and is never restored.
+  const isRefilling = !!photoStatus?.isRefilling;
+  const settlePending = photoActionPending || isRefilling;
+  const settlePendingRef = useRef(settlePending);
+  settlePendingRef.current = settlePending;
+  const prevPhotoPendingRef = useRef(settlePending);
   useEffect(() => {
     const was = prevPhotoPendingRef.current;
-    prevPhotoPendingRef.current = photoActionPending;
-    if (!was || photoActionPending) return;
+    prevPhotoPendingRef.current = settlePending;
+    if (!was || settlePending) return;
     const key = settleFocusKeyRef.current;
     settleFocusKeyRef.current = null;
     if (!key || document.activeElement !== document.body) return;
     const el = settleElForKey(key);
     if (el && !('disabled' in el && (el as HTMLButtonElement).disabled)) el.focus();
-    else photosRootRef.current?.querySelector<HTMLElement>('h2[tabindex="-1"]')?.focus();
-  }, [photoActionPending]);
+    else focusPhotosHeading();
+  }, [settlePending]);
+  // Buttons that unmount ON ACTIVATION (Show more on its final page, the
+  // albums/catalog Retry buttons whose error blocks clear on click) never
+  // start a pending action, so the settle watch above cannot rescue their
+  // focus. Their clicks record a key here; the first commit after the
+  // click consumes it — landing on the heading when the button unmounted
+  // (focus stranded on <body>), refocusing it when it stayed mounted but
+  // the click never focused it (WKWebView), and leaving any real focus
+  // placement alone.
+  const unmountFocusKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    const key = unmountFocusKeyRef.current;
+    if (!key) return;
+    unmountFocusKeyRef.current = null;
+    if (settleFocusKeyRef.current === key) settleFocusKeyRef.current = null;
+    if (document.activeElement !== document.body) return;
+    const el = settleElForKey(key);
+    if (el && !('disabled' in el && (el as HTMLButtonElement).disabled)) el.focus();
+    else focusPhotosHeading();
+  });
   useEffect(() => {
     const insideRecorded = (target: EventTarget | null): boolean => {
       const key = settleFocusKeyRef.current;
@@ -282,11 +310,11 @@ export const PhotosApiView: React.FC = () => {
       return !!settleElForKey(key)?.contains(target);
     };
     const clearIfOutside = (event: Event) => {
-      if (pendingActionsRef.current === 0) return;
+      if (!settlePendingRef.current) return;
       if (!insideRecorded(event.target)) settleFocusKeyRef.current = null;
     };
     const clearAny = () => {
-      if (pendingActionsRef.current > 0) settleFocusKeyRef.current = null;
+      if (settlePendingRef.current) settleFocusKeyRef.current = null;
     };
     const onKeyDown = (event: Event) => {
       const key = (event as KeyboardEvent).key;
@@ -519,8 +547,14 @@ export const PhotosApiView: React.FC = () => {
       // debounce window: the budget for that refill was already captured, so
       // a write landing now would be ignored by it — drop the draft instead
       // of issuing a write that looks saved but misses the in-flight refill.
-      if (useAppStore.getState().photoStatus?.isRefilling || pendingActionsRef.current > 0) {
+      // Dropping snaps the slider back, so say so like clear-cache/remove
+      // do instead of discarding the drag silently.
+      const refillingNow = !!useAppStore.getState().photoStatus?.isRefilling;
+      if (refillingNow || pendingActionsRef.current > 0) {
         setCacheDraft((draft) => (draft === value ? null : draft));
+        toast.info(refillingNow
+          ? 'Photos are downloading right now — your storage limit change was not saved. Try changing the storage limit again in a moment.'
+          : 'Another photo change is in progress — your storage limit change was not saved. Try changing the storage limit again in a moment.');
         return;
       }
       void writeCacheLimit(value);
@@ -534,8 +568,20 @@ export const PhotosApiView: React.FC = () => {
     catalogSeq.current += 1;
     const pending = pendingCacheWrite.current;
     pendingCacheWrite.current = null;
-    if (pending !== null && !isBackupImporting() && !useAppStore.getState().photoStatus?.isRefilling && pendingActionsRef.current === 0) {
+    if (pending === null) return;
+    const refillingNow = !!useAppStore.getState().photoStatus?.isRefilling;
+    if (!isBackupImporting() && !refillingNow && pendingActionsRef.current === 0) {
       void setCacheLimit(pending).catch((error) => toast.error(error, 'Could not change the storage limit'));
+      return;
+    }
+    // Discarded on unmount (same gates as the debounce timer above): explain
+    // instead of silently losing the drag, like clear-cache/remove.
+    if (refillingNow) {
+      toast.info('Photos are downloading right now — your storage limit change was not saved. Try changing the storage limit again in a moment.');
+    } else if (pendingActionsRef.current > 0) {
+      toast.info('Another photo change is in progress — your storage limit change was not saved. Try changing the storage limit again in a moment.');
+    } else if (isBackupImporting()) {
+      toast.info('A backup is being restored — your storage limit change was not saved. Try changing the storage limit again in a moment.');
     }
   }, [setCacheLimit]);
 
@@ -801,7 +847,7 @@ export const PhotosApiView: React.FC = () => {
         {mode === 'albums' && albumsLoadState === 'failed' && (
           <div role="alert" className="offline-notice" style={{ marginTop: 12, marginBottom: 0 }}>
             <span>Your saved albums could not be loaded.</span>
-            <button type="button" className="button" disabled={photoActionPending || albumSubmitting} onClick={() => { setAlbumsLoadState('unknown'); setAlbumsRetry((n) => n + 1); }}>Retry</button>
+            <button type="button" className="button" data-settle-key="albums-retry" disabled={photoActionPending || albumSubmitting} onClick={() => { unmountFocusKeyRef.current = 'albums-retry'; setAlbumsLoadState('unknown'); setAlbumsRetry((n) => n + 1); }}>Retry</button>
           </div>
         )}
         {mode === 'albums' && noSavedAlbums && (
@@ -867,7 +913,7 @@ export const PhotosApiView: React.FC = () => {
             {catalogError && (
               <div role="alert" style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 12, color: 'var(--danger-text)', marginBottom: 8 }}>
                 <span>{catalogError}</span>
-                <button type="button" className="button" onClick={() => void loadCatalog()}>Retry</button>
+                <button type="button" className="button" data-settle-key="catalog-retry" onClick={() => { unmountFocusKeyRef.current = 'catalog-retry'; void loadCatalog(); }}>Retry</button>
               </div>
             )}
             <div style={cardGrid}>
@@ -923,7 +969,7 @@ export const PhotosApiView: React.FC = () => {
           value={albumInput}
           data-settle-key="album-input"
           disabled={albumSubmitting || photoActionPending || photoStatus?.isRefilling}
-          onChange={(e) => setAlbumInput(e.target.value)}
+          onChange={(e) => { setAlbumInput(e.target.value); setAlbumMsg(null); }}
           placeholder="Paste an album link or slug"
           className="button"
         />
@@ -971,7 +1017,7 @@ export const PhotosApiView: React.FC = () => {
           </div>
         ))}
       </div> : albumsLoadState === 'failed'
-        ? <p className="saved-album-hint" role="alert">Your saved albums could not be loaded. <button type="button" className="button" disabled={photoActionPending || albumSubmitting} onClick={() => { setAlbumsLoadState('unknown'); setAlbumsRetry((n) => n + 1); }}>Retry</button></p>
+        ? <p className="saved-album-hint" role="alert">Your saved albums could not be loaded. <button type="button" className="button" data-settle-key="saved-albums-retry" disabled={photoActionPending || albumSubmitting} onClick={() => { unmountFocusKeyRef.current = 'saved-albums-retry'; setAlbumsLoadState('unknown'); setAlbumsRetry((n) => n + 1); }}>Retry</button></p>
         : albumsConfirmed
           ? <p className="saved-album-hint">No saved albums yet.</p>
           : <p className="saved-album-hint">Loading saved albums…</p>}
@@ -1003,7 +1049,7 @@ export const PhotosApiView: React.FC = () => {
             ))}
           </div>
         ) : <div className="view-subtitle">{photoStatus === null ? 'Loading…' : 'No favorites yet.'}</div>}
-        <ShowMore shown={favoritesShown} total={favorites.length} onMore={() => setFavoritesShown((n) => n + TILE_PAGE)} />
+        <ShowMore shown={favoritesShown} total={favorites.length} settleKey="show-more-favorites" onMore={() => { unmountFocusKeyRef.current = 'show-more-favorites'; setFavoritesShown((n) => n + TILE_PAGE); }} />
       </section>
 
       {/* Up Next Queue */}
@@ -1044,7 +1090,7 @@ export const PhotosApiView: React.FC = () => {
           </div>
         )}
       </div>
-      <ShowMore shown={queueShown} total={queue.length} onMore={() => setQueueShown((n) => n + TILE_PAGE)} />
+      <ShowMore shown={queueShown} total={queue.length} settleKey="show-more-queue" onMore={() => { unmountFocusKeyRef.current = 'show-more-queue'; setQueueShown((n) => n + TILE_PAGE); }} />
 
       {/* Storage & history Bar */}
       <SectionTitle>Storage & history</SectionTitle>
@@ -1211,7 +1257,7 @@ export const PhotosApiView: React.FC = () => {
           <button type="button" className="button" data-settle-key="clear-cache" disabled={storageLoading || photoStatus?.isRefilling || photoActionPending} onClick={() => { settleFocusKeyRef.current = 'clear-cache'; void clearCache(); }}>
             <Trash2 size={14} /> Clear cache
           </button>
-          <button type="button" className="button" disabled={photoStatus?.isRefilling || photoActionPending} onClick={() => void runPhotoAction(() => resetPhotoHistory(), 'History cleared — photos you have seen can show again. Hidden photos stay hidden.')}>
+          <button type="button" className="button" data-settle-key="clear-history" disabled={photoStatus?.isRefilling || photoActionPending} onClick={() => { settleFocusKeyRef.current = 'clear-history'; void runPhotoAction(() => resetPhotoHistory(), 'History cleared — photos you have seen can show again. Hidden photos stay hidden.'); }}>
             <History size={14} /> Clear watch history
           </button>
         </div>

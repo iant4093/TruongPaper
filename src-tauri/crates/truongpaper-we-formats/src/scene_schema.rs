@@ -337,9 +337,15 @@ fn user_prop_value<'a>(
     key: &str,
 ) -> Option<&'a serde_json::Value> {
     let raw = user_props.get(key)?;
-    match raw {
-        serde_json::Value::Object(obj) => obj.get("value").or(Some(raw)),
-        other => Some(other),
+    // Unwrap ALL `{"value": …}` layers (a doubly-wrapped property must
+    // reach `usable_bound_value` as its scalar inner value, not as an
+    // object that then falls back to the binding default).
+    let mut cur = raw;
+    loop {
+        match cur.as_object().and_then(|obj| obj.get("value")) {
+            Some(inner) => cur = inner,
+            None => return Some(cur),
+        }
     }
 }
 
@@ -422,6 +428,21 @@ fn resolve_json_binding_depth(
         .filter(|v| !v.is_null())
         .cloned()
         .unwrap_or(serde_json::Value::Null);
+    // Unwrap `{"value": …}` layers around the authored default first
+    // (mirroring `bound_value_or_depth`/`unwrap_authored_value`): a
+    // value-wrapped nested binding must reach the `user` check below
+    // instead of being returned verbatim as an object.
+    let mut default = default;
+    loop {
+        let inner = match default.as_object() {
+            Some(obj) if !obj.contains_key("user") => obj.get("value").cloned(),
+            _ => None,
+        };
+        match inner {
+            Some(inner) => default = inner,
+            None => break,
+        }
+    }
     // A nested binding in the authored default resolves recursively
     // (its own user property wins over ITS authored default, and so
     // on down the finite authored tree) instead of returning the
@@ -2346,6 +2367,29 @@ mod tests {
         assert_eq!(
             resolve_json_binding(&json!("plain"), &props),
             json!("plain")
+        );
+        // Doubly-wrapped user values unwrap ALL `value` layers.
+        props.insert("a".into(), json!({"value": {"value": 7}}));
+        assert_eq!(
+            resolve_json_binding(&json!({"user": "a", "value": 1}), &props),
+            json!(7)
+        );
+        // `value`-wrapped nested binding defaults unwrap before the
+        // `user` check (missing user falls through the wrapped chain).
+        props.insert("b".into(), json!({"value": {"value": 9}}));
+        assert_eq!(
+            resolve_json_binding(
+                &json!({"user": "missing", "value": {"value": {"user": "b", "value": 42}}}),
+                &props
+            ),
+            json!(9)
+        );
+        assert_eq!(
+            resolve_json_binding(
+                &json!({"user": "missing", "value": {"value": {"user": "also-missing", "value": 42}}}),
+                &props
+            ),
+            json!(42)
         );
     }
 

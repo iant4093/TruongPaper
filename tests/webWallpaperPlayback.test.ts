@@ -7,6 +7,34 @@ const preload = readFileSync(new URL('../src-tauri/src/web-wallpaper-playback.js
 function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boolean; withEvent?: boolean; injectedToken?: string; withPreExistingShadow?: boolean; withPreExistingClosedShadow?: boolean; withWebkitAudioContext?: boolean; audioContextState?: string; withPreExistingIframe?: boolean; nullDocumentElement?: boolean; withIdleCallback?: boolean } = {}) {
   const pending = new Map<number, (time: number) => void>();
   let next = 0;
+  // Fake NamedNodeMap (round-25): the preload wraps a tracked element's OWN
+  // attributes-map methods (setNamedItem/removeNamedItem/setNamedItemNS/
+  // removeNamedItemNS) at track time — without a real map on the fakes those
+  // wraps never installed. The map delegates to the owner's _named* NATIVE
+  // helpers below (own storage), never to the preload-wrapped attribute
+  // methods, so only the map wrap itself can clear a deferred play.
+  type FakeAttrLike = { name: string; value: string; ownerElement?: unknown; namespace?: string | null };
+  type NamedNodeMapOwner = {
+    _namedSetItem(attr: FakeAttrLike): unknown;
+    _namedRemoveItem(name: string): unknown;
+    _namedSetItemNS(ns: string | null, attr: FakeAttrLike): unknown;
+    _namedRemoveItemNS(ns: string | null, name: string): unknown;
+    _namedGetItem(name: string): unknown;
+    _namedGetItemNS(ns: string | null, name: string): unknown;
+    _namedLength(): number;
+    _namedItem(index: number): unknown;
+  };
+  class FakeNamedNodeMap {
+    constructor(private readonly owner: NamedNodeMapOwner) {}
+    setNamedItem(attr: FakeAttrLike) { return this.owner._namedSetItem(attr); }
+    removeNamedItem(name: string) { return this.owner._namedRemoveItem(name); }
+    setNamedItemNS(ns: string | null, attr: FakeAttrLike) { return this.owner._namedSetItemNS(ns, attr); }
+    removeNamedItemNS(ns: string | null, name: string) { return this.owner._namedRemoveItemNS(ns, name); }
+    getNamedItem(name: string) { return this.owner._namedGetItem(name); }
+    getNamedItemNS(ns: string | null, name: string) { return this.owner._namedGetItemNS(ns, name); }
+    get length() { return this.owner._namedLength(); }
+    item(index: number) { return this.owner._namedItem(index) ?? null; }
+  }
   class Media extends EventTarget {
     paused = true;
     ended = false;
@@ -116,6 +144,95 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
       if (key === 'src') this.srcLevel = '';
       return attr;
     }
+    // toggleAttribute + the attributes NamedNodeMap (round-25): real
+    // prototype surfaces the preload wraps (toggleAttribute on the media
+    // prototype; the map methods on the tracked element's own map). Both
+    // operate on the native storage above directly — routing through the
+    // wrapped set/removeAttribute methods would mask a deleted wrap.
+    private attrMapInstance: FakeNamedNodeMap | null = null;
+    get attributes() {
+      if (!this.attrMapInstance) this.attrMapInstance = new FakeNamedNodeMap(this);
+      return this.attrMapInstance;
+    }
+    toggleAttribute(name: string, force?: boolean) {
+      const key = String(name).toLowerCase();
+      const present = this.attrs.has(key);
+      const want = force === undefined ? !present : Boolean(force);
+      if (want && !present) {
+        this.attrNodes.set(key, { name: key, value: '', ownerElement: this });
+        this.attrs.set(key, '');
+        if (key === 'src') this.srcLevel = '';
+      } else if (!want && present) {
+        const prevNode = this.attrNodes.get(key);
+        if (prevNode) { try { (prevNode as { ownerElement?: unknown }).ownerElement = null; } catch {} this.attrNodes.delete(key); }
+        this.attrs.delete(key);
+        if (key === 'src') this.srcLevel = '';
+      }
+      return want;
+    }
+    _namedSetItem(attr: FakeAttrLike) {
+      const key = String(attr.name).toLowerCase().split(':').pop()!;
+      if (attr.ownerElement != null && attr.ownerElement !== this) {
+        throw new Error(`Failed to execute 'setNamedItem' on 'Element': attribute '${key}' is already in use`);
+      }
+      const prevNode = this.attrNodes.get(key);
+      if (prevNode && prevNode !== attr) { try { (prevNode as { ownerElement?: unknown }).ownerElement = null; } catch {} }
+      this.attrNodes.set(key, attr);
+      try { attr.ownerElement = this; } catch {}
+      this.attrs.set(key, String(attr.value));
+      if (key === 'src') this.srcLevel = String(attr.value);
+      return prevNode ?? null;
+    }
+    _namedRemoveItem(name: string) {
+      const key = String(name).toLowerCase().split(':').pop()!;
+      const node = this.attrNodes.get(key) as FakeAttrLike | undefined;
+      if (!node) throw new Error(`Failed to execute 'removeNamedItem' on 'Element': attribute '${key}' is not found`);
+      this.attrNodes.delete(key);
+      try { node.ownerElement = null; } catch {}
+      this.attrs.delete(key);
+      if (key === 'src') this.srcLevel = '';
+      return node;
+    }
+    _namedSetItemNS(namespace: string | null, attr: FakeAttrLike) {
+      const ns = namespace ? String(namespace) : null;
+      const attrNs = attr.namespace ? String(attr.namespace) : null;
+      if (attrNs !== ns) throw new Error(`Failed to execute 'setNamedItemNS' on 'Element': attribute namespace mismatch`);
+      if (ns !== null) {
+        const key = String(attr.name).toLowerCase().split(':').pop()!;
+        const nsKey = `${ns}|${key}`;
+        const prevNode = this.nsAttrNodes.get(nsKey);
+        if (prevNode && prevNode !== attr) { try { (prevNode as { ownerElement?: unknown }).ownerElement = null; } catch {} }
+        this.nsAttrNodes.set(nsKey, attr);
+        try { attr.ownerElement = this; } catch {}
+        this.nsAttrs.set(nsKey, String(attr.value));
+        return prevNode ?? null;
+      }
+      return this._namedSetItem(attr);
+    }
+    _namedRemoveItemNS(namespace: string | null, name: string) {
+      const ns = namespace ? String(namespace) : null;
+      if (ns !== null) {
+        const key = String(name).toLowerCase().split(':').pop()!;
+        const nsKey = `${ns}|${key}`;
+        const node = this.nsAttrNodes.get(nsKey);
+        if (!node) throw new Error(`Failed to execute 'removeNamedItemNS' on 'Element': attribute '${key}' is not found`);
+        this.nsAttrNodes.delete(nsKey);
+        try { (node as { ownerElement?: unknown }).ownerElement = null; } catch {}
+        this.nsAttrs.delete(nsKey);
+        return node;
+      }
+      return this._namedRemoveItem(name);
+    }
+    _namedGetItem(name: string) {
+      return this.attrNodes.get(String(name).toLowerCase().split(':').pop()!) ?? null;
+    }
+    _namedGetItemNS(namespace: string | null, name: string) {
+      const key = String(name).toLowerCase().split(':').pop()!;
+      const ns = namespace ? String(namespace) : null;
+      return (ns !== null ? this.nsAttrNodes.get(`${ns}|${key}`) : this.attrNodes.get(key)) ?? null;
+    }
+    _namedLength() { return this.attrNodes.size + this.nsAttrNodes.size; }
+    _namedItem(index: number) { return [...this.attrNodes.values(), ...this.nsAttrNodes.values()][index] ?? null; }
     // NS-form attribute resets (round-22; namespace fidelity round-23
     // #98): a null/empty namespace is the default namespace and reflects
     // like setAttribute; a FOREIGN namespace stores under its own
@@ -164,7 +281,21 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
         this.nsAttrs.set(nsKey, String(attr.value));
         return prevNode ?? null;
       }
-      return this.setAttributeNode(attr);
+      // Null-ns is implemented NATIVELY here (own storage, round-25) — NOT by
+      // delegating to this.setAttributeNode, which the preload WRAPS: that
+      // delegation let the non-NS wrap clear the deferred play and masked a
+      // deleted setAttributeNodeNS wrap. Only the NS wrap may clear now.
+      const key = String(attr.name).toLowerCase().split(':').pop()!;
+      if (attr.ownerElement != null && attr.ownerElement !== this) {
+        throw new Error(`Failed to execute 'setAttributeNodeNS' on 'Element': attribute '${key}' is already in use`);
+      }
+      const prevNode = this.attrNodes.get(key);
+      if (prevNode && prevNode !== attr) { try { (prevNode as { ownerElement?: unknown }).ownerElement = null; } catch {} }
+      this.attrNodes.set(key, attr);
+      try { attr.ownerElement = this; } catch {}
+      this.attrs.set(key, String(attr.value));
+      if (key === 'src') this.srcLevel = String(attr.value);
+      return prevNode ?? null;
     }
     removeAttributeNodeNS(namespace: string | null, localName: string) {
       const key = String(localName).toLowerCase().split(':').pop()!;
@@ -178,9 +309,17 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
         this.nsAttrs.delete(nsKey);
         return node;
       }
-      const node = this.attrNodes.get(key);
-      if (!node) throw new Error(`Failed to execute 'removeAttributeNodeNS' on 'Element': attribute '${key}' is not associated with this element`);
-      return this.removeAttributeNode(node as { name: string; value?: string; ownerElement?: unknown });
+      // Null-ns implemented natively (round-25) for the same reason as the
+      // setter above: never route through the WRAPPED removeAttributeNode.
+      const node = this.attrNodes.get(key) as { name: string; value?: string; ownerElement?: unknown } | undefined;
+      if (!node || (node.ownerElement != null && node.ownerElement !== this)) {
+        throw new Error(`Failed to execute 'removeAttributeNodeNS' on 'Element': attribute '${key}' is not associated with this element`);
+      }
+      this.attrNodes.delete(key);
+      try { node.ownerElement = null; } catch {}
+      this.attrs.delete(key);
+      if (key === 'src') this.srcLevel = '';
+      return node;
     }
     load() {
       this.paused = true;
@@ -295,7 +434,14 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
       this.keyframes = args[0];
       this.timelineArg = args[1];
       this.id = (args[2] as { id?: string } | undefined)?.id ?? '';
-      if (args.length > 1) this.timeline = args[1];
+      // Timeline lands on the INTERNAL SLOT (timelineLevel), bypassing the
+      // prototype `timeline` setter (round-25): assigning through the JS
+      // setter fired the preload's prototype seek trap DURING construction,
+      // which host-paused the animation before the constructor/animate wraps
+      // ever ran — deleting those wraps still passed. The native constructor
+      // sets its internal timeline slot without invoking the JS setter, and
+      // the fake must too, so the wraps are the only pausers at creation.
+      if (args.length > 1) this.timelineLevel = args[1];
     }
     pause() { this.playState = 'paused'; }
     play() { this.playState = 'running'; }
@@ -525,6 +671,93 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
       if (key === 'src') this.srcLevel = '';
       return attr;
     }
+    // toggleAttribute + attributes NamedNodeMap on <source> (round-25, Media
+    // twin): the preload wraps sourceProto.toggleAttribute, so it must exist
+    // here for that wrap to install/execute.
+    private attrMapInstance: FakeNamedNodeMap | null = null;
+    get attributes() {
+      if (!this.attrMapInstance) this.attrMapInstance = new FakeNamedNodeMap(this);
+      return this.attrMapInstance;
+    }
+    toggleAttribute(name: string, force?: boolean) {
+      const key = String(name).toLowerCase();
+      const present = this.attrs.has(key);
+      const want = force === undefined ? !present : Boolean(force);
+      if (want && !present) {
+        this.attrNodes.set(key, { name: key, value: '', ownerElement: this });
+        this.attrs.set(key, '');
+        if (key === 'src') this.srcLevel = '';
+      } else if (!want && present) {
+        const prevNode = this.attrNodes.get(key);
+        if (prevNode) { try { (prevNode as { ownerElement?: unknown }).ownerElement = null; } catch {} this.attrNodes.delete(key); }
+        this.attrs.delete(key);
+        if (key === 'src') this.srcLevel = '';
+      }
+      return want;
+    }
+    _namedSetItem(attr: FakeAttrLike) {
+      const key = String(attr.name).toLowerCase().split(':').pop()!;
+      if (attr.ownerElement != null && attr.ownerElement !== this) {
+        throw new Error(`Failed to execute 'setNamedItem' on 'Element': attribute '${key}' is already in use`);
+      }
+      const prevNode = this.attrNodes.get(key);
+      if (prevNode && prevNode !== attr) { try { (prevNode as { ownerElement?: unknown }).ownerElement = null; } catch {} }
+      this.attrNodes.set(key, attr);
+      try { attr.ownerElement = this; } catch {}
+      this.attrs.set(key, String(attr.value));
+      if (key === 'src') this.srcLevel = String(attr.value);
+      return prevNode ?? null;
+    }
+    _namedRemoveItem(name: string) {
+      const key = String(name).toLowerCase().split(':').pop()!;
+      const node = this.attrNodes.get(key) as FakeAttrLike | undefined;
+      if (!node) throw new Error(`Failed to execute 'removeNamedItem' on 'Element': attribute '${key}' is not found`);
+      this.attrNodes.delete(key);
+      try { node.ownerElement = null; } catch {}
+      this.attrs.delete(key);
+      if (key === 'src') this.srcLevel = '';
+      return node;
+    }
+    _namedSetItemNS(namespace: string | null, attr: FakeAttrLike) {
+      const ns = namespace ? String(namespace) : null;
+      const attrNs = attr.namespace ? String(attr.namespace) : null;
+      if (attrNs !== ns) throw new Error(`Failed to execute 'setNamedItemNS' on 'Element': attribute namespace mismatch`);
+      if (ns !== null) {
+        const key = String(attr.name).toLowerCase().split(':').pop()!;
+        const nsKey = `${ns}|${key}`;
+        const prevNode = this.nsAttrNodes.get(nsKey);
+        if (prevNode && prevNode !== attr) { try { (prevNode as { ownerElement?: unknown }).ownerElement = null; } catch {} }
+        this.nsAttrNodes.set(nsKey, attr);
+        try { attr.ownerElement = this; } catch {}
+        this.nsAttrs.set(nsKey, String(attr.value));
+        return prevNode ?? null;
+      }
+      return this._namedSetItem(attr);
+    }
+    _namedRemoveItemNS(namespace: string | null, name: string) {
+      const ns = namespace ? String(namespace) : null;
+      if (ns !== null) {
+        const key = String(name).toLowerCase().split(':').pop()!;
+        const nsKey = `${ns}|${key}`;
+        const node = this.nsAttrNodes.get(nsKey);
+        if (!node) throw new Error(`Failed to execute 'removeNamedItemNS' on 'Element': attribute '${key}' is not found`);
+        this.nsAttrNodes.delete(nsKey);
+        try { (node as { ownerElement?: unknown }).ownerElement = null; } catch {}
+        this.nsAttrs.delete(nsKey);
+        return node;
+      }
+      return this._namedRemoveItem(name);
+    }
+    _namedGetItem(name: string) {
+      return this.attrNodes.get(String(name).toLowerCase().split(':').pop()!) ?? null;
+    }
+    _namedGetItemNS(namespace: string | null, name: string) {
+      const key = String(name).toLowerCase().split(':').pop()!;
+      const ns = namespace ? String(namespace) : null;
+      return (ns !== null ? this.nsAttrNodes.get(`${ns}|${key}`) : this.attrNodes.get(key)) ?? null;
+    }
+    _namedLength() { return this.attrNodes.size + this.nsAttrNodes.size; }
+    _namedItem(index: number) { return [...this.attrNodes.values(), ...this.nsAttrNodes.values()][index] ?? null; }
     // NS-form attribute resets on <source> (round-22; namespace
     // fidelity round-23 #98), mirroring Media: foreign namespaces never
     // reflect into src; node attachment is tracked per (ns, local).
@@ -570,7 +803,19 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
         this.nsAttrs.set(nsKey, String(attr.value));
         return prevNode ?? null;
       }
-      return this.setAttributeNode(attr);
+      // Null-ns NATIVELY on own storage (round-25, Media twin): delegating to
+      // the WRAPPED setAttributeNode would mask a deleted NodeNS wrap.
+      const key = String(attr.name).toLowerCase().split(':').pop()!;
+      if (attr.ownerElement != null && attr.ownerElement !== this) {
+        throw new Error(`Failed to execute 'setAttributeNodeNS' on 'Element': attribute '${key}' is already in use`);
+      }
+      const prevNode = this.attrNodes.get(key);
+      if (prevNode && prevNode !== attr) { try { (prevNode as { ownerElement?: unknown }).ownerElement = null; } catch {} }
+      this.attrNodes.set(key, attr);
+      try { attr.ownerElement = this; } catch {}
+      this.attrs.set(key, String(attr.value));
+      if (key === 'src') this.srcLevel = String(attr.value);
+      return prevNode ?? null;
     }
     removeAttributeNodeNS(namespace: string | null, localName: string) {
       const key = String(localName).toLowerCase().split(':').pop()!;
@@ -584,9 +829,16 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
         this.nsAttrs.delete(nsKey);
         return node;
       }
-      const node = this.attrNodes.get(key);
-      if (!node) throw new Error(`Failed to execute 'removeAttributeNodeNS' on 'Element': attribute '${key}' is not associated with this element`);
-      return this.removeAttributeNode(node as { name: string; value?: string; ownerElement?: unknown });
+      // Null-ns natively (round-25): never the WRAPPED removeAttributeNode.
+      const node = this.attrNodes.get(key) as { name: string; value?: string; ownerElement?: unknown } | undefined;
+      if (!node || (node.ownerElement != null && node.ownerElement !== this)) {
+        throw new Error(`Failed to execute 'removeAttributeNodeNS' on 'Element': attribute '${key}' is not associated with this element`);
+      }
+      this.attrNodes.delete(key);
+      try { node.ownerElement = null; } catch {}
+      this.attrs.delete(key);
+      if (key === 'src') this.srcLevel = '';
+      return node;
     }
   }
   // Captured MutationObserver instances: the preload constructs one to scan
@@ -745,6 +997,14 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
     },
     children: rootChildren,
   };
+  const clock = { t: 0, now() { return this.t; } };
+  // Fake DocumentTimeline (round-25): a PROTOTYPE currentTime getter riding
+  // the real performance clock, like the platform object. Without it the
+  // preload's document.timeline.currentTime remap (which looks the getter
+  // up on the timeline's prototype) could never execute in this harness.
+  class FakeDocumentTimeline {
+    get currentTime(): number { return clock.t; }
+  }
   // Captured document listeners: tests dispatch real play/animationstart/
   // transitionrun events through the handlers the preload registered.
   // The capture flag is RECORDED (the preload registers these in capture
@@ -781,6 +1041,7 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
       return [playing, idle];
     },
     documentElement: root,
+    timeline: new FakeDocumentTimeline(),
   };
   if (opts.nullDocumentElement) {
     // Document-start injection before the parser creates <html>: the
@@ -788,7 +1049,6 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
     // defer (MutationObserver on document + DOMContentLoaded backstop).
     (document as { documentElement: unknown }).documentElement = null;
   }
-  const clock = { t: 0, now() { return this.t; } };
   const wall = { t: 1_700_000_000_000 };
   const date = { now: () => wall.t };
   // Optional real-constructor sandbox members, fresh per page() call so the
@@ -1983,6 +2243,24 @@ it('WAAPI-created animations while paused are host-tracked at creation, and a pa
   expect(Object.hasOwn(pagePaused, 'pause')).toBe(false);
   expect(Object.hasOwn(control, 'pause')).toBe(false);
   expect(control.pause).toBe(p.FakeAnimation.prototype.pause);
+  // No-timeline-arg leg (round-25): animate() called WITHOUT any timeline
+  // argument (single-arg and options-only forms) while paused at host rate 2
+  // must still be host-paused + rate-synced at creation by the animate wrap
+  // alone — the fake's constructor no longer fires the timeline setter trap
+  // during construction, so a deleted animate wrap leaves these RUNNING at
+  // rate 1. (The fake's internal plumbing passes `undefined` as the timeline
+  // slot; that must not reintroduce the construction-time trap.)
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 });
+  win.__truongpaper_set_paused(true);
+  const noArg = el.animate({});
+  expect(noArg.playState).toBe('paused');
+  expect(noArg.playbackRate).toBe(2);
+  const bare = el.animate();
+  expect(bare.playState).toBe('paused');
+  expect(bare.playbackRate).toBe(2);
+  win.__truongpaper_set_paused(false);
+  expect(noArg.playState).toBe('running');
+  expect(bare.playState).toBe('running');
 });
 
 it('direct Animation play()/reverse() while paused re-pauses and rate-syncs', () => {
@@ -2262,48 +2540,46 @@ it('prototype-level seek traps isolated: a NEVER-SWEPT animation (no per-instanc
   const p = page();
   const { win } = p;
   win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 });
-  // Obtained without any wrap/sweep: constructed directly, never in
-  // document.getAnimations(), never el.animate()'d.
-  const stray = new p.FakeAnimation();
-  expect(stray.playState).toBe('running');
   win.__truongpaper_set_paused(true);
-  // The pause sweep cannot reach it (not collected): still running,
-  // and NO per-instance traps exist on it.
-  expect(stray.playState).toBe('running');
-  expect(Object.hasOwn(stray, 'currentTime')).toBe(false);
-  expect(Object.hasOwn(stray, 'startTime')).toBe(false);
-  expect(Object.hasOwn(stray, 'timeline')).toBe(false);
-  // A seek assignment restarts it natively — only the PROTOTYPE-level
-  // trap (installed at preload load) can catch it: re-pause + rate-sync.
-  stray.currentTime = 4200;
-  expect(stray.currentTime).toBe(4200); // native seek landed
-  expect(stray.playState).toBe('paused');
-  expect(stray.playbackRate).toBe(2);
-  // startTime/timeline assignments likewise (reset to running first via
-  // the native play(), which is not the mechanism under test here).
-  stray.play();
-  stray.startTime = 250;
-  expect(stray.startTime).toBe(250); // native assignment landed
-  expect(stray.playState).toBe('paused');
-  expect(stray.playbackRate).toBe(2);
-  // NOTE: the first caught seek calls hostPauseAnimation, which NOW
-  // installs per-instance traps (composition) — so hasOwn can no longer
-  // distinguish the mechanisms after that point. The isolation proof is
-  // the hasOwn===false precondition BEFORE the first seek (above): the
-  // prototype trap caught a never-swept animation with no traps at all.
-  stray.play();
-  stray.playbackRate = 7; // prototype rate trap re-syncs at once while paused
+  // Each prototype trap gets a FRESH never-swept element (round-25): the
+  // first caught seek installs PER-INSTANCE traps via hostPauseAnimation,
+  // which would contaminate later legs on the same element — a deleted
+  // prototype startTime/timeline trap would still pass behind the instance
+  // traps installed by the currentTime leg. Fresh element + hasOwn===false
+  // precondition per leg isolates THIS prototype trap as the only catcher.
+  const makeStray = () => {
+    const stray = new p.FakeAnimation();
+    expect(stray.playState).toBe('running'); // pause sweep cannot reach it
+    expect(Object.hasOwn(stray, 'currentTime')).toBe(false);
+    expect(Object.hasOwn(stray, 'startTime')).toBe(false);
+    expect(Object.hasOwn(stray, 'timeline')).toBe(false);
+    return stray;
+  };
+  // Leg 1 — currentTime prototype trap.
+  const ctStray = makeStray();
+  ctStray.currentTime = 4200;
+  expect(ctStray.currentTime).toBe(4200); // native seek landed
+  expect(ctStray.playState).toBe('paused');
+  expect(ctStray.playbackRate).toBe(2);
+  // Leg 2 — startTime prototype trap, isolated on a fresh element.
+  const stStray = makeStray();
+  stStray.startTime = 250;
+  expect(stStray.startTime).toBe(250); // native assignment landed
+  expect(stStray.playState).toBe('paused');
+  expect(stStray.playbackRate).toBe(2);
+  // Leg 3 — timeline prototype trap, isolated on a fresh element.
+  const tlStray = makeStray();
   const timeline = { currentTime: 0 };
-  stray.timeline = timeline;
-  expect(stray.timeline).toBe(timeline); // native assignment landed
-  expect(stray.playState).toBe('paused');
-  expect(stray.playbackRate).toBe(2);
-  // Unpaused assignments pass through untouched (no re-pause).
+  tlStray.timeline = timeline;
+  expect(tlStray.timeline).toBe(timeline); // native assignment landed
+  expect(tlStray.playState).toBe('paused');
+  expect(tlStray.playbackRate).toBe(2);
+  // Unpaused assignments pass through untouched (no re-pause), fresh element.
   win.__truongpaper_set_paused(false);
-  stray.play();
-  stray.currentTime = 99;
-  expect(stray.currentTime).toBe(99);
-  expect(stray.playState).toBe('running');
+  const freeStray = makeStray();
+  freeStray.currentTime = 99;
+  expect(freeStray.currentTime).toBe(99);
+  expect(freeStray.playState).toBe('running');
 });
 
 it('prototype seek-trap REVEAL exemption: a truongpaper-reveal stray seek while host-paused is NOT re-paused/rate-synced', () => {
@@ -3384,6 +3660,27 @@ it('freezes performance.now and Date.now during pause and resumes from the same 
   wall.t = start + 1700;
   expect(clock.now()).toBe(1300);
   expect(date.now()).toBe(start + 1300);
+});
+
+it('round-25: document.timeline.currentTime reads through the scaled, frozen page clock', () => {
+  const p = page();
+  const { win, clock } = p;
+  const timeline = p.document.timeline as { currentTime: number | null };
+  clock.t = 100;
+  expect(timeline.currentTime).toBe(100);
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 });
+  clock.t = 600;
+  // Scaled: native 600 reads as page time 1100 (twin of the performance.now pin).
+  expect(timeline.currentTime).toBe(1100);
+  expect(clock.now()).toBe(1100);
+  // Frozen while paused even as the native timeline advances far ahead.
+  win.__truongpaper_set_paused(true);
+  clock.t = 1600;
+  expect(timeline.currentTime).toBe(1100);
+  // Thaw resumes from the frozen offset at the scaled rate (no jump).
+  win.__truongpaper_set_paused(false);
+  clock.t = 1700;
+  expect(timeline.currentTime).toBe(1300);
 });
 
 it('routes new Date() and Event.timeStamp through the scaled, frozen page clock', () => {
@@ -5306,6 +5603,111 @@ it('round-24: detached-withdrawal at NS/attr reset sites while detached+unpaused
   source.parentNode = playing;
   source.setAttributeNS(null, 'src', 'source-ns-detached.mp4');
   expect(source.src).toBe('source-ns-detached.mp4');
+  reinsert();
+  expect(playing.paused).toBe(true); // NOT played
+});
+
+it('round-25: toggleAttribute + NamedNodeMap resource resets (media and <source>) discard the deferred play while paused and withdraw detached parks', async () => {
+  const p = page();
+  const { win, idle, playing } = p;
+  // Leg A — media toggleAttribute('src') while paused discards.
+  win.__truongpaper_set_paused(true);
+  await idle.play();
+  await playing.play();
+  expect(idle.toggleAttribute('src')).toBe(true); // adds src=""
+  expect(idle.src).toBe('');
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(true); // NOT replayed
+  expect(playing.paused).toBe(false); // control replayed
+  // Leg B — media toggleAttribute('srcObject') while paused discards.
+  win.__truongpaper_set_paused(true);
+  await idle.play();
+  idle.toggleAttribute('srcObject');
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(true); // NOT replayed
+  // Leg C — <source> toggleAttribute('src') resets its parent media.
+  const source = new p.FakeSourceElement();
+  source.parentNode = idle;
+  win.__truongpaper_set_paused(true);
+  await idle.play();
+  await playing.play();
+  source.toggleAttribute('src');
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(true); // NOT replayed
+  expect(playing.paused).toBe(false); // control replayed
+  // Leg D — media attributes.setNamedItem(src node) while paused discards
+  // (the map wrap installs at track time, i.e. the deferred play above).
+  win.__truongpaper_set_paused(true);
+  await idle.play();
+  await playing.play();
+  const mapNode = new p.FakeAttr('src', 'map-set.mp4');
+  const replaced = idle.attributes.setNamedItem(mapNode) as { ownerElement?: unknown } | null;
+  expect(mapNode.ownerElement).toBe(idle);
+  expect(replaced?.ownerElement).toBeNull(); // the toggle-created node was replaced/detached
+  expect(idle.src).toBe('map-set.mp4');
+  expect(idle.getAttribute('src')).toBe('map-set.mp4');
+  expect(idle.attributes.getNamedItem('src')).toBe(mapNode);
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(true); // NOT replayed
+  expect(playing.paused).toBe(false); // control replayed
+  // Leg E — media attributes.removeNamedItem('src') while paused discards.
+  win.__truongpaper_set_paused(true);
+  await idle.play();
+  const removed = idle.attributes.removeNamedItem('src');
+  expect(removed).toBe(mapNode);
+  expect(mapNode.ownerElement).toBeNull();
+  expect(idle.src).toBe('');
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(true); // NOT replayed
+  // Leg F — media attributes.setNamedItemNS(null, src node) discards.
+  win.__truongpaper_set_paused(true);
+  await idle.play();
+  await playing.play();
+  idle.attributes.setNamedItemNS(null, new p.FakeAttr('src', 'map-ns-set.mp4'));
+  expect(idle.src).toBe('map-ns-set.mp4');
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(true); // NOT replayed
+  expect(playing.paused).toBe(false); // control replayed
+  // Leg G — media attributes.removeNamedItemNS(null, 'src') discards.
+  win.__truongpaper_set_paused(true);
+  await idle.play();
+  idle.attributes.removeNamedItemNS(null, 'src');
+  expect(idle.src).toBe('');
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(true); // NOT replayed
+  // Leg H — unrelated toggle/map mutations are NOT resource resets.
+  win.__truongpaper_set_paused(true);
+  await idle.play();
+  idle.toggleAttribute('poster');
+  idle.attributes.setNamedItem(new p.FakeAttr('poster', 'p.png'));
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(false); // replayed
+  // Detached+unpaused twins: a toggle/map reset withdraws the detached park.
+  const observer = p.mutationObservers[0];
+  const fireRecords = (records: unknown[]) => observer.cb(records as never);
+  const parkDetachedResume = async () => {
+    await playing.play();
+    expect(playing.paused).toBe(false);
+    win.__truongpaper_set_paused(true);
+    expect(playing.paused).toBe(true);
+    playing.isConnected = false;
+    fireRecords([{ target: p.root, removedNodes: [playing], addedNodes: [] }]);
+    win.__truongpaper_set_paused(false);
+    expect(playing.paused).toBe(true); // park kept through thaw
+  };
+  const reinsert = () => {
+    playing.isConnected = true;
+    fireRecords([{ target: p.root, addedNodes: [playing], removedNodes: [] }]);
+  };
+  // Leg I — toggleAttribute('src') while detached+unpaused.
+  await parkDetachedResume();
+  playing.toggleAttribute('src');
+  reinsert();
+  expect(playing.paused).toBe(true); // NOT played
+  // Leg J — attributes.setNamedItem(src) while detached+unpaused.
+  await parkDetachedResume();
+  playing.attributes.setNamedItem(new p.FakeAttr('src', 'map-detached.mp4'));
+  expect(playing.src).toBe('map-detached.mp4');
   reinsert();
   expect(playing.paused).toBe(true); // NOT played
 });

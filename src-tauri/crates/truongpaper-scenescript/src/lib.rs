@@ -83,11 +83,18 @@ pub const SCENESCRIPT_BOOTSTRAP_JS: &str = r#"
     const __MathAbs = Math.abs, __MathCeil = Math.ceil, __MathFloor = Math.floor, __MathMax = Math.max, __MathMin = Math.min, __MathRound = Math.round, __MathSign = Math.sign, __MathHypot = Math.hypot, __MathAtan2 = Math.atan2, __MathCos = Math.cos, __MathSin = Math.sin, __MathPI = Math.PI;
     const __ObjectFreeze = Object.freeze, __ObjectDefineProperty = Object.defineProperty, __ObjectAssign = Object.assign, __ObjectKeys = Object.keys, __ObjectValues = Object.values, __ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor, __ObjectGetOwnPropertyNames = Object.getOwnPropertyNames;
     const __ArrayCtor = Array, __ArrayFrom = Array.from;
+    // NaN counts as a missing component and takes the same fallback the
+    // omitted-token/nullish case takes (matching the `|| 0` coercion the
+    // `x`/object/numeric paths apply to NaN): an invalid y/z/w string token
+    // (`Number('abc')`) or a NaN Vec4 `w` must not propagate NaN while the
+    // sibling components fall back. Infinity is not NaN and is kept, like
+    // the `p[0] || 0` x path keeps it.
+    const __vecFallback = (v, fallback) => (v === undefined || v === null || v !== v ? fallback : v);
 class Vec2 {
     constructor(x = 0, y = x) {
         if (typeof x === 'string') {
             const p = x.trim().split(/\s+/).map(__NumberFn);
-            this.x = p[0] || 0; this.y = p[1] ?? this.x;
+            this.x = p[0] || 0; this.y = __vecFallback(p[1], this.x);
         } else if (x && typeof x === 'object') {
             this.x = x.x || 0; this.y = x.y || 0;
         } else {
@@ -111,7 +118,7 @@ class Vec3 {
     constructor(x = 0, y = x, z = x) {
         if (typeof x === 'string') {
             const p = x.trim().split(/\s+/).map(__NumberFn);
-            this.x = p[0] || 0; this.y = p[1] ?? this.x; this.z = p[2] ?? 0;
+            this.x = p[0] || 0; this.y = __vecFallback(p[1], this.x); this.z = __vecFallback(p[2], 0);
         } else if (x && typeof x === 'object') {
             this.x = x.x || 0; this.y = x.y || 0; this.z = x.z || 0;
         } else {
@@ -148,9 +155,9 @@ class Vec4 {
     constructor(x = 0, y = x, z = x, w = 1) {
         if (typeof x === 'string') {
             const p = x.trim().split(/\s+/).map(__NumberFn);
-            this.x = p[0] || 0; this.y = p[1] ?? this.x; this.z = p[2] ?? 0; this.w = p[3] ?? 1;
+            this.x = p[0] || 0; this.y = __vecFallback(p[1], this.x); this.z = __vecFallback(p[2], 0); this.w = __vecFallback(p[3], 1);
         } else if (x && typeof x === 'object') {
-            this.x = x.x || 0; this.y = x.y || 0; this.z = x.z || 0; this.w = x.w ?? 1;
+            this.x = x.x || 0; this.y = x.y || 0; this.z = x.z || 0; this.w = __vecFallback(x.w, 1);
         } else {
             this.x = __NumberFn(x) || 0; this.y = __NumberFn(y) || 0;
             this.z = __NumberFn(z) || 0; this.w = __NumberFn(w) || 0;
@@ -453,12 +460,19 @@ globalThis.__WEColor = {
     let __engineObj = globalThis.engine;
     const __origPromiseThen =
         typeof Promise !== 'undefined' && Promise.prototype ? Promise.prototype.then : undefined;
-    const store = {};
+    // Null-prototype backing store: a plain `{}` leaks the prototype chain
+    // into this API (a missing `toString`/`__proto__`/`constructor` reads
+    // back an inherited member instead of "absent", and `set('__proto__', v)`
+    // would replace the store's prototype instead of storing a value). On a
+    // null-prototype object `__proto__` is an ordinary own key, writes go
+    // through defineProperty (no setter exists to hijack), and reads are
+    // own-property guarded.
+    const store = __objCreate(null);
     globalThis.localStorage = {
-        get(k) { return store[k]; },
-        set(k, v) { store[k] = v; },
-        getItem(k) { return k in store ? store[k] : null; },
-        setItem(k, v) { store[k] = __StringFn(v); },
+        get(k) { return __objGetOwnPropertyDescriptor(store, k) !== undefined ? store[k] : undefined; },
+        set(k, v) { __objDefineProperty(store, k, { value: v, writable: true, enumerable: true, configurable: true }); },
+        getItem(k) { const d = __objGetOwnPropertyDescriptor(store, k); return d !== undefined ? d.value : null; },
+        setItem(k, v) { __objDefineProperty(store, k, { value: __StringFn(v), writable: true, enumerable: true, configurable: true }); },
         removeItem(k) { delete store[k]; },
         clear() { for (const k of __objKeys(store)) delete store[k]; },
     };
@@ -3299,7 +3313,16 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             for (let i = 0; i < 16; i++) nums.push(tmp[i]);
             strs.push(sanitizeLoneSurrogates(name), text);
             } catch (err) {
-                __log('error', `[host] collect of layer ${k} failed: ${safeStr(err)}`);
+                // Logging here must never throw: `k` is a script-controlled
+                // registry key and may hold a lone surrogate (valid JS,
+                // invalid UTF-8 for the strict Rust `__log` String
+                // parameter). Interpolating it raw made the `__log`
+                // conversion throw INSIDE this catch, aborting the whole
+                // collect (and every frame) before the strike logic below
+                // could run or disable the wedger. `safeStr` replaces lone
+                // surrogates and never throws, and the call is wrapped so
+                // no logging failure can escape the handler.
+                try { __log('error', `[host] collect of layer ${safeStr(k)} failed: ${safeStr(err)}`); } catch {}
                 // Strike the resolved owner; a failure before owner
                 // resolution strikes the prefix candidate; an OWNERLESS
                 // failure (owner resolved to none) is unattributed: skip
@@ -3557,7 +3580,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
                 remember(name, l);
                 if (attrOwner !== undefined && !__arrIncludes(ranClean, attrOwner)) ranClean.push(attrOwner);
             } catch (err) {
-                __log('error', `[host] sync of layer ${name} failed: ${safeStr(err)}`);
+                try { __log('error', `[host] sync of layer ${safeStr(name)} failed: ${safeStr(err)}`); } catch {}
                 // A tracked layer wedger (the slot that froze/wedged this
                 // layer object, possibly a different slot that obtained it
                 // via getLayer) absorbs the strike — the owner is the victim.
@@ -4459,7 +4482,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
                 completed = true;
             } catch (err) {
                 if (attrOwner !== undefined) throw err;
-                __log('error', `[host] layer_states read of ownerless layer ${k} failed: ${safeStr(err)}`);
+                try { __log('error', `[host] layer_states read of ownerless layer ${safeStr(k)} failed: ${safeStr(err)}`); } catch {}
             } finally {
                 if (completed || attrOwner === undefined) g.__setCurSlot(__tk, undefined);
             }
@@ -4528,6 +4551,57 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         knownGhostNames: new __Set(knownGhostNames),
         lastGhostScanObj, lastGhostScanCount, lastGhostScanFirst, lastGhostScanLast, lastGhostScanKeys,
     });
+    // Defensive copy of a registration snapshot (round-25): the snapshot's
+    // maps/sets/array and its per-layer wedge records must never be shared
+    // with anything script-reachable. The pending record kept this snapshot
+    // object (and `registrationRollback` aliased the very same one), and the
+    // module preamble bound the live pending record as `__pendingReg`, so
+    // module/init code could clear/rewrite `holderSnap.layerWedgers` (or a
+    // wedge record's `wedger`), replace `holderSnap`/`thisLayer`/`store`,
+    // or forge `timersOffWasOff` — poisoning the rollback attribution this
+    // snapshot exists to guarantee. Copies are made both for the rollback
+    // record (pending and rollback no longer alias) and for every value
+    // handed to script code (see `__peekPendingRegistration`); wedge
+    // records are re-created field by field, not shared.
+    const cloneRegistrationSnap = (snap) => {
+        if (!snap) return snap;
+        const clonedWedgers = new __Map();
+        try {
+            for (const [n, rec] of __reflectApply(__MapProtoEntries, snap.layerWedgers, [])) {
+                const recCopy = rec && (typeof rec === 'object' || typeof rec === 'function')
+                    ? { obj: rec.obj, healthy: rec.healthy, wedger: rec.wedger }
+                    : rec;
+                __mapSet(clonedWedgers, n, recCopy);
+            }
+        } catch {}
+        let scanKeysCopy = snap.lastGhostScanKeys;
+        try {
+            if (__arrIsArray(scanKeysCopy)) {
+                const copied = new __Arr();
+                for (const v of scanKeysCopy) copied.push(v);
+                scanKeysCopy = copied;
+            }
+        } catch {}
+        return {
+            userPropsHealthy: snap.userPropsHealthy,
+            userPropsWedger: snap.userPropsWedger,
+            userPropsCanonical: snap.userPropsCanonical,
+            parentsHealthy: snap.parentsHealthy,
+            parentsWedger: snap.parentsWedger,
+            parentsCanonical: snap.parentsCanonical,
+            layersHealthy: snap.layersHealthy,
+            layersWedger: snap.layersWedger,
+            layersCanonical: snap.layersCanonical,
+            layerWedgers: clonedWedgers,
+            ghostCreators: new __Map(snap.ghostCreators),
+            knownGhostNames: new __Set(snap.knownGhostNames),
+            lastGhostScanObj: snap.lastGhostScanObj,
+            lastGhostScanCount: snap.lastGhostScanCount,
+            lastGhostScanFirst: snap.lastGhostScanFirst,
+            lastGhostScanLast: snap.lastGhostScanLast,
+            lastGhostScanKeys: scanKeysCopy,
+        };
+    };
     const restoreRegistrationSnap = (snap) => {
         if (!snap) return;
         userPropsHealthy = snap.userPropsHealthy;
@@ -4628,14 +4702,52 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
                 prevValue: __mapGet(slotValues, slotKey),
                 wasDisabled: __setHas(disabledSet, slotKey),
                 wasOffender: __setHas(ghostOffenders, slotKey),
-                holderSnap,
+                // Independent copy (round-25): the rollback snapshot must
+                // not alias the pending record's snapshot, so no mutation
+                // of one can poison the guaranteed raw restore.
+                holderSnap: cloneRegistrationSnap(holderSnap),
             };
         }
         g.__setCurSlot(__tk, slotKey);
         return true;
     };
     g.__peekPendingRegistration = function (tk) {
-        return tk === __tk ? pendingRegistration : undefined;
+        if (tk !== __tk || !pendingRegistration) return undefined;
+        // Script-visible snapshot ONLY (round-25): the module preamble
+        // binds this return value as `__pendingReg` in module scope, where
+        // module/init code can reach it. Handing out the live pending
+        // record exposed `holderSnap`'s maps, `store`, `thisLayer` and
+        // `timersOffWasOff` as host records script code could rewrite to
+        // poison rollback attribution or forge slot bindings. Every read
+        // now returns a fresh, frozen shallow copy whose `holderSnap` is a
+        // defensive deep-enough clone (new maps/set/array and re-created
+        // wedge records) and whose `store` is a detached copy, so script
+        // mutations land on throwaway copies and can never reach the host
+        // records the failure paths restore from. `thisLayer` and
+        // `createScriptProperties` are the intended script-facing
+        // references themselves (the layer object scripts legitimately
+        // write through, and the property-builder factory whose writes go
+        // to the host store by design); reassigning them on the frozen
+        // copy no longer rebinds anything host-side.
+        const storeCopy = {};
+        try {
+            const srcStore = pendingRegistration.store;
+            if (srcStore && (typeof srcStore === 'object' || typeof srcStore === 'function')) {
+                for (const key of __objKeys(srcStore)) {
+                    __objDefineProperty(storeCopy, key, { value: own(srcStore, key), writable: true, enumerable: true, configurable: true });
+                }
+            }
+        } catch {}
+        const holderSnapCopy = pendingRegistration.holderSnap
+            ? __objFreeze(cloneRegistrationSnap(pendingRegistration.holderSnap))
+            : pendingRegistration.holderSnap;
+        return __objFreeze({
+            thisLayer: pendingRegistration.thisLayer,
+            createScriptProperties: pendingRegistration.createScriptProperties,
+            store: storeCopy,
+            timersOffWasOff: pendingRegistration.timersOffWasOff,
+            holderSnap: holderSnapCopy,
+        });
     };
     g.__clearPendingRegistration = function (tk) {
         if (tk !== __tk) return;
@@ -5989,7 +6101,9 @@ fn we_module_source(name: &str) -> Option<&'static str> {
 /// peeks the closure-private pending registration (set by `__beginRegistration`
 /// right before) via the token-guarded `__peekPendingRegistration` — never a
 /// plain `globalThis.__cur` global a script could poison between load and
-/// registration. The namespace object stays in Rust hands (never a `__ns`
+/// registration. The peek returns a frozen defensive copy (round-25), so the
+/// script-visible `__pendingReg` binding can never be used to rewrite the
+/// host pending/rollback records. The namespace object stays in Rust hands (never a `__ns`
 /// global) and is handed straight to `__finishRegistration`.
 fn load_script_module<'js>(
     ctx: &Ctx<'js>,

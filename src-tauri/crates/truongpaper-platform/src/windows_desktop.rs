@@ -500,17 +500,44 @@ fn progman_is_raised_layered_proven() -> Option<bool> {
     }
 }
 
+/// The *true* parent of `hwnd`, or `None` when it is a top-level window.
+/// `GetParent` (and `GWLP_HWNDPARENT`) return the *owner* for an owned
+/// top-level `WS_POPUP` window, not a parent: only a `WS_CHILD` window has
+/// a true parent (read back via `GWLP_HWNDPARENT`, falling back to
+/// `GetParent`), while a top-level window's `GW_OWNER` is an owner, so it
+/// has no parent to restore to or to map rects against. Treating the
+/// owner as a parent stranded a rolled-back window as a child of its
+/// owner and shifted rect mapping by the owner's origin.
+///
+/// # Safety
+/// Read-only queries accepting any handle value.
+pub(crate) unsafe fn true_window_parent(hwnd: HWND) -> Option<HWND> {
+    if hwnd.0.is_null() {
+        return None;
+    }
+    let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+    if style & WS_CHILD.0 == 0 {
+        // Top-level (owned or unowned): `GWLP_HWNDPARENT`/`GetParent`
+        // would report the `GW_OWNER` owner here, which is not a parent.
+        return None;
+    }
+    let parent_ptr = GetWindowLongPtrW(hwnd, GWLP_HWNDPARENT);
+    if parent_ptr != 0 {
+        return Some(HWND(parent_ptr as *mut std::ffi::c_void));
+    }
+    GetParent(hwnd).ok().filter(|p| !p.0.is_null())
+}
+
 /// Read-only check used by fast paths: is `hwnd` a child of a desktop parent
 /// (`Progman` on 24H2 with correct DefView/`WorkerW` sibling order, or a classic
 /// `WorkerW`)? Any other parent (including an owner reached past a top-level
 /// window) is not the desktop parent.
 pub(crate) unsafe fn desktop_parent_order_ok(hwnd: HWND) -> bool {
-    let Ok(parent) = GetParent(hwnd) else {
+    // True parent only: an owned top-level window's owner (returned by
+    // `GetParent`) is not a desktop parent.
+    let Some(parent) = true_window_parent(hwnd) else {
         return false;
     };
-    if parent.0.is_null() {
-        return false;
-    }
     if window_class_is(parent, "WorkerW") {
         // On 24H2+ (Progman raised/layered) the required desktop parent is
         // Progman itself and WorkerW is its child — a WorkerW parent there is
@@ -568,7 +595,11 @@ pub unsafe fn attach_hwnd_to_desktop(
     // child-styled, unparented window believed attached.
     let orig_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
     let orig_ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-    let orig_parent = GetParent(hwnd).ok().filter(|p| !p.0.is_null());
+    // True parent only: `GetParent` on an owned top-level `WS_POPUP`
+    // returns its owner, and restoring that with `SetParent(owner)`
+    // would strand the window as a child of its owner instead of
+    // top-level (with the original top-level styles restored on top).
+    let orig_parent = true_window_parent(hwnd);
     // The window preceding `hwnd` in its original parent's (or the top-level)
     // z-order, so rollback can restore the insert-after position, not just the
     // parent/styles/rect.
@@ -593,7 +624,10 @@ pub unsafe fn attach_hwnd_to_desktop(
                     std::thread::sleep(std::time::Duration::from_millis(u64::from(attempt) * 10));
                 }
                 let _ = SetParent(hwnd, target);
-                let actual = GetParent(hwnd).ok().filter(|p| !p.0.is_null());
+                // Verify against the true parent, not `GetParent`: a
+                // detached owned top-level window reports its owner via
+                // `GetParent`, which would never read back as `None`.
+                let actual = true_window_parent(hwnd);
                 if actual == target {
                     return true;
                 }
@@ -731,14 +765,14 @@ pub unsafe fn attach_hwnd_to_desktop(
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         order_ok = raised_order_ok(desktop.shell_dll_defview, hwnd, desktop.worker_w);
-        let parent_ok = GetParent(hwnd).is_ok_and(|p| p == desktop.progman);
+        let parent_ok = true_window_parent(hwnd) == Some(desktop.progman);
         let ex_ok = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0 != 0;
         if !parent_ok || !ex_ok || !order_ok {
             return fail(hwnd);
         }
     } else {
         // As on the raised branch: an `Err` here may only mean the previous
-        // parent was NULL (top-level window). The `GetParent` verification
+        // parent was NULL (top-level window). The true-parent verification
         // after the move below is the success criterion.
         let _ = SetParent(hwnd, Some(desktop.worker_w));
         // Top of WorkerW's children, so a re-attached webview sits above a recreated renderer
@@ -757,7 +791,7 @@ pub unsafe fn attach_hwnd_to_desktop(
         {
             return fail(hwnd);
         }
-        if !GetParent(hwnd).is_ok_and(|p| p == desktop.worker_w) {
+        if true_window_parent(hwnd) != Some(desktop.worker_w) {
             return fail(hwnd);
         }
     }
@@ -788,7 +822,7 @@ pub unsafe fn keep_over_monitor(
         } else {
             desktop.worker_w
         };
-        let parent_ok = GetParent(hwnd).is_ok_and(|p| p == target_parent);
+        let parent_ok = true_window_parent(hwnd) == Some(target_parent);
         let mut current = RECT::default();
         let rect_ok = GetWindowRect(hwnd, &mut current).is_ok() && current == monitor_bounds;
         let layered_ok = !desktop.is_raised_layered_desktop
@@ -809,9 +843,12 @@ pub unsafe fn keep_over_monitor(
     if GetWindowRect(hwnd, &mut current).is_err() || current == monitor_bounds {
         return false;
     }
-    let Ok(parent) = GetParent(hwnd) else {
-        return false;
-    };
+    // Map against the TRUE parent only: `GetParent` on an owned top-level
+    // window returns its owner, and mapping screen rects against that
+    // owner shifted the window by the owner's origin. A top-level window
+    // has no parent, so its position is already in screen coordinates
+    // (`MapWindowPoints` from `None` is a no-op) and the rect moves as-is.
+    let true_parent = true_window_parent(hwnd);
     let mut pts = [
         POINT {
             x: monitor_bounds.left,
@@ -822,7 +859,9 @@ pub unsafe fn keep_over_monitor(
             y: monitor_bounds.bottom,
         },
     ];
-    let _ = MapWindowPoints(None, Some(parent), &mut pts);
+    if let Some(parent) = true_parent {
+        let _ = MapWindowPoints(None, Some(parent), &mut pts);
+    }
     SetWindowPos(
         hwnd,
         None,

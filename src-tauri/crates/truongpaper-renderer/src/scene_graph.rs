@@ -1719,7 +1719,8 @@ impl SceneGraph {
         if gif_scene && !perspective && graph.scene.general.orthogonalprojection.auto {
             graph.fit_gif_scene();
         }
-        graph.render_bound_keys = collect_render_bound_keys(&graph.scene, vfs);
+        graph.render_bound_keys =
+            collect_render_bound_keys(&graph.scene, vfs, &graph.raw_object_bounds);
         graph.resolve_particle_overrides();
         if let Some(raw) = &raw {
             graph.collect_animations(raw);
@@ -3188,10 +3189,23 @@ impl SceneGraph {
         else {
             return false;
         };
+        // Match the collision-free encoding first, then a raw constant
+        // name, then the legacy `/`→`_` spelling (staged, so a legacy
+        // slot can never steal a constant the encoded/raw forms name).
         let Some(constant) = pass
             .constantshadervalues
             .keys()
-            .find(|k| k.replace('/', "_") == name)
+            .find(|k| encode_effect_constant_name(k) == name)
+            .or_else(|| {
+                pass.constantshadervalues
+                    .keys()
+                    .find(|k| k.as_str() == name)
+            })
+            .or_else(|| {
+                pass.constantshadervalues
+                    .keys()
+                    .find(|k| k.replace('/', "_") == name)
+            })
             .cloned()
         else {
             return false;
@@ -3532,14 +3546,89 @@ impl SceneGraph {
     }
 }
 
+/// Collision-free slot encoding of an effect-constant name: `_` escapes
+/// to `__`, `/` (the slot-key separator) to `_s` and `.` (the property
+/// field separator) to `_d`, so `a/b` and `a_b` encode distinctly
+/// (`a_sb` / `a__b`) instead of sharing one slot key.
+fn encode_effect_constant_name(constant: &str) -> String {
+    let mut out = String::with_capacity(constant.len());
+    for c in constant.chars() {
+        match c {
+            '_' => out.push_str("__"),
+            '/' => out.push_str("_s"),
+            '.' => out.push_str("_d"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Slot property name of a scripted effect constant: `effect.<effect>.<pass>.<constant>`.
 pub fn effect_constant_property(effect: usize, pass: usize, constant: &str) -> String {
-    format!("effect.{effect}.{pass}.{}", constant.replace('/', "_"))
+    format!(
+        "effect.{effect}.{pass}.{}",
+        encode_effect_constant_name(constant)
+    )
+}
+
+/// Collects every user-property name bound anywhere in a raw bound
+/// form (`{"user": "x", "value": {"user": "y", …}}`, conditional
+/// `{"user": {"name": …, "condition": …}}` included), depth-capped like
+/// `raw_bound`'s binding-chain walk.
+fn collect_raw_bound_user_names(v: &Value, keys: &mut HashSet<String>, depth: usize) {
+    if depth > 32 {
+        return;
+    }
+    match v {
+        Value::Object(entries) => {
+            for (key, val) in entries {
+                if key == "user" {
+                    match val {
+                        Value::String(name) => {
+                            keys.insert(name.clone());
+                        }
+                        Value::Object(user_entries) => {
+                            for (uk, uv) in user_entries {
+                                if uk == "name" {
+                                    if let Value::String(name) = uv {
+                                        keys.insert(name.clone());
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                collect_raw_bound_user_names(val, keys, depth + 1);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_raw_bound_user_names(item, keys, depth + 1);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// User property names used by bindings the renderer bakes into its GPU plans.
-fn collect_render_bound_keys(scene: &SceneFile, vfs: &WeVirtualFileSystem) -> HashSet<String> {
+fn collect_render_bound_keys(
+    scene: &SceneFile,
+    vfs: &WeVirtualFileSystem,
+    raw_object_bounds: &HashMap<usize, (Option<Value>, Option<Value>)>,
+) -> HashSet<String> {
     let mut keys = HashSet::new();
+    // User-bound `colorBlendMode` (live-resolved per object, but baked
+    // into the GPU plan's blend state): the schema strips the binding
+    // to its default, so collect its names (outer and nested inner
+    // bindings) from the raw forms — without them a live blend toggle
+    // never bumped `render_epoch` and no-opped. (Collected before the
+    // `add` closure captures `keys`.)
+    for (_, (_, blend)) in raw_object_bounds {
+        if let Some(raw_blend) = blend {
+            collect_raw_bound_user_names(raw_blend, &mut keys, 0);
+        }
+    }
     let mut add = |name: Option<&str>| {
         if let Some(n) = name {
             keys.insert(n.to_string());

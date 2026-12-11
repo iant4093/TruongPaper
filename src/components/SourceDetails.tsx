@@ -1,6 +1,6 @@
 // Details-drawer panels for the Photography source and for playlists, so their settings can be
 // changed right there instead of on another page.
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { SkipForward, Trash2 } from 'lucide-react';
 import { FIT_MODE_HINT, FIT_MODE_LABEL, PHOTO_POOL_OPTIONS, PHOTO_ROTATION_INTERVALS, TRANSITION_LABEL, plural, rustTrim } from '../lib/format';
 import { useAppStore } from '../store/useAppStore';
@@ -74,6 +74,51 @@ export const storedAlbumsFeaturedOnly = (): boolean | null => {
   const persisted = persistedAlbumsFeaturedOnly(useAppStore.getState().photoStatus);
   if (persisted !== null) return persisted;
   return rememberedAlbumsFeaturedOnly;
+};
+
+/**
+ * Shared playback-Next pending registry, keyed by monitor id (like the
+ * playlistsBusy registry): the details drawer's Next, the PlaybackBar's
+ * Next and the context menu's Next are separate component instances with
+ * separate local pending flags, so two surfaces could each fire a
+ * `playbackNext` for the same display in flight and advance it twice.
+ * One claim per monitor: `tryBeginPlaybackNext` returns a token (or null
+ * when a Next for that monitor is already in flight), and only the token
+ * holder may release it (`endPlaybackNext`). Subscribers re-render so
+ * every surface's Next disables while another's advance is pending.
+ */
+const playbackNextPendingByMonitor = new Map<string, number>();
+let playbackNextSeq = 0;
+let playbackNextPendingSnapshot: ReadonlySet<string> = new Set();
+const playbackNextPendingListeners = new Set<() => void>();
+const notifyPlaybackNextPending = (): void => {
+  playbackNextPendingSnapshot = new Set(playbackNextPendingByMonitor.keys());
+  playbackNextPendingListeners.forEach((listener) => listener());
+};
+export const tryBeginPlaybackNext = (monitorId: string): number | null => {
+  if (!monitorId || playbackNextPendingByMonitor.has(monitorId)) return null;
+  const token = ++playbackNextSeq;
+  playbackNextPendingByMonitor.set(monitorId, token);
+  notifyPlaybackNextPending();
+  return token;
+};
+export const endPlaybackNext = (monitorId: string, token?: number | null): void => {
+  if (!monitorId) return;
+  if (token !== undefined && token !== null && playbackNextPendingByMonitor.get(monitorId) !== token) return;
+  if (!playbackNextPendingByMonitor.delete(monitorId)) return;
+  notifyPlaybackNextPending();
+};
+export const isPlaybackNextPending = (monitorId: string | null | undefined): boolean =>
+  !!monitorId && playbackNextPendingByMonitor.has(monitorId);
+const subscribePlaybackNextPending = (listener: () => void): (() => void) => {
+  playbackNextPendingListeners.add(listener);
+  return () => { playbackNextPendingListeners.delete(listener); };
+};
+const getPlaybackNextPendingSnapshot = (): ReadonlySet<string> => playbackNextPendingSnapshot;
+/** Whether a Next advance is in flight for `monitorId` (shared registry). */
+export const usePlaybackNextPending = (monitorId: string | null | undefined): boolean => {
+  const pending = useSyncExternalStore(subscribePlaybackNextPending, getPlaybackNextPendingSnapshot, getPlaybackNextPendingSnapshot);
+  return monitorId ? pending.has(monitorId) : false;
 };
 
 /** The Photography transition (playlists can pick their own). */
@@ -298,6 +343,19 @@ export const PhotoSourceSettings: React.FC<{ onMore: () => void }> = ({ onMore }
   );
 };
 
+/**
+ * Drafts parked across unmount, keyed by playlist id: this panel unmounts
+ * whenever the selection switches away (another wallpaper/photo in the
+ * drawer), and reseeding from the stored playlist on return silently
+ * discarded unsaved edits. Unmount parks the live draft (+ its edit base);
+ * remount reseeds from the park when it diverges from the stored copy, so
+ * a store change made while away still trips the changed-elsewhere save
+ * guard via the parked base. A clean park (identical to the stored copy)
+ * is consumed without seeding.
+ */
+const parkedPlaylistDrafts = new Map<string, { draft: Playlist; baseJson: string }>();
+const clonePlaylistDraft = (p: Playlist): Playlist => JSON.parse(JSON.stringify(p)) as Playlist;
+
 export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void; onMore: () => void; onPlaylistDeleted?: (playlistId: string) => void; active?: boolean }> = ({ playlist, onClose, onMore, onPlaylistDeleted, active = true }) => {
   const savePlaylist = useAppStore((s) => s.savePlaylist);
   const deletePlaylist = useAppStore((s) => s.deletePlaylist);
@@ -307,13 +365,24 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     const m = s.monitors.find((x) => x.monitorId === s.selectedMonitorId) ?? s.monitors[0];
     return m?.activeSource.kind === 'playlist' && m.activeSource.playlistId === playlist.playlistId;
   });
-  const [draft, setDraft] = useState<Playlist>(playlist);
+  // Parked-draft seed (see parkedPlaylistDrafts above): only a park that
+  // DIVERGES from the currently stored playlist reseeds; a clean park is
+  // just the stored copy and is dropped.
+  const parkedAtMount = parkedPlaylistDrafts.get(playlist.playlistId) ?? null;
+  const parkedDraftSeed = parkedAtMount && parkedAtMount.draft.playlistId === playlist.playlistId
+    && JSON.stringify(parkedAtMount.draft) !== JSON.stringify(playlist) ? parkedAtMount : null;
+  const [draft, setDraft] = useState<Playlist>(() => (parkedDraftSeed ? clonePlaylistDraft(parkedDraftSeed.draft) : playlist));
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
   const [deleting, setDeleting] = useState(false);
   const deletingRef = useRef(false);
-  const [nextPending, setNextPending] = useState(false);
-  const nextPendingRef = useRef(false);
+  // Shared Next registry (module-level, above): pending state is derived
+  // from the per-monitor claim, not instance-local state, so a Next fired
+  // from the PlaybackBar (or another surface) disables this button too
+  // and this surface cannot fire a second concurrent advance.
+  const nextPending = usePlaybackNextPending(monitorId ?? null);
+  const nextPendingRef = useRef(nextPending);
+  nextPendingRef.current = nextPending;
   // Shared busy registry (Playlists view save/import/delete): subscribing
   // disables this panel's editor/Save/Undo/Delete while any of them is in
   // flight.
@@ -435,7 +504,18 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
   // Edit-base token: the store JSON this draft was seeded/synced from.
   // save() rechecks it against the live store copy so a playlist changed
   // elsewhere since editing began is never silently overwritten.
-  const baseJsonRef = useRef(JSON.stringify(playlist));
+  const baseJsonRef = useRef(parkedDraftSeed?.baseJson ?? JSON.stringify(playlist));
+  // Park the live draft on unmount (selection switch unmounts this panel):
+  // switching back reseeds it instead of silently discarding the edits.
+  // Keyed to the playlist the draft belongs to, so a switch that already
+  // warned-and-discarded (the playlist-change effect below deletes that
+  // park) is never resurrected.
+  useEffect(() => () => {
+    const current = draftRef.current;
+    if (current && current.playlistId === playlistRef.current.playlistId) {
+      parkedPlaylistDrafts.set(current.playlistId, { draft: clonePlaylistDraft(current), baseJson: baseJsonRef.current });
+    }
+  }, []);
   // A different playlist, or a save from elsewhere, resets the form — but never while a
   // save is in flight: the store publishing the saved copy mid-flight would discard
   // edits made after the save started. Suppressing the reset outright would lose that
@@ -477,6 +557,9 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     }
     if (dirtyVsPrev && dirtyVsIncoming) {
       toast.error(new Error(`Your unsaved edits to “${currentDraft.name}” were discarded because a different playlist is now shown.`), 'Playlist changed');
+      // The discard was warned about: never resurrect these edits from a
+      // park on a later remount.
+      parkedPlaylistDrafts.delete(currentDraft.playlistId);
     }
     pendingResetRef.current = null;
     baseJsonRef.current = json;
@@ -571,8 +654,11 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     // delete in flight there blocks this delete (and this delete registers in
     // the same registry while it runs, so the view's writes wait it out).
     if (savingRef.current || deletingRef.current || isAnyPlaylistsBusy()) return;
-    if (!(await confirmAction(`Delete the playlist “${playlist.name}”?`, 'Delete playlist'))) return;
-    if (savingRef.current || deletingRef.current || isAnyPlaylistsBusy()) return;
+    // Capture identity + selection at remove() ENTRY, before the confirm
+    // await: capturing after the await read whatever selection the user
+    // had switched to (and back) while the confirm was up, and the
+    // own-scrub clause below could then fire for a selection this delete
+    // never owned.
     const deletingFor = playlist.playlistId;
     // Snapshot of the DELETED playlist as shown at delete time: the
     // failed-delete-after-switch warning below compares the draft against
@@ -586,18 +672,27 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     // set. The parent owns the latch, so close is decided from the
     // captured identity against the LIVE selection regardless of mount:
     // still showing the deleted playlist, or selection cleared by our
-    // own scrub with no different selection in its place.
+    // own scrub with no different selection in its place. The own-scrub
+    // clause REQUIRES the start selection to have been this playlist
+    // (selectionAtStart.playlistId === deletingFor, cf. DetailsDrawer's
+    // captured-wallpaper check): a null selection after a switch AWAY
+    // during the flight is not our scrub.
     const selectionAtStart = (() => {
       const s = useAppStore.getState();
       return { playlistId: s.selectedPlaylistId, wallpaperId: s.selectedWallpaperId, photo: s.selectedPhotoSource };
     })();
     const shouldCloseAfterDelete = (): boolean => {
       const now = useAppStore.getState();
-      if (now.selectedPlaylistId === deletingFor) return true;
-      return !now.selectedPlaylistId
+      const stillShowing = now.selectedPlaylistId === deletingFor
+        && !now.selectedWallpaperId && !now.selectedPhotoSource;
+      const ownScrub = selectionAtStart.playlistId === deletingFor
+        && !now.selectedPlaylistId && !now.selectedWallpaperId && !now.selectedPhotoSource
         && now.selectedWallpaperId === selectionAtStart.wallpaperId
         && now.selectedPhotoSource === selectionAtStart.photo;
+      return stillShowing || ownScrub;
     };
+    if (!(await confirmAction(`Delete the playlist “${playlist.name}”?`, 'Delete playlist'))) return;
+    if (savingRef.current || deletingRef.current || isAnyPlaylistsBusy()) return;
     let deletedOk = false;
     deletingRef.current = true;
     setDeleting(true);
@@ -618,6 +713,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     try {
       await deletePlaylist(playlist.playlistId);
       deletedOk = true;
+      parkedPlaylistDrafts.delete(deletingFor);
       onPlaylistDeleted?.(playlist.playlistId);
       // Close only if the panel still shows the deleted playlist: switching
       // selection mid-delete must not close the drawer on the new playlist.
@@ -634,6 +730,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
       const rowGone = !useAppStore.getState().playlists.some((existing) => rustTrim(existing.playlistId) === rustTrim(playlist.playlistId));
       if (message.startsWith('Playlist deleted, but') && rowGone) {
         deletedOk = true;
+        parkedPlaylistDrafts.delete(deletingFor);
         onPlaylistDeleted?.(playlist.playlistId);
         if (shouldCloseAfterDelete()) onClose();
         toast.info(message, undoDelete);
@@ -692,11 +789,18 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
           }}
           onClick={() => {
             if (nextPendingRef.current || savingRef.current || deletingRef.current || isAnyPlaylistsBusy()) return;
+            // Shared per-monitor claim (see tryBeginPlaybackNext): a Next
+            // already in flight from another surface (PlaybackBar, context
+            // menu) refuses this click instead of double-advancing.
+            const claim = tryBeginPlaybackNext(monitorId);
+            if (claim === null) return;
             nextPendingRef.current = true;
-            setNextPending(true);
             playbackNext(monitorId)
               .catch((e) => toast.error(e, 'Could not go to the next one'))
-              .finally(() => { nextPendingRef.current = false; setNextPending(false); });
+              .finally(() => {
+                endPlaybackNext(monitorId, claim);
+                if (!isPlaybackNextPending(monitorId)) nextPendingRef.current = false;
+              });
           }}>
           Next in playlist<SkipForward size={14} />
         </button>

@@ -409,17 +409,25 @@ it('installed Apply Now trust CONFIRM revalidates the monitor: captured display 
   const applyMonitorSource = vi.fn(async () => {});
   useAppStore.setState({ selectWallpaper, applyMonitorSource });
   let trusted = false;
+  // Mutable fingerprint: the ask stub SWAPS it during the prompt (round-25).
+  // Consent must bind the PRE-prompt fingerprint — a capture-after-consent
+  // mutant would pass the constant mock above but call set_trusted with the
+  // swapped value here. The mock's set_trusted restores the pre-prompt value
+  // (the swap is staged as prompt-window-only) so the post-consent re-read
+  // matches and the monitor-revalidation leg below can still proceed.
+  let currentFingerprint = 'fp-apply-now-confirm';
   invokeMock.mockImplementation(async (cmd: string) => {
     if (cmd === 'application_is_trusted') return trusted;
-    if (cmd === 'application_fingerprint') return 'fp-apply-now-confirm';
-    if (cmd === 'application_set_trusted') { trusted = true; return null; }
+    if (cmd === 'application_fingerprint') return currentFingerprint;
+    if (cmd === 'application_set_trusted') { trusted = true; currentFingerprint = 'fp-apply-now-confirm'; return null; }
     if (cmd === 'steam_guest_availability') return { '1234567890': 'available' };
     return {};
   });
   // While the trust prompt is up, M1 (captured at render) is removed and the
   // selection moves to M2: the revalidation after the trust await must not
-  // apply to the gone M1.
+  // apply to the gone M1. The executable is ALSO swapped during the prompt.
   const askStub = vi.fn(async () => {
+    currentFingerprint = 'fp-swapped-during-prompt';
     useAppStore.setState({ monitors: [{ monitorId: 'M2' }, { monitorId: 'M3' }] as never, selectedMonitorId: 'M2' });
     return true;
   });
@@ -427,11 +435,47 @@ it('installed Apply Now trust CONFIRM revalidates the monitor: captured display 
   render(<WorkshopPreviewModal />);
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Apply Now' })); });
   await vi.waitFor(() => expect(applyMonitorSource).toHaveBeenCalled());
+  // Consent binds the PRE-prompt fingerprint, not the during-prompt swap.
   expect(invokeMock).toHaveBeenCalledWith('application_set_trusted', { wallpaperId: INSTALLED_ID, expectedFingerprint: 'fp-apply-now-confirm' });
+  expect(invokeMock).not.toHaveBeenCalledWith('application_set_trusted', { wallpaperId: INSTALLED_ID, expectedFingerprint: 'fp-swapped-during-prompt' });
   expect(selectWallpaper).toHaveBeenCalledWith(INSTALLED_ID);
   expect(applyMonitorSource).toHaveBeenCalledWith('M2', { kind: 'workshop', wallpaperId: INSTALLED_ID });
   expect(applyMonitorSource).not.toHaveBeenCalledWith('M1', expect.anything());
   await vi.waitFor(() => expect(useAppStore.getState().inspectedWorkshop).toBeNull());
+});
+
+it('installed Apply Now with an UNREADABLE fingerprint aborts BEFORE the trust prompt (no ask, no set_trusted, no apply)', async () => {
+  useFeedback.setState({ toasts: [] });
+  seedInstalledPreview('application', [{ monitorId: 'M1' }], 'M1');
+  const selectWallpaper = vi.fn();
+  const applyMonitorSource = vi.fn(async () => {});
+  useAppStore.setState({ selectWallpaper, applyMonitorSource });
+  let trusted = false;
+  invokeMock.mockImplementation(async (cmd: string) => {
+    if (cmd === 'application_is_trusted') return trusted;
+    // Unreadable: the fingerprint read fails (empty) before any prompt.
+    if (cmd === 'application_fingerprint') return '';
+    if (cmd === 'application_set_trusted') { trusted = true; return null; }
+    if (cmd === 'steam_guest_availability') return { '1234567890': 'available' };
+    return {};
+  });
+  const askStub = vi.fn(async () => true);
+  useFeedback.setState({ ask: askStub as never, toasts: [] });
+  render(<WorkshopPreviewModal />);
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Apply Now' })); });
+  await vi.waitFor(() => expect(useFeedback.getState().toasts.at(-1)).toMatchObject({
+    tone: 'error',
+    message: expect.stringContaining('Could not read the current executable fingerprint'),
+  }));
+  // Abort-before-prompt: consent that cannot bind must never be ASKED for.
+  expect(askStub).not.toHaveBeenCalled();
+  expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'application_set_trusted')).toBe(false);
+  expect(selectWallpaper).not.toHaveBeenCalled();
+  expect(applyMonitorSource).not.toHaveBeenCalled();
+  expect(useAppStore.getState().inspectedWorkshop).toMatchObject({ workshopId: item.workshopId });
+  expect(screen.getByRole('dialog', { name: 'Workshop Preview' })).toBeTruthy();
+  const again = await screen.findByRole('button', { name: 'Apply Now' }) as HTMLButtonElement;
+  expect(again.disabled).toBe(false);
 });
 
 it('installed Apply Now monitor fallback chain ends at the FIRST display when the selection is also gone', async () => {

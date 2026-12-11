@@ -382,6 +382,21 @@ const ToastItem: React.FC<{ toast: Toast; onDismiss: (id: number) => void; stack
   );
 };
 
+/** Promotion for the local setState fallbacks below (mirror the store's
+ *  foreign-head eviction): when the visible confirm is cleared locally, the
+ *  oldest VALID queued confirm becomes visible instead of a bare
+ *  `confirm: null` — the bare clear orphan-settled every queued confirm
+ *  `false` via the store's reset subscription. Original entry objects are
+ *  promoted (identity/token preserved), malformed entries dropped. */
+const confirmPromotionFromQueue = (queue: unknown): { confirm: ConfirmRequest; confirmQueue: ConfirmRequest[] } | null => {
+  try {
+    if (!Array.isArray(queue)) return null;
+    const valid = queue.filter((entry) => snapshotConfirmEntry(entry).snapshot !== null) as ConfirmRequest[];
+    if (valid.length === 0) return null;
+    return { confirm: valid[0], confirmQueue: valid.slice(1) };
+  } catch { return null; }
+};
+
 const ConfirmDialogContent: React.FC<{ request: ConfirmRequest }> = ({ request }) => {
   // Seeded-store guard: read `answer` fresh through guarded getState() (never
   // a direct selector deref of a possibly-throwing slot), and never let a
@@ -404,7 +419,10 @@ const ConfirmDialogContent: React.FC<{ request: ConfirmRequest }> = ({ request }
     }
     try {
       useFeedback.setState((state) => {
-        try { return snapshotConfirmEntry(state.confirm).id === id ? { confirm: null } : state; }
+        try {
+          if (snapshotConfirmEntry(state.confirm).id !== id) return state;
+          return confirmPromotionFromQueue(state.confirmQueue) ?? { confirm: null };
+        }
         catch { return state; }
       });
     } catch { /* fallback dismissal guarded */ }
@@ -457,8 +475,11 @@ const ConfirmDialog: React.FC = () => {
     if (!cleared) {
       try {
         useFeedback.setState((state) => {
-          try { return state.confirm === request ? { confirm: null } : state; }
-          catch { return { confirm: null }; }
+          try {
+            if (state.confirm !== request) return state;
+            return confirmPromotionFromQueue(state.confirmQueue) ?? { confirm: null };
+          }
+          catch { return confirmPromotionFromQueue(state.confirmQueue) ?? { confirm: null }; }
         });
       } catch { /* fallback guarded */ }
       try { cleared = safeFeedbackState()?.confirm !== request; } catch { cleared = false; }
@@ -574,10 +595,17 @@ const UntrustedApplicationPromptContent: React.FC<{
       if (typeof fresh === 'function') { fresh(); dispatched = true; }
     } catch { dispatched = false; }
     if (dispatched) {
+      // Only a DIFFERENT occupant proves the dispatch landed (or a newer
+      // park took the slot): a legitimately null slot (this prompt is
+      // wrapper-held after its slot cleared) must still run the fallback
+      // below — a no-op dispatch there would otherwise skip the queue
+      // promotion and strand the next parked item behind an empty slot.
+      let landedElsewhere = false;
       try {
         const cur = safePendingSlot();
-        if (!cur || trustIdentity(cur) !== trustIdentity(pending)) return;
-      } catch { return; }
+        if (cur && trustIdentity(cur) !== trustIdentity(pending)) landedElsewhere = true;
+      } catch { /* unverified: treat as not landed and run the fallback */ }
+      if (landedElsewhere) return;
     }
     try {
       useAppStore.setState((state) => {
@@ -901,7 +929,14 @@ export const StatusBanner: React.FC = () => {
     } catch { /* dismiss guarded: fall through to the local fallback */ }
     let gone = false;
     try {
-      gone = !safeToasts(safeFeedbackState()?.toasts).some((t) => t.id === id);
+      // Unknown state (getState threw → null) is NOT gone: `safeToasts` of
+      // an absent list reads empty, which used to report gone=true, skip
+      // the local-dismissal fallback below, and clear the Undo latch while
+      // the banner might still be on screen.
+      const state = safeFeedbackState();
+      gone = state !== null && state !== undefined
+        ? !safeToasts(state.toasts).some((t) => t.id === id)
+        : false;
     } catch { gone = false; }
     if (!gone) {
       // Local fallback dismissal (identity splice, mirroring ToastItem):

@@ -6,6 +6,9 @@
 			"depthtest": "disabled",
 			"depthwrite": "disabled",
 			"cullmode": "nocull",
+			"combos": {
+				"BLENDMODE": 30
+			},
 			"textures": [
 				null,
 				"util/white"

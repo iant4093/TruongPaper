@@ -1725,12 +1725,19 @@ pub async fn show(
             // announce it, since the `show` that dispatched the recovery returned
             // without emitting (or is the original build, which emits itself for
             // a first load — no registry entry exists yet then, so no duplicate).
-            if let Some((monitor_id, wallpaper_id, generation)) = WINDOWS
-                .lock()
-                .iter()
-                .find(|(_, w)| w.label == load_label)
-                .map(|(id, w)| (id.clone(), w.wallpaper_id.clone(), w.load_generation))
-            {
+            // Extract the entry first and drop the guard before any handler
+            // work: an `if let` scrutinee temporary lives through the whole
+            // consequent on edition 2021, and the macOS reveal below
+            // re-locks the non-reentrant `WINDOWS` — holding the guard
+            // across it self-deadlocks.
+            let recovered_entry = {
+                WINDOWS
+                    .lock()
+                    .iter()
+                    .find(|(_, w)| w.label == load_label)
+                    .map(|(id, w)| (id.clone(), w.wallpaper_id.clone(), w.load_generation))
+            };
+            if let Some((monitor_id, wallpaper_id, generation)) = recovered_entry {
                 emit_loaded(window.app_handle(), &monitor_id, Some(wallpaper_id));
                 // Recovery loads are loaded paths too: the fresh page's stage
                 // cover must come down here as well, not only on the new-build

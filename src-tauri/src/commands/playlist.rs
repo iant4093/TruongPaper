@@ -188,23 +188,68 @@ pub async fn playlist_delete(
                 // the delete would otherwise falsely resurrect via the span
                 // source's stale deleted-playlist entry and be overwritten
                 // with the Photo API.
+                // Only the *drawn* entry's source counts toward the runtime
+                // half of this check (installed attribution, as in the
+                // second-pass candidate scan above): the monitor's own entry
+                // can be a span-shadowed stale `Playlist{deleted}` that this
+                // display does not draw — firing on it would clobber the
+                // newer routed persisted apply with PhotoApi. When the own
+                // entry IS the drawn entry (no span, or pinned per-display),
+                // `routed_entry_id` returns it and this checks it exactly as
+                // before.
+                let drawn_deleted = match &current {
+                    Ok((_, playlist_exists)) if !playlist_exists => {
+                        let drawn = state.host.routed_entry_id(monitor_id);
+                        state
+                            .host
+                            .monitor(&drawn)
+                            .is_some_and(|rt| rt.source == deleted_source)
+                    }
+                    _ => false,
+                };
                 let resurrects_deleted = match &current {
                     Ok((cur, playlist_exists)) if !playlist_exists => {
-                        // Only the *drawn* entry's source counts (installed
-                        // attribution, as in the second-pass candidate scan
-                        // above): the monitor's own entry can be a
-                        // span-shadowed stale `Playlist{deleted}` that this
-                        // display does not draw — firing on it would clobber
-                        // the newer routed persisted apply with PhotoApi.
-                        // When the own entry IS the drawn entry (no span, or
-                        // pinned per-display), `routed_entry_id` returns it
-                        // and this checks it exactly as before.
-                        let drawn = state.host.routed_entry_id(monitor_id);
-                        cur.as_ref() == Some(&deleted_source)
-                            || state
-                                .host
-                                .monitor(&drawn)
-                                .is_some_and(|rt| rt.source == deleted_source)
+                        let candidate = cur.as_ref() == Some(&deleted_source) || drawn_deleted;
+                        if !candidate {
+                            false
+                        } else {
+                            // Require the persisted source to *still* be the
+                            // deleted playlist, rechecked under a fresh DB
+                            // lock (exactly like the disconnected branch
+                            // below): the drawn-runtime disjunct alone must
+                            // not fire when the persisted source is a newer
+                            // non-PhotoApi choice — a backup import writes
+                            // the DB only and queues a refresh, so the
+                            // display still draws the deleted playlist while
+                            // the newer choice already persists; resurrecting
+                            // on the stale drawn runtime would apply/persist
+                            // PhotoApi over that newer choice in the live
+                            // branch below. A DB error here surfaces like
+                            // any other refresh failure instead of silently
+                            // skipping (or clobbering).
+                            let conn = state.db.lock();
+                            let still_deleted = db::monitor_sources(&conn)
+                                .and_then(|sources| {
+                                    Ok(sources.get(monitor_id) == Some(&deleted_source))
+                                })
+                                .and_then(|is_deleted| {
+                                    db::get_playlist(&conn, &playlist_id)
+                                        .map(|playlist| (is_deleted, playlist.is_none()))
+                                });
+                            match still_deleted {
+                                Ok((true, true)) => true,
+                                Ok(_) => false,
+                                Err(err) => {
+                                    let msg = format!(
+                                        "could not verify the persisted source still names \
+                                         the deleted playlist: {err}"
+                                    );
+                                    first_error.get_or_insert_with(|| msg.clone());
+                                    tracing::warn!("playlist_delete: {msg}");
+                                    continue;
+                                }
+                            }
+                        }
                     }
                     _ => false,
                 };

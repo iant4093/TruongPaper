@@ -440,12 +440,13 @@ impl RotationScheduler {
                     // until a manual/source takeover discards them.
                     // The queued advances being released keep their
                     // deferred tag per entry, re-tagged to the exhausted
-                    // plan's `seq`: a failed persist of one re-queues it
-                    // with the mark (see
-                    // `take_persistable_position_changes_with_origins`),
-                    // but no later success releases it — its seq never
-                    // succeeds again, which is what keeps the unshown
-                    // advance from persisting over the rollback index.
+                    // plan's `seq`: while queued, no later success releases
+                    // them — that seq never succeeds again, which is what
+                    // keeps the unshown advance from persisting over the
+                    // rollback index. (A failed persist re-queues via
+                    // `persist_position_changes_with_origins`, which retags
+                    // untagged; the rollback change queued below it in the
+                    // same drain then wins the write order.)
                     // The rollback change queued below stays free.
                     if self.revision_deferred_positions.contains(&plan.monitor_id) {
                         let deferred: Vec<(String, String, usize)> = self
@@ -738,7 +739,9 @@ impl RotationScheduler {
     /// the rollback. Held entries are tagged with their owning plan's seq:
     /// the advancing plan of this tick (or pending retry) whose
     /// `ShowPlaylistItem` slot is the queued entry, when it can be named;
-    /// an already-tagged entry keeps its tag.
+    /// a named owning plan supersedes an already-tagged entry's stale tag
+    /// (a retry emission's fresh seq replaces its predecessor's), and an
+    /// entry no plan can be named for keeps its existing tag.
     fn take_persistable_position_changes_with_origins(
         &mut self,
         plans: &[PlannedRotation],
@@ -782,11 +785,17 @@ impl RotationScheduler {
                 || self.revision_deferred_positions.contains(monitor_id);
             if revision_pending {
                 self.revision_deferred_positions.insert(monitor_id.clone());
-                let tag = self
-                    .deferred_tags
-                    .get(&change)
-                    .copied()
-                    .or_else(|| owning_seq(&change, &self.retries))
+                // A named owning plan (this tick's advancing plan or a
+                // pending retry for this exact slot) supersedes a stale
+                // tag: retry emissions retag at stamp time in `plan`, and
+                // this preference covers a retry plan reaching the drain
+                // without that retag — either way the succeeding plan's
+                // seq, not its failed predecessor's, must release the
+                // entry. An unstamped owning plan (seq 0) never downgrades
+                // an existing scoped tag to untagged.
+                let owning = owning_seq(&change, &self.retries).filter(|seq| *seq != 0);
+                let tag = owning
+                    .or_else(|| self.deferred_tags.get(&change).copied())
                     .unwrap_or(0);
                 self.deferred_tags.insert(change.clone(), tag);
                 held.push(change);
@@ -806,8 +815,9 @@ impl RotationScheduler {
     /// monitor alone let any later success persist a rollback-released
     /// unshown advance (re-queued after a split persist failure) over the
     /// rollback index. The caller persists the returned `(change, tag)`
-    /// pairs; a failed persist re-queues with the tag intact via
-    /// [`Self::queue_position_change_tagged`]. The monitor mark is cleared
+    /// pairs; a failed persist re-queues retagged untagged (see
+    /// `persist_position_changes_with_origins`), since the succeeding
+    /// plan's seq will never succeed again. The monitor mark is cleared
     /// only when no tagged entries for it remain queued.
     fn take_deferred_position_changes(
         &mut self,
@@ -1089,6 +1099,14 @@ impl RotationScheduler {
         // failed plan's unshown index.
         let mut forced_suppress_position_prev: std::collections::BTreeSet<String> =
             std::collections::BTreeSet::new();
+        // Monitors seeded this tick (a fresh schedule entry, or an existing
+        // entry whose source change re-seeded its index below): only they
+        // may use the position loop's seed fallback as a rollback base —
+        // an existing entry's displayed item is what it is, even when that
+        // item became inapplicable, and the first playable item was never
+        // shown for it (see the position loop).
+        let mut seeded_this_tick: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
         for m in monitors {
             let first_index = m
                 .playlist
@@ -1100,6 +1118,9 @@ impl RotationScheduler {
                 })
                 .unwrap_or(0);
             let is_new = !self.monitors.contains_key(&m.monitor_id);
+            if is_new {
+                seeded_this_tick.insert(m.monitor_id.clone());
+            }
             let saved_index = match (&m.source, &m.playlist, self.positions.get(&m.monitor_id)) {
                 (
                     WallpaperSource::Playlist { playlist_id },
@@ -1223,6 +1244,7 @@ impl RotationScheduler {
                 });
             if s.source != m.source {
                 // Someone (monitor_apply_wallpaper) already showed the new source.
+                seeded_this_tick.insert(m.monitor_id.clone());
                 s.source = m.source.clone();
                 s.last_rotation = now;
                 s.playlist_index = first_index;
@@ -1612,13 +1634,20 @@ impl RotationScheduler {
                     // persist (and the in-memory index stuck) on exhaustion.
                     // The same seed fallback applies when a saved position
                     // exists but is inapplicable (playlist mismatch, out of
-                    // range, mode-disallowed or unplayable): the entry still
-                    // seeded from the first allowed+playable item, so that
-                    // seed — not the inapplicable saved slot — is the base.
-                    let prev = self
-                        .positions
-                        .get(&m.monitor_id)
-                        .cloned()
+                    // range, mode-disallowed or unplayable) — but only for
+                    // an entry seeded this tick (no displayed entry before
+                    // it): that entry still seeded from the first
+                    // allowed+playable item, so that seed — not the
+                    // inapplicable saved slot — is the base. For an
+                    // existing entry whose displayed item became
+                    // inapplicable, the first playable item was never
+                    // shown, so seeding it as the rollback base would
+                    // desync position from display on rollback; the
+                    // inapplicable saved slot stands instead and fails
+                    // the displayable check below (no base).
+                    let saved_position = self.positions.get(&m.monitor_id).cloned();
+                    let prev = saved_position
+                        .clone()
                         .filter(|saved| {
                             saved.0 == current.0
                                 && m.playlist.as_ref().is_some_and(|playlist| {
@@ -1629,17 +1658,23 @@ impl RotationScheduler {
                                 })
                         })
                         .unwrap_or_else(|| {
-                            let seed_index = m
-                                .playlist
-                                .as_ref()
-                                .and_then(|playlist| {
-                                    playlist.items.iter().position(|item| {
-                                        playlist_item_allowed(playlist.mode, item)
-                                            && item_playable_in(item, playable_ids)
+                            if seeded_this_tick.contains(&m.monitor_id) {
+                                let seed_index = m
+                                    .playlist
+                                    .as_ref()
+                                    .and_then(|playlist| {
+                                        playlist.items.iter().position(|item| {
+                                            playlist_item_allowed(playlist.mode, item)
+                                                && item_playable_in(item, playable_ids)
+                                        })
                                     })
-                                })
-                                .unwrap_or(0);
-                            (current.0.clone(), seed_index)
+                                    .unwrap_or(0);
+                                (current.0.clone(), seed_index)
+                            } else if let Some(saved) = saved_position {
+                                saved
+                            } else {
+                                (String::new(), usize::MAX)
+                            }
                         });
                     {
                         let advanced = out.iter().any(|p| {
@@ -1740,6 +1775,7 @@ impl RotationScheduler {
         // plans emitted here, not be folded into their stamp.
         for i in 0..out.len() {
             let seq = next_plan_seq();
+            let predecessor_seq = out[i].seq;
             let monitor_id = out[i].monitor_id.clone();
             let (manual_generation, manual_global_generation) = (
                 manual_generations_snapshot
@@ -1750,6 +1786,37 @@ impl RotationScheduler {
                 manual_generations_snapshot.global,
             );
             out[i].seq = seq;
+            // A retry emission supersedes its failed attempt: retag the
+            // deferred entries owned by the predecessor seq to this
+            // emission's fresh seq, or a retry success would never release
+            // them (`take_deferred_position_changes` keys on the succeeding
+            // plan's seq) and the retried rotation would never persist.
+            // Fresh plans carry seq 0 before stamping and retag nothing.
+            // Retagging is slot-scoped for an advancing plan: a fallback
+            // resume to a different slot must not adopt the failed
+            // advance's unshown entry.
+            if predecessor_seq != 0 && predecessor_seq != seq {
+                let slot = match &out[i].action {
+                    RotationAction::ShowPlaylistItem {
+                        playlist_id, index, ..
+                    } => Some((playlist_id.clone(), *index)),
+                    _ => None,
+                };
+                for (change, tag) in self.deferred_tags.iter_mut() {
+                    if change.0 != monitor_id || *tag != predecessor_seq {
+                        continue;
+                    }
+                    let matches_slot = match &slot {
+                        Some((playlist_id, index)) => {
+                            change.1 == *playlist_id && change.2 == *index
+                        }
+                        None => true,
+                    };
+                    if matches_slot {
+                        *tag = seq;
+                    }
+                }
+            }
             out[i].manual_generation = manual_generation;
             out[i].manual_global_generation = manual_global_generation;
             // Stamp the playlist snapshot revision on every playlist-source
@@ -3367,9 +3434,7 @@ async fn run_tick(
 
 /// Persists scheduler position changes drained from the deferred queue
 /// (each with its owning plan's tag), re-queueing any whose database write
-/// fails so the next tick retries it instead of dropping it; the tag is
-/// forwarded to the re-queue so the entry stays releasable only by its own
-/// plan's success.
+/// fails so the next tick retries it instead of dropping it.
 fn persist_position_changes(
     state: &AppState,
     scheduler: &mut RotationScheduler,
@@ -3386,13 +3451,18 @@ fn persist_position_changes(
 }
 
 /// [`persist_position_changes`] with each change's own deferred tag: a
-/// failed write re-queues with the deferred mark and its tag for
-/// deferred entries (post-success drains and rollback-released deferred
-/// advances), not for freely persistable ones. A failure superseded by a
-/// later successful write for the same monitor+playlist in the same drain
-/// (the rollback case: the unshown advance failed, the rollback index
-/// after it landed) is dropped instead of re-queued — re-queueing it
-/// would let a later drain persist it over the rollback index.
+/// failed write re-queues with the deferred mark for deferred entries
+/// (post-success drains and rollback-released deferred advances), not for
+/// freely persistable ones — but retagged untagged (`0`): the tagged seq
+/// belonged to a plan that already succeeded (or exhausted), so it will
+/// never succeed again and a scoped tag would strand the entry queued
+/// forever; untagged, the next executed success releases it (any rollback
+/// entry for the same monitor is queued after it and wins in drain order).
+/// A failure superseded by a later successful write for the same
+/// monitor+playlist in the same drain (the rollback case: the unshown
+/// advance failed, the rollback index after it landed) is dropped instead
+/// of re-queued — re-queueing it would let a later drain persist it over
+/// the rollback index.
 fn persist_position_changes_with_origins(
     state: &AppState,
     scheduler: &mut RotationScheduler,
@@ -3421,7 +3491,11 @@ fn persist_position_changes_with_origins(
         let superseded = (i + 1..changes.len())
             .any(|j| succeeded[j] && changes[j].0 .0 == change.0 && changes[j].0 .1 == change.1);
         if !superseded {
-            scheduler.queue_position_change_tagged(change, tag);
+            // Retag to untagged legacy (0): the original tag is an
+            // already-succeeded (or exhausted) plan's seq that no future
+            // success will ever match, which would strand this entry
+            // permanently behind the deferred mark.
+            scheduler.queue_position_change_tagged(change, tag.map(|_| 0));
         }
     }
 }

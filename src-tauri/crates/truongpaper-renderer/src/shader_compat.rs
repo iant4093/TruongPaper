@@ -854,6 +854,91 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                 break;
             }
         }
+        if !found {
+            // Parenthesised declarator lists the statement scan cannot
+            // see: function parameters (`float f(float main)`) and
+            // for-init declarators (`for (int main = 0; …)`) sit inside
+            // parens, never at a statement-segment head. Scan every
+            // paren list: comma clauses are declarators (typeless
+            // continuators inherit the previous clause's type), and
+            // `;` clauses (for-init/condition/increment) reset it.
+            let clean_name = |raw: &str| -> String {
+                raw.trim()
+                    .split(['=', '[', '('])
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .trim_end_matches(',')
+                    .to_string()
+            };
+            let bytes = joined.as_bytes();
+            let mut i = 0usize;
+            while i < bytes.len() && !found {
+                if bytes[i] == b'(' {
+                    if let Some(close) = matching_close_paren(&joined, i) {
+                        let inner = &joined[i + 1..close];
+                        let mut inherited: Option<&str> = None;
+                        for segment in split_top_level(inner) {
+                            for (clause_idx, clause) in segment.split(';').enumerate() {
+                                if clause_idx > 0 {
+                                    inherited = None;
+                                }
+                                let mut rest = clause.trim();
+                                loop {
+                                    let first = rest.split_whitespace().next().unwrap_or("");
+                                    if matches!(
+                                        first,
+                                        "const"
+                                            | "varying"
+                                            | "uniform"
+                                            | "attribute"
+                                            | "in"
+                                            | "out"
+                                            | "inout"
+                                            | "highp"
+                                            | "mediump"
+                                            | "lowp"
+                                            | "flat"
+                                            | "smooth"
+                                            | "centroid"
+                                            | "noperspective"
+                                            | "sample"
+                                    ) && rest.len() > first.len()
+                                    {
+                                        rest = rest[first.len()..].trim_start();
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                let mut toks = rest.split_whitespace();
+                                let Some(first_tok) = toks.next() else {
+                                    continue;
+                                };
+                                if is_decl_ty(first_tok) {
+                                    if let Some(name_tok) = toks.next() {
+                                        if clean_name(name_tok) == "main" {
+                                            found = true;
+                                            break;
+                                        }
+                                        inherited = Some(first_tok);
+                                    }
+                                } else if inherited.is_some()
+                                    && !first_tok.contains('(')
+                                    && clean_name(first_tok) == "main"
+                                {
+                                    found = true;
+                                    break;
+                                }
+                            }
+                            if found {
+                                break;
+                            }
+                        }
+                    }
+                }
+                i += 1;
+            }
+        }
         found
     };
 
@@ -916,12 +1001,12 @@ pub fn fixup_hlsl_source(body: &str) -> String {
             // matched. The brace depth at that header (line-start
             // depth plus braces before it on the line) is its stack
             // entry, so the end-of-line pop stays correct.
-            let header = re!(r"(?:^|[;{}])\s*(?:(?:static|const|highp|mediump|lowp|flat|smooth|inline|extern)\s+)*(bool|float|int|uint|vec[234]|ivec[234]|uvec[234]|bvec[234]|float[234]|int[234]|uint[234]|mat[234]|void)\s+\w+\s*\(")
+            let header = re!(r"(?:^|[;{}])\s*(?:(?:static|const|highp|mediump|lowp|flat|smooth|inline|extern)\s+)*(bool[234]|bvec[234]|bool|float|int|uint|vec[234]|ivec[234]|uvec[234]|float[234]|int[234]|uint[234]|mat[234]|void)\s+\w+\s*\(")
                 .captures_iter(line)
                 .last();
             if let Some(h) = header {
                 let ty = h.get(1).map(|m| m.as_str()).unwrap_or("");
-                let is_bool_ret = ty == "bool";
+                let is_bool_ret = is_bool_type_name(ty);
                 let ret_conv = conv_of_type(ty);
                 let after = &line[h.get(0).map(|m| m.end()).unwrap_or(0)..];
                 let brace_at = after.find('{');
@@ -2251,8 +2336,16 @@ fn fix_mixed_ternary_for_bool(
 /// functions sharing a line (`float f() { … } bool g() { … }`) type
 /// each `return` by the last header *before* it, not by the line's
 /// last header overall.
+/// Whether a type spelling is bool-typed: scalar `bool` plus the bool
+/// vectors (`bvec2/3/4`, HLSL `bool2/3/4`). Header/target typing compared
+/// only `ty == "bool"`, so `bvec2 f() { return v; }` converted the return
+/// through `float(v)` and `bvec2 x = !v;` through `float(!v)`.
+fn is_bool_type_name(ty: &str) -> bool {
+    ty == "bool" || ty.starts_with("bvec") || (ty.starts_with("bool") && ty.len() > 4)
+}
+
 fn fn_header_types(line: &str) -> Vec<(usize, bool, &'static str)> {
-    re!(r"(?:^|[;{}])\s*(?:(?:static|const|highp|mediump|lowp|flat|smooth|inline|extern)\s+)*(bool|float|int|uint|vec[234]|ivec[234]|uvec[234]|bvec[234]|float[234]|int[234]|uint[234]|mat[234]|void)\s+\w+\s*\(")
+    re!(r"(?:^|[;{}])\s*(?:(?:static|const|highp|mediump|lowp|flat|smooth|inline|extern)\s+)*(bool[234]|bvec[234]|bool|float|int|uint|vec[234]|ivec[234]|uvec[234]|float[234]|int[234]|uint[234]|mat[234]|void)\s+\w+\s*\(")
         .captures_iter(line)
         .map(|h| {
             let ty = h.get(1).map(|m| m.as_str()).unwrap_or("");
@@ -2263,7 +2356,11 @@ fn fn_header_types(line: &str) -> Vec<(usize, bool, &'static str)> {
             } else {
                 "float"
             };
-            (h.get(1).map(|m| m.start()).unwrap_or(0), ty == "bool", conv)
+            (
+                h.get(1).map(|m| m.start()).unwrap_or(0),
+                is_bool_type_name(ty),
+                conv,
+            )
         })
         .collect()
 }
@@ -2353,8 +2450,15 @@ fn bool_rvalue_conversion(
     // ternary branch (`c ? x = flag * 2.0 : a`) is not the statement's
     // assignment — its "target" read back to the statement start and
     // the RHS scan ran past the `:` (`bool(flag * 2.0 : a)` corrupt).
-    // Skip `=` while a ternary is open at this level.
+    // Skip `=` while a ternary is open at this level. The else-branch
+    // depth is tracked separately and does NOT drop at `:`: an
+    // assignment in the else branch (`flag ? a : x = strength`) is
+    // likewise not the statement assignment (reading its target back
+    // to the statement start typed it by the condition — `x =
+    // bool(strength)`), so `=` stays skipped through the else branch
+    // until a statement/declarator boundary.
     let mut ternary_depth = 0i32;
+    let mut ternary_else_depth = 0i32;
     let mut i = 0usize;
     while i < bytes.len() {
         match bytes[i] {
@@ -2363,10 +2467,22 @@ fn bool_rvalue_conversion(
             b'[' => bracket += 1,
             b']' => bracket = (bracket - 1).max(0),
             b'?' if paren <= 0 && bracket <= 0 => ternary_depth += 1,
-            b':' if paren <= 0 && bracket <= 0 => ternary_depth = (ternary_depth - 1).max(0),
-            b';' | b'{' | b'}' if paren <= 0 && bracket <= 0 => ternary_depth = 0,
-            b'=' if paren <= 0 && bracket <= 0 => {
+            b':' if paren <= 0 && bracket <= 0 => {
+                // Only a ternary's own `:` (one is open) enters the
+                // else branch; a case/default label colon at depth 0
+                // must not — `case 1: float y = …` is a declaration.
                 if ternary_depth > 0 {
+                    ternary_depth -= 1;
+                    ternary_else_depth += 1;
+                }
+            }
+            b',' if paren <= 0 && bracket <= 0 => ternary_else_depth = 0,
+            b';' | b'{' | b'}' if paren <= 0 && bracket <= 0 => {
+                ternary_depth = 0;
+                ternary_else_depth = 0;
+            }
+            b'=' if paren <= 0 && bracket <= 0 => {
+                if ternary_depth > 0 || ternary_else_depth > 0 {
                     i += 1;
                     continue;
                 }
@@ -3818,11 +3934,20 @@ fn for_loop_int_bounds_typed(
 /// and already-`int(...)` bounds pass through untouched (modulo the spacing
 /// around top-level `&&`/`||` inside the preserved parens).
 fn wrap_var_comparisons_preserving_parens(s: &str, var: &str, conv: &str) -> String {
+    wrap_var_comparisons_inner(s, var, conv, 0)
+}
+
+fn wrap_var_comparisons_inner(s: &str, var: &str, conv: &str, depth: usize) -> String {
     let s = s.trim();
+    // Cap the per-paren-layer recursion (same stack-overflow shape as
+    // `negate_non_bool`): past the cap, fail soft with the text unchanged.
+    if depth >= 64 {
+        return s.to_string();
+    }
     if s.starts_with('(') && matching_close_paren(s, 0).is_some_and(|c| c == s.len() - 1) {
         return format!(
             "({})",
-            wrap_var_comparisons_preserving_parens(&s[1..s.len() - 1], var, conv)
+            wrap_var_comparisons_inner(&s[1..s.len() - 1], var, conv, depth + 1)
         );
     }
     let conv_prefix = format!("{conv}(");
@@ -3863,7 +3988,7 @@ fn wrap_var_comparisons_preserving_parens(s: &str, var: &str, conv: &str) -> Str
                 out.push_str(piece);
             } else {
                 out.push_str(&"!".repeat(negs));
-                out.push_str(&wrap_var_comparisons_preserving_parens(rest, var, conv));
+                out.push_str(&wrap_var_comparisons_inner(rest, var, conv, depth + 1));
             }
         } else if let Some(m) = seg_re
             .captures(piece)
@@ -3878,7 +4003,7 @@ fn wrap_var_comparisons_preserving_parens(s: &str, var: &str, conv: &str) -> Str
         } else if piece.starts_with('(')
             && matching_close_paren(piece, 0).is_some_and(|c| c == piece.len() - 1)
         {
-            out.push_str(&wrap_var_comparisons_preserving_parens(piece, var, conv));
+            out.push_str(&wrap_var_comparisons_inner(piece, var, conv, depth + 1));
         } else {
             out.push_str(piece);
         }
@@ -3978,6 +4103,34 @@ fn negate_non_bool(
     fn_headers: &[(usize, bool, &'static str)],
     decl_types: &HashMap<String, &'static str>,
 ) -> String {
+    negate_non_bool_inner(
+        line,
+        bools,
+        fn_return_is_bool,
+        fn_return_conv,
+        fn_headers,
+        decl_types,
+        0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn negate_non_bool_inner(
+    line: &str,
+    bools: &HashSet<String>,
+    fn_return_is_bool: Option<bool>,
+    fn_return_conv: &'static str,
+    fn_headers: &[(usize, bool, &'static str)],
+    decl_types: &HashMap<String, &'static str>,
+    depth: usize,
+) -> String {
+    // Cap the per-`!()`-nesting recursion: `!(!(!…))` thousands deep
+    // recursed once per layer before any bracket guard ran and
+    // overflowed the stack (abort). Past the cap, fail soft with the
+    // operand text unchanged.
+    if depth >= 64 {
+        return line.to_string();
+    }
     // Capture the whole run of `!`s: `!!x` is a double negation (bool(x) in a condition,
     // float(bool(x)) in a value), not a single one — rewriting only the second `!` would
     // invert the meaning.
@@ -4107,13 +4260,14 @@ fn negate_non_bool(
         // a negation of its own.
         let operand: &str =
             if name.starts_with('(') || line[operand_id.start..operand_end].contains('!') {
-                operand_owned = negate_non_bool(
+                operand_owned = negate_non_bool_inner(
                     &line[operand_id.start..operand_end],
                     bools,
                     None,
                     "float",
                     &[],
                     decl_types,
+                    depth + 1,
                 );
                 &operand_owned
             } else {
@@ -4328,7 +4482,7 @@ fn negate_non_bool(
                     // An `int`/`uint` declaration takes `int(!bool(h))` /
                     // `uint(!bool(h))`, not the float form (naga rejects a
                     // float store into an integer target).
-                    let is_bool_ty = type_tok == Some(&"bool");
+                    let is_bool_ty = type_tok.is_some_and(|t| is_bool_type_name(t));
                     let conv = match type_tok.unwrap_or("float") {
                         t if t == "int" || t.starts_with("ivec") || t.starts_with("int") => "int",
                         t if t == "uint" || t.starts_with("uvec") || t.starts_with("uint") => {
@@ -4738,21 +4892,52 @@ fn is_scalar_wrapped_source(core: &str, widths: &HashMap<String, usize>) -> bool
             continue;
         }
         let inner = strip_whole_parens(rest[1..rest.len() - 1].trim());
-        if inner == "true" || inner == "false" {
+        // Unwrap unary `!`/`-`/`+` and nested scalar conversions the
+        // negation/bool passes produce inside the wrap (`float(!bool(h))`
+        // from `vec2 d = !h;`, `float(-bool(flag))` from `-flag`):
+        // without this the inner `!bool(h)`/`-bool(flag)` read as a
+        // non-scalar chain and the vecN splat was skipped.
+        let mut scalar_core = inner;
+        for _ in 0..16 {
+            scalar_core = strip_whole_parens(scalar_core.trim()).trim();
+            if !scalar_core.starts_with("!=") {
+                if let Some(rest) = scalar_core.strip_prefix('!') {
+                    scalar_core = rest.trim_start();
+                    continue;
+                }
+            }
+            if let Some(rest) = scalar_core
+                .strip_prefix('-')
+                .or_else(|| scalar_core.strip_prefix('+'))
+            {
+                scalar_core = rest.trim_start();
+                continue;
+            }
+            let mut unwrapped: Option<&str> = None;
+            for conv2 in ["float", "int", "uint", "bool"] {
+                if let Some(r) = scalar_core.strip_prefix(conv2) {
+                    let r = r.trim_start();
+                    if r.starts_with('(') && call_spans_whole_expression(scalar_core) {
+                        unwrapped = Some(strip_whole_parens(r[1..r.len() - 1].trim()));
+                        break;
+                    }
+                }
+            }
+            match unwrapped {
+                Some(u) => scalar_core = u,
+                None => break,
+            }
+        }
+        if scalar_core == "true" || scalar_core == "false" {
             return true;
         }
         if re!(
             r"^[-+]?(?:0[xX][0-9a-fA-F]+|(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][-+]?[0-9]+)?)[fFuU]?$"
         )
-        .is_match(inner)
+        .is_match(scalar_core)
         {
             return true;
         }
-        let scalar_core = inner
-            .strip_prefix('-')
-            .or_else(|| inner.strip_prefix('+'))
-            .unwrap_or(inner)
-            .trim();
         if bare_chain_base(scalar_core).is_some_and(|base| {
             widths.get(base) == Some(&1) || re!(r"\.[xyzwrgba]$").is_match(scalar_core)
         }) {
@@ -4760,6 +4945,40 @@ fn is_scalar_wrapped_source(core: &str, widths: &HashMap<String, usize>) -> bool
         }
     }
     false
+}
+
+/// Whether `expr` starts (after leading grouping parens / unary
+/// `-`/`+`) with a float-returning builtin call (`step`, `lerp`, …):
+/// `(step(…))` and `-step(…)` are float-valued initialisers exactly
+/// like bare `step(…)`, but their first byte is `(`/`-`, so a
+/// first-word check missed them and kept the `int` type storing a float.
+fn expr_starts_with_float_builtin(expr: &str) -> bool {
+    const FLOAT_BUILTINS: &[&str] = &[
+        "step",
+        "smoothstep",
+        "sign",
+        "saturate",
+        "lerp",
+        "mix",
+        "clamp",
+        "min",
+        "max",
+        "pow",
+    ];
+    let mut s = expr.trim_start();
+    loop {
+        if let Some(rest) = s.strip_prefix('(') {
+            s = rest.trim_start();
+        } else if let Some(rest) = s.strip_prefix('-').or_else(|| s.strip_prefix('+')) {
+            s = rest.trim_start();
+        } else {
+            break;
+        }
+    }
+    let word_end = s
+        .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+        .unwrap_or(s.len());
+    FLOAT_BUILTINS.contains(&&s[..word_end]) && s[word_end..].trim_start().starts_with('(')
 }
 
 /// Statement-level HLSL conversions around vector widths:
@@ -4853,18 +5072,6 @@ fn convert_vector_statement(
         // fragment varyings): replacing the shared type token whole-line
         // flipped every grouped sibling (`int a = step(…), b = 2;` made
         // `b` a float too, breaking its int uses).
-        const FLOAT_BUILTINS: &[&str] = &[
-            "step",
-            "smoothstep",
-            "sign",
-            "saturate",
-            "lerp",
-            "mix",
-            "clamp",
-            "min",
-            "max",
-            "pow",
-        ];
         let first_init_is_float_builtin = |decl: &str| -> bool {
             let Some(eq) = decl.find('=') else {
                 return false;
@@ -4873,11 +5080,7 @@ fn convert_vector_statement(
             if init.starts_with('=') {
                 return false;
             }
-            let word_end = init
-                .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
-                .unwrap_or(init.len());
-            FLOAT_BUILTINS.contains(&&init[..word_end])
-                && init[word_end..].trim_start().starts_with('(')
+            expr_starts_with_float_builtin(init)
         };
         let rest = &c[3];
         let semi = rest.find(';');
@@ -5133,25 +5336,7 @@ fn convert_vector_statement(
         {
             let fam = decl_types.get(&c[2]).copied().unwrap_or("float");
             let t = rhs.trim();
-            let word_end = t
-                .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
-                .unwrap_or(t.len());
-            const FLOAT_BUILTINS: &[&str] = &[
-                "step",
-                "smoothstep",
-                "sign",
-                "saturate",
-                "lerp",
-                "mix",
-                "clamp",
-                "min",
-                "max",
-                "pow",
-            ];
-            if FLOAT_BUILTINS.contains(&&t[..word_end])
-                && t[word_end..].trim_start().starts_with('(')
-                && !t.starts_with(&format!("{fam}("))
-            {
+            if expr_starts_with_float_builtin(t) && !t.starts_with(&format!("{fam}(")) {
                 Some(format!("{fam}({t})"))
             } else {
                 None
@@ -5325,13 +5510,13 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
     // as well as follow it (`varying highp …`); either placement must
     // match or the declaration is invisible to the split below.
     let decl = re!(
-        r"(?m)((?:^|[;{}])\s*(?:(?:highp|mediump|lowp)\s+)?(?:varying|in)(?:\s+(?:highp|mediump|lowp))?\s+)(\w+)\s+([^;\n]+);"
+        r"(?m)((?:^|[;{}])\s*(?:(?:highp|mediump|lowp|flat|smooth|centroid|noperspective|sample)\s+)*(?:varying|in)(?:\s+(?:highp|mediump|lowp|flat|smooth|centroid|noperspective|sample))*\s+)(\w+)\s+([^;\n]+);"
     );
     // HLSL vector spellings (`float4`, `int3`, …) localize like their
     // GLSL counterparts: a `float4` vertex varying against a
     // `float2` fragment declaration is the wider-match case too.
     let vert_decl = re!(
-        r"(?m)(?:^|[;{}])\s*(?:(?:highp|mediump|lowp)\s+)?(?:varying|out)\s+(?:(?:highp|mediump|lowp)\s+)?((?:vec|ivec|uvec|bvec|float|int|uint|bool)[234])\s+([^;\n]+);"
+        r"(?m)(?:^|[;{}])\s*(?:(?:highp|mediump|lowp|flat|smooth|centroid|noperspective|sample)\s+)*(?:varying|out)(?:\s+(?:highp|mediump|lowp|flat|smooth|centroid|noperspective|sample))*\s+((?:vec|ivec|uvec|bvec|float|int|uint|bool)[234])\s+([^;\n]+);"
     );
     // Wrapped grouped declarations (`varying vec2 v_A,\n v_B;`) are
     // joined onto one line first, so the per-line split below sees the
@@ -5339,7 +5524,7 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
     // the declaration invisible and its writes unlocalized).
     let join_wrapped = |text: &str, storage: &str| -> String {
         let pat = Regex::new(&format!(
-            r"(?m)(?:^|[;{{}}])[ \t]*(?:(?:highp|mediump|lowp)\s+)?(?:{storage})(?:\s+(?:highp|mediump|lowp))?\s+\w+\s+[^;]+;"
+            r"(?m)(?:^|[;{{}}])[ \t]*(?:(?:highp|mediump|lowp|flat|smooth|centroid|noperspective|sample)\s+)*(?:{storage})(?:\s+(?:highp|mediump|lowp|flat|smooth|centroid|noperspective|sample))*\s+\w+\s+[^;]+;"
         ))
         .expect("valid regex");
         pat.replace_all(text, |caps: &regex::Captures| {
@@ -5482,6 +5667,13 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
             .find(|(n, _, _, _)| n == name)
             .map(|(_, _, it, _)| it.as_str())
     };
+    let rename_uses = |text: &str| -> String {
+        let mut out_line = text.to_string();
+        for (_, local, word) in &word_res {
+            out_line = word.replace_all(&out_line, local.as_str()).into_owned();
+        }
+        out_line
+    };
     let mut result = frag_joined
         .lines()
         .map(|l| {
@@ -5489,64 +5681,84 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
             if t.starts_with('#') {
                 return l.to_string();
             }
-            if let Some(caps) = decl.captures(l) {
-                // Declaration line: never rename its declarators. When
+            // Process the line as a sequence of chunks: each declaration
+            // is emitted without renaming its declarators, and whatever
+            // follows its `;` on the same line (uses, a second varying
+            // declaration, `void main() { … }`) re-enters the loop —
+            // returning the decl line verbatim left same-line uses after
+            // `varying vec2 v;` unrenamed.
+            let mut out_line = String::new();
+            let mut remaining = l.to_string();
+            loop {
+                let Some(caps) = decl.captures(&remaining) else {
+                    out_line.push_str(&rename_uses(&remaining));
+                    break;
+                };
+                let mstart = caps.get(0).expect("match").start();
+                let mend = caps.get(0).expect("match").end();
+                // Declaration chunk: never rename its declarators. When
                 // a declarator's input type differs from the shared
                 // declared type, split the grouped declaration so only
                 // that declarator's type changes; unchanged siblings
-                // stay grouped under the original type.
-                let prefix: &str = &caps[1];
-                let line_ty: &str = &caps[2];
-                let list: &str = &caps[3];
-                let segments: Vec<&str> = split_top_level(list)
-                    .into_iter()
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                let seg_name =
-                    |seg: &str| -> Option<String> { declarator_names(seg).into_iter().next() };
-                let needs_split = segments.iter().any(|seg| {
-                    seg_name(seg)
-                        .and_then(|n| input_type_of(&n).map(|it| it != line_ty))
-                        .unwrap_or(false)
-                });
-                if !needs_split {
-                    return l.to_string();
-                }
-                let trailing = &l[caps.get(0).expect("match").end()..];
-                let mut emitted: Vec<String> = Vec::new();
-                let mut group: Vec<&str> = Vec::new();
-                for seg in &segments {
-                    let diff_ty = seg_name(seg)
-                        .and_then(|n| input_type_of(&n).map(str::to_string))
-                        .filter(|it| it != line_ty);
-                    match diff_ty {
-                        Some(it) => {
-                            if !group.is_empty() {
-                                emitted.push(format!("{prefix}{line_ty} {};", group.join(", ")));
-                                group.clear();
+                // stay grouped under the original type. Text before the
+                // match (preceding same-line statements) renames as uses.
+                let (before_text, emitted_text, rest) = {
+                    let prefix: &str = &caps[1];
+                    let line_ty: &str = &caps[2];
+                    let list: &str = &caps[3];
+                    let segments: Vec<&str> = split_top_level(list)
+                        .into_iter()
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    let seg_name =
+                        |seg: &str| -> Option<String> { declarator_names(seg).into_iter().next() };
+                    let needs_split = segments.iter().any(|seg| {
+                        seg_name(seg)
+                            .and_then(|n| input_type_of(&n).map(|it| it != line_ty))
+                            .unwrap_or(false)
+                    });
+                    let emitted_text = if !needs_split {
+                        remaining[mstart..mend].to_string()
+                    } else {
+                        let mut emitted: Vec<String> = Vec::new();
+                        let mut group: Vec<&str> = Vec::new();
+                        for seg in &segments {
+                            let diff_ty = seg_name(seg)
+                                .and_then(|n| input_type_of(&n).map(str::to_string))
+                                .filter(|it| it != line_ty);
+                            match diff_ty {
+                                Some(it) => {
+                                    if !group.is_empty() {
+                                        emitted.push(format!(
+                                            "{prefix}{line_ty} {};",
+                                            group.join(", ")
+                                        ));
+                                        group.clear();
+                                    }
+                                    emitted.push(format!("{prefix}{it} {seg};"));
+                                }
+                                None => group.push(seg),
                             }
-                            emitted.push(format!("{prefix}{it} {seg};"));
                         }
-                        None => group.push(seg),
-                    }
+                        if !group.is_empty() {
+                            emitted.push(format!("{prefix}{line_ty} {};", group.join(", ")));
+                        }
+                        emitted.join("\n")
+                    };
+                    (
+                        rename_uses(&remaining[..mstart]),
+                        emitted_text,
+                        remaining[mend..].to_string(),
+                    )
+                };
+                out_line.push_str(&before_text);
+                out_line.push_str(&emitted_text);
+                if rest.trim().is_empty() {
+                    out_line.push_str(&rest);
+                    break;
                 }
-                if !group.is_empty() {
-                    emitted.push(format!("{prefix}{line_ty} {};", group.join(", ")));
-                }
-                // Keep any same-line text before a mid-line declaration
-                // (`uniform float g_A; varying …`): the match starts at
-                // its statement boundary, which the first emitted piece
-                // carries in its prefix.
-                let before_match = &l[..caps.get(0).expect("match").start()];
-                return format!("{before_match}{}{trailing}", emitted.join("\n"));
-            }
-            // Every other line: uses of localized names move to their
-            // writable copies (declaration lines handled above).
-            let mut out_line = l.to_string();
-            for (name, local, word) in &word_res {
-                let _ = name;
-                out_line = word.replace_all(&out_line, local.as_str()).into_owned();
+                remaining = rest;
             }
             out_line
         })

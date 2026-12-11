@@ -3792,6 +3792,12 @@ fn decode_tex_file(bytes: &[u8]) -> Result<TexDecode, String> {
                 }
             }
         }
+        if !stacked {
+            // Not stacked: the texture holds only the first atlas, so
+            // frames belonging to other atlases would map onto wrong
+            // regions of it. Restrict the sheet to first-atlas frames.
+            frames.retain(|f| f.image_id <= 0);
+        }
     }
     if rgba.len() < (w as usize) * (h as usize) * 4 {
         return Err("decoded texture is smaller than its dimensions".into());
@@ -7571,6 +7577,20 @@ impl SceneRenderer {
                         depth + 1,
                     );
                 }
+            } else {
+                // Invisible group: its members are not drawn, but this
+                // layer still runs its steps below (a referenced group's
+                // `_rt_imageLayerComposite_` is copied into its output
+                // before the visibility skip), which would copy the
+                // target's stale contents from an earlier frame. Clear
+                // it so the copy sees this frame's empty group.
+                run_pass(
+                    encoder,
+                    "scene_group_clear",
+                    &group.target.view,
+                    Some(wgpu::Color::TRANSPARENT),
+                    |_| {},
+                );
             }
         }
         // Builtin uniforms carry the *raw* layer values (sanitised only against

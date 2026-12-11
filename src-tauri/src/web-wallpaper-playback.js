@@ -418,7 +418,11 @@
   // own properties, in which case the prototype legs above still cover the
   // string/node forms). The map's methods take the Attr node / local name.
   const attrMapWrapped = new WeakSet();
-  function wrapAttrMap(element) {
+  // `resolveClearTarget` (optional) names the media element whose deferred
+  // play a reset clears — `element` itself for a media element, the CURRENT
+  // parent media element for a `<source>` child (resolved at mutation time,
+  // so a source moved between media elements clears its current parent).
+  function wrapAttrMap(element, resolveClearTarget) {
     try {
       const map = element?.attributes;
       if (!map || attrMapWrapped.has(map) || typeof map.setNamedItem !== 'function') return;
@@ -430,7 +434,11 @@
           Object.defineProperty(map, name, {
             configurable: true, writable: true,
             value: function (...args) {
-              if (resets(...args)) clearDeferredPlay(element);
+              if (resets(...args)) {
+                let target = element;
+                try { if (resolveClearTarget) target = resolveClearTarget(); } catch {}
+                if (target) clearDeferredPlay(target);
+              }
               return native.apply(this, args);
             },
           });
@@ -444,10 +452,89 @@
       wrapMapMethod('removeNamedItemNS', (_ns, name) => nameResets(name));
     } catch {}
   }
+  // A `<source>` child's own NamedNodeMap (`source.attributes.setNamedItem`
+  // for `src`) bypasses both the media-prototype attribute wraps and the
+  // source-prototype string/node/NS wraps, exactly like a media element's
+  // own map: wrap it too, clearing the PARENT media element's deferred
+  // play (a source swap resets its parent's resource).
+  function wrapSourceAttrMap(source, fallbackParent) {
+    if (!source) return;
+    // Whether a parent was discernible at wrap time: only a source that
+    // had none then (a test double without a parent backref, discovered
+    // through its media element's child list/query) may fall back to the
+    // wrap-time parent — a source that HAD a parent and lost it was
+    // removed, and its later map mutations must not clear the old parent.
+    let parentWasUnset = false;
+    try { parentWasUnset = !((source.parentNode ?? source.parentElement) ?? null); } catch {}
+    wrapAttrMap(source, () => {
+      try {
+        const parent = source.parentNode ?? source.parentElement ?? null;
+        if (parent) {
+          if (typeof HTMLMediaElement !== 'undefined' && parent instanceof HTMLMediaElement) return parent;
+          // Test doubles / non-instance parents that are tracked media still
+          // count: the sets only ever hold media elements.
+          if (playingMedia.has(parent) || activeMedia.has(parent)) return parent;
+          // The wrap-time media element itself (identity), even when the
+          // double's parent chain does not satisfy the checks above.
+          if (fallbackParent && parent === fallbackParent) return parent;
+          return null;
+        }
+        return parentWasUnset ? (fallbackParent ?? null) : null;
+      } catch { return null; }
+    });
+  }
+  // Wrap every `<source>` child of a media element (found via its `source`
+  // query and/or its child list): installing only on the media element's
+  // own map left source-child maps unwrapped, so a map-form source swap
+  // escaped the parent's deferred-play clear.
+  function wrapChildSourceAttrMaps(element) {
+    if (!element) return;
+    const seen = new Set();
+    const wrapCandidate = (node, fromSourceQuery) => {
+      if (!node || (typeof node !== 'object' && typeof node !== 'function') || seen.has(node)) return;
+      seen.add(node);
+      if (!fromSourceQuery) {
+        let isSource = false;
+        try {
+          isSource = (typeof HTMLSourceElement !== 'undefined' && node instanceof HTMLSourceElement)
+            || node.tagName === 'SOURCE' || node.localName === 'source' || node.nodeName === 'SOURCE';
+        } catch {}
+        if (!isSource) return;
+      }
+      wrapSourceAttrMap(node, element);
+    };
+    try {
+      const sources = element.querySelectorAll?.('source');
+      if (sources) for (const node of sources) wrapCandidate(node, true);
+    } catch {}
+    try {
+      const kids = element.children ?? element.childNodes;
+      if (kids) for (const kid of kids) wrapCandidate(kid, false);
+    } catch {}
+    // Document/shadow-wide `source` scan for sources linked only by their
+    // parent backref (no forward child list/query on the media element):
+    // wrap exactly those whose current parent is this media element.
+    const wrapDocumentSources = (root) => {
+      try {
+        const all = root?.querySelectorAll?.('source');
+        if (!all) return;
+        for (const node of all) {
+          try {
+            if (node && (node.parentNode === element || node.parentElement === element)) {
+              wrapCandidate(node, true);
+            }
+          } catch {}
+        }
+      } catch {}
+    };
+    try { wrapDocumentSources(document); } catch {}
+    try { for (const root of [...wiredShadowRoots]) wrapDocumentSources(root); } catch {}
+  }
   function trackMedia(element) {
     noteMediaConnected(element);
     ensureMediaEventListeners(element);
     wrapAttrMap(element);
+    wrapChildSourceAttrMaps(element);
     activeMedia.add(element);
     syncMedia(element);
   }
@@ -494,7 +581,11 @@
           const wasPlaying = !hadIntent && isActivelyPlaying(cur);
           // A park must be withdrawable by an `emptied` reset while
           // detached, even if this element never passed trackMedia.
-          if (hadIntent || wasPlaying) ensureMediaEventListeners(cur);
+          if (hadIntent || wasPlaying) {
+            ensureMediaEventListeners(cur);
+            wrapAttrMap(cur);
+            wrapChildSourceAttrMaps(cur);
+          }
           playingMedia.delete(cur);
           activeMedia.delete(cur);
           if (hadIntent) parkDetachedResume(cur);
@@ -545,6 +636,11 @@
     try { syncRate(element); } catch {}
     try {
       if (element.ended) {
+        // `trackMedia` above just rejoined the strong `activeMedia` set,
+        // but an ended element's intent is spent and no `ended` event
+        // will refire to drop it: without this it stays in `activeMedia`
+        // forever (every volume/rate sweep keeps reaching it).
+        activeMedia.delete(element);
         clearDeferredPlay(element);
         return;
       }
@@ -633,7 +729,11 @@
             const wasPlaying = !hadIntent && isActivelyPlaying(element);
             // As in dropRemovedMediaNodes: the park must be
             // `emptied`-withdrawable even for never-tracked elements.
-            if (hadIntent || wasPlaying) ensureMediaEventListeners(element);
+            if (hadIntent || wasPlaying) {
+              ensureMediaEventListeners(element);
+              wrapAttrMap(element);
+              wrapChildSourceAttrMaps(element);
+            }
             playingMedia.delete(element);
             activeMedia.delete(element);
             if (hadIntent) parkDetachedResume(element);
@@ -802,6 +902,7 @@
               } else if (typeof HTMLSourceElement !== 'undefined' && owner instanceof HTMLSourceElement) {
                 const parent = owner.parentNode;
                 if (parent instanceof HTMLMediaElement) mediaOwner = parent;
+                wrapSourceAttrMap(owner, mediaOwner);
               }
               if (mediaOwner && (attrName === 'src' || attrName === 'srcobject')) {
                 clearDeferredPlay(mediaOwner);
@@ -823,6 +924,7 @@
           set(value) {
             try {
               const parent = this.parentNode;
+              wrapSourceAttrMap(this, parent instanceof HTMLMediaElement ? parent : null);
               if (parent instanceof HTMLMediaElement) clearDeferredPlay(parent);
             } catch {}
             return nativeSourceSrcSet.call(this, value);
@@ -844,6 +946,7 @@
       const clearParentMedia = (el) => {
         try {
           const parent = el.parentNode;
+          wrapSourceAttrMap(el, parent instanceof HTMLMediaElement ? parent : null);
           if (parent instanceof HTMLMediaElement) clearDeferredPlay(parent);
         } catch {}
       };
@@ -1240,6 +1343,15 @@
 
   function pauseMedia(element) {
     noteMediaConnected(element);
+    // The NamedNodeMap wrap must install on THIS path too, not only in
+    // `trackMedia`: a sweep-only element (reached via the document query
+    // in the host-pause sweep, never through `play`/`trackMedia`) escapes
+    // the map-form src reset otherwise, and the thaw replays its new
+    // resource. Same for its `<source>` children's maps (parent clear).
+    // Installed before the paused/ended early-out so every sweep visit
+    // ensures the maps even when no intent is recorded this time.
+    wrapAttrMap(element);
+    wrapChildSourceAttrMaps(element);
     if (element.paused || element.ended) return;
     // Intent recorded here (possibly via the sweep's document query,
     // for an element `trackMedia` never saw): its resets — `emptied`
@@ -1334,7 +1446,10 @@
           if (typeof HTMLSourceElement !== 'undefined'
               && record.target instanceof HTMLMediaElement) {
             for (const node of [...(record.addedNodes ?? []), ...(record.removedNodes ?? [])]) {
-              if (node instanceof HTMLSourceElement) clearDeferredPlay(record.target);
+              if (node instanceof HTMLSourceElement) {
+                clearDeferredPlay(record.target);
+                wrapSourceAttrMap(node, record.target);
+              }
             }
           }
           // A reinsertion drained here restores parked resume intent
@@ -1503,15 +1618,26 @@
   let smilRateLast = null;
   function collectSmilSvgs() {
     const svgs = [];
+    const seen = new Set();
     const usable = (svg) => svg && typeof svg.pauseAnimations === 'function';
-    try { document.querySelectorAll?.('svg')?.forEach?.((svg) => { if (usable(svg)) svgs.push(svg); }); } catch {}
+    // Dedupe by element identity: an element parked in BOTH detached sets
+    // (or reachable as a parked element and as another parked subtree's
+    // descendant, or via document and a shadow root) must appear once —
+    // a duplicate would make the rate stepper apply `dt * (rate - 1)`
+    // twice per frame to that timeline.
+    const pushSvg = (svg) => {
+      if (!usable(svg) || seen.has(svg)) return;
+      seen.add(svg);
+      svgs.push(svg);
+    };
+    try { document.querySelectorAll?.('svg')?.forEach?.(pushSvg); } catch {}
     for (const root of [...wiredShadowRoots]) {
-      try { root.querySelectorAll?.('svg')?.forEach?.((svg) => { if (usable(svg)) svgs.push(svg); }); } catch {}
+      try { root.querySelectorAll?.('svg')?.forEach?.(pushSvg); } catch {}
     }
     try {
       for (const el of [...liveDetachedPlaying(), ...liveDetachedResumes()]) {
-        if (usable(el) && el.localName === 'svg') svgs.push(el);
-        el.querySelectorAll?.('svg')?.forEach?.((svg) => { if (usable(svg)) svgs.push(svg); });
+        if (usable(el) && el.localName === 'svg') pushSvg(el);
+        el.querySelectorAll?.('svg')?.forEach?.(pushSvg);
       }
     } catch {}
     return svgs;
@@ -2078,7 +2204,12 @@
         for (const record of records) {
           if (!(record.target instanceof HTMLMediaElement)) continue;
           for (const node of [...(record.addedNodes ?? []), ...(record.removedNodes ?? [])]) {
-            if (node instanceof HTMLSourceElement) clearDeferredPlay(record.target);
+            if (node instanceof HTMLSourceElement) {
+              clearDeferredPlay(record.target);
+              // Map-form resets on this (possibly newly inserted) source
+              // child must clear its parent media too (see wrapSourceAttrMap).
+              wrapSourceAttrMap(node, record.target);
+            }
           }
         }
       }
@@ -2241,11 +2372,22 @@
   // (native animations themselves are paused/rate-synced separately).
   try {
     const tl = document.timeline;
-    const tlProto = tl && Object.getPrototypeOf(tl);
-    const tlDesc = tlProto && Object.getOwnPropertyDescriptor(tlProto, 'currentTime');
-    if (tlDesc && typeof tlDesc.get === 'function' && tlDesc.configurable) {
+    // `currentTime` is declared on `AnimationTimeline.prototype` in spec
+    // engines, not on `DocumentTimeline.prototype` (the instance's immediate
+    // prototype) — an immediate-prototype lookup misses it and the remap
+    // never installs. Walk the prototype chain to find the descriptor and
+    // install the remap on the prototype that actually declares it.
+    let tlDesc = null;
+    let tlFoundProto = null;
+    let tlObj = tl ?? null;
+    while (tlObj && !tlDesc) {
+      tlDesc = Object.getOwnPropertyDescriptor(tlObj, 'currentTime');
+      if (tlDesc) tlFoundProto = tlObj;
+      if (!tlDesc) tlObj = Object.getPrototypeOf(tlObj);
+    }
+    if (tlDesc && tlFoundProto && typeof tlDesc.get === 'function' && tlDesc.configurable) {
       const realTlCurrentTime = tlDesc.get;
-      Object.defineProperty(tlProto, 'currentTime', {
+      Object.defineProperty(tlFoundProto, 'currentTime', {
         configurable: true, enumerable: tlDesc.enumerable,
         get() {
           const v = realTlCurrentTime.call(this);

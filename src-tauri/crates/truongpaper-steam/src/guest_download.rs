@@ -1696,8 +1696,18 @@ fn validate_archive(archive_path: &Path, cancelled: &std::sync::atomic::AtomicBo
                 // unbounded Vec over a signature-stuffed archive. A hit
                 // stops the scan immediately.
                 const MAX_CDFH_POSITIONS: usize = 1 << 20;
+                // GLOBAL budget for ZIP64-sentinel extra-field preads
+                // across every fake/real CDFH hit: one sentinel hit can
+                // otherwise burn ~16k field-header preads (a 64 KiB
+                // extra field walked 4 bytes at a time), and with up
+                // to 2^20 hits that is unbounded CPU before any magic
+                // verdict. Past the budget the fallback stops and
+                // fails closed (magic stays not-ok).
+                const MAX_SENTINEL_PREADS: usize = 8192;
                 let len = file.metadata().map(|m| m.len()).unwrap_or(0);
                 let mut examined = 0usize;
+                let mut sentinel_preads = 0usize;
+                let mut sentinel_budget_exceeded = false;
                 let mut found_magic = false;
                 scan_sigs_in_range(&mut file, 0, len, b"PK\x01\x02", cancelled, &mut |pos| {
                     examined += 1;
@@ -1719,6 +1729,13 @@ fn validate_archive(archive_path: &Path, cancelled: &std::sync::atomic::AtomicBo
                             let local32 = u32::from_le_bytes([hdr[42], hdr[43], hdr[44], hdr[45]]);
                             if local32 != u32::MAX {
                                 return Some(u64::from(local32));
+                            }
+                            // Sentinel hit: charge the header read that
+                            // found it against the global pread budget.
+                            sentinel_preads += 1;
+                            if sentinel_preads > MAX_SENTINEL_PREADS {
+                                sentinel_budget_exceeded = true;
+                                return None;
                             }
                             let size_sentinel =
                                 |at: usize| hdr[at..at + 4] == [0xFF, 0xFF, 0xFF, 0xFF];
@@ -1744,6 +1761,11 @@ fn validate_archive(archive_path: &Path, cancelled: &std::sync::atomic::AtomicBo
                             // returning the first one's offset.
                             let mut last_offset: Option<u64> = None;
                             while remaining >= 4 {
+                                if sentinel_preads >= MAX_SENTINEL_PREADS {
+                                    sentinel_budget_exceeded = true;
+                                    return None;
+                                }
+                                sentinel_preads += 1;
                                 let field = read_span_at(&magic_file, cursor, 4)?;
                                 let field_id = u16::from_le_bytes([field[0], field[1]]);
                                 let field_size =
@@ -1766,6 +1788,11 @@ fn validate_archive(archive_path: &Path, cancelled: &std::sync::atomic::AtomicBo
                                         && remaining >= skip + 8
                                     {
                                         if let Some(at) = cursor.checked_add(skip) {
+                                            if sentinel_preads >= MAX_SENTINEL_PREADS {
+                                                sentinel_budget_exceeded = true;
+                                                return None;
+                                            }
+                                            sentinel_preads += 1;
                                             if let Some(raw) = read_span_at(&magic_file, at, 8) {
                                                 last_offset = Some(u64::from_le_bytes([
                                                     raw[0], raw[1], raw[2], raw[3], raw[4], raw[5],
@@ -1778,6 +1805,11 @@ fn validate_archive(archive_path: &Path, cancelled: &std::sync::atomic::AtomicBo
                                 }
                                 if field_id == 0x0001 && field_size >= skip + 8 {
                                     if let Some(at) = cursor.checked_add(skip) {
+                                        if sentinel_preads >= MAX_SENTINEL_PREADS {
+                                            sentinel_budget_exceeded = true;
+                                            return None;
+                                        }
+                                        sentinel_preads += 1;
                                         if let Some(raw) = read_span_at(&magic_file, at, 8) {
                                             last_offset = Some(u64::from_le_bytes([
                                                 raw[0], raw[1], raw[2], raw[3], raw[4], raw[5],
@@ -1791,6 +1823,11 @@ fn validate_archive(archive_path: &Path, cancelled: &std::sync::atomic::AtomicBo
                             }
                             last_offset
                         });
+                    if sentinel_budget_exceeded {
+                        // Sentinel pread budget exhausted: stop the
+                        // fallback scan and fail closed (magic not-ok).
+                        return false;
+                    }
                     if cdfh_local_offset
                         .and_then(|local| local.checked_add(archive_offset))
                         .is_some_and(has_magic)

@@ -554,6 +554,17 @@ struct ForeignHtmlStack {
     /// exactly the tail above this length, which is what an in-body
     /// pop-through-ancestor must remove (and what its scope check walks).
     elem_lens: Vec<usize>,
+    /// Global ancestry sequence numbers (parallel to `open`), shared
+    /// with the ordinary HTML ancestor stack's parallel seq vec: seqs
+    /// increase strictly by stack index within each stack, and compare
+    /// ACROSS stacks in true open-element ancestry order (breakout
+    /// splits ancestry across the two stacks). Pop-through scope
+    /// checks compare seqs, never stack-local positions.
+    seqs: Vec<u64>,
+    /// Live counts by `elem_len` (ordered): the maximum answers "any
+    /// HTML element inserted after foreign element at pos?" in O(log n)
+    /// instead of rescanning every entry per generic end tag.
+    elem_len_counts: std::collections::BTreeMap<usize, usize>,
     next_stamp: u64,
     counts: HashMap<usize, HashMap<String, usize>>,
     depth_totals: HashMap<usize, usize>,
@@ -572,7 +583,7 @@ struct ForeignHtmlStack {
 }
 
 impl ForeignHtmlStack {
-    fn push_entry(&mut self, name: String, depth: usize, elem_len: usize) {
+    fn push_entry(&mut self, name: String, depth: usize, elem_len: usize, seq: u64) {
         // No special_blocked clear: a push appends ABOVE every cached
         // blocker, which cannot unblock a verdict (a push of the cached
         // tag itself is caught by the cached segment count at lookup).
@@ -595,6 +606,7 @@ impl ForeignHtmlStack {
                 per_tag.insert(name.clone(), 1);
             }
         }
+        *self.elem_len_counts.entry(elem_len).or_insert(0) += 1;
         let idx = self.open.len();
         if FOREIGN_HTML_SCOPE_STOP_TAGS.contains(&name.as_str()) {
             self.scope_stop_positions.push(idx);
@@ -604,6 +616,16 @@ impl ForeignHtmlStack {
         self.depths.push(depth);
         self.stamps.push(stamp);
         self.elem_lens.push(elem_len);
+        self.seqs.push(seq);
+    }
+
+    fn uncount_elem_len(counts: &mut std::collections::BTreeMap<usize, usize>, elem_len: usize) {
+        if let Some(count) = counts.get_mut(&elem_len) {
+            *count -= 1;
+            if *count == 0 {
+                counts.remove(&elem_len);
+            }
+        }
     }
 
     fn uncount_in(
@@ -638,7 +660,9 @@ impl ForeignHtmlStack {
         let name = self.open.pop()?;
         let depth = self.depths.pop().expect("depths parallel to open");
         self.stamps.pop();
-        self.elem_lens.pop();
+        let elem_len = self.elem_lens.pop().expect("elem_lens parallel to open");
+        self.seqs.pop();
+        Self::uncount_elem_len(&mut self.elem_len_counts, elem_len);
         if FOREIGN_HTML_SCOPE_STOP_TAGS.contains(&name.as_str()) {
             self.scope_stop_positions.pop();
         }
@@ -669,6 +693,8 @@ impl ForeignHtmlStack {
                 &self.open[idx],
                 depth,
             );
+            let elem_len = self.elem_lens[idx];
+            Self::uncount_elem_len(&mut self.elem_len_counts, elem_len);
         }
         // Drop the removed indices from the per-name position lists
         // (each name's removals are its list tail, top-down) and the
@@ -688,6 +714,7 @@ impl ForeignHtmlStack {
         self.depths.truncate(new_len);
         self.stamps.truncate(new_len);
         self.elem_lens.truncate(new_len);
+        self.seqs.truncate(new_len);
     }
 
     /// Start index of the contiguous suffix segment at `depth` (the
@@ -779,9 +806,30 @@ impl ForeignHtmlStack {
         self.scope_stop_positions.partition_point(|&p| p <= idx) < self.scope_stop_positions.len()
     }
 
-    /// Whether any scope-stop entry is present at all.
-    fn has_any_scope_stop(&self) -> bool {
-        !self.scope_stop_positions.is_empty()
+    /// Whether any entry was inserted after foreign element `pos`
+    /// (`elem_len > pos`, i.e. sits ABOVE it in ancestry order — in ANY
+    /// segment, not just the deepest): O(log n) via the ordered
+    /// elem_len counts (the maximum decides existence).
+    fn any_elem_len_gt(&self, pos: usize) -> bool {
+        self.elem_len_counts
+            .keys()
+            .next_back()
+            .is_some_and(|&max| max > pos)
+    }
+
+    /// Ancestry sequence number of the entry at `idx`.
+    fn seq_at(&self, idx: usize) -> u64 {
+        self.seqs[idx]
+    }
+
+    /// Whether any scope-stop entry has an ancestry seq greater than
+    /// `seq` (sits above the target in true ancestry order, across
+    /// both stacks). Scope-stop seqs increase with stack index, so
+    /// the last stop's seq is the maximum.
+    fn has_scope_stop_seq_gt(&self, seq: u64) -> bool {
+        self.scope_stop_positions
+            .last()
+            .is_some_and(|&idx| self.seqs[idx] > seq)
     }
 
     /// The segment's top element: the stack top, but only when it sits
@@ -934,15 +982,32 @@ fn foreign_elem_truncate_with_roots(
     integration_positions: &mut Vec<usize>,
     root_stack: &mut Vec<String>,
     root_counts: &mut NameIndex,
+    html_stack: &mut ForeignHtmlStack,
     new_len: usize,
 ) {
     let kept = new_len.min(elem_stack.len());
-    let remaining_roots = elem_stack[..kept]
+    // Remaining roots WITHOUT scanning the retained prefix: every
+    // svg/math element in the element stack has exactly one root-stack
+    // entry (they are pushed together), so the roots removed are
+    // exactly the svg/math entries in the truncated SUFFIX — each such
+    // entry is scanned (and removed) once, keeping repeated generic
+    // end tags like `</g><g>` over a deep retained stack linear
+    // instead of rescanning the whole prefix per tag.
+    let removed_roots = elem_stack[kept..]
         .iter()
         .filter(|(name, _, _)| name == "svg" || name == "math")
         .count();
+    let remaining_roots = root_stack.len().saturating_sub(removed_roots);
     foreign_elem_truncate(elem_stack, elem_counts, integration_positions, new_len);
     foreign_stack_truncate(root_stack, root_counts, remaining_roots);
+    // HTML elements opened inside the removed roots leave with them:
+    // truncate the foreign HTML stack at the first entry deeper than
+    // the remaining roots, so no stale deeper entries break the
+    // sorted-depth invariant (which otherwise forces an O(suffix)
+    // segment rescan per end tag).
+    if let Some(hpos) = html_stack.first_depth_gt(remaining_roots) {
+        html_stack.truncate(hpos);
+    }
 }
 
 fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
@@ -1171,6 +1236,15 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         // end tags O(1) instead of a linear `rposition` rescan.
         let mut html_ancestor_stack: Vec<String> = Vec::new();
         let mut html_ancestor_counts = NameIndex::default();
+        // Global ancestry sequence counter shared by BOTH HTML stacks
+        // (ordinary ancestors + foreign-content HTML elements): every
+        // push to either stack takes the next seq, so seqs compare in
+        // true open-element ancestry order across the breakout split.
+        // `html_ancestor_seqs` is parallel to `html_ancestor_stack`
+        // (strictly increasing by index: pushes append, pops/truncates
+        // drop the suffix).
+        let mut ancestry_seq: u64 = 0;
+        let mut html_ancestor_seqs: Vec<u64> = Vec::new();
         // Integration-point kind for a foreign element inserted under
         // namespace `ns` ("svg"/"math"): SVG foreignObject/desc/title
         // are HTML integration points (1); MathML mi/mo/mn/ms/mtext are
@@ -1227,7 +1301,14 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             }
             let start = stack.segment_start(depth);
             if let Some(pos) = stack.open[start..].iter().rposition(|n| n == tag) {
-                stack.truncate(start + pos);
+                let idx = start + pos;
+                // Scope-bound (mirrors `html_ancestor_close_in`): a
+                // scope-stop element above the target in ancestry
+                // order stops the auto-close truncation.
+                if stack.has_scope_stop_above(idx) {
+                    return false;
+                }
+                stack.truncate(idx);
                 true
             } else {
                 false
@@ -1557,15 +1638,39 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         // so unmatched end tags are O(1) (`counts.contains_key` /
         // `rposition` from the position lists) instead of the old
         // linear `rposition` rescan per unmatched ordinary end tag.
-        fn html_ancestor_push(stack: &mut Vec<String>, counts: &mut NameIndex, name: String) {
+        fn html_ancestor_push(
+            stack: &mut Vec<String>,
+            counts: &mut NameIndex,
+            seqs: &mut Vec<u64>,
+            seq_counter: &mut u64,
+            name: String,
+        ) {
+            *seq_counter += 1;
+            seqs.push(*seq_counter);
             foreign_stack_push(stack, counts, name);
         }
-        fn html_ancestor_truncate(stack: &mut Vec<String>, counts: &mut NameIndex, new_len: usize) {
+        fn html_ancestor_pop(
+            stack: &mut Vec<String>,
+            counts: &mut NameIndex,
+            seqs: &mut Vec<u64>,
+        ) -> Option<String> {
+            let name = foreign_stack_pop(stack, counts)?;
+            seqs.pop();
+            Some(name)
+        }
+        fn html_ancestor_truncate(
+            stack: &mut Vec<String>,
+            counts: &mut NameIndex,
+            seqs: &mut Vec<u64>,
+            new_len: usize,
+        ) {
             foreign_stack_truncate(stack, counts, new_len);
+            seqs.truncate(new_len);
         }
         fn html_ancestor_pop_implied(
             stack: &mut Vec<String>,
             counts: &mut NameIndex,
+            seqs: &mut Vec<u64>,
             base: usize,
             exclude: Option<&str>,
         ) {
@@ -1580,7 +1685,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                     return;
                 }
                 if IMPLIED.contains(&top) && Some(top) != exclude {
-                    foreign_stack_pop(stack, counts);
+                    html_ancestor_pop(stack, counts, seqs);
                 } else {
                     return;
                 }
@@ -1589,13 +1694,26 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         fn html_ancestor_close_in(
             stack: &mut Vec<String>,
             counts: &mut NameIndex,
+            seqs: &mut Vec<u64>,
             base: usize,
             tag: &str,
         ) -> bool {
-            html_ancestor_pop_implied(stack, counts, base, Some(tag));
+            html_ancestor_pop_implied(stack, counts, seqs, base, Some(tag));
             match counts.rposition_from(tag, base) {
                 Some(pos) => {
-                    html_ancestor_truncate(stack, counts, pos);
+                    // Scope-bound: a scope-stop element above the target
+                    // (e.g. an `object` over the `p` when an `h2` start
+                    // auto-closes it) stops the search — truncating
+                    // through it would delete the scope ancestor and a
+                    // later pop-through would miss its blocker.
+                    let scoped = HTML_SCOPE_STOP_TAGS
+                        .iter()
+                        .filter_map(|stop| counts.rposition_from(stop, base))
+                        .any(|stop_pos| stop_pos > pos);
+                    if scoped {
+                        return false;
+                    }
+                    html_ancestor_truncate(stack, counts, seqs, pos);
                     true
                 }
                 None => false,
@@ -1613,6 +1731,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         fn html_ancestor_auto_close(
             stack: &mut Vec<String>,
             counts: &mut NameIndex,
+            seqs: &mut Vec<u64>,
             base: usize,
             eff: &str,
         ) -> bool {
@@ -1658,58 +1777,66 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             }
             match eff {
                 "li" => {
-                    html_ancestor_close_in(stack, counts, base, "p");
-                    html_ancestor_close_in(stack, counts, base, "li");
+                    html_ancestor_close_in(stack, counts, seqs, base, "p");
+                    html_ancestor_close_in(stack, counts, seqs, base, "li");
                 }
                 "dd" | "dt" => {
-                    html_ancestor_close_in(stack, counts, base, "p");
-                    html_ancestor_pop_implied(stack, counts, base, Some(eff));
+                    html_ancestor_close_in(stack, counts, seqs, base, "p");
+                    html_ancestor_pop_implied(stack, counts, seqs, base, Some(eff));
                     let pos = ["dd", "dt"]
                         .iter()
                         .filter_map(|t| counts.rposition_from(t, base))
                         .max();
                     if let Some(pos) = pos {
-                        html_ancestor_truncate(stack, counts, pos);
+                        // Scope-bound like `html_ancestor_close_in`:
+                        // never truncate through a scope-stop ancestor.
+                        let scoped = HTML_SCOPE_STOP_TAGS
+                            .iter()
+                            .filter_map(|stop| counts.rposition_from(stop, base))
+                            .any(|stop_pos| stop_pos > pos);
+                        if !scoped {
+                            html_ancestor_truncate(stack, counts, seqs, pos);
+                        }
                     }
                 }
                 "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
-                    html_ancestor_close_in(stack, counts, base, "p");
+                    html_ancestor_close_in(stack, counts, seqs, base, "p");
                     if stack.len() > base
                         && stack.last().is_some_and(|n| {
                             matches!(n.as_str(), "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
                         })
                     {
-                        foreign_stack_pop(stack, counts);
+                        html_ancestor_pop(stack, counts, seqs);
                     }
                 }
                 "input" | "keygen" | "textarea" | "select" => {
-                    let popped = html_ancestor_close_in(stack, counts, base, "select");
+                    let popped = html_ancestor_close_in(stack, counts, seqs, base, "select");
                     if eff == "select" && popped {
                         return false;
                     }
                 }
                 "button" => {
-                    html_ancestor_close_in(stack, counts, base, "p");
-                    html_ancestor_close_in(stack, counts, base, "button");
+                    html_ancestor_close_in(stack, counts, seqs, base, "p");
+                    html_ancestor_close_in(stack, counts, seqs, base, "button");
                 }
                 "a" => {
-                    html_ancestor_close_in(stack, counts, base, "a");
+                    html_ancestor_close_in(stack, counts, seqs, base, "a");
                 }
                 "option" => {
                     if stack.len() > base && stack.last().map(String::as_str) == Some("option") {
-                        foreign_stack_pop(stack, counts);
+                        html_ancestor_pop(stack, counts, seqs);
                     }
                 }
                 "optgroup" => {
                     if stack.len() > base && stack.last().map(String::as_str) == Some("option") {
-                        foreign_stack_pop(stack, counts);
+                        html_ancestor_pop(stack, counts, seqs);
                     }
                     if stack.len() > base && stack.last().map(String::as_str) == Some("optgroup") {
-                        foreign_stack_pop(stack, counts);
+                        html_ancestor_pop(stack, counts, seqs);
                     }
                 }
                 _ if P_CLOSERS.contains(&eff) => {
-                    html_ancestor_close_in(stack, counts, base, "p");
+                    html_ancestor_close_in(stack, counts, seqs, base, "p");
                 }
                 _ => {}
             }
@@ -1733,6 +1860,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         fn pop_through_html_ancestor(
             html_ancestor_stack: &mut Vec<String>,
             html_ancestor_counts: &mut NameIndex,
+            html_ancestor_seqs: &mut Vec<u64>,
             foreign_html_stack: &mut ForeignHtmlStack,
             foreign_stack: &mut Vec<String>,
             foreign_counts: &mut NameIndex,
@@ -1769,19 +1897,27 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 let foreign_above = foreign_elem_counts
                     .rposition(tag)
                     .is_some_and(|pos| pos >= elem_base);
-                // Scope stops above the segment ancestor: an
-                // integration point at/after `elem_base` in the
-                // foreign element stack, or a scope-list HTML element
-                // above it in the foreign HTML stack. (Ordinary
-                // ancestors in `html_ancestor_stack` all sit BELOW
-                // the foreign root, hence below this ancestor, so
-                // they cannot block here; they are checked on the
-                // ordinary path below.)
+                // Scope stops above the segment ancestor, UNIFIED
+                // across both HTML stacks in ancestry order: an
+                // integration point at/after `elem_base`, a scope-stop
+                // in the foreign HTML stack above the ancestor, or a
+                // scope-stop in the ORDINARY stack inserted after it.
+                // The ordinary check matters for depth-0 ancestors
+                // (breakout elements live in the foreign HTML stack at
+                // depth 0 while later ordinary ancestors stack above
+                // them in the other stack) — stack-local checks missed
+                // those blockers entirely.
                 let integration_above = foreign_elem_integration
                     .partition_point(|&p| p < elem_base)
                     < foreign_elem_integration.len();
-                let scope_stopped =
-                    integration_above || foreign_html_stack.has_scope_stop_above(idx);
+                let target_seq = foreign_html_stack.seq_at(idx);
+                let ordinary_stop_above = HTML_SCOPE_STOP_TAGS
+                    .iter()
+                    .filter_map(|stop| html_ancestor_counts.rposition(stop))
+                    .any(|stop_pos| html_ancestor_seqs[stop_pos] > target_seq);
+                let scope_stopped = integration_above
+                    || foreign_html_stack.has_scope_stop_above(idx)
+                    || ordinary_stop_above;
                 if !foreign_above && !scope_stopped {
                     let ancestor_depth = foreign_html_stack.depths[idx];
                     foreign_html_stack.truncate(idx);
@@ -1798,12 +1934,11 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             }
             // Ordinary HTML ancestor below every foreign root: every
             // open foreign element sits above it, so any integration
-            // point (or scope-stop HTML element) blocks the search.
+            // point blocks the search. Scope stops are checked below
+            // by ancestry seq (a depth-0 foreign scope-stop inserted
+            // BEFORE this target sits below it and must not block).
             // Both tests are O(1) index lookups.
             if !foreign_elem_integration.is_empty() {
-                return false;
-            }
-            if foreign_html_stack.has_any_scope_stop() {
                 return false;
             }
             let pos_opt = if is_heading {
@@ -1817,18 +1952,30 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             let Some(pos) = pos_opt else {
                 return false;
             };
-            // Scope stops across BOTH stacks: a scope-list element in
-            // the ordinary ancestor stack ABOVE the target (e.g. the
-            // `object` in `<div><object><svg></div>`) blocks the
-            // pop-through exactly like one in the foreign HTML stack.
-            if HTML_SCOPE_STOP_TAGS
-                .iter()
-                .filter_map(|stop| html_ancestor_counts.rposition(stop))
-                .any(|stop_pos| stop_pos > pos)
+            // Scope stops across BOTH stacks in ancestry order: a
+            // scope-list element in the ordinary ancestor stack ABOVE
+            // the target (e.g. the `object` in
+            // `<div><object><svg></div>`), or a foreign-stack
+            // scope-stop inserted after the target (a depth-0 breakout
+            // scope element above it), blocks the pop-through. A
+            // foreign scope-stop inserted BEFORE the target sits below
+            // it and does not block (seq comparison, not stack-local
+            // presence).
+            let target_seq = html_ancestor_seqs[pos];
+            if foreign_html_stack.has_scope_stop_seq_gt(target_seq)
+                || HTML_SCOPE_STOP_TAGS
+                    .iter()
+                    .filter_map(|stop| html_ancestor_counts.rposition(stop))
+                    .any(|stop_pos| stop_pos > pos)
             {
                 return false;
             }
-            html_ancestor_truncate(html_ancestor_stack, html_ancestor_counts, pos);
+            html_ancestor_truncate(
+                html_ancestor_stack,
+                html_ancestor_counts,
+                html_ancestor_seqs,
+                pos,
+            );
             foreign_html_stack.truncate(0);
             foreign_elem_truncate(
                 foreign_elem_stack,
@@ -2037,6 +2184,61 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         // reach below this boundary (a pre-template ancestor is not
         // closable from inside the template).
         let mut template_html_base = 0usize;
+        // Previous `template_html_base` values for NESTED templates
+        // (HTML-node starts inside template contents): each nested
+        // `<template>` pushes a scope marker (`template` onto the
+        // ordinary ancestor stack) and updates the boundary, so an
+        // end tag inside the nested template cannot truncate elements
+        // opened in the OUTER template contents (or below it).
+        let mut template_html_base_stack: Vec<usize> = Vec::new();
+        // Foreign-HTML-stack indexes of nested-template markers pushed
+        // for `<template>` starts inserted as HTML inside foreign
+        // content in template contents (the `template` entry itself is
+        // the scope marker in that segment).
+        let mut template_foreign_marker_stack: Vec<usize> = Vec::new();
+        macro_rules! push_nested_template_marker {
+            () => {{
+                template_html_base_stack.push(template_html_base);
+                html_ancestor_push(
+                    &mut html_ancestor_stack,
+                    &mut html_ancestor_counts,
+                    &mut html_ancestor_seqs,
+                    &mut ancestry_seq,
+                    "template".to_string(),
+                );
+                template_html_base = html_ancestor_stack.len();
+            }};
+        }
+        macro_rules! pop_nested_template_marker {
+            () => {{
+                if let Some(prev_base) = template_html_base_stack.pop() {
+                    let marker_len = template_html_base.min(html_ancestor_stack.len());
+                    if marker_len > 0
+                        && html_ancestor_stack.get(marker_len - 1).map(String::as_str)
+                            == Some("template")
+                    {
+                        html_ancestor_truncate(
+                            &mut html_ancestor_stack,
+                            &mut html_ancestor_counts,
+                            &mut html_ancestor_seqs,
+                            marker_len - 1,
+                        );
+                    }
+                    template_html_base = prev_base.min(html_ancestor_stack.len());
+                }
+            }};
+        }
+        macro_rules! pop_nested_foreign_template_marker {
+            () => {{
+                if let Some(mpos) = template_foreign_marker_stack.pop() {
+                    if mpos < foreign_html_stack.open.len()
+                        && foreign_html_stack.open[mpos] == "template"
+                    {
+                        foreign_html_stack.truncate(mpos);
+                    }
+                }
+            }};
+        }
         // Nested contexts INSIDE template contents: a script/style element or a
         // comment within a template has its own raw/comment state (a literal
         // `</template>` inside such a script's text must not close the template).
@@ -2576,7 +2778,19 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                                 template_nested = "script".to_string();
                                                 template_script_escape = 0;
                                             } else if tname == "template" {
+                                                // Scope marker in this segment + depth:
+                                                // a later end tag inside the nested
+                                                // template must not cross it.
                                                 template_depth += 1;
+                                                template_foreign_marker_stack
+                                                    .push(foreign_html_stack.open.len());
+                                                ancestry_seq += 1;
+                                                foreign_html_stack.push_entry(
+                                                    "template".to_string(),
+                                                    foreign_stack.len(),
+                                                    foreign_elem_stack.len(),
+                                                    ancestry_seq,
+                                                );
                                             } else if matches!(
                                                 tname.as_str(),
                                                 "style"
@@ -2600,10 +2814,12 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                                 if !VOID_HTML_TAGS.contains(&eff_name)
                                                     && (!self_closing || solidus_ignored)
                                                 {
+                                                    ancestry_seq += 1;
                                                     foreign_html_stack.push_entry(
                                                         eff_name.to_string(),
                                                         foreign_stack.len(),
                                                         foreign_elem_stack.len(),
+                                                        ancestry_seq,
                                                     );
                                                 }
                                             }
@@ -2647,6 +2863,11 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                         // nested `<template/>` still opens a
                                         // template element and increments the
                                         // depth its `</template>` must close.
+                                        // Push the scope marker + update the
+                                        // boundary so end tags inside the
+                                        // nested template cannot truncate
+                                        // outer-template ancestors.
+                                        push_nested_template_marker!();
                                         template_depth += 1;
                                     } else if matches!(
                                         tname.as_str(),
@@ -2678,6 +2899,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                         let should_push = html_ancestor_auto_close(
                                             &mut html_ancestor_stack,
                                             &mut html_ancestor_counts,
+                                            &mut html_ancestor_seqs,
                                             anc_base,
                                             eff_name,
                                         );
@@ -2685,6 +2907,8 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                             html_ancestor_push(
                                                 &mut html_ancestor_stack,
                                                 &mut html_ancestor_counts,
+                                                &mut html_ancestor_seqs,
+                                                &mut ancestry_seq,
                                                 eff_name.to_string(),
                                             );
                                         }
@@ -2741,16 +2965,33 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                         if let Some(pos) =
                                             foreign_elem_counts.rposition_from("template", base)
                                         {
-                                            foreign_elem_truncate_with_roots(
-                                                &mut foreign_elem_stack,
-                                                &mut foreign_elem_counts,
-                                                &mut foreign_elem_integration,
-                                                &mut foreign_stack,
-                                                &mut foreign_counts,
-                                                pos,
-                                            );
+                                            if foreign_html_stack.any_elem_len_gt(pos) {
+                                                // HTML element above the matched foreign
+                                                // template: the walk switches to HTML
+                                                // rules — this closes the nested HTML
+                                                // template (depth/markers), not the
+                                                // foreign element.
+                                                template_depth -= 1;
+                                                pop_nested_template_marker!();
+                                                pop_nested_foreign_template_marker!();
+                                            } else {
+                                                // Truncates the foreign HTML stack too
+                                                // (entries in removed roots leave with
+                                                // the match, keeping depth order sorted).
+                                                foreign_elem_truncate_with_roots(
+                                                    &mut foreign_elem_stack,
+                                                    &mut foreign_elem_counts,
+                                                    &mut foreign_elem_integration,
+                                                    &mut foreign_stack,
+                                                    &mut foreign_counts,
+                                                    &mut foreign_html_stack,
+                                                    pos,
+                                                );
+                                            }
                                         } else {
                                             template_depth -= 1;
+                                            pop_nested_template_marker!();
+                                            pop_nested_foreign_template_marker!();
                                         }
                                     } else if !foreign_stack.is_empty() {
                                         // End-tag rules (mirrors the main
@@ -2806,6 +3047,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                                 popped_ancestor = pop_through_html_ancestor(
                                                     &mut html_ancestor_stack,
                                                     &mut html_ancestor_counts,
+                                                    &mut html_ancestor_seqs,
                                                     &mut foreign_html_stack,
                                                     &mut foreign_stack,
                                                     &mut foreign_counts,
@@ -2825,14 +3067,21 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                                     if let Some(pos) =
                                                         foreign_elem_counts.rposition(&tname)
                                                     {
-                                                        foreign_elem_truncate_with_roots(
-                                                            &mut foreign_elem_stack,
-                                                            &mut foreign_elem_counts,
-                                                            &mut foreign_elem_integration,
-                                                            &mut foreign_stack,
-                                                            &mut foreign_counts,
-                                                            pos,
-                                                        );
+                                                        // Blocked when an HTML element in ANY
+                                                        // segment sits above the matched foreign
+                                                        // element (not just the deepest segment).
+                                                        if !foreign_html_stack.any_elem_len_gt(pos)
+                                                        {
+                                                            foreign_elem_truncate_with_roots(
+                                                                &mut foreign_elem_stack,
+                                                                &mut foreign_elem_counts,
+                                                                &mut foreign_elem_integration,
+                                                                &mut foreign_stack,
+                                                                &mut foreign_counts,
+                                                                &mut foreign_html_stack,
+                                                                pos,
+                                                            );
+                                                        }
                                                     }
                                                 }
                                             }
@@ -2855,6 +3104,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                         html_ancestor_truncate(
                                             &mut html_ancestor_stack,
                                             &mut html_ancestor_counts,
+                                            &mut html_ancestor_seqs,
                                             pos,
                                         );
                                     }
@@ -2881,12 +3131,15 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                         continue;
                     }
                     if foreign_stack.is_empty() && end_tag_at(i, b"<template") {
+                        push_nested_template_marker!();
                         template_depth += 1;
                         i += 9;
                         continue;
                     }
                     if foreign_stack.is_empty() && end_tag_at(i, &raw_end) && template_depth > 1 {
                         template_depth -= 1;
+                        pop_nested_template_marker!();
+                        pop_nested_foreign_template_marker!();
                         i += raw_end.len();
                         continue;
                     }
@@ -2904,19 +3157,26 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                         // foreign element opened inside it.
                         let base = template_foreign_base.min(foreign_elem_stack.len());
                         if let Some(pos) = foreign_elem_counts.rposition_from("template", base) {
-                            // Pop the matched FOREIGN template element (and
-                            // anything above it): the HTML template stays
-                            // open, and the end tag is consumed as a tag.
-                            foreign_elem_truncate_with_roots(
-                                &mut foreign_elem_stack,
-                                &mut foreign_elem_counts,
-                                &mut foreign_elem_integration,
-                                &mut foreign_stack,
-                                &mut foreign_counts,
-                                pos,
-                            );
-                            i = skip_tag_tail(i + raw_end.len());
-                            continue;
+                            if !foreign_html_stack.any_elem_len_gt(pos) {
+                                // Pop the matched FOREIGN template element (and
+                                // anything above it): the HTML template stays
+                                // open, the end tag is consumed as a tag, and
+                                // the foreign HTML stack truncates with the
+                                // removed roots (no stale deeper entries).
+                                foreign_elem_truncate_with_roots(
+                                    &mut foreign_elem_stack,
+                                    &mut foreign_elem_counts,
+                                    &mut foreign_elem_integration,
+                                    &mut foreign_stack,
+                                    &mut foreign_counts,
+                                    &mut foreign_html_stack,
+                                    pos,
+                                );
+                                i = skip_tag_tail(i + raw_end.len());
+                                continue;
+                            }
+                            // HTML element above the foreign template: fall
+                            // through to the in-template close below.
                         }
                         foreign_elem_truncate(
                             &mut foreign_elem_stack,
@@ -2957,6 +3217,8 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                     }
                     if raw_tag == "template" && template_depth > 1 {
                         template_depth -= 1;
+                        pop_nested_template_marker!();
+                        pop_nested_foreign_template_marker!();
                         i += raw_end.len();
                         continue;
                     }
@@ -2971,6 +3233,8 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                     raw_tag.clear();
                     script_escape = 0;
                     template_depth = 0;
+                    template_html_base_stack.clear();
+                    template_foreign_marker_stack.clear();
                     template_nested.clear();
                     template_in_comment = false;
                     template_in_bogus_comment = false;
@@ -3000,6 +3264,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                         continue;
                     }
                 } else if raw_tag == "template" && end_tag_at(i, b"<template") {
+                    push_nested_template_marker!();
                     template_depth += 1;
                     i += 9;
                     continue;
@@ -3137,6 +3402,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                     popped_ancestor = pop_through_html_ancestor(
                                         &mut html_ancestor_stack,
                                         &mut html_ancestor_counts,
+                                        &mut html_ancestor_seqs,
                                         &mut foreign_html_stack,
                                         &mut foreign_stack,
                                         &mut foreign_counts,
@@ -3155,14 +3421,21 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                     if foreign_elem_counts.contains_key(&tag_name) {
                                         if let Some(pos) = foreign_elem_counts.rposition(&tag_name)
                                         {
-                                            foreign_elem_truncate_with_roots(
-                                                &mut foreign_elem_stack,
-                                                &mut foreign_elem_counts,
-                                                &mut foreign_elem_integration,
-                                                &mut foreign_stack,
-                                                &mut foreign_counts,
-                                                pos,
-                                            );
+                                            // Blocked when an HTML element in ANY segment
+                                            // (not just the deepest) sits above the matched
+                                            // foreign element: the token is then processed
+                                            // by the HTML rules, never a foreign pop-through.
+                                            if !foreign_html_stack.any_elem_len_gt(pos) {
+                                                foreign_elem_truncate_with_roots(
+                                                    &mut foreign_elem_stack,
+                                                    &mut foreign_elem_counts,
+                                                    &mut foreign_elem_integration,
+                                                    &mut foreign_stack,
+                                                    &mut foreign_counts,
+                                                    &mut foreign_html_stack,
+                                                    pos,
+                                                );
+                                            }
                                         }
                                     }
                                 }
@@ -3176,6 +3449,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                 html_ancestor_truncate(
                                     &mut html_ancestor_stack,
                                     &mut html_ancestor_counts,
+                                    &mut html_ancestor_seqs,
                                     pos,
                                 );
                             }
@@ -3315,10 +3589,12 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                 && !VOID_HTML_TAGS.contains(&eff_name)
                                 && (!self_closing || solidus_ignored)
                             {
+                                ancestry_seq += 1;
                                 foreign_html_stack.push_entry(
                                     eff_name.to_string(),
                                     foreign_stack.len(),
                                     foreign_elem_stack.len(),
+                                    ancestry_seq,
                                 );
                             }
                         } else if !in_select_ignored && !self_closing && !frameset_ignored {
@@ -3372,6 +3648,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                         let should_push = html_ancestor_auto_close(
                             &mut html_ancestor_stack,
                             &mut html_ancestor_counts,
+                            &mut html_ancestor_seqs,
                             0,
                             eff_name,
                         );
@@ -3379,6 +3656,8 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                             html_ancestor_push(
                                 &mut html_ancestor_stack,
                                 &mut html_ancestor_counts,
+                                &mut html_ancestor_seqs,
+                                &mut ancestry_seq,
                                 eff_name.to_string(),
                             );
                         }
@@ -3523,6 +3802,8 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                             template_foreign_base = foreign_elem_stack.len();
                             template_root_base = foreign_stack.len();
                             template_html_base = html_ancestor_stack.len();
+                            template_html_base_stack.clear();
+                            template_foreign_marker_stack.clear();
                         }
                         template_nested.clear();
                         template_in_comment = false;
@@ -4529,6 +4810,71 @@ mod tests {
             assert_eq!(page.items.len(), 1, "encoded marker: {encoded}");
             assert_eq!(page.items[0].preview.title, "Ocean");
         }
+    }
+
+    #[test]
+    fn round25_scope_unification_template_boundary_and_linear_generic_close() {
+        let real = fixture(json!([
+            {"publishedfileid":"1234567890","consumer_appid":431960,"title":"Ocean"}
+        ]));
+        let decoy = "<script id=\"valve-ssr-data\">{}</script>";
+        // Generic foreign truncation guard across ALL segments: the
+        // `</circle>` match sits in the OUTER segment below an HTML
+        // `div` (outer segment) with a nested root open above it — the
+        // tag must not pop the nested root/outer elements through the
+        // div, so the decoy stays foreign/inert.
+        let outer_guard = format!(
+            "<svg><circle><foreignObject><div><svg></circle>{decoy}</svg></div></foreignObject></svg>{real}"
+        );
+        let page = parse_browse_page(&outer_guard).expect("outer-segment guard parses via real");
+        assert_eq!(page.items[0].preview.title, "Ocean");
+        // Scope-bound auto-close: the `h2` start must not close the `p`
+        // through the intervening `object` scope stop, so the later
+        // pop-through `</div>` inside the svg stays blocked (decoy inert).
+        let scoped_autoclose = format!(
+            "<div><p><object><h2><svg><g></div>{decoy}</g></svg></h2></object></p></div>{real}"
+        );
+        let page = parse_browse_page(&scoped_autoclose).expect("scoped auto-close parses via real");
+        assert_eq!(page.items[0].preview.title, "Ocean");
+        // Unified pop-through scope (missed blocker): a breakout `div`
+        // lives in the foreign HTML stack at depth 0; an `object`
+        // pushed afterwards lives in the ordinary stack ABOVE it and
+        // blocks the pop-through `</div>` inside the nested svg.
+        let depth0_blocker =
+            format!("<svg><g><div><object><svg><g></div>{decoy}</g></svg></object></div>{real}");
+        let page = parse_browse_page(&depth0_blocker).expect("depth-0 blocker parses via real");
+        assert_eq!(page.items[0].preview.title, "Ocean");
+        // Unified pop-through scope (over-block): a depth-0 breakout
+        // `table` scope-stop sits BELOW the ordinary `div` target, so
+        // it must not block the pop-through — the real marker counts.
+        let depth0_below = format!("<svg><g><table><div><svg><g></div>{real}");
+        let page = parse_browse_page(&depth0_below).expect("depth-0 below-target parses");
+        assert_eq!(page.items[0].preview.title, "Ocean");
+        // Nested template boundary: the inner `</div>` (inside the
+        // nested template) must not truncate the outer-template `div`,
+        // so the later pop-through `</div>` inside the svg still finds
+        // it and the real marker counts.
+        let nested_tpl =
+            format!("<template><div><template></div></template><svg><g></div></template>{real}");
+        let page = parse_browse_page(&nested_tpl).expect("nested template boundary parses");
+        assert_eq!(page.items[0].preview.title, "Ocean");
+        // Linear generic foreign close: repeated `</g><g>` over a deep
+        // retained foreign stack must not rescan the retained prefix
+        // counting roots per tag.
+        let html = format!(
+            "<svg>{}{}{}</svg>{real}",
+            "<g>".repeat(60_000),
+            "</g><g>".repeat(60_000),
+            "</g>".repeat(60_000)
+        );
+        let started = std::time::Instant::now();
+        let page = parse_browse_page(&html).unwrap();
+        assert_eq!(page.items[0].preview.title, "Ocean");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

@@ -184,6 +184,24 @@ describe('Main studio window', () => {
     const onPhotography = screen.getAllByRole('checkbox', { name: /Match display orientation/ }).length;
     expect(onPhotography).toBe(1);
     expect(onDisplays + onPhotography).toBe(1);
+    // Drive the Photography-page Photo fit combobox itself (its onChange at
+    // PhotosApiView.tsx:831 patches { defaultFitMode }): merely locating it
+    // would let a dead onChange pass. Assert the patch key/value landed both
+    // locally and in the backend, then restore the original fit.
+    const fitBefore = useAppStore.getState().settings!.defaultFitMode;
+    const [nextFit, nextLabel] = fitBefore === 'fit_black' ? ['fill', 'Fill screen (crop)'] as const : ['fit_black', 'Fit, black bars'] as const;
+    try {
+      const fit = screen.getByRole('combobox', { name: 'Photo fit' });
+      fireEvent.click(fit);
+      await act(async () => { fireEvent.click(screen.getByRole('option', { name: nextLabel })); });
+      await vi.waitFor(() => expect(useAppStore.getState().settings!.defaultFitMode).toBe(nextFit));
+      await vi.waitFor(async () => {
+        const saved = await invoke<{ defaultFitMode: string }>('settings_get');
+        expect(saved.defaultFitMode).toBe(nextFit);
+      });
+    } finally {
+      await act(async () => { await useAppStore.getState().updateSettings({ defaultFitMode: fitBefore }); });
+    }
   });
 
   it('shows the offline queue only in Photography and filters Library by installed wallpaper types', async () => {
@@ -347,9 +365,20 @@ describe('Main studio window', () => {
     const expectedAlt = expectedAltBySlug[before.albumSlug];
     const preview = within(favorites).getByRole('img', { name: expectedAlt });
     const tile = within(preview.closest('article')!);
-    await act(async () => { fireEvent.click(tile.getByRole('button', { name: /Apply favorite photo/ })); });
+    const applyBtn = tile.getByRole('button', { name: /Apply favorite photo/ }) as HTMLButtonElement;
+    // Pre-apply pin: the tile offers 'Apply' and is enabled — the post-apply
+    // asserts below are only meaningful against this baseline (the aria-label
+    // alone is invariant across the apply).
+    expect(applyBtn.textContent).toBe('Apply');
+    expect(applyBtn.disabled).toBe(false);
+    await act(async () => { fireEvent.click(applyBtn); });
     expect(useAppStore.getState().photoStatus!.currentPhotoByMonitor['DISPLAY-1']?.id).toBe(before.id);
-    expect(tile.getByRole('button', { name: /Apply favorite photo/ })).toBeTruthy();
+    // Post-apply: the SAME button now reads 'Current' and is disabled (it is
+    // disabled exactly when currentPhoto.id === photo.id) — deleting the
+    // text/disabled flip while keeping the aria-label would fail here.
+    const appliedBtn = tile.getByRole('button', { name: /Apply favorite photo/ }) as HTMLButtonElement;
+    expect(appliedBtn.textContent).toBe('Current');
+    expect(appliedBtn.disabled).toBe(true);
     await act(async () => { fireEvent.click(within(document.querySelector('.view-content') as HTMLElement).getByRole('button', { name: 'Next photo' })); });
     expect(useAppStore.getState().photoStatus!.currentPhotoByMonitor['DISPLAY-1']?.id).not.toBe(before.id);
     } finally {

@@ -440,11 +440,21 @@ describe('settings and displays additions', () => {
 
   it('saves keyboard shortcuts', async () => {
     await open('Settings');
+    // Capture the seeded pause hotkey BEFORE the edit: a save that clobbered
+    // it (or only echoed the edited field locally without persisting) must
+    // fail below — asserting nextHotkey alone would pass both.
+    const pauseBefore = useAppStore.getState().settings!.pauseHotkey;
     const next = await screen.findByPlaceholderText('CmdOrCtrl+Alt+Right');
     fireEvent.change(next, { target: { value: 'CmdOrCtrl+Alt+N' } });
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save shortcuts' })); });
     expect(useAppStore.getState().settings!.nextHotkey).toBe('CmdOrCtrl+Alt+N');
-    expect(screen.getByText('Keyboard shortcuts')).toBeTruthy();
+    expect(useAppStore.getState().settings!.pauseHotkey).toBe(pauseBefore);
+    // Backend persistence (settings_get), like the span sibling below: the
+    // local store echo alone proves nothing about what was written.
+    const { invoke } = await import('@tauri-apps/api/core');
+    const saved = await invoke<{ nextHotkey: string; pauseHotkey: string }>('settings_get');
+    expect(saved.nextHotkey).toBe('CmdOrCtrl+Alt+N');
+    expect(saved.pauseHotkey).toBe(pauseBefore);
   });
 
   it('toggles span mode and writes per-display volume once after the drag', async () => {
@@ -454,8 +464,16 @@ describe('settings and displays additions', () => {
     expect(screen.getByText('Works for photos and scenes. Videos and web wallpapers show on each display.')).toBeTruthy();
     expect(useAppStore.getState().settings!.multiMonitorMode).toBe('span');
     const volume = screen.getByRole('slider', { name: /^Volume for / });
+    const { invoke: backendInvoke } = await import('@tauri-apps/api/core');
+    const backendVolumeBefore = (await backendInvoke<Array<{ monitorId: string; volume: number }>>('monitors_list'))
+      .find((m) => m.monitorId === useAppStore.getState().monitors[0].monitorId)?.volume;
     fireEvent.change(volume, { target: { value: '0.25' } });
     expect(useAppStore.getState().monitors[0].volume).toBe(0.25);
+    // Pre-flush pin (inspector twin :399-402): the drag is debounced, so the
+    // BACKEND must still hold the old volume before pointerUp flushes it.
+    const backendVolumeMidDrag = (await backendInvoke<Array<{ monitorId: string; volume: number }>>('monitors_list'))
+      .find((m) => m.monitorId === useAppStore.getState().monitors[0].monitorId)?.volume;
+    expect(backendVolumeMidDrag).toBe(backendVolumeBefore);
     await act(async () => { fireEvent.pointerUp(volume); });
     // Pointer-up flushed the debounced write: the backend (not just local state) has both changes.
     const { invoke } = await import('@tauri-apps/api/core');

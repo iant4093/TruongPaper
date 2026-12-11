@@ -35,6 +35,13 @@ const FILTERS = [
   ['downloaded', 'Downloaded'],
 ] as const satisfies ReadonlyArray<readonly [WorkshopFilter, string]>;
 
+/** Backend project metadata is untrusted-shaped at runtime: a non-array
+ *  `tags` (a number/object throws on spread; a string would spread into
+ *  per-character haystack entries) and non-string entries must never reach
+ *  the search haystack. Shared by the filter below as one sanitizer. */
+export const sanitizedProjectTags = (tags: unknown): string[] =>
+  Array.isArray(tags) ? tags.filter((tag): tag is string => typeof tag === 'string') : [];
+
 /** Items synced from the local Steam client live under `steamapps/workshop/content/431960`. */
 export const isLocalSteamItem = (w: WallpaperItem) =>
   /steamapps[\\/]workshop[\\/]content[\\/]431960/i.test(w.installDir);
@@ -71,8 +78,8 @@ export function filterWorkshopItems(
       w.title,
       w.workshopId ?? '',
       w.wallpaperId,
-      ...(w.projectJson.tags ?? []),
-      w.projectJson.description ?? '',
+      ...sanitizedProjectTags(w.projectJson?.tags),
+      w.projectJson?.description ?? '',
     ]
       .join(' ')
       .toLowerCase();
@@ -136,11 +143,16 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
       target instanceof Element && !!target.closest?.('.download-card');
     const clearIfOutside = (event: Event) => {
       if (!insideCard(event.target)) { downloadHadFocusRef.current = false; focusedDownloadIdRef.current = null; return; }
-      // Pointer/wheel RETURN to a card (no focusin may follow: a press on a
-      // non-focusable part, or a wheel back over the card): re-establish the
-      // had-focus/focused-id records and clear that card's stale away entry
-      // (the Library twin's pointerdown-inside return).
-      if (event.type === 'pointerdown' || event.type === 'wheel' || event.type === 'touchmove') {
+      // A pointer PRESS inside a card (no focusin may follow for a press on
+      // a non-focusable part, or in WKWebView) re-establishes the
+      // had-focus/focused-id records and clears that card's stale away
+      // entry (the Library twin's pointerdown-inside return). Wheel/touch
+      // must NOT mint these records: merely scrolling with the cursor over
+      // a card while focus sits on <body> would let a later completion
+      // steal focus to search. (Wheel/touch OUTSIDE still clear above, and
+      // awayIfOutside still reads an in-card wheel/touch as a return for
+      // flights already tracking that card.)
+      if (event.type === 'pointerdown') {
         const card = (event.target as Element).closest?.('.download-card');
         const id = card?.getAttribute('data-workshop-id');
         if (card && id) {
@@ -525,8 +537,13 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
   const wasLoadFailed = useRef(false);
   useEffect(() => {
     if (wasLoadFailed.current && !loadFailed) {
+      // Only clear when the focused control actually unmounted: the empty
+      // block can persist after a successful load (filtered no-match) with
+      // e.g. Browse Discover still focused inside it.
+      const activeEl = document.activeElement;
+      const focusStillInBlock = activeEl instanceof Element && !!activeEl.closest?.('[data-focus-block="load-retry"]');
       if (loadRetryHadFocusRef.current && active && document.activeElement === document.body) searchRef.current?.focus();
-      loadRetryHadFocusRef.current = false;
+      if (!focusStillInBlock) loadRetryHadFocusRef.current = false;
     }
     wasLoadFailed.current = loadFailed;
   }, [loadFailed, active]);
@@ -559,6 +576,14 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
     const blockGone = (prevKey[0] === '1' && !banner) || (prevKey[2] === '1' && !emptyBlock);
     const retrySwapped = !!prevRetryKind && prevRetryKind !== retryKind;
     if ((!blockGone && !retrySwapped) || !loadRetryHadFocusRef.current) return;
+    // Only clear the record when the focused control ACTUALLY unmounted:
+    // a Retry swap (empty-state <-> banner) can leave the block that held
+    // focus mounted with its other control (e.g. Browse Discover) still
+    // focused — clearing here would strand that control when ITS block
+    // later unmounts. Focus still inside a mounted load-retry block means
+    // the control survived; keep the record for that later unmount.
+    const activeEl = document.activeElement;
+    if (activeEl instanceof Element && activeEl.closest?.('[data-focus-block="load-retry"]')) return;
     loadRetryHadFocusRef.current = false;
     if (active && document.activeElement === document.body) searchRef.current?.focus();
   }, [loadFailed, workshopCount, items.length, loaded, active]);

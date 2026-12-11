@@ -404,6 +404,48 @@ export const useFeedback = create<FeedbackState>((set, get) => {
         const stillQueued = queueSnapshotsOf(safeQueueOf(after), !!strictInfo).some((snap) => matches(snap.id, snap.token, snap.entry));
         if (!stillVisible && !stillQueued) return;
       }
+      // Retry exhaustion: the version kept moving under every attempt, so
+      // the guarded publish never landed — but the token must not hang and
+      // the phantom entry must not block the queue forever. Force-settle
+      // (mirroring `publishAskConfirm`'s exhaustion path): settle the token
+      // with the caller's outcome first (no entry reads needed), then remove
+      // the matching entry UNCONDITIONALLY (no version recheck), promoting
+      // the live queue head when the visible entry was the match.
+      try {
+        const exhaustedState = get();
+        const exhaustedVisible = (() => { try { return safeEntryWithId<ConfirmRequest>(exhaustedState.confirm); } catch { return null; } })();
+        const exhaustedToken = token
+          ?? (!strictInfo && exhaustedVisible && exhaustedVisible.id === id
+            ? tokenForConfirmEntry(exhaustedVisible.entry, exhaustedVisible.id) : undefined);
+        if (exhaustedToken && !isConfirmTokenSettled(exhaustedToken)) {
+          settleConfirmByToken(exhaustedToken, ok);
+        }
+        const matchedEntryHolder: { entry: object | null } = { entry: null };
+        safeSet(() => set((latest) => {
+          const latestVisible = (() => { try { return safeEntryWithId<ConfirmRequest>(latest.confirm); } catch { return null; } })();
+          const latestVisibleToken = latestVisible
+            ? (strictInfo
+              ? tokenForConfirmEntryStrict(latestVisible.entry)
+              : tokenForConfirmEntry(latestVisible.entry, latestVisible.id)) : undefined;
+          if (latestVisible && matches(latestVisible.id, latestVisibleToken, latestVisible.entry)) {
+            matchedEntryHolder.entry = latestVisible.entry;
+            const live = liveQueueOf(safeQueueOf(latest));
+            return { confirm: live[0] ?? null, confirmQueue: live.slice(1) };
+          }
+          const snaps = queueSnapshotsOf(safeQueueOf(latest), !!strictInfo);
+          const matchedSnap = snaps.find((snap) => matches(snap.id, snap.token, snap.entry));
+          if (!matchedSnap) return {};
+          matchedEntryHolder.entry = matchedSnap.entry;
+          return { confirmQueue: snaps.filter((snap) => !matches(snap.id, snap.token, snap.entry)).map((snap) => snap.entry) };
+        }));
+        if (exhaustedToken) {
+          rawResolversByToken.delete(exhaustedToken);
+          if (tokenByConfirmId.get(id) === exhaustedToken) tokenByConfirmId.delete(id);
+          if (matchedEntryHolder.entry) {
+            try { tokenByConfirmEntry.delete(matchedEntryHolder.entry); } catch { /* identity lookup only */ }
+          }
+        }
+      } catch { /* the force fallback is best-effort; a settle never throws */ }
     } catch { /* a published resolve / answer never throws to its caller */ }
   };
 
@@ -669,6 +711,23 @@ export const useFeedback = create<FeedbackState>((set, get) => {
       // Aborted attempt (version moved mid-updater, nothing published):
       // recompute from the then-current state instead of verifying.
     }
+    // Retry exhaustion: every guarded attempt aborted, which must not leave
+    // the toast on screen silently forever. Force-filter the target out
+    // UNCONDITIONALLY (no version recheck), keeping every other readable
+    // toast exactly as the guarded attempts would have.
+    try {
+      safeSet(() => set((state) => {
+        let raw: unknown;
+        try { raw = state.toasts; } catch { return { toasts: [] }; }
+        if (!Array.isArray(raw)) return { toasts: [] };
+        const toasts: Toast[] = [];
+        for (const candidate of safeArraySnapshot(raw)) {
+          const kept = safeToastWithId(candidate);
+          if (kept && kept.id !== id) toasts.push(kept.toast);
+        }
+        return { toasts };
+      }));
+    } catch { /* a dismiss never throws to its caller */ }
   },
   ask: (request) => new Promise<boolean>((rawResolve) => {
     let id: number | null = null;
@@ -858,10 +917,24 @@ useFeedback.subscribe((state, prev) => {
       ? tokenForConfirmEntry(prevConfirmSnap.entry, prevConfirmSnap.id) : undefined;
     const prevQueue = safeArraySnapshot((() => { try { return prev.confirmQueue; } catch { return []; } })());
     const stateConfirmMissing = !stateConfirmSnap;
+    // TOKEN-STRICT identity of the cleared visible head: `prevConfirmToken`
+    // above falls back to the bare-id registration, so a FOREIGN visible
+    // entry's token is either undefined (no registration at all) or BORROWED
+    // from a real ask squatting on the same id (typically a queued ask).
+    // Neither makes it an unsettled real head: flushing the queue false
+    // for it would discard real queued asks that were only ever queued
+    // behind a foreign entry nobody could answer. A foreign head is
+    // evicted like `answer()` evicts one — promote the queue head.
+    const prevConfirmStrictToken = prevConfirmSnap
+      ? tokenForConfirmEntryStrict(prevConfirmSnap.entry) : undefined;
+    const clearedForeignWithoutPromotion = stateConfirmMissing
+      && prevConfirmSnap !== null && prevConfirmStrictToken === undefined;
     // Capture the partial-reset shape BEFORE the orphan loop below settles the
     // dropped visible request (which would make this check see it as settled):
     // visible cleared, queue left behind, no promotion — see the branch below.
-    const clearedWithoutPromotion = stateConfirmMissing && prevConfirmId !== null && !isConfirmTokenSettled(prevConfirmToken);
+    // A foreign/borrowed head (strict token undefined) is NOT this shape.
+    const clearedWithoutPromotion = stateConfirmMissing && prevConfirmId !== null
+      && prevConfirmStrictToken !== undefined && !isConfirmTokenSettled(prevConfirmToken);
     // A cleared visible confirm that had ALREADY settled (its answer landed, but
     // the promotion was dropped by the same reset) is also a clear without
     // promotion — except its queued questions must be PROMOTED, not resolved
@@ -892,10 +965,12 @@ useFeedback.subscribe((state, prev) => {
     // them `false` instead of leaving their promises pending forever. A promotion
     // (new `confirm` present) or a genuine `answer` (visible id already settled, and
     // the next question promoted) must not trigger this.
-    if (clearedSettledWithoutPromotion) {
+    if (clearedSettledWithoutPromotion || clearedForeignWithoutPromotion) {
       // Promote the oldest unsettled queued question (dropping any settled heads
       // a reset left queued) so the queue keeps moving instead of stranding
-      // behind the cleared, already-settled visible confirm. The nested `set`
+      // behind the cleared, already-settled visible confirm — or behind a
+      // cleared FOREIGN head (no strict token of its own), which is likewise
+      // evicted without flushing the real asks queued behind it. The nested `set`
       // re-runs this subscription with `prev.confirm` already null, so this
       // cannot loop.
       const liveQueue = liveQueueOf(stateQueue);

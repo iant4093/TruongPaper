@@ -315,13 +315,21 @@ impl ParsedTex {
             return true;
         }
         let flagged = self.header.flags & tex_flags::IS_VIDEO_TEXTURE != 0;
-        let ftyp = self
+        let raw = self
             .images
             .first()
             .and_then(|mips| mips.first())
-            .is_some_and(|m| m.raw_bytes.get(4..8) == Some(b"ftyp".as_slice()));
+            .map(|m| m.raw_bytes.as_slice());
+        // A WebP RIFF size field can spell `ftyp` at bytes 4..8: only
+        // treat the payload as MP4 when it is NOT a RIFF/WEBP container.
+        let ftyp = raw.is_some_and(|r| r.get(4..8) == Some(b"ftyp".as_slice()) && !is_webp_riff(r));
         flagged && ftyp
     }
+}
+
+/// Whether `raw` is a RIFF/WEBP container (magic at 0..4 and form at 8..12).
+fn is_webp_riff(raw: &[u8]) -> bool {
+    raw.get(0..4) == Some(b"RIFF".as_slice()) && raw.get(8..12) == Some(b"WEBP".as_slice())
 }
 
 /// Validates a raw FreeImage format value from disk: `FIF_UNKNOWN` (-1) or the known
@@ -545,10 +553,14 @@ fn parse_tex_with_budget(bytes: &[u8], total_budget: usize) -> IoResult<ParsedTe
     // payload: an ISO-BMFF `ftyp` box means MP4, anything else is a WEBP image —
     // routing a WEBP to the video path would lose the picture.
     if container_version == 3 && free_image_format == FIF_MP4 {
-        let ftyp = images
+        // Require the RIFF/WEBP magic check BEFORE the `ftyp` sniff: a
+        // WebP's RIFF size field (bytes 4..8) can spell `ftyp`, and only
+        // a non-RIFF payload may be treated as MP4.
+        let raw = images
             .first()
             .and_then(|mips| mips.first())
-            .is_some_and(|m| m.raw_bytes.get(4..8) == Some(b"ftyp".as_slice()));
+            .map(|m| m.raw_bytes.as_slice());
+        let ftyp = raw.is_some_and(|r| r.get(4..8) == Some(b"ftyp".as_slice()) && !is_webp_riff(r));
         if !ftyp {
             free_image_format = FIF_WEBP;
         }
@@ -2181,8 +2193,18 @@ fn embedded_jpeg_retained_bound(raw: &[u8]) -> u64 {
     let mut pending_marker: Option<u8> = None;
     let mut saw_sos = false;
     let mut segments_in_run = 0usize;
+    // TOTAL segment cap across all inter-scan cycles (the per-run
+    // budget above resets at every SOS): zune push-accumulates APP
+    // copies into never-cleared Vecs across unlimited cycles, so past
+    // this many total segments the charge fails closed at the cap
+    // instead of walking (and retaining) unbounded cycles.
+    let mut total_segments = 0usize;
     while segments_in_run < 256 {
         segments_in_run += 1;
+        total_segments += 1;
+        if total_segments > (1 << 18) {
+            return CAP;
+        }
         let marker = match pending_marker.take() {
             Some(m) => m,
             None => match next_marker(raw, &mut pos, &mut scan_budget) {
@@ -2244,34 +2266,59 @@ fn embedded_jpeg_retained_bound(raw: &[u8]) -> u64 {
         };
         match marker {
             0xE1 => {
-                let copy = if peek(6).starts_with(b"Exif\0\0") {
-                    (payload_len as u64).saturating_sub(6)
-                } else if peek(EXT_XMP_PREFIX.len()).starts_with(EXT_XMP_PREFIX) {
-                    (payload_len as u64).saturating_sub(EXT_XMP_PREFIX.len() as u64)
-                } else if peek(XMP_PREFIX.len()).starts_with(XMP_PREFIX) {
-                    (payload_len as u64).saturating_sub(XMP_PREFIX.len() as u64)
-                } else {
-                    0
-                };
-                header_metadata = header_metadata.saturating_add(copy);
                 if peek(EXT_XMP_PREFIX.len()).starts_with(EXT_XMP_PREFIX) {
+                    // Extended-XMP segment entry retained per segment in
+                    // zune's `extended_xmp_segments`: slot (56 B: two u32
+                    // fields + guid/data Vec slots) + the 32 B guid Vec +
+                    // the data Vec at alloc-rounded capacity. The data
+                    // follows the 44 B segment header (guid 32 + total
+                    // size 4 + offset 8) after the prefix.
+                    let after_prefix =
+                        (payload_len as u64).saturating_sub(EXT_XMP_PREFIX.len() as u64);
+                    let data_len = after_prefix.saturating_sub(44);
+                    header_metadata = header_metadata
+                        .saturating_add(png_capacity_bound(data_len))
+                        .saturating_add(56 + 32);
                     // Reassembled Extended-XMP Vec: a second retained copy.
-                    header_metadata = header_metadata.saturating_add(
-                        (payload_len as u64).saturating_sub(EXT_XMP_PREFIX.len() as u64),
-                    );
+                    header_metadata = header_metadata.saturating_add(after_prefix);
+                } else {
+                    let copy = if peek(6).starts_with(b"Exif\0\0") {
+                        (payload_len as u64).saturating_sub(6)
+                    } else if peek(XMP_PREFIX.len()).starts_with(XMP_PREFIX) {
+                        (payload_len as u64).saturating_sub(XMP_PREFIX.len() as u64)
+                    } else {
+                        0
+                    };
+                    header_metadata = header_metadata.saturating_add(copy);
                 }
             }
             0xE2 => {
-                let extra = if peek(14).starts_with(b"ICC_PROFILE\0") {
-                    (payload_len as u64).saturating_sub(14)
+                // Each ICC segment is retained as an `ICCChunk` (32 B
+                // slot) holding a heap copy of its data in zune's
+                // never-cleared `icc_data` — across unlimited inter-scan
+                // cycles — so charge the data at alloc-rounded capacity
+                // plus the slot, not the payload alone. Gain-map
+                // segments similarly retain a `GainMapInfo` entry
+                // (24 B slot + data Vec) per segment.
+                if peek(14).starts_with(b"ICC_PROFILE\0") {
+                    let data_len = (payload_len as u64).saturating_sub(14);
+                    header_metadata = header_metadata
+                        .saturating_add(png_capacity_bound(data_len))
+                        .saturating_add(32);
                 } else if peek(HDR_META_PREFIX.len()).starts_with(HDR_META_PREFIX) {
-                    (payload_len as u64).saturating_sub(HDR_META_PREFIX.len() as u64)
+                    let extra = (payload_len as u64).saturating_sub(HDR_META_PREFIX.len() as u64);
+                    let charge = if extra == 4 {
+                        24 // empty GainMapInfo entry (versions only)
+                    } else if extra > 4 {
+                        png_capacity_bound(extra).saturating_add(24)
+                    } else {
+                        extra
+                    };
+                    header_metadata = header_metadata.saturating_add(charge);
                 } else if peek(4).starts_with(b"MPF\0") {
-                    (payload_len as u64).saturating_sub(4)
-                } else {
-                    0
-                };
-                header_metadata = header_metadata.saturating_add(extra);
+                    header_metadata =
+                        header_metadata.saturating_add((payload_len as u64).saturating_sub(4));
+                }
             }
             0xED => {
                 if peek(IPTC_PREFIX.len()).starts_with(IPTC_PREFIX) {
@@ -2356,18 +2403,13 @@ fn embedded_gif_retained_bound(raw: &[u8]) -> u64 {
     let mut xmp_peak = 0u64;
     let mut icc_peak = 0u64;
     let extension_total = |xmp_peak: u64, icc_peak: u64| -> u64 {
-        // Charge Vec CAPACITY, not length (mirrors photo-api): the gif
-        // crate grows these Vecs by doubling `extend_from_slice`, so a
-        // 33.5 MB-length Vec holds a 64 MiB buffer.
-        let capacity_bound = |len: u64| -> u64 {
-            let len = len.min(GIF_VEC_CAP);
-            if len == 0 {
-                0
-            } else {
-                len.next_power_of_two()
-            }
-        };
-        capacity_bound(xmp_peak).saturating_add(capacity_bound(icc_peak))
+        // Charge the doubling GROWTH PEAK (old + new buffers coexist at
+        // the final growth), not just the final capacity: the gif crate
+        // grows these Vecs by doubling `extend_from_slice`, so a
+        // 33.5 MB-length Vec peaks at old 32 MiB + new 64 MiB buffers.
+        // `png_growth_peak` is exactly capacity + capacity/2.
+        png_growth_peak(xmp_peak.min(GIF_VEC_CAP))
+            .saturating_add(png_growth_peak(icc_peak.min(GIF_VEC_CAP)))
     };
     let mut budget = 1usize << 20;
     loop {
@@ -3143,6 +3185,22 @@ mod tests {
     }
 
     #[test]
+    fn tex_texb0003_webp_with_ftyp_spelled_riff_size_is_not_mp4() {
+        // A WebP RIFF size field (bytes 4..8) spelling `ftyp` must not
+        // be sniffed as an MP4 box: the RIFF/WEBP magic wins.
+        let webp = b"RIFFftypWEBPVP8 \0\0\0\0";
+        let mut b = tex_header(0, tex_flags::IS_VIDEO_TEXTURE | 3);
+        b.extend(nstr("TEXB0003"));
+        b.extend(i32le(1));
+        b.extend(i32le(35)); // FIF_WEBP/MP4-overloaded
+        b.extend(i32le(1));
+        b.extend(mip_v2(300, 200, false, 0, webp));
+        let t = parse_tex(&b).unwrap();
+        assert!(!t.is_mp4());
+        assert_eq!(t.free_image_format, FIF_WEBP);
+    }
+
+    #[test]
     fn tex_texb0004_downgrades_to_v3_when_not_mp4() {
         // fmt = 13 (PNG), is_video_mp4 = 0 -> not FIF_MP4 -> Version 3 mipmap layout (no v4 prefix).
         let mut b = tex_header(0, 0);
@@ -3694,9 +3752,10 @@ mod tests {
         seg(&mut prog2, 0xE2, &icc);
         seg(&mut prog2, 0xDA, &[1u8, 0, 0, 0, 0, 0]);
         prog2.extend_from_slice(&[0x22, 0xFF, 0xD9]);
+        // ICC data charged at alloc-rounded capacity (640 -> 1024) + 32 B slot.
         assert_eq!(
             embedded_retained_bound(&prog2),
-            prog2.len() as u64 + 640 + 15_000 * 128
+            prog2.len() as u64 + 1024 + 32 + 15_000 * 128
         );
         // GIF: direct non-interlaced frame charges whole-frame indexed
         // staging (1 B/px) plus XMP (11+21) and ICC (30) extension bytes.
@@ -3722,8 +3781,8 @@ mod tests {
         gif.extend_from_slice(&100u16.to_le_bytes());
         gif.extend_from_slice(&100u16.to_le_bytes());
         gif.push(0);
-        // XMP/ICC charged at Vec capacity (next pow2): 32 -> 32, 30 -> 32.
-        assert_eq!(embedded_retained_bound(&gif), 100 * 100 + 32 + 32);
+        // XMP/ICC charged at growth peak (capacity + old buffer): 32 -> 48, 30 -> 48.
+        assert_eq!(embedded_retained_bound(&gif), 100 * 100 + 48 + 48);
         // PNG: iCCP at compressed + decompressed, zTXt at 2x, pre-IDAT only.
         fn chunk(out: &mut Vec<u8>, ty: &[u8; 4], data: &[u8]) {
             out.extend_from_slice(&(data.len() as u32).to_be_bytes());
@@ -3772,7 +3831,7 @@ mod tests {
         junky.extend_from_slice(&[0x11, 0xFF, 0xD9]);
         assert_eq!(
             embedded_retained_bound(&junky),
-            junky.len() as u64 + 2000 + 15_000 * 128
+            junky.len() as u64 + 2048 + 32 + 15_000 * 128
         );
         // RST marker is LENGTH-skipped (zune UNKNOWN arm): a planted FFDA
         // inside its payload must not end the walk before the APP2 copy.
@@ -3781,7 +3840,7 @@ mod tests {
         seg(&mut rst, 0xE2, &app2);
         seg(&mut rst, 0xDA, &[1u8, 0, 0, 0, 0, 0]);
         rst.extend_from_slice(&[0x11, 0xFF, 0xD9]);
-        assert_eq!(embedded_retained_bound(&rst), rst.len() as u64 + 2000);
+        assert_eq!(embedded_retained_bound(&rst), rst.len() as u64 + 2048 + 32);
         // Fake SOF3 before the real SOF2 does not shadow dims/coeffs.
         let mut fake = vec![0xFF, 0xD8];
         seg(

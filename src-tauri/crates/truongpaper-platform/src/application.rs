@@ -747,7 +747,9 @@ mod imp {
             self.window_ownership(hwnd) == Some(true)
         }
 
-        /// The stored window if it still exists *and* still belongs to the job, else
+        /// The stored window if it still exists, still belongs to the job,
+        /// and is visible (a hidden stored window with a visible
+        /// replacement candidate is superseded by that candidate), else
         /// a fresh search (which filters by job pid the same way). A failed/
         /// overflowing pid query is unknown: keep the stored HWND untouched
         /// and skip the re-find entirely for this pass (returning `None`
@@ -771,10 +773,25 @@ mod imp {
             let stored = *self.hwnd.lock();
             if let Some(h) = stored {
                 let hwnd = HWND(h as *mut _);
-                // SAFETY: `IsWindow` accepts any value.
+                // SAFETY: `IsWindow`/`IsWindowVisible` accept any value.
                 if unsafe { IsWindow(Some(hwnd)) }.as_bool()
                     && pids.contains(&Self::window_owner_pid(hwnd))
                 {
+                    if unsafe { IsWindowVisible(hwnd) }.as_bool() {
+                        return (Some(hwnd), false);
+                    }
+                    // The stored window still exists and is ours, but it
+                    // is hidden: the app may have hidden the old window
+                    // and shown a replacement. Reusing the hidden handle
+                    // on existence+ownership alone would never adopt the
+                    // replacement. If another visible candidate exists
+                    // (the search only returns visible windows), adopt
+                    // it; with none, keep the hidden stored window (it
+                    // may simply be temporarily hidden).
+                    if let Some(found) = find_window_of(&pids) {
+                        *self.hwnd.lock() = Some(found.0 as isize);
+                        return (Some(found), false);
+                    }
                     return (Some(hwnd), false);
                 }
             }

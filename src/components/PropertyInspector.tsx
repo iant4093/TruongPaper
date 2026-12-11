@@ -3,6 +3,7 @@ import { Dropdown } from './Dropdown';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { open } from '@tauri-apps/plugin-dialog';
+import { open as openExternal } from '@tauri-apps/plugin-shell';
 import { ColorPicker, normalizeHex } from './ColorPicker';
 import { anyModalOpenInDom, useAnyModalOpen } from './WallpaperCard';
 import { FIT_MODE_LABEL } from '../lib/format';
@@ -1000,6 +1001,20 @@ export function resolveLocalizedText(
  * and links are allowed only for http(s)/www./single-recipient mailto:/
  * Workshop-item steam: targets — anything else renders as plain label text.
  */
+/** External-link click routing: a bare `<a target="_blank">` is dead in the
+ *  packaged Tauri webview (new windows are denied and nothing intercepts
+ *  them), so clicks go through the shell opener instead, falling back to
+ *  `window.open` where the plugin IPC is unavailable (plain-browser dev).
+ *  The anchor keeps its href/target for modified clicks and no-JS paths. */
+function openExternalLink(event: React.MouseEvent, href: string): void {
+  event.preventDefault();
+  void Promise.resolve()
+    .then(() => openExternal(href))
+    .catch(() => {
+      try { window.open(href, '_blank', 'noopener,noreferrer'); } catch { /* opener unavailable */ }
+    });
+}
+
 function markdownLinkHref(rawUrl: string): string | null {
   const url = rawUrl.trim();
   // Balanced parens are allowed (Wikipedia-style `Foo_(bar)` destinations,
@@ -1122,8 +1137,12 @@ export function markdownPlainText(text: string): string {
     while (i < s.length) {
       const ch = s[i];
       if (ch === '\\' && i + 1 < s.length && escapable.includes(s[i + 1])) { out += s[i + 1]; i += 2; continue; }
-      if (ch === '[' || s.startsWith('![', i)) {
-        const labelStart = s.startsWith('![', i) ? i + 2 : i + 1;
+      // No image handling here, mirroring the renderer (which has none):
+      // `![alt](url)` renders as a literal `!` plus the linked alt text, so
+      // the accessible name keeps the `!` instead of dropping it as an
+      // image-alt reduction would.
+      if (ch === '[') {
+        const labelStart = i + 1;
         let j = failedLinkClose >= labelStart ? failedLinkClose : -1;
         if (j < 0) {
           let k = labelStart;
@@ -1141,20 +1160,21 @@ export function markdownPlainText(text: string): string {
         failedLinkClose = j;
         out += ch; i += 1; continue;
       }
+      // Failed closers FALL THROUGH like the renderer instead of consuming
+      // the marker literally: `***x**` / `**x*` still parse as strong/single
+      // emphasis in the renderer, so the plain form must try `**`, then `*`,
+      // for the same spans (consuming `***`/`**` here made aria diverge).
       if (s.startsWith('***', i)) {
         const close = findCloseFrom('***', i + 3);
         if (close > i + 3) { out += parse(s.slice(i + 3, close), depth + 1); i = close + 3; continue; }
-        out += '***'; i += 3; continue;
       }
       if (s.startsWith('**', i)) {
         const close = findStrongClose(i + 2);
         if (close > i + 2) { out += parse(s.slice(i + 2, close), depth + 1); i = close + 2; continue; }
-        out += '**'; i += 2; continue;
       }
       if (s.startsWith('~~', i)) {
         const close = findCloseFrom('~~', i + 2);
         if (close > i + 2) { out += parse(s.slice(i + 2, close), depth + 1); i = close + 2; continue; }
-        out += '~~'; i += 2; continue;
       }
       if (ch === '*') {
         const close = findSingleClose(i + 1);
@@ -1294,7 +1314,7 @@ function renderMarkdownLite(text: string, depth = 0): React.ReactNode {
           const href = markdownLinkHref(text.slice(labelEnd + 2, urlEnd));
           const inner = text.slice(i + 1, labelEnd);
           flush();
-          if (href) nodes.push(<a key={key++} href={href} target="_blank" rel="noreferrer">{renderMarkdownLite(inner, depth + 1)}</a>);
+          if (href) nodes.push(<a key={key++} href={href} target="_blank" rel="noreferrer" onClick={(e) => openExternalLink(e, href)}>{renderMarkdownLite(inner, depth + 1)}</a>);
           else nodes.push(<React.Fragment key={key++}>{renderMarkdownLite(inner, depth + 1)}</React.Fragment>);
           i = urlEnd + 1;
           continue;
@@ -1691,7 +1711,7 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
                   onError={() => setFailedImageSrcByKey((prev) => (prev[prop.key] === src ? prev : { ...prev, [prop.key]: src }))} />
               : <div className="property-image-placeholder" role="img" aria-label={effectiveAlt} />;
             return linkHref
-              ? <a key={prop.key} href={linkHref} target="_blank" rel="noreferrer">{imageEl}</a>
+              ? <a key={prop.key} href={linkHref} target="_blank" rel="noreferrer" onClick={(e) => openExternalLink(e, linkHref)}>{imageEl}</a>
               : <React.Fragment key={prop.key}>{imageEl}</React.Fragment>;
           }
 

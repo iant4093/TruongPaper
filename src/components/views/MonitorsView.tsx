@@ -128,27 +128,35 @@ const VolumeSlider: React.FC<{ monitor: MonitorInfo; onError: (message: string) 
   const change = (volume: number) => {
     const seq = ++changeSeq.current;
     // Spanned displays share one routed runtime (and its volume): update
-    // the partner entries in the optimistic cache too, or switching to the
+    // EVERY spanned partner in the optimistic cache too, or switching to a
     // partner display shows its stale pre-span volume until a reload lands.
-    // ONLY the target + its routed partner (the span source, when this
-    // display actually draws via span): the backend persists exactly those
-    // two (monitor_set_volume resolves routed_entry_id), so rewriting every
-    // monitor diverged every other display's optimistic volume from disk.
+    // A display is spanned when it draws via the span source: the span
+    // source itself, plus every non-pinned display (pinned video/web/
+    // application displays run their own runtime) while the span source is
+    // span-eligible. Adjusting the primary must move all spanned
+    // secondaries, and adjusting one spanned secondary must move the
+    // primary AND every other spanned secondary — not only the primary.
+    // Pinning/eligibility are judged per display so a pinned display's own
+    // volume (and a non-eligible span) never rewrites unrelated displays.
     const stateAtChange = useAppStore.getState();
-    let routedPartnerId: string | null = null;
+    const partnerIds = new Set<string>();
     if (stateAtChange.settings?.multiMonitorMode === 'span') {
       const spanSource = stateAtChange.monitors.find((m) => m.isPrimary) ?? stateAtChange.monitors[0];
       const target = stateAtChange.monitors.find((m) => m.monitorId === monitorId) ?? monitor;
-      if (spanSource && spanSource.monitorId !== monitorId) {
-        const targetItem = currentWallpaperForMonitor(target, stateAtChange.wallpapers, stateAtChange.photoStatus).wallpaper;
-        const pinnedNative = !!targetItem && (targetItem.type === 'video' || targetItem.type === 'web' || targetItem.type === 'application');
-        if (!pinnedNative && isSpanEligibleMonitor(spanSource, stateAtChange.monitors, stateAtChange.wallpapers, stateAtChange.photoStatus)) {
-          routedPartnerId = spanSource.monitorId;
+      const isSpanned = (m: MonitorInfo): boolean => {
+        if (spanSource && m.monitorId === spanSource.monitorId) return true;
+        const item = currentWallpaperForMonitor(m, stateAtChange.wallpapers, stateAtChange.photoStatus).wallpaper;
+        return !(!!item && (item.type === 'video' || item.type === 'web' || item.type === 'application'));
+      };
+      if (spanSource && isSpanEligibleMonitor(spanSource, stateAtChange.monitors, stateAtChange.wallpapers, stateAtChange.photoStatus)
+        && isSpanned(target)) {
+        for (const m of stateAtChange.monitors) {
+          if (isSpanned(m)) partnerIds.add(m.monitorId);
         }
       }
     }
     useAppStore.setState((state) => ({
-      monitors: state.monitors.map((m) => (m.monitorId === monitorId || m.monitorId === routedPartnerId ? { ...m, volume } : m)),
+      monitors: state.monitors.map((m) => (m.monitorId === monitorId || partnerIds.has(m.monitorId) ? { ...m, volume } : m)),
     }));
     wallpaperWrites
       .schedule(key, () => invoke('monitor_set_volume', { monitorId, volume }))
@@ -215,6 +223,13 @@ export const MonitorsView: React.FC = () => {
   // records trust), so that pass's false verdict must not stick — see the
   // bounded recheck after the initial publish below.
   const prevPendingRef = useRef<typeof pendingUntrustedApplication>(null);
+  // Any park ever OBSERVED by a check run, seeded at run start: prevPendingRef
+  // only advances when a run commits, so a first-seen park whose run is
+  // superseded before committing would otherwise be lost entirely — the
+  // later clear then derives no cleared id and the pre-trust false verdict
+  // sticks as "(Application — not trusted)" forever. This ref is the seed
+  // fallback for that derivation and syncs to the slot on every commit.
+  const observedPendingRef = useRef<typeof pendingUntrustedApplication>(null);
   const forgetUntrusted = (wallpaperId: string) => {
     justTrustedRef.current.add(wallpaperId);
     setUntrustedApps((set) => { const next = new Set(set); next.delete(wallpaperId); return next; });
@@ -224,7 +239,6 @@ export const MonitorsView: React.FC = () => {
     const seq = ++trustCheckSeq.current;
     // A fresh check is authoritative again (the program may have changed since a grant).
     justTrustedRef.current.clear();
-    const prevPending = prevPendingRef.current;
     // Do NOT consume prevPendingRef at run start: a superseding run that
     // starts before this run's checks settle would see the slot already
     // advanced, compute clearedPendingId=null for the same clear, and
@@ -233,11 +247,17 @@ export const MonitorsView: React.FC = () => {
     // (below), so a superseded run leaves the clear for its successor to
     // re-derive and recheck when its verdict lands.
     const pendingAtStart = pendingUntrustedApplication;
+    // Seed the derivation from any park observed before: prevPendingRef
+    // (committed) wins, otherwise the observed-park seed — which a run
+    // records at start even when that run is later superseded uncommitted.
+    const prevPending = prevPendingRef.current ?? observedPendingRef.current;
     const clearedPendingId = prevPending && pendingAtStart?.wallpaperId !== prevPending.wallpaperId
       ? prevPending.wallpaperId : null;
+    if (pendingAtStart) observedPendingRef.current = pendingAtStart;
     const apps = wallpapers.filter((w) => w.type === 'application');
     if (apps.length === 0) {
       prevPendingRef.current = pendingAtStart;
+      observedPendingRef.current = pendingAtStart;
       trustRecheckRef.current = null;
       setUntrustedApps(new Set());
       return;
@@ -245,6 +265,7 @@ export const MonitorsView: React.FC = () => {
     void Promise.allSettled(apps.map((w) => isApplicationTrusted(w.wallpaperId))).then((results) => {
       if (!alive || seq !== trustCheckSeq.current) return;
       prevPendingRef.current = pendingAtStart;
+      observedPendingRef.current = pendingAtStart;
       const next = new Set(apps.filter((_, i) => {
         if (justTrustedRef.current.has(apps[i].wallpaperId)) return false;
         const r = results[i]; return !r || r.status !== 'fulfilled' || r.value === false;
@@ -976,19 +997,26 @@ export const MonitorsView: React.FC = () => {
         <>
           <SectionTitle>What each display shows</SectionTitle>
           <div className="card shows-list">
-            {monitors.map((m) => (
+            {monitors.map((m) => {
+              // Key the badge off the DISPLAYED wallpaper (activeWallpaperId
+              // via currentWallpaperForMonitor), not the source kind: a
+              // playlist-drawn Application is displayed with a playlist
+              // source and must still badge when untrusted.
+              const displayedWallpaper = currentWallpaperForMonitor(m, wallpapers, photoStatus).wallpaper;
+              return (
               <div key={m.monitorId} className="shows-row">
                 <div className="shows-name">
                   <strong>{monitorLabel(m)}</strong>
                   <span className="view-subtitle">{m.width} × {m.height}{refreshRateLabel(m) ? ` · ${refreshRateLabel(m)}` : ''}</span>
-                  {m.activeSource.kind === 'workshop' && untrustedApps.has(m.activeSource.wallpaperId) && (
+                  {displayedWallpaper?.type === 'application' && untrustedApps.has(displayedWallpaper.wallpaperId) && (
                     <span><Badge tone="warn">Untrusted application</Badge></span>
                   )}
                 </div>
                 <Dropdown label={`Shows on ${monitorLabel(m)}`} className="shows-picker" value={sourceKey(m.activeSource)}
                   options={showsOptions} placeholder="Choose what to show" disabled={cloning} onChange={(key) => void setShows(m, key)} />
               </div>
-            ))}
+              );
+            })}
           </div>
         </>
       )}

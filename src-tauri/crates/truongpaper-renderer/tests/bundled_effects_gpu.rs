@@ -267,9 +267,10 @@ fn bundled_tint_recolours_the_image() {
     };
     assert_no_skips(&diag);
     let c = at(&px, 32, 32);
+    // Stock tint defaults to BLENDMODE 30 (multiply): 128/255 grey x red.
     assert!(
-        c[0] > 0.9 && c[1] < 0.1 && c[2] < 0.1,
-        "expected red, got {c:?}"
+        (0.4..0.6).contains(&c[0]) && c[1] < 0.1 && c[2] < 0.1,
+        "expected multiplied red (0.502, 0, 0), got {c:?}"
     );
 }
 

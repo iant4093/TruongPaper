@@ -6,6 +6,7 @@ import { toast } from '../store/feedback';
 import { photoAlbumTitle, photoPreviewSrc, wallpaperPreviewSrc } from '../lib/format';
 import { LoadErrorCard } from './LoadErrorCard';
 import { Thumb } from './ui';
+import { endPlaybackNext, tryBeginPlaybackNext, usePlaybackNextPending } from './SourceDetails';
 
 /** Everything the bar shows, derived to primitives so unrelated store updates do not re-render it. */
 function usePlaybackInfo() {
@@ -143,6 +144,16 @@ export const PlaybackBar: React.FC = () => {
   // a refresh that only touches them must not clear the pending state.
   const [nextPending, setNextPending] = useState(false);
   nextPendingRef.current = nextPending;
+  // Shared per-monitor Next claim (SourceDetails registry): a Next fired
+  // from the drawer/context menu disables this bar too, and vice versa.
+  const sharedNextPending = usePlaybackNextPending(info.monitorId ?? null);
+  const nextClaimRef = useRef<{ monitorId: string; token: number } | null>(null);
+  const releaseNextClaim = () => {
+    const claim = nextClaimRef.current;
+    if (!claim) return;
+    nextClaimRef.current = null;
+    endPlaybackNext(claim.monitorId, claim.token);
+  };
   const nextSnapshotRef = useRef<{ monitorId?: string; itemId: string | null } | null>(null);
   const nextAttemptRef = useRef(0);
   useEffect(() => {
@@ -154,10 +165,14 @@ export const PlaybackBar: React.FC = () => {
     if (info.monitorId === snap.monitorId && info.itemId !== snap.itemId) {
       nextSnapshotRef.current = null;
       setNextPending(false);
+      releaseNextClaim();
     }
   }, [info, nextPending]);
   const runNext = () => {
     if (!info.monitorId || pending || nextPending || retryingIds.size > 0) return;
+    const claimToken = tryBeginPlaybackNext(info.monitorId);
+    if (claimToken === null) return;
+    nextClaimRef.current = { monitorId: info.monitorId, token: claimToken };
     const snap = { monitorId: info.monitorId, itemId: info.itemId };
     const attempt = ++nextAttemptRef.current;
     nextSnapshotRef.current = snap;
@@ -169,7 +184,7 @@ export const PlaybackBar: React.FC = () => {
         // it must neither toast over the newer attempt nor clear its state.
         if (attempt !== nextAttemptRef.current) return;
         const clearIfSnap = () => {
-          if (nextSnapshotRef.current === snap) { nextSnapshotRef.current = null; setNextPending(false); }
+          if (nextSnapshotRef.current === snap) { nextSnapshotRef.current = null; setNextPending(false); releaseNextClaim(); }
         };
         // Photo rotation awaits a status refresh after the rotate itself,
         // and non-photo advances can land before the enqueue reports
@@ -206,7 +221,7 @@ export const PlaybackBar: React.FC = () => {
     // detection above can never fire — don't strand the button disabled forever.
     window.setTimeout(() => {
       if (nextSnapshotRef.current === snap) {
-        nextSnapshotRef.current = null; setNextPending(false);
+        nextSnapshotRef.current = null; setNextPending(false); releaseNextClaim();
         // Invalidate the still-in-flight attempt's catch (token check above).
         nextAttemptRef.current += 1;
       }
@@ -323,7 +338,7 @@ export const PlaybackBar: React.FC = () => {
       document.removeEventListener('pointerdown', onPointerDown, true);
     };
   }, []);
-  const busy = pending || nextPending || retryingIds.size > 0;
+  const busy = pending || nextPending || sharedNextPending || retryingIds.size > 0;
   busyRef.current = busy;
   useEffect(() => {
     const wasBusy = prevBusyRef.current;

@@ -320,6 +320,11 @@ pub struct SceneRuntime {
     camera: CameraState,
     /// `(layer index, SceneScript layer name = SceneLayer::key())`, unique names only.
     script_layers: Vec<(usize, String)>,
+    /// Pseudo-group layer keys registered with the engine alongside
+    /// `script_layers` (see `register_scene_layers`): candidate layer
+    /// names for longest-prefix slot-owner resolution, mirroring the
+    /// engine's host-registered layer names.
+    group_layers: Vec<String>,
     /// Graph layer index each `script_layers` entry resolves to (`find_layer`, fixed at load).
     layer_idx: Vec<Option<usize>>,
     /// Layer state the script context currently holds (last push or pull).
@@ -469,6 +474,7 @@ impl SceneRuntime {
             engine,
             camera: CameraState::new(),
             script_layers,
+            group_layers: Vec::new(),
             layer_idx: Vec::new(),
             synced: HashMap::new(),
             wedged_layers: Vec::new(),
@@ -1540,8 +1546,13 @@ impl SceneRuntime {
                         name.to_string()
                     };
                     if !used.insert(key.clone()) {
+                        // Recheck `used` for the fallback too: a literal
+                        // layer keyed `#p` must not alias this unnamed
+                        // group — keep appending until the key is fresh.
                         key = format!("#{p}");
-                        used.insert(key.clone());
+                        while !used.insert(key.clone()) {
+                            key.push('#');
+                        }
                     }
                     layers.push(LayerState {
                         name: key.clone(),
@@ -1569,6 +1580,7 @@ impl SceneRuntime {
         }
         parents.sort();
         parents.dedup();
+        self.group_layers = groups.clone();
         let ids: Vec<(String, i32)> = self
             .graph
             .layers
@@ -1614,40 +1626,72 @@ impl SceneRuntime {
         }
     }
 
-    /// Whether any *enabled* slot owns `name` (a `name/prop` prefix slot or
-    /// the identity slot itself). Disabled/failed slots are removed from
-    /// `registered_slots` at drop time, so membership is the enabled test.
-    /// The engine's collect/sync follow the same convention (enabled
-    /// prefix owner first, else identity owner; disabled owners skipped),
-    /// so a layer with no enabled owner has no script-side state to land:
+    /// The layer a slot key belongs to, resolved exactly as the engine
+    /// resolves owners: the LONGEST candidate layer name that is an
+    /// exact match for the slot key or a `name + '/'` prefix of it.
+    /// Candidates are the host-registered layer names (script layers
+    /// plus pseudo-groups, plus any names the engine has since pulled
+    /// into `synced`) and the layer being queried. A plain
+    /// `starts_with(name + '/')` test misattributes a slash-named
+    /// layer's slot (`a/b/text`) to its prefix layer (`a`): with `a`'s
+    /// owner disabled and `a/b`'s slot enabled, `a` would falsely
+    /// count as owned, `push_layers` would fail its read-back every
+    /// frame, and `step_scripts` would bail forever.
+    fn longest_slot_owner<'a>(&'a self, slot: &str, name: &'a str) -> Option<&'a str> {
+        let mut best: Option<&'a str> = None;
+        let mut consider = |cand: &'a str| {
+            if slot == cand || slot.strip_prefix(cand).is_some_and(|r| r.starts_with('/')) {
+                if best.is_none_or(|b| cand.len() > b.len()) {
+                    best = Some(cand);
+                }
+            }
+        };
+        for (_, key) in &self.script_layers {
+            consider(key);
+        }
+        for key in &self.group_layers {
+            consider(key);
+        }
+        for key in self.synced.keys() {
+            consider(key);
+        }
+        consider(name);
+        best
+    }
+
+    /// Whether any *enabled* slot owns `name`, by the engine's
+    /// longest-prefix resolution (see `longest_slot_owner`): a
+    /// `name/prop` prefix slot or the identity slot itself, counted
+    /// only when `name` is that slot's longest-prefix layer.
+    /// Disabled/failed slots are removed from `registered_slots` at
+    /// drop time, so membership is the enabled test. The engine's
+    /// collect/sync follow the same convention (enabled prefix owner
+    /// first, else identity owner; disabled owners skipped), so a
+    /// layer with no enabled owner has no script-side state to land:
     /// pushes to it are accepted-and-synced host-side instead of failing
     /// read-back forever (see `push_layers`).
     fn layer_has_enabled_owner(&self, name: &str) -> bool {
-        self.registered_slots.iter().any(|slot| {
-            slot == name
-                || slot
-                    .strip_prefix(name)
-                    .is_some_and(|rest| rest.starts_with('/'))
-        })
+        self.registered_slots
+            .iter()
+            .any(|slot| self.longest_slot_owner(slot, name) == Some(name))
     }
 
     /// The engine's owner slot for `name`: the first enabled prefix
-    /// (`name/prop`) slot in registration order, else the identity slot.
-    /// Captured before a re-strike loop drains anything, so the wedger
-    /// attribution can exclude exactly this slot (see
-    /// `wedger_disabled_for`).
+    /// (`name/prop`) slot in registration order whose longest-prefix
+    /// layer is `name`, else the identity slot. Captured before a
+    /// re-strike loop drains anything, so the wedger attribution can
+    /// exclude exactly this slot (see `wedger_disabled_for`).
     fn layer_owner_slot(&self, name: &str) -> Option<String> {
         self.registered_slots
             .iter()
-            .find(|slot| {
-                slot.strip_prefix(name)
-                    .is_some_and(|rest| rest.starts_with('/'))
-            })
+            .find(|slot| slot.as_str() != name && self.longest_slot_owner(slot, name) == Some(name))
             .cloned()
             .or_else(|| {
                 self.registered_slots
                     .iter()
-                    .find(|slot| slot.as_str() == name)
+                    .find(|slot| {
+                        slot.as_str() == name && self.longest_slot_owner(slot, name) == Some(name)
+                    })
                     .cloned()
             })
     }

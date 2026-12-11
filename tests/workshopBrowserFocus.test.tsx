@@ -531,6 +531,14 @@ it('modal-close !dialog guard: focus stranded on <body> DURING the exit does not
   }
   await act(async () => { releaseInspect(item); });
   expect(await screen.findByRole('dialog', { name: 'Workshop Preview' })).toBeTruthy();
+  // Drain ONE real frame before stubbing: preview()'s settle rAF (queued on
+  // the real clock when the inspect landed, while the modal was open) fires
+  // in FIFO order ahead of ours and is consumed harmlessly (its tile-restore
+  // condition requires no open preview). Left undrained it leaked past the
+  // stub install and focused the tile after close — flaking the body asserts
+  // below under load.
+  await act(async () => { await new Promise<void>((resolve) => { requestAnimationFrame(() => resolve()); }); });
+  expect(await screen.findByRole('dialog', { name: 'Workshop Preview' })).toBeTruthy();
   // Freeze the frame clock (same staging as the narrow-window leg) so
   // the exit cannot complete mid-assertion under load: jsdom otherwise
   // finishes the exit on the first real frame, racing the body focus.
@@ -554,12 +562,38 @@ it('modal-close !dialog guard: focus stranded on <body> DURING the exit does not
     expect(document.activeElement).toBe(document.body);
     const tileDuringExit = screen.getByRole('button', { name: 'Preview Test mountain' });
     expect(document.activeElement).not.toBe(tileDuringExit);
-    // NOTE: no frame is stepped here — a stepped batch races the framer
-    // exit completion (same queue), which made this leg flaky under
-    // full-suite load. The frozen asserts above pin the guard's
-    // intermediate state deterministically (dialog present + focus on
-    // <body> + tile unfocused, retry queued behind the frozen clock);
-    // the post-unfreeze assert below pins the dialog-gone half.
+    // Step frames ONE AT A TIME while the dialog is still present (round-25):
+    // the retry's continuations re-check `ae === body && !dialog` each frame.
+    // A frozen-clock assert alone would pass even with the !dialog half
+    // deleted (the retry never ran); stepping lets those checks RUN against
+    // a present dialog — the tile must stay unfocused and focus on <body>
+    // after every stepped frame while the dialog exists. One-at-a-time
+    // (never a batch, which races the framer exit in the same queue): stop
+    // as soon as the dialog leaves, since focus-taking is legitimate then.
+    // Frozen frame TIMESTAMP: jsdom would otherwise complete the framer
+    // exit on the first stepped frame (its callback sits ahead of the
+    // retry's in the queue), so the retry would never check against a
+    // present dialog. Passing one fixed timestamp keeps framer progress
+    // at zero (dialog stays) while the timestamp-agnostic retry checks run.
+    const frozenFrameTime = performance.now();
+    let steppedWhileDialogPresent = 0;
+    for (let step = 0; step < 12 && rafQueue.size > 0; step += 1) {
+      if (screen.queryByRole('dialog', { name: 'Workshop Preview' }) === null) break;
+      const first = rafQueue.entries().next().value as [number, FrameRequestCallback] | undefined;
+      if (!first) break;
+      rafQueue.delete(first[0]);
+      await act(async () => { first[1](frozenFrameTime); });
+      if (screen.queryByRole('dialog', { name: 'Workshop Preview' }) !== null) {
+        steppedWhileDialogPresent += 1;
+        expect(document.activeElement).toBe(document.body);
+        expect(document.activeElement).not.toBe(tileDuringExit);
+      }
+    }
+    // At least one retry/exit frame genuinely ran against the PRESENT dialog
+    // (otherwise the loop above proved nothing this run), and the frozen
+    // timestamp kept the exit incomplete throughout.
+    expect(steppedWhileDialogPresent).toBeGreaterThan(0);
+    expect(screen.queryByRole('dialog', { name: 'Workshop Preview' })).not.toBeNull();
   } finally {
     // Restore + flush stub-queued callbacks through the real clock, or
     // the retry continuation is stranded and the tile never restores.

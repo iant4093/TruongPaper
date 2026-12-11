@@ -92,6 +92,26 @@ pub fn clamp_video_volume(volume: f32) -> f32 {
     }
 }
 
+/// Builds the `SetSource` BSTR directly from the path's wide units
+/// (`OsStrExt::encode_wide`), with NO lossy UTF-8 conversion in between:
+/// `to_string_lossy` replaces unpaired surrogates in a Windows filename
+/// with U+FFFD, so Media Foundation would open a different (missing)
+/// file than the one that exists on disk.
+fn wide_path_bstr(path: &Path) -> BSTR {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    BSTR::from_wide(&wide)
+}
+
+/// Backoff before the next `RESOURCELOST` recreation attempt: 100ms,
+/// doubling per failed attempt, capped at 5s. A transient TDR usually
+/// clears within the first retries; the cap keeps a permanently failing
+/// recreation from spinning device creation at poll rate.
+fn resource_lost_retry_delay(attempt: u32) -> Duration {
+    let shift = attempt.saturating_sub(1).min(6);
+    Duration::from_millis((100u64 << shift).min(5_000))
+}
+
 /// `(width, height, stride, bytes)` of a BGRA frame. Rows are tightly packed (`stride == width * 4`).
 pub type BgraFrame = (u32, u32, usize, Vec<u8>);
 
@@ -542,7 +562,7 @@ impl Engine {
             engine.SetLoop(true)?;
             // Muted until the host makes this monitor the scene's sound owner.
             engine.SetMuted(true)?;
-            engine.SetSource(&BSTR::from(path.as_os_str().to_string_lossy().as_ref()))
+            engine.SetSource(&wide_path_bstr(path))
         };
         if let Err(err) = configure() {
             let _ = engine.Shutdown();
@@ -613,7 +633,7 @@ impl Engine {
             engine.SetAutoPlay(false)?;
             engine.SetLoop(true)?;
             engine.SetMuted(true)?;
-            engine.SetSource(&BSTR::from(path.as_os_str().to_string_lossy().as_ref()))
+            engine.SetSource(&wide_path_bstr(path))
         };
         if let Err(err) = configure() {
             let _ = engine.Shutdown();
@@ -644,9 +664,30 @@ impl Engine {
         // engine after RESOURCELOST so recovery preserves the mix.
         let mut muted = true;
         let mut volume = 1.0f32;
+        // Last rate requested via a `Rate` command (like mute/volume
+        // above): reapplied to a recreated engine, including a rate
+        // requested while a `RESOURCELOST` recreation was retrying
+        // (its `apply` against the dead engine could not take effect).
+        let mut requested_rate = 1.0f32;
+        // `RESOURCELOST` recreation retry state: the old engine is shut
+        // down as soon as recreation is first attempted, so a failed
+        // recreation must not latch `Failed` — a transient TDR often
+        // clears within a few retries. While pending, the loop wakes at
+        // `resource_lost_retry_at` (or immediately on a further
+        // `RESOURCELOST` tick-event) and retries with backoff instead.
+        let mut resource_lost_pending = false;
+        let mut resource_lost_attempts: u32 = 0;
+        let mut resource_lost_retry_at: Option<Instant> = None;
         let mut back: Vec<u8> = Vec::new();
         loop {
-            let timeout = if failed || (paused && delivered) {
+            let timeout = if resource_lost_pending {
+                match resource_lost_retry_at {
+                    Some(until) => until
+                        .saturating_duration_since(Instant::now())
+                        .max(PLAYING_POLL),
+                    None => PLAYING_POLL,
+                }
+            } else if failed || (paused && delivered) {
                 IDLE_POLL
             } else if let Some(until) = backoff_until {
                 until
@@ -664,6 +705,7 @@ impl Engine {
                 match &cmd {
                     Command::Muted(m) => muted = *m,
                     Command::Volume(v) => volume = *v,
+                    Command::Rate(r) => requested_rate = *r,
                     _ => {}
                 }
                 if !self.apply(cmd, &mut paused, shared) {
@@ -677,61 +719,26 @@ impl Engine {
                     // The D3D11 device behind the engine is dead (GPU TDR):
                     // frame transfers would fail until the strike latch
                     // froze the last frame for the decoder's lifetime.
-                    // Recreate device+engine (manager reset onto the new
-                    // device with the kept token), reset the strike latch/
-                    // backoff, reapply mute/volume/rate, and resume — fail
-                    // closed to `Failed` only when recreation itself fails.
-                    // SAFETY: engine recreation on its own thread.
-                    match unsafe { self.recreate_after_resource_lost(path) } {
-                        Ok(()) => {
-                            failed = false;
-                            frame_errors = 0;
-                            backoff_until = None;
-                            // The fresh engine must re-report its size
-                            // (metadata event, or the size re-query pending
-                            // path) before it can be `Ready` again.
-                            self.video_size_pending = true;
-                            *shared.status.lock() = WinVideoStatus::Loading;
-                            let _ = self.apply(Command::Muted(muted), &mut paused, shared);
-                            let _ = self.apply(Command::Volume(volume), &mut paused, shared);
-                            let applied_rate = *shared.applied_rate.lock();
-                            if applied_rate != 1.0 {
-                                let _ =
-                                    self.apply(Command::Rate(applied_rate), &mut paused, shared);
-                            }
-                            if !paused {
-                                // SAFETY: engine call on its own thread.
-                                if let Err(err) = unsafe { self.engine.Play() } {
-                                    tracing::debug!(
-                                        "resuming recreated media engine for {}: {err}",
-                                        path.display()
-                                    );
-                                }
-                            }
-                            tracing::warn!(
-                                "embedded video {} lost its D3D11 device \
-                                 (MF_MEDIA_ENGINE_EVENT_RESOURCELOST); recreated \
-                                 device and media engine",
-                                path.display()
-                            );
-                        }
-                        Err(err) => {
-                            if !failed {
-                                tracing::warn!(
-                                    "embedded video {} stays on its placeholder: \
-                                     D3D11 device lost and recreation failed: {err:#}",
-                                    path.display()
-                                );
-                            }
-                            failed = true;
-                            self.video_size_pending = false;
-                            *shared.status.lock() = WinVideoStatus::Failed(format!(
-                                "D3D11 device lost (RESOURCELOST) and media engine \
-                                 recreation failed: {err:#}"
-                            ));
-                            break;
-                        }
-                    }
+                    // Mark recreation pending and attempt it just below
+                    // (after this drain): a failed recreation does NOT
+                    // latch `Failed` — the old engine is already shut
+                    // down by the attempt, so the loop keeps retrying
+                    // recreation with backoff on subsequent ticks (and
+                    // immediately on a further RESOURCELOST tick-event)
+                    // until it succeeds, instead of freezing forever on
+                    // a transient TDR. Stop draining here: events still
+                    // queued are from the dead engine.
+                    resource_lost_pending = true;
+                    resource_lost_attempts = 0;
+                    resource_lost_retry_at = Some(Instant::now());
+                    break;
+                }
+                if resource_lost_pending {
+                    // Stale event from the dead engine while recreation is
+                    // pending/retrying (see above): only a fresh
+                    // RESOURCELOST (handled first) matters; anything else
+                    // would query the shut-down engine and overwrite the
+                    // retrying status.
                     continue;
                 }
                 if let Some(status) = self.status_for_event(event, param1, param2) {
@@ -753,6 +760,88 @@ impl Engine {
                     }
                     *shared.status.lock() = status;
                 }
+            }
+            // `RESOURCELOST` recreation attempt: due immediately on the
+            // event above, and again on each tick once the backoff
+            // expires after a failure. Success recreates device+engine
+            // (manager reset onto the new device with the kept token),
+            // resets the strike latch/backoff, and reapplies
+            // mute/volume/rate before resuming. Failure schedules the
+            // next attempt with backoff and reports `Failed` (retrying)
+            // — never a terminal latch, since the old engine is already
+            // shut down and a transient TDR clears on a later attempt.
+            if resource_lost_pending
+                && resource_lost_retry_at.is_some_and(|until| Instant::now() >= until)
+            {
+                // SAFETY: engine recreation on its own thread.
+                match unsafe { self.recreate_after_resource_lost(path) } {
+                    Ok(()) => {
+                        resource_lost_pending = false;
+                        resource_lost_attempts = 0;
+                        resource_lost_retry_at = None;
+                        failed = false;
+                        frame_errors = 0;
+                        backoff_until = None;
+                        // The fresh engine must re-report its size
+                        // (metadata event, or the size re-query pending
+                        // path) before it can be `Ready` again.
+                        self.video_size_pending = true;
+                        *shared.status.lock() = WinVideoStatus::Loading;
+                        let _ = self.apply(Command::Muted(muted), &mut paused, shared);
+                        let _ = self.apply(Command::Volume(volume), &mut paused, shared);
+                        if requested_rate != 1.0 {
+                            let _ = self.apply(Command::Rate(requested_rate), &mut paused, shared);
+                        }
+                        if !paused {
+                            // SAFETY: engine call on its own thread.
+                            if let Err(err) = unsafe { self.engine.Play() } {
+                                tracing::debug!(
+                                    "resuming recreated media engine for {}: {err}",
+                                    path.display()
+                                );
+                            }
+                        }
+                        tracing::warn!(
+                            "embedded video {} lost its D3D11 device \
+                             (MF_MEDIA_ENGINE_EVENT_RESOURCELOST); recreated \
+                             device and media engine",
+                            path.display()
+                        );
+                    }
+                    Err(err) => {
+                        resource_lost_attempts = resource_lost_attempts.saturating_add(1);
+                        let delay = resource_lost_retry_delay(resource_lost_attempts);
+                        resource_lost_retry_at = Some(Instant::now() + delay);
+                        if resource_lost_attempts == 1 {
+                            tracing::warn!(
+                                "embedded video {} stays on its placeholder: \
+                                 D3D11 device lost and recreation failed: \
+                                 {err:#}; retrying recreation in {delay:?}",
+                                path.display()
+                            );
+                        } else {
+                            tracing::debug!(
+                                "embedded video {} recreation attempt {} failed: \
+                                 {err:#}; retrying in {delay:?}",
+                                path.display(),
+                                resource_lost_attempts
+                            );
+                        }
+                        failed = true;
+                        self.video_size_pending = false;
+                        *shared.status.lock() = WinVideoStatus::Failed(format!(
+                            "D3D11 device lost (RESOURCELOST) and media engine \
+                             recreation failed: {err:#}; retrying"
+                        ));
+                    }
+                }
+            }
+            if resource_lost_pending {
+                // Recreation pending (backing off or just failed): the
+                // engine is dead, so no size query/frame transfer this
+                // tick — wake at the retry time (or on the next
+                // RESOURCELOST tick-event) and try again.
+                continue;
             }
             // Size re-query path: a format change whose size query came
             // back zero/failed set `video_size_pending` (no later event
@@ -1147,12 +1236,15 @@ pub fn write_test_clip_h264(path: &Path, width: u32, height: u32, frames: u32) -
     let rate = (u64::from(FPS) << 32) | 1;
     let aspect = (1u64 << 32) | 1;
     let stride = width * 4;
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .to_string_lossy()
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    // Wide units direct from the OsStr (see `wide_path_bstr`): a lossy
+    // conversion would corrupt unpaired-surrogate filenames.
+    let wide: Vec<u16> = {
+        use std::os::windows::ffi::OsStrExt;
+        path.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    };
 
     let _guards = start_media_foundation()?;
     // SAFETY: MF is initialized on this thread; every buffer pointer is used within Lock/Unlock.

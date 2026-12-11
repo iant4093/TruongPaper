@@ -307,6 +307,15 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
   // button that started the flight, and the downloading-state Cancel button.
   const downloadHadFocusRef = useRef(false);
   const downloadCancelBtnRef = useRef<HTMLButtonElement>(null);
+  // The button (and attempt token) that started the current download, for
+  // sequencing settle refocuses: the progress-transition refocus and
+  // startDownload's origin-preference refocus race (whichever rAF lands
+  // last wins), and the generic progress fallback used to land on the
+  // GGNetwork primary after a Steam-started download failed post-progress.
+  // The progress transitions now reuse this origin + token guard, and a
+  // shared sequence number makes the latest scheduled settle win.
+  const downloadFocusOriginRef = useRef<{ workshopId: string; token: number; el: HTMLElement | null; source: WorkshopDownloadSource } | null>(null);
+  const settleRefocusSeqRef = useRef(0);
   const prevEpisodeIdRef = useRef<string | undefined>(preview?.workshopId);
   const previewIdRef = useRef<string | undefined>(preview?.workshopId);
   // Keep the LAST OPEN id until exit-complete unmount: assigning the
@@ -561,6 +570,7 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
     downloadHadFocusRef.current = hadFocus;
     const startedFor = preview.workshopId;
     const startToken = nextAttemptToken(startedFor, 'start');
+    downloadFocusOriginRef.current = { workshopId: startedFor, token: startToken, el: sourceEl ?? null, source };
     // Token-checked like apply/cancel: a superseded start must not open the
     // auth modal (or speak) for a newer attempt/preview.
     const stillCurrent = () => isCurrentAttempt(startedFor, 'start', startToken)
@@ -603,7 +613,7 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
         clearDownloadRetrying(startedFor);
       }
       if (stillCurrent()) {
-        refocusAfterModalSettle(hadFocus, () => isCurrentAttempt(startedFor, 'start', startToken) && stillCurrent(), sourceEl);
+        refocusAfterModalSettle(hadFocus, () => isCurrentAttempt(startedFor, 'start', startToken) && stillCurrent(), sourceEl, source);
       }
     }
   };
@@ -615,12 +625,19 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
   // drops its focus to <body>. When the action settles without closing the
   // modal (decline/failure/not-found), hand focus to the modal's primary
   // control (or the preview close button) if it was actually lost.
-  function refocusAfterModalSettle(hadFocus: boolean, stillCurrent?: () => boolean, preferred?: HTMLElement | null): void {
+  function refocusAfterModalSettle(hadFocus: boolean, stillCurrent?: () => boolean, preferred?: HTMLElement | null, originSource?: WorkshopDownloadSource): void {
     if (!hadFocus) return;
+    // Sequence claim: a settle refocus scheduled AFTER this one (e.g. the
+    // startDownload origin refocus landing after a progress-transition
+    // fallback was scheduled) supersedes it — only the latest claim may
+    // actually move focus, so scheduling order can never strand focus on
+    // an earlier fallback's target (the GGNetwork primary).
+    const refocusSeq = ++settleRefocusSeqRef.current;
     const schedule = typeof requestAnimationFrame === 'function'
       ? (cb: () => void) => requestAnimationFrame(cb)
       : (cb: () => void) => window.setTimeout(cb, 0);
     schedule(() => {
+      if (refocusSeq !== settleRefocusSeqRef.current) return;
       // Attempt-token recheck at fire time: a superseded attempt's delayed
       // refocus must not steal focus for the newer attempt/preview.
       if (stillCurrent && !stillCurrent()) return;
@@ -632,8 +649,21 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
       // primary-first chain always landed on the GGNetwork button, so a
       // following Enter started the MIRROR download instead of retrying
       // Steam. Fall back to the re-enabled primary, then Close.
-      const origin = preferred?.isConnected && dialog.contains(preferred)
-        && !(preferred as HTMLButtonElement).disabled ? preferred : null;
+      // The originating node may have unmounted while downloading (the
+      // download buttons swap out entirely), leaving `preferred` detached:
+      // re-resolve the CURRENT button for the originating source then, so
+      // a Steam-started failure lands on Retry with Steam, not the
+      // re-mounted GGNetwork primary.
+      const originBySource = originSource
+        ? [...dialog.querySelectorAll<HTMLButtonElement>('.workshop-download-actions button:not(:disabled)')].find((b) => {
+          const label = b.textContent ?? '';
+          return originSource === 'steam'
+            ? /Steam/.test(label) && !/GGNetwork/.test(label)
+            : /GGNetwork/.test(label);
+        }) ?? null
+        : null;
+      const origin = (preferred?.isConnected && dialog.contains(preferred)
+        && !(preferred as HTMLButtonElement).disabled ? preferred : null) ?? originBySource;
       const successor = origin
         ?? dialog.querySelector<HTMLElement>('.button-primary:not(:disabled)')
         ?? dialog.querySelector<HTMLElement>('[aria-label="Close preview"]')
@@ -653,11 +683,26 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
     // unmount as the downloading Cancel swaps in, dropping focus to <body>
     // when focus was on the starting Cancel or the Download button that
     // started the flight. Hand it to the downloading Cancel instead.
+    // Origin/token sequencing for both transitions: reuse the button +
+    // start token recorded by startDownload, so a Steam-started download
+    // refocuses its Steam button (not the GGNetwork primary) whichever of
+    // the start-settle / progress-transition refocuses lands last, and a
+    // superseded attempt's handoff never fires at all.
+    const previewWorkshopId = preview?.workshopId;
+    const origin = downloadFocusOriginRef.current;
+    const originForPreview = origin && previewWorkshopId && origin.workshopId === previewWorkshopId ? origin : null;
+    const originStillCurrent = (): boolean => !!originForPreview
+      && isCurrentAttempt(originForPreview.workshopId, 'start', originForPreview.token)
+      && useAppStore.getState().inspectedWorkshop?.workshopId === originForPreview.workshopId;
     if (prev !== 'downloading' && progressState === 'downloading') {
       const hadStartingFocus = cancelHadFocusRef.current || downloadHadFocusRef.current;
       downloadHadFocusRef.current = false;
       if (hadStartingFocus && document.activeElement === document.body) {
+        const handoffSeq = ++settleRefocusSeqRef.current;
         requestAnimationFrame(() => {
+          if (handoffSeq !== settleRefocusSeqRef.current) return;
+          if (originForPreview && !originStillCurrent()) return;
+          if (previewWorkshopId && useAppStore.getState().inspectedWorkshop?.workshopId !== previewWorkshopId) return;
           if (document.activeElement === document.body) {
             (downloadCancelBtnRef.current ?? dialogRef.current?.querySelector<HTMLElement>('.button:not(:disabled)'))?.focus();
           }
@@ -666,7 +711,7 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
     }
     if (prev === 'downloading' && progressState !== 'downloading' && cancelHadFocusRef.current && document.activeElement === document.body) {
       cancelHadFocusRef.current = false;
-      refocusAfterModalSettle(true);
+      refocusAfterModalSettle(true, originForPreview ? originStillCurrent : undefined, originForPreview?.el ?? undefined, originForPreview?.source);
     }
   }, [progressState]);
   // A downloading/completed progress invalidates any stale download error;

@@ -2,7 +2,7 @@
 // Keyboard behaviour shared by modal dialogs: focus moves in, Tab stays inside,
 // Escape closes, and focus returns to the opener.
 import { useEffect, useLayoutEffect, useRef, type RefObject } from 'react';
-import { escapeLayerOrder, hasNewerEscapeLayer, insertEscapeLayerBefore, isTopEscapeLayer, popEscapeLayer, pushEscapeLayer, setEscapeLayerPrePushFlush } from './escapeStack';
+import { captureEscapeLayerBatchStart, escapeLayerOrder, hasNewerEscapeLayer, insertEscapeLayerBefore, isTopEscapeLayer, popEscapeLayer, pushEscapeLayer, pushEscapeLayerBelowNewerThan, setEscapeLayerPrePushFlush } from './escapeStack';
 
 const FOCUSABLE =
   'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [href], area[href], [tabindex]:not([tabindex="-1"]), summary, details, [contenteditable]:not([contenteditable="false"]), audio[controls], video[controls], iframe';
@@ -177,11 +177,12 @@ function isReadingFlowContainer(el: Element): boolean {
       // keyword is a real container the computed style may not report.
       const tokens = chosen.split(/\s+/).filter(Boolean);
       // The spec's reading-flow keyword set ONLY (CSS Reading Flow): values
-      // like `columns` / `rows` / `source-order` / `flex-source-order` are
-      // not valid keywords — keeping them made an invalid declaration count
-      // as a reading-flow container from the inline text alone.
+      // like `columns` / `rows` / `flex-source-order` are not valid
+      // keywords — keeping them made an invalid declaration count as a
+      // reading-flow container from the inline text alone. `source-order`
+      // IS in the current keyword set and must validate inline.
       const validValues = new Set([
-        'normal',
+        'normal', 'source-order',
         'flex-visual', 'flex-flow',
         'grid-rows', 'grid-columns', 'grid-order',
       ]);
@@ -569,15 +570,15 @@ function isModalDialogStop(node: Element): boolean {
     // ASCII case-insensitively (`"TRUE"` is true).
     const roleTokens = (node.getAttribute?.('role') ?? '').trim().toLowerCase().split(/\s+/).filter(Boolean);
     const KNOWN_NON_DIALOG_ROLES = new Set([
-      'alert', 'application', 'article', 'banner', 'button', 'checkbox', 'code',
-      'columnheader', 'combobox', 'complementary', 'contentinfo', 'definition', 'deleted', 'directory',
-      'document', 'emphasis', 'feed', 'figure', 'form', 'generic', 'grid', 'gridcell', 'group', 'heading',
+      'alert', 'application', 'article', 'banner', 'blockquote', 'button', 'caption', 'cell', 'checkbox', 'code',
+      'columnheader', 'combobox', 'complementary', 'contentinfo', 'definition', 'deletion', 'directory',
+      'document', 'emphasis', 'feed', 'figure', 'form', 'generic', 'graphics-document', 'graphics-object', 'graphics-symbol', 'grid', 'gridcell', 'group', 'heading',
       'img', 'insertion', 'link', 'list', 'listbox', 'listitem', 'log', 'main', 'marquee', 'math', 'menu',
       'menubar', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'meter', 'navigation', 'none', 'note',
       'option', 'paragraph', 'presentation', 'progressbar', 'radio', 'radiogroup', 'region', 'row',
       'rowgroup', 'rowheader', 'scrollbar', 'search', 'searchbox', 'separator', 'slider', 'spinbutton',
       'status', 'strong', 'subscript', 'superscript', 'switch', 'tab', 'table', 'tablist', 'tabpanel',
-      'term', 'textbox', 'time', 'toolbar', 'tooltip', 'tree', 'treegrid', 'treeitem',
+      'term', 'textbox', 'time', 'timer', 'toolbar', 'tooltip', 'tree', 'treegrid', 'treeitem',
     ]);
     let modalRole = false;
     for (const token of roleTokens) {
@@ -1368,7 +1369,19 @@ function tabbableIn(root: HTMLElement, includeForOrder?: HTMLElement | null): HT
       ...zeroScopeEvents,
     ].map((event, seq) => ({ ...event, seq }))
       .sort(compareByReading);
-    for (const event of [...positiveEvents, ...zeroEvents]) {
+    // Reading-flow scopes IGNORE positive tabindex entirely: positive and
+    // zero items interleave by reading order alone. Emitting positives
+    // first regardless put every positive-tabindex item ahead of the
+    // reading flow whichever order the container declared.
+    const orderedScopeEvents: ScopeEvent[] = readingFlow
+      ? [
+        ...positiveEntries.map((entry): ScopeEvent => ({ kind: 'item', rank: entry.rank, pos: entry.flatPos, seq: 0, entry })),
+        ...zeroEntries.map((entry): ScopeEvent => ({ kind: 'item', rank: Number.POSITIVE_INFINITY, pos: entry.flatPos, seq: 0, entry })),
+        ...positiveScopeEvents,
+        ...zeroScopeEvents,
+      ].map((event, seq) => ({ ...event, seq })).sort(compareByReading)
+      : [...positiveEvents, ...zeroEvents];
+    for (const event of orderedScopeEvents) {
       if (event.kind === 'item') emitEntry(event.entry);
       else emitScope(event.key);
     }
@@ -1396,6 +1409,10 @@ function tabbableIn(root: HTMLElement, includeForOrder?: HTMLElement | null): HT
 // passive effect that needs its token.
 interface PendingEscapeLayer {
   seq: number;
+  /** Escape-stack push seq in force when this layer's synchronous batch
+   *  began: the flush slots the token below direct layers pushed after it
+   *  (same-commit descendant direct layers), above everything pre-batch. */
+  batchStartSeq: number;
   dialogRef: RefObject<HTMLElement | null>;
   assign: (token: symbol) => void;
   cancelled: boolean;
@@ -1419,43 +1436,69 @@ function compareElementsTreeOrder(a: Element, b: Element): number {
   return 0;
 }
 /** Total-order comparator for one flush batch: rank tuple (tree-root
- *  group, document position within the group, mount sequence).
+ *  group, document position within the group, mount sequence), computed
+ *  as PRECOMPUTED KEYS so the order is transitive by construction.
  *
  *  The old pairwise comparator mixed document order (connected pairs)
  *  with mount sequence (disconnected pairs) in ONE comparison — with a
  *  disconnected layer interleaved, pairwise verdicts could cycle
  *  (A<B by document, B<C by seq, C<A by seq) and Array.sort landed in
- *  an arbitrary, engine-dependent order. Grouping fixes transitivity:
- *  every layer belongs to exactly one tree-root group (its topmost
- *  composed ancestor; detached subtrees are their own groups, and a
- *  missing element is the null group). Groups order by their first
- *  layer's mount seq; within a group, document position is a total
- *  order (same tree), with mount seq breaking same-element ties. */
+ *  an arbitrary, engine-dependent order. Grouping by the element's own
+ *  TREE ROOT (`getRootNode()` — document, shadow root, or detached top)
+ *  fixes the shadow/light case the topmost-ancestor grouping missed:
+ *  `compareDocumentPosition` across a shadow boundary reports
+ *  DISCONNECTED, so shadow layers fell back to seq pairwise while light
+ *  pairs used doc order inside one mixed group — the same cycle. Now
+ *  every layer belongs to exactly one tree-root group (a missing element
+ *  is the null group); groups order by their first layer's mount seq
+ *  (seq decides CONSISTENTLY between disconnected roots), and within a
+ *  group the flat-tree position (a total order in one tree) decides,
+ *  with mount seq breaking same-element / unreachable ties. */
 function escapeBatchComparator(batch: PendingEscapeLayer[]): (a: PendingEscapeLayer, b: PendingEscapeLayer) => number {
-  const rootOf = new Map<PendingEscapeLayer, Element | null>();
-  const groupFirstSeq = new Map<Element | null, number>();
+  const rootOf = new Map<PendingEscapeLayer, Node | null>();
+  const groupFirstSeq = new Map<Node | null, number>();
   for (const entry of batch) {
     const el = entry.dialogRef.current;
-    let root: Element | null = null;
+    let root: Node | null = null;
     if (el) {
-      try { root = topmostComposedAncestor(el); } catch { root = null; }
+      try { root = el.getRootNode(); } catch { root = null; }
     }
     rootOf.set(entry, root);
     const prev = groupFirstSeq.get(root);
     if (prev === undefined || entry.seq < prev) groupFirstSeq.set(root, entry.seq);
   }
   const groups = [...groupFirstSeq.entries()].sort((x, y) => x[1] - y[1]).map(([root]) => root);
-  const groupIndex = new Map<Element | null, number>(groups.map((root, i) => [root, i]));
+  const groupIndex = new Map<Node | null, number>(groups.map((root, i) => [root, i]));
+  // Flat-tree position per element, computed once per tree root: within
+  // one root this is a total order, so no pairwise disconnected fallback
+  // can reintroduce a cycle.
+  const flatPosOf = new Map<Element, number>();
+  const INF = Number.POSITIVE_INFINITY;
+  const posOf = new Map<PendingEscapeLayer, number>();
+  for (const root of groups) {
+    let members: Element[] = [];
+    try {
+      if (root && 'tagName' in (root as object)) {
+        members = allTreeElements(root as unknown as Element);
+      } else if (root && 'children' in (root as object)) {
+        for (const child of [...(root as unknown as { children: HTMLCollection }).children]) {
+          members.push(...allTreeElements(child as Element));
+        }
+      }
+    } catch { members = []; }
+    members.forEach((el, i) => { if (!flatPosOf.has(el)) flatPosOf.set(el, i); });
+  }
+  for (const entry of batch) {
+    const el = entry.dialogRef.current;
+    posOf.set(entry, el ? (flatPosOf.get(el) ?? INF) : INF);
+  }
   return (a, b) => {
     const ga = groupIndex.get(rootOf.get(a) ?? null) ?? 0;
     const gb = groupIndex.get(rootOf.get(b) ?? null) ?? 0;
     if (ga !== gb) return ga - gb;
-    const ea = a.dialogRef.current;
-    const eb = b.dialogRef.current;
-    if (ea && eb && ea !== eb) {
-      const byTree = compareElementsTreeOrder(ea, eb);
-      if (byTree !== 0) return byTree;
-    }
+    const pa = posOf.get(a) ?? INF;
+    const pb = posOf.get(b) ?? INF;
+    if (pa !== pb) return pa < pb ? -1 : 1;
     return a.seq - b.seq;
   };
 }
@@ -1470,8 +1513,13 @@ function flushPendingEscapeLayers(): Array<{ entry: PendingEscapeLayer; token: s
     const live = batch.filter((entry) => !entry.cancelled);
     live.sort(escapeBatchComparator(live));
     const flushed: Array<{ entry: PendingEscapeLayer; token: symbol }> = [];
+    const placed = new Set<symbol>();
     for (const entry of live) {
-      const token = pushEscapeLayer();
+      // Slot below same-batch direct layers pushed after this batch began
+      // (a descendant direct layer from this commit owns Escape before this
+      // ancestor modal) instead of appending above every pre-existing layer.
+      const token = pushEscapeLayerBelowNewerThan(entry.batchStartSeq, placed);
+      placed.add(token);
       entry.assign(token);
       flushed.push({ entry, token });
     }
@@ -1503,7 +1551,7 @@ function queueEscapeLayer(
   dialogRef: RefObject<HTMLElement | null>,
   assign: (token: symbol) => void,
 ): PendingEscapeLayer {
-  const entry: PendingEscapeLayer = { seq: pendingEscapeSeq++, dialogRef, assign, cancelled: false };
+  const entry: PendingEscapeLayer = { seq: pendingEscapeSeq++, batchStartSeq: captureEscapeLayerBatchStart(), dialogRef, assign, cancelled: false };
   pendingEscapeLayers.push(entry);
   if (!escapeFlushScheduled) {
     escapeFlushScheduled = true;
@@ -1980,21 +2028,42 @@ export function useModalFocus(
         }
         const prev = previous;
         const topDialog = topRemaining?.dialogRef.current ?? null;
+        // Tabbable revalidation (R25): connected+contained alone passed
+        // for a target disabled/inert/hidden since mount — its focus()
+        // silently no-ops and the fallback below never ran. A previous
+        // still inside the top scope only wins when it is tabbable NOW.
+        const tabbableNow = (el: HTMLElement | null | undefined): el is HTMLElement => {
+          if (!el) return false;
+          try { return el.isConnected && isTabbable(el); } catch { return false; }
+        };
         const prevUsable = !!prev?.isConnected && prev !== document.body && prev !== document.documentElement
-          && (!topRemaining || (!!topDialog && composedContains(topDialog, prev)));
+          && (!topRemaining || (!!topDialog && composedContains(topDialog, prev)))
+          && (!topRemaining || tabbableNow(prev));
         if (prevUsable && prev) {
           prev.focus();
         } else if (topRemaining && topDialog) {
           const usable = (el: HTMLElement | null | undefined): el is HTMLElement =>
-            !!el && el.isConnected && composedContains(topDialog, el);
-          let target: HTMLElement | undefined;
+            !!el && el.isConnected && composedContains(topDialog, el) && tabbableNow(el);
+          let candidates: Array<HTMLElement | undefined> = [];
           try {
-            target = (usable(topRemaining.lastFocused) ? topRemaining.lastFocused
-              : usable(topRemaining.initialFocusRef?.current) ? topRemaining.initialFocusRef.current
-              : tabbableIn(topDialog)[0]) as HTMLElement | undefined;
-          } catch { target = undefined; }
-          if (target) target.focus();
-          else if (prev?.isConnected) prev.focus();
+            candidates = [
+              usable(topRemaining.lastFocused) ? topRemaining.lastFocused : undefined,
+              usable(topRemaining.initialFocusRef?.current) ? topRemaining.initialFocusRef.current : undefined,
+              tabbableIn(topDialog)[0],
+            ];
+          } catch { candidates = []; }
+          // Attempt each candidate and VERIFY the focus landed (deep
+          // active element, across shadow hosts): a no-op focus() on the
+          // first usable-looking target falls through to the next instead
+          // of stranding focus on <body> with the fallback never run.
+          let landed: HTMLElement | undefined;
+          for (const candidate of candidates) {
+            if (!candidate || candidate === landed) continue;
+            try { candidate.focus(); } catch { continue; }
+            const activeNow = deepActiveElement(document);
+            if (activeNow === candidate || document.activeElement === candidate) { landed = candidate; break; }
+          }
+          if (!landed && prev?.isConnected && prev !== document.body && prev !== document.documentElement) prev.focus();
         } else if (prev?.isConnected) {
           prev.focus();
         }

@@ -1,14 +1,14 @@
 // src/components/views/PlaylistsView.tsx
 // View 3: "Unified Playlists & Rotation" View
-import React, { useRef, useState } from 'react';
+import React, { useRef, useState, useSyncExternalStore } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { adjustmentWriteKey, wallpaperWrites } from '../../lib/writeQueue';
 import { isAnyPlaylistsBusy, setPlaylistsBusy, usePlaylistsBusy } from '../playlistsBusy';
 import { save as saveDialog } from '@tauri-apps/plugin-dialog';
 import { Download, Pencil, Plus, Save, Trash2, Upload } from 'lucide-react';
-import { useAppStore } from '../../store/useAppStore';
+import { parseCanonicalAlbumSlug, useAppStore } from '../../store/useAppStore';
 import { PLAYLIST_MODE_LABEL, ROTATION_INTERVALS, plural, rustTrim } from '../../lib/format';
-import { confirmAction, toast } from '../../store/feedback';
+import { CancelledError, confirmAction, toast } from '../../store/feedback';
 import type { Playlist, WallpaperPreset } from '../../types/ipc';
 import { SectionTitle, ViewHeader } from '../ui';
 import { PlaylistEditor, playlistIsValid, type PlaylistModeStash } from '../PlaylistEditor';
@@ -30,6 +30,11 @@ export interface PlaylistExportFile {
   duplicatePlaylists?: number;
   invalidPresets?: number;
   overBudgetPresets?: number;
+  /** Album sections dropped by the parser: a present-but-non-array
+   *  `albumSlugs` section counts as one invalid/dropped entry instead of
+   *  vanishing silently (its dropped count used to read 0). */
+  droppedAlbumSlugs?: number;
+  invalidAlbumSlugs?: number;
 }
 
 const newPlaylistId = () =>
@@ -129,8 +134,17 @@ const isValidPreset = (p: unknown): p is WallpaperPreset =>
   Object.entries(p.properties).every(([k, v]) => isValidPropertyValue(k, v)) &&
   isValidAdjustments(p.adjustments);
 
-/** Slug form used everywhere albums are compared: trimmed and lower-cased. */
-export const normalizeAlbumSlug = (slug: string): string => rustTrim(slug).toLowerCase();
+/** Slug form used everywhere albums are compared: the backend
+ *  `parse_album_slug` canonicalization (the literal frontend port in the
+ *  store): query/fragment cut, trailing-slash strip, segment after the
+ *  last `/album/` (else after the last `/`), Rust-trim + lowercase. The
+ *  old trim+lowercase-only form missed the duplicate check against a
+ *  stored canonical slug when the file carried a URL (or vice versa),
+ *  burning a redundant `addAlbum` (and its rate limiter) and
+ *  double-counting the import. Non-canonicalizable inputs keep the old
+ *  trimmed/lowercased form so comparisons stay total. */
+export const normalizeAlbumSlug = (slug: string): string =>
+  parseCanonicalAlbumSlug(slug) ?? rustTrim(slug).toLowerCase();
 
 export function parsePlaylistExport(raw: string): PlaylistExportFile {
   const data = JSON.parse(raw.replace(/^\uFEFF/, '')) as Partial<PlaylistExportFile> | null;
@@ -158,6 +172,11 @@ export function parsePlaylistExport(raw: string): PlaylistExportFile {
       items: p.items.map((i) => (i.kind === 'workshop' ? { kind: 'workshop' as const, wallpaperId: rustTrim(i.wallpaperId) } : i)),
     });
   }
+  // A present-but-non-array section is CORRUPT, not empty: coercing it to
+  // [] made its dropped count read 0 and the section vanish silently.
+  // Count it as one invalid/dropped entry so the import can disclose it.
+  const invalidPresetsSection = (data.presets !== undefined && !Array.isArray(data.presets)) ? 1 : 0;
+  const invalidAlbumsSection = (data.albumSlugs !== undefined && !Array.isArray(data.albumSlugs)) ? 1 : 0;
   const rawPresets = Array.isArray(data.presets) ? data.presets : [];
   // Trim ids/names like playlists above: padded values would miss their wallpaper
   // lookup (and the duplicate-name check) downstream.
@@ -184,11 +203,13 @@ export function parsePlaylistExport(raw: string): PlaylistExportFile {
     presets,
     albumSlugs,
     droppedPlaylists: data.playlists.length - playlists.length,
-    droppedPresets: rawPresets.length - presets.length,
+    droppedPresets: invalidPresetsSection + (rawPresets.length - presets.length),
     invalidPlaylists: data.playlists.length - validPlaylistsRaw.length,
     duplicatePlaylists: validPlaylistsRaw.length - playlists.length,
-    invalidPresets: rawPresets.length - validPresets.length,
+    invalidPresets: invalidPresetsSection + (rawPresets.length - validPresets.length),
     overBudgetPresets: validPresets.length - presets.length,
+    droppedAlbumSlugs: invalidAlbumsSection + ((Array.isArray(data.albumSlugs) ? data.albumSlugs.length : 0) - albumSlugs.length),
+    invalidAlbumSlugs: invalidAlbumsSection,
   };
 }
 
@@ -203,6 +224,30 @@ export interface PlaylistsDraftState { draft: Playlist | null; original: Playlis
  * Every instance writes it on render; only one PlaylistsView is ever mounted.
  */
 const livePlaylistsDraftRef: { current: Playlist | null } = { current: null };
+
+/**
+ * Export in-flight flag, module-level like the busy registry above: the
+ * export used to only CHECK the busy registry without reserving anything,
+ * so the Export button stayed enabled while the save dialog / file write
+ * was in flight and a second click started a concurrent export. The flag
+ * is reserved synchronously at export start (before any await) and only
+ * released in `finally`; the component subscribes so the button disables
+ * (and a remount mid-export stays disabled instead of re-enabling).
+ */
+let exportingPlaylistsSnapshot = false;
+const exportingPlaylistsListeners = new Set<() => void>();
+const setExportingPlaylists = (value: boolean): void => {
+  if (exportingPlaylistsSnapshot === value) return;
+  exportingPlaylistsSnapshot = value;
+  exportingPlaylistsListeners.forEach((listener) => listener());
+};
+const subscribeExportingPlaylists = (listener: () => void): (() => void) => {
+  exportingPlaylistsListeners.add(listener);
+  return () => { exportingPlaylistsListeners.delete(listener); };
+};
+const getExportingPlaylistsSnapshot = (): boolean => exportingPlaylistsSnapshot;
+const useExportingPlaylists = (): boolean =>
+  useSyncExternalStore(subscribeExportingPlaylists, getExportingPlaylistsSnapshot, getExportingPlaylistsSnapshot);
 
 /**
  * Saving/importing flags live in the shared module registry
@@ -261,6 +306,7 @@ export const PlaylistsView: React.FC<{
   const setImportingPlaylists = (value: boolean) => setPlaylistsBusy({ importingPlaylists: value });
   const deletingPlaylist = playlistsBusy.deletingPlaylist;
   const setDeletingPlaylist = (value: boolean) => setPlaylistsBusy({ deletingPlaylist: value });
+  const exportingPlaylists = useExportingPlaylists();
   const anyPlaylistsBusy = (): boolean => isAnyPlaylistsBusy();
   // Editor/Save settle refocus (mirror SourceDetails): saving/importing/
   // deleting disables the editor and Save, dropping a focused control's
@@ -280,8 +326,19 @@ export const PlaylistsView: React.FC<{
   // the view heading when there is none (new playlist / deleted row).
   const draftCloseRefocusRef = useRef(false);
   const draftCloseNameRef = useRef<string | null>(null);
+  const draftCloseIdRef = useRef<string | null>(null);
   const armDraftCloseRefocus = () => {
-    draftCloseNameRef.current = livePlaylistsDraftRef.current?.name ?? null;
+    // Search by the STABLE playlist id (rows carry it as data-playlist-id),
+    // never the live draft name: the rows are labelled with the STORED
+    // name, so a rename (even a trailing space kept in the draft) missed
+    // the match entirely, and two playlists sharing a stored name focused
+    // the wrong row. The stored name is only a fallback for a row missing
+    // its id (a new playlist has no row at all → heading fallback below).
+    const closingId = livePlaylistsDraftRef.current?.playlistId ?? null;
+    draftCloseIdRef.current = closingId;
+    draftCloseNameRef.current = closingId
+      ? (useAppStore.getState().playlists.find((p) => p.playlistId === closingId)?.name ?? null)
+      : null;
     draftCloseRefocusRef.current = true;
   };
   React.useEffect(() => {
@@ -289,10 +346,17 @@ export const PlaylistsView: React.FC<{
     draftCloseRefocusRef.current = false;
     if (document.activeElement !== document.body) return;
     const name = draftCloseNameRef.current;
+    const closingId = draftCloseIdRef.current;
     draftCloseNameRef.current = null;
-    const btn = name
-      ? [...document.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.getAttribute('aria-label') === `Edit ${name}` && !b.disabled)
-      : undefined;
+    draftCloseIdRef.current = null;
+    let btn: HTMLButtonElement | null | undefined;
+    if (closingId) {
+      const escaped = closingId.replace(/["\\]/g, (c) => `\\${c}`);
+      btn = document.querySelector<HTMLButtonElement>(`button[data-playlist-id="${escaped}"]:not(:disabled)`);
+    }
+    if (!btn && name) {
+      btn = [...document.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.getAttribute('aria-label') === `Edit ${name}` && !b.disabled);
+    }
     if (btn) { btn.focus(); return; }
     document.querySelector<HTMLElement>('.view-content h2[tabindex="-1"]')?.focus();
   }, [draft]);
@@ -519,7 +583,7 @@ export const PlaylistsView: React.FC<{
   const exportPlaylists = async () => {
     // No export snapshot mid save/import/delete: the file would capture a
     // half-written library (the button is disabled in those states too).
-    if (anyPlaylistsBusy()) return;
+    if (anyPlaylistsBusy() || exportingPlaylistsSnapshot) return;
     // Load gate: during the initial load (or after a soft playlist-list
     // failure) the in-memory list is stale/empty — writing it to a file
     // with a success toast would clobber a good backup with an empty one.
@@ -540,6 +604,9 @@ export const PlaylistsView: React.FC<{
         .flatMap(([, list]) => list),
       albumSlugs: savedAlbums.map((a) => a.albumSlug),
     };
+    // Reserve the in-flight flag BEFORE the dialog await: the Export
+    // button disables from it and a concurrent click re-enters nothing.
+    setExportingPlaylists(true);
     try {
       const path = await saveDialog({
         defaultPath: 'truongpaper-playlists.json',
@@ -550,6 +617,7 @@ export const PlaylistsView: React.FC<{
       await exportPlaylistsFile(path, JSON.stringify(file, null, 2));
       toast.success('Playlists saved to a file');
     } catch (err) { toast.error(err, 'Could not save the playlists'); }
+    finally { setExportingPlaylists(false); }
   };
 
   /** Restore one preset: temporarily apply its values, save it, then put the wallpaper back.
@@ -566,11 +634,11 @@ export const PlaylistsView: React.FC<{
    *  property-delete IPC), 'skipped' (not installed / already saved), or
    *  'rollback-failed' (the preset WAS saved, but the live wallpaper could not be
    *  put back). `missingKeys` counts the excepted keys. */
-  const restorePresetInner = async (preset: WallpaperPreset): Promise<{ outcome: 'restored' | 'restored-except' | 'skipped' | 'rollback-failed'; missingKeys: number }> => {
+  const restorePresetInner = async (preset: WallpaperPreset): Promise<{ outcome: 'restored' | 'restored-except' | 'skipped' | 'rollback-failed'; missingKeys: number; duplicateKeys: number }> => {
     const state = useAppStore.getState();
     let wallpaper = state.wallpapers.find((w) => w.wallpaperId === preset.wallpaperId);
-    if (!wallpaper) return { outcome: 'skipped', missingKeys: 0 };
-    if ((state.presetsByWallpaper[preset.wallpaperId] ?? []).some((p) => p.name === preset.name)) return { outcome: 'skipped', missingKeys: 0 };
+    if (!wallpaper) return { outcome: 'skipped', missingKeys: 0, duplicateKeys: 0 };
+    if ((state.presetsByWallpaper[preset.wallpaperId] ?? []).some((p) => p.name === preset.name)) return { outcome: 'skipped', missingKeys: 0, duplicateKeys: 0 };
     // Flush pending debounced writes BEFORE applying the imported values:
     // savePreset flushes pending writes itself before snapshotting, so a
     // pre-restore slider write still debouncing would otherwise land AFTER
@@ -604,17 +672,25 @@ export const PlaylistsView: React.FC<{
     const refreshedWallpaper = useAppStore.getState().wallpapers.find((w) => w.wallpaperId === preset.wallpaperId);
     // Gone during the drain: skip as not installed rather than writing
     // from the stale snapshot taken before it.
-    if (!refreshedWallpaper) return { outcome: 'skipped', missingKeys: 0 };
+    if (!refreshedWallpaper) return { outcome: 'skipped', missingKeys: 0, duplicateKeys: 0 };
     wallpaper = refreshedWallpaper;
     // Duplicate-name recheck after the awaits: a preset with this name may
     // have been saved while the drain above was in flight.
-    if ((useAppStore.getState().presetsByWallpaper[preset.wallpaperId] ?? []).some((p) => p.name === preset.name)) return { outcome: 'skipped', missingKeys: 0 };
+    if ((useAppStore.getState().presetsByWallpaper[preset.wallpaperId] ?? []).some((p) => p.name === preset.name)) return { outcome: 'skipped', missingKeys: 0, duplicateKeys: 0 };
     // Trim keys everywhere: lookups, writes and rollback all use the trimmed form the
     // backend stores, so a padded key can't miss its prior value or default.
     // Null-prototype objects: a "__proto__" key must assign as an own
     // property, not mutate the prototype (and vanish from Object.entries).
     const importedProps: Record<string, string | number | boolean> = Object.create(null);
-    for (const [rawKey, value] of Object.entries(preset.properties)) importedProps[rustTrim(rawKey)] = value;
+    // Keys differing only by padding collapse onto one trimmed key
+    // (last-wins). Count every collapse so the import can disclose the
+    // duplicates instead of silently discarding the earlier values.
+    let duplicatePresetKeys = 0;
+    for (const [rawKey, value] of Object.entries(preset.properties)) {
+      const trimmedKey = rustTrim(rawKey);
+      if (Object.hasOwn(importedProps, trimmedKey)) duplicatePresetKeys += 1;
+      importedProps[trimmedKey] = value;
+    }
     const rollbackProps: Record<string, string | number | boolean> = Object.create(null);
     let missingKeys = 0;
     for (const key of Object.keys(importedProps)) {
@@ -834,43 +910,61 @@ export const PlaylistsView: React.FC<{
         if (!(await rollback())) {
           const failed = new Error(`A preset named “${preset.name}” was saved while this one was being restored, so this preset was skipped — and the wallpaper could not be put back to how it was`);
           (failed as Error & { missingKeys?: number }).missingKeys = rollbackMissingKeys;
+          (failed as Error & { duplicateKeys?: number }).duplicateKeys = duplicatePresetKeys;
           throw failed;
         }
         // The rollback landed except keys with no prior value/default: those
         // imported values remain live, so report them (not a bare 0) — the
         // caller counts them and refreshes the store to match.
-        return { outcome: 'skipped', missingKeys: rollbackMissingKeys };
+        return { outcome: 'skipped', missingKeys: rollbackMissingKeys, duplicateKeys: duplicatePresetKeys };
       }
       // Surface a failed pre-save rollback distinctly instead of discarding it:
       // the wallpaper may now be showing the imported values.
       const baseMessage = err instanceof Error ? err.message : String(err);
+      // A CancelledError (the user declined savePreset's trust prompt) must
+      // survive as CancelledError through BOTH wrapped paths below: wrapping
+      // it in a plain Error defeated the toast layer's cancellation
+      // suppression and toasted the cancellation as a failure. Tag the
+      // counts onto the original error and rethrow it instead.
+      let isCancelled = false;
+      try { isCancelled = err instanceof CancelledError; } catch { isCancelled = false; }
+      const tagCounts = (e: Error, withMissing: boolean): Error => {
+        try {
+          if (withMissing) (e as Error & { missingKeys?: number }).missingKeys = rollbackMissingKeys;
+          (e as Error & { duplicateKeys?: number }).duplicateKeys = duplicatePresetKeys;
+        } catch { /* tagging is best-effort disclosure */ }
+        return e;
+      };
       if (!(await rollback())) {
-        throw new Error(rollbackMissingKeys > 0
+        if (isCancelled) throw tagCounts(err as Error, true);
+        throw tagCounts(new Error(rollbackMissingKeys > 0
           ? `${baseMessage} — and the wallpaper could not be put back to how it was; ${plural(rollbackMissingKeys, 'imported key')} had no prior value or default to restore`
-          : `${baseMessage} — and the wallpaper could not be put back to how it was`);
+          : `${baseMessage} — and the wallpaper could not be put back to how it was`), false);
       }
       // Rollback landed except for keys with neither a prior value nor a
       // project default: those imported values stay live. Disclose them on
       // the throw path too (tagged so the caller can count them), instead of
       // reporting a bare pre-save failure that hides the leftover keys.
       if (rollbackMissingKeys > 0) {
+        if (isCancelled) throw tagCounts(err as Error, true);
         const disclosed = new Error(`${baseMessage} — and ${plural(rollbackMissingKeys, 'imported key')} with no prior value or default remain live on the wallpaper`);
         (disclosed as Error & { missingKeys?: number }).missingKeys = rollbackMissingKeys;
+        (disclosed as Error & { duplicateKeys?: number }).duplicateKeys = duplicatePresetKeys;
         throw disclosed;
       }
       throw err;
     }
     // A failed rollback leaves the wallpaper showing the imported values: the preset
     // exists, but it was not cleanly restored — reported distinctly by the caller.
-    if (!(await rollback())) return { outcome: 'rollback-failed', missingKeys: rollbackMissingKeys };
-    return { outcome: rollbackMissingKeys > 0 ? 'restored-except' : 'restored', missingKeys: rollbackMissingKeys };
+    if (!(await rollback())) return { outcome: 'rollback-failed', missingKeys: rollbackMissingKeys, duplicateKeys: duplicatePresetKeys };
+    return { outcome: rollbackMissingKeys > 0 ? 'restored-except' : 'restored', missingKeys: rollbackMissingKeys, duplicateKeys: duplicatePresetKeys };
   };
 
   // Hold the shared busy registry for the whole restore+preset save (when
   // the import's own importing flag is not already holding it): a drawer
   // save started mid-restore checks the registry and waits instead of
   // writing between the imported rewrite and the savePreset snapshot.
-  const restorePreset = async (preset: WallpaperPreset): Promise<{ outcome: 'restored' | 'restored-except' | 'skipped' | 'rollback-failed'; missingKeys: number }> => {
+  const restorePreset = async (preset: WallpaperPreset): Promise<{ outcome: 'restored' | 'restored-except' | 'skipped' | 'rollback-failed'; missingKeys: number; duplicateKeys: number }> => {
     const alreadyBusy = isAnyPlaylistsBusy();
     if (!alreadyBusy) setPlaylistsBusy({ importingPlaylists: true });
     try {
@@ -940,6 +1034,7 @@ export const PlaylistsView: React.FC<{
       let partialMissingKeys = 0;
       let skippedPresets = 0;
       let skippedMissingKeys = 0;
+      let duplicatePresetKeysTotal = 0;
       let rollbackFailedPresets = 0;
       let presetThrew = false;
       let skippedPlaylistsImport = 0;
@@ -963,6 +1058,7 @@ export const PlaylistsView: React.FC<{
       for (const preset of parsed.presets) {
         try {
           const result = await restorePreset(preset);
+          duplicatePresetKeysTotal += result.duplicateKeys;
           if (result.outcome === 'restored') restoredPresets += 1;
           else if (result.outcome === 'restored-except') { partialPresets += 1; partialMissingKeys += result.missingKeys; }
           else if (result.outcome === 'rollback-failed') rollbackFailedPresets += 1;
@@ -972,6 +1068,8 @@ export const PlaylistsView: React.FC<{
           failures.push(err);
           const missing = (err as { missingKeys?: unknown } | null)?.missingKeys;
           if (typeof missing === 'number' && missing > 0) threwExceptKeys += missing;
+          const dupKeys = (err as { duplicateKeys?: unknown } | null)?.duplicateKeys;
+          if (typeof dupKeys === 'number' && dupKeys > 0) duplicatePresetKeysTotal += dupKeys;
         }
       }
       let savedAlbumsCount = 0;
@@ -1014,7 +1112,9 @@ export const PlaylistsView: React.FC<{
       if (!parsed.invalidPlaylists && !parsed.duplicatePlaylists && parsed.droppedPlaylists) problems.push(`${plural(parsed.droppedPlaylists, 'playlist')} skipped`);
       if (parsed.invalidPresets) problems.push(`${plural(parsed.invalidPresets, 'invalid preset')} skipped`);
       if (parsed.overBudgetPresets) problems.push(`${plural(parsed.overBudgetPresets, 'preset')} skipped over the file's property budget`);
+      if (duplicatePresetKeysTotal > 0) problems.push(`${plural(duplicatePresetKeysTotal, 'duplicate preset key')} differing only by padding collapsed to the last value`);
       if (!parsed.invalidPresets && !parsed.overBudgetPresets && parsed.droppedPresets) problems.push(`${plural(parsed.droppedPresets, 'preset')} skipped`);
+      if (parsed.invalidAlbumSlugs) problems.push(`${plural(parsed.invalidAlbumSlugs, 'invalid album')} skipped`);
       if (partialPresets > 0) problems.push(`${plural(partialPresets, 'preset')} restored except ${plural(partialMissingKeys, 'key')} with no default remain live on the wallpaper`);
       if (skippedPresets > 0) problems.push(`${plural(skippedPresets, 'preset')} skipped (wallpaper not installed, or already saved)`);
       if (rollbackFailedPresets > 0) problems.push(`${plural(rollbackFailedPresets, 'preset')} saved, but the live wallpaper still shows the imported values (it could not be put back)`);
@@ -1052,7 +1152,7 @@ export const PlaylistsView: React.FC<{
         subtitle="Mix photos and wallpapers. Pick a playlist for each display in Displays."
         actions={
           <>
-            <button type="button" className="button" disabled={!playlistsLoaded || savingDraft || importingPlaylists || deletingPlaylist} onClick={() => void exportPlaylists()}>
+            <button type="button" className="button" disabled={!playlistsLoaded || savingDraft || importingPlaylists || deletingPlaylist || exportingPlaylists} aria-busy={exportingPlaylists} onClick={() => void exportPlaylists()}>
               <Download size={14} /> Save playlists to a file
             </button>
             <button type="button" className="button" disabled={!playlistsLoaded || importingPlaylists || savingDraft || deletingPlaylist} aria-busy={importingPlaylists} onClick={() => fileRef.current?.click()}>
@@ -1086,7 +1186,7 @@ export const PlaylistsView: React.FC<{
                   {users.length ? `Playing on: ${users.join(', ')}` : 'Not used by any display'}
                 </div>
               </div>
-              <button type="button" className="button" aria-label={`Edit ${p.name}`} disabled={savingDraft || importingPlaylists || deletingPlaylist} onClick={() => void editPlaylist(p)}>
+              <button type="button" className="button" data-playlist-id={p.playlistId} aria-label={`Edit ${p.name}`} disabled={savingDraft || importingPlaylists || deletingPlaylist} onClick={() => void editPlaylist(p)}>
                 <Pencil size={13} /> Edit
               </button>
               <button type="button" className="button button-quiet" aria-label={`Delete ${p.name}`} disabled={savingDraft || importingPlaylists || deletingPlaylist} onClick={() => void removePlaylist(p)}>

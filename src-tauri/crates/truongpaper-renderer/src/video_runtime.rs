@@ -229,13 +229,12 @@ pub fn is_mp4_container(bytes: &[u8]) -> bool {
 /// `create_new`/rename in extraction would fail and the layer be skipped.
 /// The underscore keeps the name readable and hash-disambiguated.
 fn prefix_dos_device_stem(name: &str) -> String {
-    let stem_src = name.trim_start_matches(|c: char| matches!(c, ' ' | '\t' | '.' | ','));
-    let stem = stem_src.split('.').next().unwrap_or(stem_src);
-    // Fold super/subscript digits and fullwidth ASCII to ASCII first,
-    // mirroring the VFS DOS-stem folds (`COM¹`, `ＣＯＭ１` name the device
-    // to those layers), then compare case-insensitively.
-    let stem_upper: String = stem
-        .trim_matches(|c: char| matches!(c, ' ' | '\t' | '.' | ','))
+    // Fold super/subscript digits and fullwidth ASCII to ASCII FIRST
+    // (mirroring the VFS DOS-stem folds: `COM¹`, `ＣＯＭ１` name the
+    // device to those layers), then split the stem at the first dot —
+    // splitting before folding let a fullwidth `．` hide the extension
+    // (`ＣＯＭ１．txt` folded to `COM1.TXT`, never matching `COM1`).
+    let folded: String = name
         .chars()
         .map(|c| match c {
             '\u{2070}' | '\u{2080}' => '0',
@@ -247,7 +246,11 @@ fn prefix_dos_device_stem(name: &str) -> String {
             '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
             c => c,
         })
-        .collect::<String>()
+        .collect();
+    let stem_src = folded.trim_start_matches(|c: char| matches!(c, ' ' | '\t' | '.' | ','));
+    let stem = stem_src.split('.').next().unwrap_or(stem_src);
+    let stem_upper = stem
+        .trim_matches(|c: char| matches!(c, ' ' | '\t' | '.' | ','))
         .to_ascii_uppercase();
     if matches!(
         stem_upper.as_str(),
@@ -289,12 +292,24 @@ fn prefix_dos_device_stem(name: &str) -> String {
 /// Returns `None` for an empty name or when any segment is `..`.
 pub fn embedded_mp4_cache_path(wallpaper_dir: &Path, tex_virtual_path: &str) -> Option<PathBuf> {
     let mut segments = Vec::new();
-    for seg in tex_virtual_path.split(['/', '\\']) {
+    // Fail closed on fullwidth forms: `／`/`＼` fold to separators and
+    // `．` to a dot in downstream layers, so `／..／x` or a `．．`
+    // segment must be treated exactly like `/../x` / `..` here — the
+    // ASCII-only split/check let them ride into the cache filename and
+    // escape `.cache/` after that folding.
+    for seg in tex_virtual_path.split(['/', '\\', '\u{FF0F}', '\u{FF3C}']) {
         let seg = seg.trim();
-        match seg {
+        let folded: String = seg
+            .chars()
+            .map(|c| match c {
+                '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+                c => c,
+            })
+            .collect();
+        match folded.as_str() {
             "" | "." => continue,
             ".." => return None,
-            s => segments.push(s),
+            _ => segments.push(seg),
         }
     }
     let mut name = segments.join("_");

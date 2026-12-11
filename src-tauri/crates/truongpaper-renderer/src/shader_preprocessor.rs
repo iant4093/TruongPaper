@@ -147,7 +147,19 @@ fn shader_combos(
                     combos.entry(name.to_string()).or_insert(def as i32);
                 }
             }
-        } else if let Some(declared) = sampler2d_declarator_names(trimmed) {
+        } else if let Some(declared) = {
+            // Split at `;`: the trailing comment belongs to the last
+            // statement on the line, so a same-line second sampler
+            // (`uniform sampler2D a; uniform sampler2D g_Texture1; //
+            // {combo}`) activates from it instead of never matching.
+            let (code, _) = trimmed.split_once("//").unwrap_or((trimmed, ""));
+            let last_segment = code
+                .split(';')
+                .filter(|s| !s.trim().is_empty())
+                .last()
+                .unwrap_or("");
+            sampler2d_declarator_names(last_segment)
+        } {
             if let Some((_, comment)) = trimmed.split_once("//") {
                 // Exact-name match per declarator: a substring test made `g_Texture1`
                 // match a grouped `g_Texture10` declaration (and vice versa).
@@ -3236,7 +3248,7 @@ fn truncate_arithmetic_texcoord(src: &str) -> String {
     let all_lines: Vec<&str> = src.lines().collect();
     for (line_idx, line) in all_lines.iter().copied().enumerate() {
         let t = line.trim_start();
-        if matches!(t.split_whitespace().next(), Some("varying" | "in")) || t.starts_with("//") {
+        if t.starts_with("//") {
             out.push_str(line);
             out.push('\n');
             context.push_str(line);
@@ -3245,6 +3257,28 @@ fn truncate_arithmetic_texcoord(src: &str) -> String {
         }
         let mut rest = line;
         let mut consumed = String::new();
+        if matches!(t.split_whitespace().next(), Some("varying" | "in")) {
+            // Declaration head stays verbatim (its declarator must not
+            // grow a swizzle), but code after its `;` on the same line
+            // (`varying vec4 v_TexCoord; x = v_TexCoord * 2.0;`) still
+            // truncates — skipping the whole line lost those uses. A
+            // declaration continuing onto later lines has no `;` here
+            // and stays verbatim.
+            let code_end = line.find("//").unwrap_or(line.len());
+            match line[..code_end].find(';') {
+                Some(semi) => {
+                    consumed.push_str(&line[..=semi]);
+                    rest = &line[semi + 1..];
+                }
+                None => {
+                    out.push_str(line);
+                    out.push('\n');
+                    context.push_str(line);
+                    context.push('\n');
+                    continue;
+                }
+            }
+        }
         while let Some(idx) = rest.find(NAME) {
             let before = &rest[..idx];
             let after = &rest[idx + NAME.len()..];
@@ -6383,14 +6417,29 @@ fn drop_unwritten_fragment_inputs(frag_450: &str, vert: &naga::Module) -> String
         .collect();
     let mut out = String::with_capacity(frag_450.len());
     for line in frag_450.lines() {
-        let unwritten = line
-            .trim()
-            .strip_prefix("layout(location = ")
-            .and_then(|rest| rest.split_once(") in "))
-            .and_then(|(loc, decl)| {
-                let loc: u32 = loc.trim().parse().ok()?;
-                (!written.contains(&loc)).then_some(decl)
-            });
+        // Spacing-flexible `layout(location=N) in …` parse: only the
+        // canonical `layout(location = N) in ` spelling matched before,
+        // so a user `layout(location=3) in` input was never dropped.
+        let unwritten = (|| -> Option<String> {
+            let trimmed = line.trim();
+            let after_layout = trimmed.strip_prefix("layout")?.trim_start();
+            let inner = after_layout.strip_prefix('(')?;
+            let close = inner.find(')')?;
+            let loc = inner[..close].split(',').find_map(|part| {
+                let part = part.trim().strip_prefix("location")?.trim_start();
+                part.strip_prefix('=')?.trim().parse::<u32>().ok()
+            })?;
+            if written.contains(&loc) {
+                return None;
+            }
+            let after = inner[close + 1..].trim_start();
+            let decl = after.strip_prefix("in")?;
+            if !decl.is_empty() && !decl.starts_with(char::is_whitespace) {
+                return None;
+            }
+            Some(decl.trim_start().to_string())
+        })();
+        let unwritten = unwritten.as_deref();
         match unwritten {
             Some(decl) => out.push_str(decl),
             None => out.push_str(line),
@@ -6768,6 +6817,45 @@ fn decl_keyword_rest<'a>(trimmed: &'a str, keyword: &str) -> Option<&'a str> {
         .then(|| rest.trim_start())
 }
 
+/// Whether `code` starts a wrapped declaration with one of `keywords`
+/// after any leading precision/interpolation qualifiers — the shared
+/// joining rule for the GLSL-450 rewrite and `attribute_declarations`
+/// reflection, so both advance locations identically for every wrap
+/// shape: after a comma (`varying vec4 a,\n b;`), after the type
+/// (`varying vec4\n v;`, `in mat4\n m;`), after the keyword/qualifiers
+/// only (`in\n mat4 m;`), and prefixed (`flat in vec4\n v;`,
+/// `highp attribute vec4\n a;`). A qualifier-only line also starts one
+/// (`flat\n in vec4 …`). Complete declarations (containing `;`) never
+/// start a wrap.
+fn wrapped_decl_starter(code: &str, keywords: &[&str]) -> bool {
+    let code = code.trim();
+    if code.is_empty() || code.contains(';') {
+        return false;
+    }
+    let mut first_non_qualifier: Option<&str> = None;
+    for tok in code.split_whitespace() {
+        if matches!(
+            tok,
+            "highp"
+                | "mediump"
+                | "lowp"
+                | "flat"
+                | "smooth"
+                | "centroid"
+                | "noperspective"
+                | "sample"
+        ) {
+            continue;
+        }
+        first_non_qualifier = Some(tok);
+        break;
+    }
+    match first_non_qualifier {
+        None => true,
+        Some(tok) => keywords.contains(&tok),
+    }
+}
+
 /// Text after a `#keyword` directive on a trimmed line, allowing
 /// optional whitespace between `#` and the keyword (`# define`,
 /// `#include`, `# require`): literal `#define`/`#include` prefixes
@@ -6890,20 +6978,10 @@ pub(crate) fn attribute_declarations(src: &str) -> Vec<(u32, String, String)> {
             // instead of being missed by reflection.
             let mut joined_text = text.trim().to_string();
             {
-                let base = strip_qualifier_words(
-                    &joined_text,
-                    &[
-                        "highp",
-                        "mediump",
-                        "lowp",
-                        "flat",
-                        "smooth",
-                        "centroid",
-                        "noperspective",
-                        "sample",
-                    ],
-                );
-                if attr_keyword_rest(base).is_some() && !joined_text.contains(';') {
+                // Shared joining rule with the 450 rewrite (every wrap
+                // shape, `in` included) so reflected locations advance
+                // exactly as the rewrite's do.
+                if wrapped_decl_starter(&joined_text, &["attribute", "in"]) {
                     while !joined_text.contains(';') {
                         match lines.next() {
                             Some(cont) => {
@@ -7008,17 +7086,23 @@ pub fn we_extra_sampler_slots(sources: &[&str]) -> HashMap<String, u32> {
         // too, or they fell back to a colliding default binding.
         for line in joined_uniform_lines(src) {
             let line = line.as_str();
-            // Every sampler-family uniform (2D, Cube, 3D, integer and shadow
-            // variants alike) gets a deterministic extra slot: they all take
-            // the separated texture/sampler split in `upgrade_to_naga_glsl450`.
-            let declared = match uniform_sampler_declarators(line) {
-                Some((_, names)) => names,
-                None => continue,
-            };
-            for name in declared {
-                let standard = (0..8).any(|s| name == format!("g_Texture{s}"));
-                if !standard && !names.iter().any(|n| n == &name) {
-                    names.push(name);
+            // Split at `;` first: a second sampler declaration sharing
+            // the line (`uniform sampler2D a; uniform sampler2D b;`)
+            // otherwise got no extra slot (default binding 16,
+            // duplicating/missing).
+            for segment in line.split(';') {
+                // Every sampler-family uniform (2D, Cube, 3D, integer and shadow
+                // variants alike) gets a deterministic extra slot: they all take
+                // the separated texture/sampler split in `upgrade_to_naga_glsl450`.
+                let declared = match uniform_sampler_declarators(segment) {
+                    Some((_, names)) => names,
+                    None => continue,
+                };
+                for name in declared {
+                    let standard = (0..8).any(|s| name == format!("g_Texture{s}"));
+                    if !standard && !names.iter().any(|n| n == &name) {
+                        names.push(name);
+                    }
                 }
             }
         }
@@ -8003,39 +8087,23 @@ fn upgrade_to_naga_glsl450(
             let line_owned: String = {
                 let first = first_text.trim();
                 let first_code = first.split("//").next().unwrap_or(first).trim();
-                let is_varying_start = parse_varying_decl(first_code).is_some()
-                    || strip_qualifier_words(
-                        first_code,
-                        &[
-                            "highp",
-                            "mediump",
-                            "lowp",
-                            "flat",
-                            "smooth",
-                            "centroid",
-                            "noperspective",
-                            "sample",
-                        ],
-                    )
-                    .strip_prefix("varying")
-                    .is_some_and(|rest| rest.starts_with(char::is_whitespace));
+                // ALL wrapped attribute/varying/in/out declarations join
+                // (after comma, type, keyword, or qualifiers-only), by
+                // the shared rule `attribute_declarations` reflects
+                // locations with: joining only comma-ended lines leaked
+                // `varying vec4\n v_X;` as a bare `v_X;`, and split
+                // `in mat4\n m;` advanced 1 location here vs 4 in
+                // reflection (location collision). `flat …` prefixes
+                // count too (precision-only stripping missed them).
+                let is_varying_start = wrapped_decl_starter(first_code, &["varying", "in", "out"]);
                 // Wrapped `uniform` declarations join the same way
                 // (`uniform vec4 g_A,\n g_B;`): the first line is
                 // dropped with the UBO uniforms below, so without
                 // joining, the continuation leaked into the 450 body
                 // as a bare `g_B;` (and the collection scan missed it).
                 let is_uniform_start = uniform_decl_rest(first_code).is_some();
-                // Wrapped `attribute` declarations join the same way
-                // (`attribute vec4 a_P,\n a_T;`): unjoined, the rewrite
-                // emitted `layout in vec4 a_P,` plus a bare `a_T;`
-                // fragment that GLSL 450 rejects.
-                let is_attribute_start = {
-                    let base = strip_qualifier_words(first_code, &["highp", "mediump", "lowp"]);
-                    decl_keyword_rest(base, "attribute").is_some()
-                };
-                if ((is_varying_start || is_attribute_start) && first_code.ends_with(',')
-                    || is_uniform_start
-                    || (is_attribute_start && first_code.split_whitespace().count() <= 3))
+                let is_attribute_start = wrapped_decl_starter(first_code, &["attribute", "in"]);
+                if (is_varying_start || is_attribute_start || is_uniform_start)
                     && !first_code.contains(';')
                 {
                     let mut acc = first_code.to_string();
@@ -8965,10 +9033,17 @@ pub fn parse_uniform_comment_metadata(source: &str) -> Vec<UniformCommentMetadat
     // physical lines the continuation declarators lost their defaults.
     for line in joined_uniform_lines_with_comments(source) {
         let line = line.as_str();
-        let Some(rest) = uniform_decl_rest(line.trim()) else {
+        let Some((code, comment)) = line.split_once("//") else {
             continue;
         };
-        let Some((decl, comment)) = rest.split_once("//") else {
+        // Split at `;`: the trailing comment belongs to the last
+        // statement on the line (`uniform float a; uniform float b; //
+        // {…}` annotates `b` only) — parsing the whole line as one
+        // declaration produced a bogus `a; uniform float b` entry.
+        let Some(last_segment) = code.split(';').filter(|s| !s.trim().is_empty()).last() else {
+            continue;
+        };
+        let Some(rest) = uniform_decl_rest(last_segment.trim()) else {
             continue;
         };
         // Extract (not whole-parse) the JSON object: wrapped
@@ -8977,7 +9052,7 @@ pub fn parse_uniform_comment_metadata(source: &str) -> Vec<UniformCommentMetadat
         let Some(raw) = extract_comment_json_object(comment) else {
             continue;
         };
-        let decl = decl.trim().trim_end_matches(';').trim();
+        let decl = rest.trim().trim_end_matches(';').trim();
         let Some((ty, names)) = decl.split_once(char::is_whitespace) else {
             continue;
         };

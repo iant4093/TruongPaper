@@ -137,6 +137,82 @@ impl Default for UniversalAdjustments {
     }
 }
 
+/// Replaces numeric literals that overflow `f64` (`1e999`, `-1e999`, a
+/// several-hundred-digit integer) with `null`, outside strings only.
+/// `serde_json` rejects the whole document for one out-of-range number —
+/// before the per-field filter in [`UniversalAdjustments::from_stored_json`]
+/// can drop the single bad field — so one overflow literal would reset
+/// every stored adjustment. `null` fails the per-field `as_f64` check and
+/// is removed individually (its serde default fills in); an overflow
+/// literal in an unknown field is neutralized the same way instead of
+/// sinking the parse. Numbers inside strings (keys, string values) are
+/// never touched.
+fn null_overflowing_number_literals(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut copied = 0;
+    let mut i = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            i += 1;
+            continue;
+        }
+        if b == b'-' || b.is_ascii_digit() {
+            // Scan one JSON number token: `-?digits(.digits)?([eE][+-]?digits)?`.
+            let start = i;
+            if b == b'-' {
+                i += 1;
+            }
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b'.' {
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+                i += 1;
+                if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+                    i += 1;
+                }
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            let token = &raw[start..i];
+            // A bare `-` (invalid JSON anyway) scans as a token that fails
+            // to parse; leave it for serde to reject as usual. A token that
+            // parses but overflows `f64` is exactly the `1e999` case.
+            if token.parse::<f64>().is_ok_and(|value| !value.is_finite()) {
+                out.push_str(&raw[copied..start]);
+                out.push_str("null");
+                copied = i;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    out.push_str(&raw[copied..]);
+    out
+}
+
 fn clamp_or(v: f32, min: f32, max: f32, fallback: f32) -> f32 {
     if v.is_finite() {
         v.clamp(min, max)
@@ -173,7 +249,13 @@ impl UniversalAdjustments {
     /// Parses a stored `adjustments_json` blob. Missing fields take defaults; a missing
     /// `fitMode` takes `default_fit` (from `AppSettings::default_fit_mode`).
     pub fn from_stored_json(raw: &str, default_fit: IpcFitMode) -> Self {
-        let mut value: Value = serde_json::from_str(raw).unwrap_or(Value::Object(Map::new()));
+        // Neutralize overflowing numeric literals first (see
+        // `null_overflowing_number_literals`): a single `1e999` would
+        // otherwise fail the whole `Value` parse here and reset every
+        // stored adjustment, before the per-field filter below can run.
+        let sanitized_raw = null_overflowing_number_literals(raw);
+        let mut value: Value =
+            serde_json::from_str(&sanitized_raw).unwrap_or(Value::Object(Map::new()));
         if let Some(obj) = value.as_object_mut() {
             let fit_ok = obj.get("fitMode").is_some_and(|v| {
                 v.as_str()
@@ -565,6 +647,46 @@ mod tests {
             assert!(json.get(key).is_some(), "missing {key}");
         }
         assert_eq!(json["fitMode"], "fill");
+    }
+
+    #[test]
+    fn adjustments_overflow_literal_drops_only_that_field() {
+        // `1e999` overflows f64: serde_json would reject the whole document,
+        // resetting every field. Only the overflowing field may fall back.
+        let a = UniversalAdjustments::from_stored_json(
+            r#"{"volume":1e999,"contrast":1.5,"fitMode":"stretch"}"#,
+            IpcFitMode::Fill,
+        );
+        assert_eq!(
+            a.contrast, 1.5,
+            "sibling fields survive an overflow literal"
+        );
+        assert_eq!(a.fit_mode, IpcFitMode::Stretch);
+        assert_eq!(a.volume, 1.0, "the overflowing field takes its default");
+
+        let b = UniversalAdjustments::from_stored_json(
+            r#"{"zoom":-1e999,"brightness":0.25}"#,
+            IpcFitMode::Fill,
+        );
+        assert_eq!(b.brightness, 0.25);
+        assert_eq!(b.zoom, 1.0);
+
+        // A several-hundred-digit integer overflows f64 the same way.
+        let big = "9".repeat(400);
+        let c = UniversalAdjustments::from_stored_json(
+            &format!(r#"{{"volume":{big},"contrast":1.5}}"#),
+            IpcFitMode::Fill,
+        );
+        assert_eq!(c.contrast, 1.5);
+
+        // Overflow-shaped text inside a string is untouched, and a legal
+        // huge-but-finite exponent still parses (then clamps per field).
+        let d = UniversalAdjustments::from_stored_json(
+            r#"{"note":"1e999","contrast":1e30,"brightness":0.25}"#,
+            IpcFitMode::Fill,
+        );
+        assert_eq!(d.brightness, 0.25);
+        assert_eq!(d.contrast, 2.0, "finite 1e30 parses, then clamps to range");
     }
 
     #[test]

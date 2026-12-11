@@ -247,6 +247,11 @@ struct OcclusionProbe {
     last_setup: Option<std::time::Instant>,
     pending_enumeration: Option<(Vec<String>, u64)>,
     enumeration_stamp: u64,
+    /// Last real occlusion decision per monitor, replayed while the desktop
+    /// snapshot is missing (below): a missing snapshot is not "nothing
+    /// covering the wallpaper", so defaulting to `Playing` would spuriously
+    /// unpause a fullscreen/maximized-paused monitor until handles return.
+    last_decisions: std::collections::HashMap<String, MonitorPlaybackPolicy>,
 }
 
 #[cfg(target_os = "windows")]
@@ -259,6 +264,7 @@ impl OcclusionProbe {
             last_setup: None,
             pending_enumeration: None,
             enumeration_stamp: 0,
+            last_decisions: std::collections::HashMap::new(),
         }
     }
 
@@ -296,6 +302,16 @@ impl OcclusionProbe {
             if enumeration_acceptable(&prior, &ids, &mut self.pending_enumeration, stamp) {
                 self.monitors = next;
             }
+            // Forget preserved decisions for monitors no longer enumerated:
+            // a replugged display starts from a fresh decision, not the
+            // occlusion state from before it was unplugged.
+            let current_ids: std::collections::HashSet<&str> = self
+                .monitors
+                .iter()
+                .map(|m| m.monitor_id.as_str())
+                .collect();
+            self.last_decisions
+                .retain(|id, _| current_ids.contains(id.as_str()));
         }
     }
 
@@ -309,11 +325,11 @@ impl OcclusionProbe {
                 prefs.pause_on_fullscreen || prefs.pause_on_maximized,
             )
         });
-        self.monitors
-            .iter()
-            .map(|m| {
-                let decision = match &snapshot {
-                    Some(snapshot) => truongpaper_platform::decide_occlusion_snapshot(
+        let mut out = Vec::with_capacity(self.monitors.len());
+        for m in &self.monitors {
+            let decision = match &snapshot {
+                Some(snapshot) => {
+                    let decision = truongpaper_platform::decide_occlusion_snapshot(
                         truongpaper_platform::ScreenRect::from_ltrb(
                             f64::from(m.monitor_rect.left),
                             f64::from(m.monitor_rect.top),
@@ -328,12 +344,24 @@ impl OcclusionProbe {
                         ),
                         snapshot,
                         prefs,
-                    ),
-                    None => MonitorPlaybackPolicy::Playing,
-                };
-                (m.monitor_id.clone(), decision)
-            })
-            .collect()
+                    );
+                    self.last_decisions.insert(m.monitor_id.clone(), decision);
+                    decision
+                }
+                // No desktop handles (Explorer restart / setup not yet due):
+                // preserve the last real decision per monitor instead of
+                // defaulting to `Playing`, which spuriously unpaused a
+                // fullscreen/maximized-paused monitor for the gap. A monitor
+                // with no prior decision yet keeps the `Playing` default.
+                None => self
+                    .last_decisions
+                    .get(&m.monitor_id)
+                    .copied()
+                    .unwrap_or(MonitorPlaybackPolicy::Playing),
+            };
+            out.push((m.monitor_id.clone(), decision));
+        }
+        out
     }
 }
 
@@ -408,6 +436,11 @@ pub fn spawn(app: AppHandle, settings: Arc<Mutex<AppSettings>>, host: Arc<Wallpa
                 // instead of forgetting all monitors and re-announcing them as
                 // new on the next good refresh.
                 if occlusion.is_empty() {
+                    // Count empty ticks toward the stable backoff: a headless
+                    // run (no displays enumerated yet) otherwise polls at
+                    // 250 ms forever, re-enumerating windows every tick,
+                    // because `stable_ticks` only advanced on evaluated ticks.
+                    stable_ticks = stable_ticks.saturating_add(1);
                     std::thread::sleep(next_poll_interval(stable_ticks));
                     continue;
                 }

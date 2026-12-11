@@ -121,6 +121,38 @@ struct ChildInstance {
 }
 
 impl ChildGroup {
+    /// Rebuilds the groups for a swapped-in spec, preserving live
+    /// child instances whose child file is unchanged (same `Arc`):
+    /// a spec swap must not drop running children (and their tree
+    /// budget slots) for entries that did not change, while entries
+    /// pointing at a different file start fresh.
+    pub(crate) fn reconcile(mut old: Vec<ChildGroup>, spec: &ParticleFile) -> Vec<ChildGroup> {
+        spec.children
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let file = spec.child_files.get(i).cloned().flatten();
+                let instances = match old.get_mut(i) {
+                    Some(g)
+                        if match (&g.file, &file) {
+                            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                            (None, None) => true,
+                            _ => false,
+                        } =>
+                    {
+                        std::mem::take(&mut g.instances)
+                    }
+                    _ => Vec::new(),
+                };
+                ChildGroup {
+                    spec: c.clone(),
+                    file,
+                    instances,
+                }
+            })
+            .collect()
+    }
+
     pub(crate) fn build(spec: &ParticleFile) -> Vec<ChildGroup> {
         spec.children
             .iter()

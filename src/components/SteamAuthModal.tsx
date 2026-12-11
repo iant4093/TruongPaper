@@ -38,7 +38,16 @@ export const SteamAuthModal: React.FC = () => {
       // steal focus the user has since put on a real control.
       if (focusTarget) window.setTimeout(() => {
         if (attempt !== startAttemptRef.current) return;
-        if (document.activeElement !== document.body) return;
+        // Recheck at fire time: a modal closed since scheduling must not be
+        // refocused into (the close bump above usually catches this first).
+        if (!useAppStore.getState().authModalOpen) return;
+        // Heading-landed counts as stranded like <body>: the mid-flight
+        // heading fallbacks below park focus on the title, and the settle
+        // must still fire from there to the primary control. Any other
+        // real focus placement ends the heading record without stealing.
+        const headingLanded = headingLandedRef.current && document.activeElement === titleRef.current;
+        if (document.activeElement !== document.body && !headingLanded) { headingLandedRef.current = false; return; }
+        headingLandedRef.current = false;
         const target = focusTarget();
         // A disabled target (e.g. the password input mid-sign-in) cannot
         // take focus: fall back to the heading instead of a silent no-op.
@@ -59,6 +68,9 @@ export const SteamAuthModal: React.FC = () => {
   const qrButtonRef = useRef<HTMLButtonElement | null>(null);
   const firstRef = useRef<HTMLButtonElement | null>(null);
   const titleRef = useRef<HTMLHeadingElement | null>(null);
+  // Set when a mid-flight heading fallback lands focus on the title: the
+  // settle refocus must fire from the heading too, not only from <body>.
+  const headingLandedRef = useRef(false);
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
   const qrButtonHadFocusRef = useRef(false);
   const passwordHadFocusRef = useRef(false);
@@ -66,7 +78,15 @@ export const SteamAuthModal: React.FC = () => {
   // Every close path also drops the local "verifying" latch, so reopening (or a new
   // 2FA prompt) never starts stuck on Verifying… from an abandoned attempt. The
   // in-flight submit still settles into the store; this only resets the local spinner.
-  const close = () => { setVerifying(false); closeSteamAuthModal(); };
+  const close = () => {
+    // Bump the sign-in attempt token: a settle/timeout from the abandoned
+    // attempt must not clear the starting flag or refocus a reopened modal.
+    startAttemptRef.current += 1;
+    headingLandedRef.current = false;
+    setStartingAttempt(false);
+    setVerifying(false);
+    closeSteamAuthModal();
+  };
 
   // Nothing starts on its own: the QR session begins when the user asks for it.
   useModalFocus(authModalOpen, dialogRef, close, firstRef);
@@ -89,6 +109,7 @@ export const SteamAuthModal: React.FC = () => {
   useEffect(() => {
     if (tab === 'qr' && steamSigningIn && !qrMatrix && qrButtonHadFocusRef.current && document.activeElement === document.body) {
       qrButtonHadFocusRef.current = false;
+      headingLandedRef.current = true;
       titleRef.current?.focus();
     }
   }, [steamSigningIn, qrMatrix, tab]);
@@ -99,6 +120,7 @@ export const SteamAuthModal: React.FC = () => {
   useEffect(() => {
     if (tab === 'password' && steamSigningIn && !need2Fa && passwordHadFocusRef.current && document.activeElement === document.body) {
       passwordHadFocusRef.current = false;
+      headingLandedRef.current = true;
       titleRef.current?.focus();
     }
   }, [steamSigningIn, need2Fa, tab]);

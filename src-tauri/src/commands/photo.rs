@@ -1066,7 +1066,19 @@ async fn lock_photo_action_monitors(
         if refreshed.iter().all(|id| ids.contains(id)) {
             return (ids, guards);
         }
-        ids = refreshed;
+        // Union-grow, never shrink (mirroring
+        // `lock_wallpaper_write_targets`): a monitor that entered the
+        // routed set while waiting stays in the locked set even if a
+        // later snapshot drops it, so a routing oscillation cannot make
+        // the wait livelock or drop cover for it mid-acquisition. The
+        // full union is released and re-acquired in sorted order above.
+        for id in refreshed {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        ids.sort();
+        ids.dedup();
         drop(guards);
     }
 }
@@ -1120,7 +1132,8 @@ pub(crate) async fn rotate_photo_next(
     // entry-time live list can be stale by a monitor rotation/reconnect
     // that displaced the lock wait, and the flags drive each target's
     // `required_orientation` below. A target no longer in the live list
-    // keeps its entry-time flag (it fails the checks below regardless).
+    // keeps its entry-time flag here and is dropped by the post-lock
+    // liveness recheck in the filter below.
     let live_after_locks = live_monitor_orientations(app);
     let targets: Vec<(String, bool)> = targets
         .into_iter()
@@ -1171,7 +1184,16 @@ pub(crate) async fn rotate_photo_next(
                         matches!(rt.active, crate::host::ActiveRuntime::Photo { .. })
                     })
             });
-            unchanged
+            // Post-lock liveness recheck: a target that was live at entry
+            // but disconnected while waiting for the apply locks must not
+            // rotate on its stale host/DB state (the checks below can all
+            // pass on entries left behind by the disconnect). Targets
+            // that were never in the entry live list (explicit id, or the
+            // no-live fallback rows) keep the entry-time behaviour.
+            let was_live = live.iter().any(|(live_id, _)| live_id == id);
+            let still_live = !was_live || live_after_locks.iter().any(|(live_id, _)| live_id == id);
+            still_live
+                && unchanged
                 && !target_pinned
                 && photo_rotation_allowed(&source, monitor_id.is_some(), photo_runtime)
         })
@@ -1458,6 +1480,18 @@ async fn rotate_photo_targets(
         };
         active_filter.image_width = base_filter.image_width;
         active_filter.required_orientation = base_filter.required_orientation.clone();
+        // Re-read the carrier's orientation after the refill await: a
+        // monitor rotation during the refill would otherwise pick with
+        // the stale pre-refill `required_orientation` above.
+        if skip_mismatched {
+            let portrait_now = live_monitor_orientations(app)
+                .iter()
+                .find(|(live_id, _)| live_id == mid)
+                .map(|(_, portrait)| *portrait)
+                .unwrap_or(*is_portrait);
+            active_filter.required_orientation =
+                Some(display_orientation(portrait_now).as_str().into());
+        }
         for id in on_screen {
             if !displayed_ids.contains(&id) {
                 displayed_ids.push(id);
@@ -1501,6 +1535,20 @@ async fn rotate_photo_targets(
                     continue;
                 }
             };
+            // Re-read the carrier's orientation after the decode await
+            // too: a monitor rotation during the decode must be reflected
+            // in the revalidation filter below (which copies
+            // `active_filter.required_orientation`), or a now-mismatched
+            // photo would pass the post-decode eligibility check.
+            if skip_mismatched {
+                let portrait_now = live_monitor_orientations(app)
+                    .iter()
+                    .find(|(live_id, _)| live_id == mid)
+                    .map(|(_, portrait)| *portrait)
+                    .unwrap_or(*is_portrait);
+                active_filter.required_orientation =
+                    Some(display_orientation(portrait_now).as_str().into());
+            }
             {
                 // Revalidate after the decode window under ONE DB-lock scope: reload the
                 // current filter from the same locked connection used for the eligibility
@@ -2298,15 +2346,22 @@ fn canonical_album_slug(input: &str) -> Result<String, String> {
     parse_album_slug(input).ok_or_else(|| "Invalid album slug".to_string())
 }
 
-/// Whether a saved album row exists for `slug` (the core enable/remove helpers ignore
-/// rows-affected, so "no such album" must be detected by the caller).
-fn saved_album_exists(conn: &Connection, slug: &str) -> Result<bool, String> {
-    conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM saved_albums WHERE album_slug = ?1)",
-        rusqlite::params![slug],
-        |r| r.get(0),
-    )
-    .map_err(e)
+/// Resolves a toggle/remove input to the *stored* slug of the saved row it
+/// denotes: an exact stored-slug match first (the form `photo_list_albums`
+/// returns), else canonical equivalence (any row whose stored slug parses
+/// to the input's canonical slug). The core enable/remove helpers match
+/// the stored slug exactly, so operating on the canonical parse alone
+/// would miss legacy rows stored under a non-canonical spelling.
+fn resolve_stored_album_slug(conn: &Connection, input: &str) -> Result<String, String> {
+    let rows = list_saved_albums(conn).map_err(e)?;
+    if let Some(row) = rows.iter().find(|row| row.album_slug == input) {
+        return Ok(row.album_slug.clone());
+    }
+    let canonical = canonical_album_slug(input)?;
+    rows.iter()
+        .find(|row| parse_album_slug(&row.album_slug).as_deref() == Some(canonical.as_str()))
+        .map(|row| row.album_slug.clone())
+        .ok_or_else(|| format!("Album '{canonical}' is not saved"))
 }
 
 /// `photo_list_albums`: the saved albums, oldest first.
@@ -2323,10 +2378,15 @@ pub async fn photo_list_albums(
             // Canonicalize on read: legacy rows may carry a verbatim (even hostile)
             // `album_url`; rebuild it from the canonical slug instead of returning the
             // stored value to a shell-open sink. Unparseable slugs get no URL at all.
+            // Return the *stored* slug, not the canonicalized parse: the
+            // toggle/remove commands resolve the returned slug back to
+            // the stored row (see `resolve_stored_album_slug`), so the
+            // value the UI echoes matches the row it came from even for
+            // legacy non-canonical stored spellings. Only the URL is
+            // rebuilt (from the canonical parse when there is one).
             match parse_album_slug(&row.album_slug) {
                 Some(slug) => {
                     album.album_url = format!("https://iantruongphotography.com/album/{slug}");
-                    album.album_slug = slug;
                 }
                 None => album.album_url = String::new(),
             }
@@ -2349,12 +2409,9 @@ pub async fn photo_toggle_album(
     album_slug: String,
     enabled: bool,
 ) -> Result<(), String> {
-    let slug = canonical_album_slug(&album_slug)?;
     {
         let conn = state.db.lock();
-        if !saved_album_exists(&conn, &slug)? {
-            return Err(format!("Album '{slug}' is not saved"));
-        }
+        let slug = resolve_stored_album_slug(&conn, &album_slug)?;
         set_album_enabled(&conn, &slug, enabled).map_err(e)?;
     }
     let _ = photo_trigger_refill(app, state).await;
@@ -2368,12 +2425,9 @@ pub async fn photo_remove_album(
     state: State<'_, PhotoServiceState>,
     album_slug: String,
 ) -> Result<(), String> {
-    let slug = canonical_album_slug(&album_slug)?;
     {
         let conn = state.db.lock();
-        if !saved_album_exists(&conn, &slug)? {
-            return Err(format!("Album '{slug}' is not saved"));
-        }
+        let slug = resolve_stored_album_slug(&conn, &album_slug)?;
         remove_saved_album(&conn, &slug).map_err(e)?;
     }
     state.emit_status(&app);
@@ -2764,7 +2818,37 @@ pub async fn photo_blacklist_and_skip(
         }
     }
 
-    for mid in affected_monitors {
+    // Group affected monitors by routed entry, one draw per entry: span
+    // siblings share one drawn runtime on the routed source, so rotating
+    // per affected monitor would draw repeatedly onto that source (each
+    // sibling overwriting the last, with assignments for different
+    // photos against the one runtime actually shown). The carrier is
+    // the routed entry's own monitor when affected, else the first
+    // affected member (mirroring `rotate_photo_targets` grouping).
+    let mut routed_groups: Vec<(String, Vec<String>)> = Vec::new();
+    for affected in &affected_monitors {
+        let routed = app
+            .try_state::<AppState>()
+            .map(|state| state.host.route_apply(affected, true))
+            .unwrap_or_else(|| affected.clone());
+        if let Some((_, members)) = routed_groups.iter_mut().find(|(r, _)| r == &routed) {
+            members.push(affected.clone());
+        } else {
+            routed_groups.push((routed, vec![affected.clone()]));
+        }
+    }
+    let affected_carriers: Vec<String> = routed_groups
+        .iter()
+        .map(|(routed, members)| {
+            members
+                .iter()
+                .find(|member| *member == routed)
+                .cloned()
+                .unwrap_or_else(|| members[0].clone())
+        })
+        .collect();
+
+    for mid in affected_carriers {
         if photo_rotate_next(app.clone(), state.clone(), Some(mid.clone()))
             .await
             .is_err()
@@ -2827,19 +2911,30 @@ pub async fn photo_blacklist_and_skip(
                         .as_ref()
                         .or_else(|| photo_paths_at_entry.get(&routed));
                     let routed_shows = expected_path.is_some_and(|want| shows(&routed, want));
-                    let own_shows = blacklisted_path
-                        .as_ref()
-                        .is_some_and(|want| shows(&mid, want))
-                        || (blacklisted_path.is_none()
-                            && app_state.host.monitor(&routed).is_none_or(|rt| {
-                                !matches!(
-                                    rt.active,
-                                    crate::host::ActiveRuntime::Photo { path: Some(_) }
-                                )
-                            })
-                            && photo_paths_at_entry
-                                .get(&mid)
-                                .is_some_and(|want| shows(&mid, want)));
+                    // Routed-aware own-entry check: the target's own entry
+                    // only counts as what's displayed when there is no
+                    // routed photo runtime in front of it (routing lands
+                    // on the target itself, or the routed entry is
+                    // entryless / holds no photo path). A stale own entry
+                    // still naming the blacklisted file while the routed
+                    // entry shows a replacement must not trigger a clear
+                    // that `set_runtime(&mid, ..)` would land on — and
+                    // wipe — that replacement.
+                    let routed_entryless = routed == mid
+                        || app_state.host.monitor(&routed).is_none_or(|rt| {
+                            !matches!(
+                                rt.active,
+                                crate::host::ActiveRuntime::Photo { path: Some(_) }
+                            )
+                        });
+                    let own_shows = routed_entryless
+                        && (blacklisted_path
+                            .as_ref()
+                            .is_some_and(|want| shows(&mid, want))
+                            || (blacklisted_path.is_none()
+                                && photo_paths_at_entry
+                                    .get(&mid)
+                                    .is_some_and(|want| shows(&mid, want))));
                     let still_shows_blacklisted = routed_shows || own_shows;
                     if still_shows_blacklisted {
                         // `Photo { path: None }`, not `None`: `empty_photo_displays` only finds
@@ -2884,12 +2979,19 @@ pub async fn photo_set_cache_limit(
     // Clamp once here: `save_max_cache_bytes` clamps for the DB, but the in-memory settings
     // mirror and the eviction below used the raw value, diverging from the stored budget.
     let max_bytes = truongpaper_core::clamp_max_cache_bytes(max_bytes);
+    // DB write + in-memory mirror under one lock span (settings lock held
+    // across the DB lock, the same ordering `settings_update` uses): a
+    // concurrent settings update cannot re-mirror a stale value between
+    // the save and the mirror assignment, and mirror readers never see
+    // the new DB value paired with the old mirror (or vice versa).
     let displayed_ids = {
+        let mut settings = state.settings.lock();
         let conn = state.db.lock();
         save_max_cache_bytes(&conn, max_bytes).map_err(e)?;
-        list_displayed_photo_ids(&conn).map_err(e)?
+        let displayed_ids = list_displayed_photo_ids(&conn).map_err(e)?;
+        settings.max_photo_cache_bytes = max_bytes;
+        displayed_ids
     };
-    state.settings.lock().max_photo_cache_bytes = max_bytes;
 
     let db = Arc::clone(&state.db);
     let dir = state.app_data_dir.clone();

@@ -51,6 +51,18 @@ function isRustWhitespace(char: string): boolean {
   return new RegExp(`^${RUST_WHITESPACE}$`).test(char);
 }
 
+/** JSON wire semantics for a plain-object command argument: only OWN
+ *  enumerable properties ever reach the backend, and function/symbol (and
+ *  undefined) values are dropped by serialization instead of failing type
+ *  checks. Snapshot through `Object.entries` (own keys, each getter read
+ *  once) dropping those values, so nested readers below see exactly what
+ *  the wire would carry — inherited prototype members never existed. */
+function jsonObjectSnapshot(value: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(
+    Object.entries(value).filter(([, v]) => v !== undefined && typeof v !== 'function' && typeof v !== 'symbol'),
+  );
+}
+
 /** Inline SVG gradient thumbnails so the preview works fully offline. */
 function svgThumb(a: string, b: string, label: string, w = 640, h = 400): string {
   const svg =
@@ -1190,7 +1202,9 @@ export function createMockBackend(
           .map((key, index) => [key, index < input.length ? (input[index] ?? null) : undefined] as const)
           .filter(([, value]) => value !== undefined),
       )
-      : (input as Record<string, unknown>);
+      // Map form: JSON-drop snapshot (own keys only; function/symbol fields
+      // drop like missing ones instead of rejecting as wrong-typed).
+      : jsonObjectSnapshot(input as Record<string, unknown>);
     const numericField = (key: string, fallback: number): number => {
       const value = raw[key];
       if (value === undefined) return fallback;
@@ -1559,7 +1573,9 @@ export function createMockBackend(
             .map((key, index) => [key, index < queryArray.length ? (queryArray[index] ?? null) : undefined] as const)
             .filter(([, value]) => value !== undefined),
         )
-        : args.query) as Partial<WorkshopBrowseQuery>;
+        // Map form: JSON-drop snapshot (own keys only; function/symbol
+        // fields drop like missing ones instead of rejecting).
+        : jsonObjectSnapshot(args.query as Record<string, unknown>)) as Partial<WorkshopBrowseQuery>;
       const hasControl = (value: string) => /[\u0000-\u001f\u007f-\u009f]/.test(value);
       const page = query.page === undefined ? 1 : query.page;
       if (typeof page !== 'number' || !Number.isInteger(page) || page < 1 || page > 1000) {
@@ -1914,11 +1930,40 @@ export function createMockBackend(
     monitors_list: () => monitors,
     monitor_apply_wallpaper: (args) => {
       ensureNotUpdaterShutdown();
-      const source = args.source as WallpaperSource;
       if (typeof args.monitorId !== 'string') throw new Error('monitor_apply_wallpaper: monitorId must be a string');
       const monitorId = args.monitorId;
       // Validate everything before mutating any monitor, like the backend.
-      if (!source || !['photo_api', 'workshop', 'playlist', 'none'].includes(source.kind)) {
+      // Serde seq form is ACCEPTED (internally-tagged enum): `[kind]` for the
+      // unit variants (photo_api/none) and `[kind, id]` for the struct
+      // variants (workshop/playlist) — exact arity, and a hole/null id
+      // rejects like a wrong-typed field. The map form is read through the
+      // JSON-drop snapshot (own keys only).
+      const rawSource: unknown = args.source;
+      let source: WallpaperSource;
+      if (Array.isArray(rawSource)) {
+        const kind: unknown = rawSource.length > 0 ? rawSource[0] : undefined;
+        if (kind === 'photo_api' || kind === 'none') {
+          if (rawSource.length !== 1) throw new Error('Invalid wallpaper source');
+          source = { kind };
+        } else if (kind === 'workshop' || kind === 'playlist') {
+          const id: unknown = rawSource.length === 2 ? rawSource[1] : undefined;
+          if (rawSource.length !== 2 || typeof id !== 'string') throw new Error('Invalid wallpaper source');
+          source = kind === 'workshop' ? { kind, wallpaperId: id } : { kind, playlistId: id };
+        } else {
+          throw new Error('Invalid wallpaper source');
+        }
+      } else if (rawSource && typeof rawSource === 'object') {
+        const snap = jsonObjectSnapshot(rawSource as Record<string, unknown>);
+        if (snap.kind === 'photo_api' || snap.kind === 'none') {
+          source = { kind: snap.kind };
+        } else if (snap.kind === 'workshop') {
+          source = { kind: 'workshop', wallpaperId: snap.wallpaperId as string };
+        } else if (snap.kind === 'playlist') {
+          source = { kind: 'playlist', playlistId: snap.playlistId as string };
+        } else {
+          throw new Error('Invalid wallpaper source');
+        }
+      } else {
         throw new Error('Invalid wallpaper source');
       }
       if (!monitors.some((m) => m.monitorId === monitorId)) {
@@ -2174,7 +2219,9 @@ export function createMockBackend(
             .map((key, index) => [key, index < playlistArg.length ? (playlistArg[index] ?? null) : undefined] as const)
             .filter(([, value]) => value !== undefined),
         )
-        : (playlistArg as Partial<Playlist>)) as Partial<Playlist>;
+        // Map form: JSON-drop snapshot (own keys only; a function/symbol
+        // `playlistId`/`mode`/… drops like a missing field).
+        : jsonObjectSnapshot(playlistArg as Record<string, unknown>)) as Partial<Playlist>;
       // Serde parity: `name`/`playlistId` are Rust Strings — a present non-string
       // (or a missing name) fails deserialization; never String()-coerce. The
       // backend then Rust-trims (NEL trims, FEFF kept), not JS trim.
@@ -2197,20 +2244,55 @@ export function createMockBackend(
       }
       const rawItems = Array.isArray(input.items) ? input.items : [];
       if (rawItems.length > 1000) throw new Error(`Playlist has too many items (${rawItems.length} > 1000)`);
-      const items = rawItems.map((item) => {
-        if (!item || typeof item !== 'object') throw new Error('Playlist items must be objects');
+      // Checked BY INDEX, not `.map`: a sparse hole serializes as null on
+      // the wire and must reject — `.map` would skip it, leaving a hole.
+      const items: Playlist['items'] = [];
+      for (let i = 0; i < rawItems.length; i += 1) {
+        const rawItem: unknown = rawItems[i] ?? null;
+        if (Array.isArray(rawItem)) {
+          // Serde seq form (internally-tagged enum): `[kind]` for the unit
+          // photo_api_draw variant and `[kind, wallpaperId]` for workshop —
+          // exact arity; a hole/null/function/symbol element serializes as
+          // null and rejects like a wrong-typed field.
+          const kindValue: unknown = rawItem.length > 0 ? rawItem[0] : undefined;
+          const kind = (kindValue === undefined || typeof kindValue === 'function' || typeof kindValue === 'symbol')
+            ? null : kindValue;
+          if (kind === 'photo_api_draw') {
+            if (rawItem.length !== 1) throw new Error('Playlist photo_api_draw items must have exactly one field');
+            items.push({ kind: 'photo_api_draw' as const });
+            continue;
+          }
+          if (kind === 'workshop') {
+            const idValue: unknown = rawItem.length === 2 ? rawItem[1] : undefined;
+            if (rawItem.length !== 2 || typeof idValue !== 'string') {
+              throw new Error('Playlist Workshop items need a wallpaper id');
+            }
+            const wallpaperId = rustTrim(idValue);
+            if (!wallpaperId) throw new Error('Playlist Workshop items need a wallpaper id');
+            if ([...wallpaperId].length > 512) throw new Error('Playlist item id is too long');
+            items.push({ kind: 'workshop' as const, wallpaperId });
+            continue;
+          }
+          throw new Error(`Unknown playlist item kind: ${String(kind)}`);
+        }
+        if (!rawItem || typeof rawItem !== 'object') throw new Error('Playlist items must be objects');
+        // Map form: JSON-drop snapshot (own keys only; a function/symbol
+        // `kind`/`wallpaperId` drops like a missing field).
+        const item = jsonObjectSnapshot(rawItem as Record<string, unknown>);
         if (item.kind === 'workshop') {
           if (typeof item.wallpaperId !== 'string') throw new Error('Playlist Workshop items need a wallpaper id');
           const wallpaperId = rustTrim(item.wallpaperId);
           if (!wallpaperId) throw new Error('Playlist Workshop items need a wallpaper id');
           if ([...wallpaperId].length > 512) throw new Error('Playlist item id is too long');
-          return { kind: 'workshop' as const, wallpaperId };
+          items.push({ kind: 'workshop' as const, wallpaperId });
+          continue;
         }
         if (item.kind === 'photo_api_draw') {
-          return { kind: 'photo_api_draw' as const };
+          items.push({ kind: 'photo_api_draw' as const });
+          continue;
         }
-        throw new Error(`Unknown playlist item kind: ${String((item as { kind?: unknown }).kind)}`);
-      });
+        throw new Error(`Unknown playlist item kind: ${String(item.kind)}`);
+      }
       if (items.length === 0) throw new Error('Playlist must contain at least one item');
       if (input.mode !== undefined && !['photos_only', 'workshop_only', 'mixed'].includes(input.mode)) {
         throw new Error(`Unknown playlist mode: ${String(input.mode)}`);
@@ -2248,7 +2330,9 @@ export function createMockBackend(
         }
         const rawTransition = (Array.isArray(rawTransitionValue)
           ? { type: rawTransitionValue[0], durationSeconds: rawTransitionValue[1] }
-          : rawTransitionValue) as Record<string, unknown>;
+          // Map form: JSON-drop snapshot (own keys only; a function/symbol
+          // field drops like a missing one and fails the type check below).
+          : jsonObjectSnapshot(rawTransitionValue as Record<string, unknown>)) as Record<string, unknown>;
         if (typeof rawTransition.type !== 'string') {
           throw new Error('Playlist transition type must be a string');
         }
@@ -2330,7 +2414,9 @@ export function createMockBackend(
             if (!rustTrim(monitorId)) continue;
             // JSON semantics: an undefined caption entry serializes away (key
             // dropped), so the monitor simply has no caption entry after the merge.
-            if (parts === undefined) continue;
+            // A function/symbol ENTRY value drops the same way (entry-level,
+            // before the must-be-object validation below).
+            if (parts === undefined || typeof parts === 'function' || typeof parts === 'symbol') continue;
             let normalizedParts: { time: boolean; album: boolean; exif: boolean };
             if (Array.isArray(parts)) {
               // Serde seq form: `[time?, album?, exif?]` in field order, missing
@@ -2635,14 +2721,24 @@ export function installBrowserPreviewMocksIfNeeded(): void {
         // The event name is a Rust String: a non-string name rejects instead
         // of String()-coercing into a bogus subscription.
         if (typeof args.event !== 'string') throw new Error('plugin:event|listen: event name must be a string');
-        const id = Number(args.handler);
+        // The handler id is a Rust u32 callback id: strict integer
+        // 0..2^32-1 with NO coercion (a numeric string/bool/null rejects).
+        if (typeof args.handler !== 'number' || !Number.isInteger(args.handler)
+          || args.handler < 0 || args.handler > 0xffff_ffff) {
+          throw new Error('plugin:event|listen: handler must be an unsigned 32-bit integer');
+        }
+        const id = args.handler;
         eventHandlers.set(args.event, [...(eventHandlers.get(args.event) ?? []), id]);
         return id;
       }
       case 'plugin:event|unlisten': {
         if (typeof args.event !== 'string') throw new Error('plugin:event|unlisten: event name must be a string');
+        if (typeof args.eventId !== 'number' || !Number.isInteger(args.eventId)
+          || args.eventId < 0 || args.eventId > 0xffff_ffff) {
+          throw new Error('plugin:event|unlisten: eventId must be an unsigned 32-bit integer');
+        }
         const event = args.event;
-        eventHandlers.set(event, (eventHandlers.get(event) ?? []).filter((id) => id !== Number(args.eventId)));
+        eventHandlers.set(event, (eventHandlers.get(event) ?? []).filter((id) => id !== args.eventId));
         return null;
       }
       case 'plugin:event|emit':

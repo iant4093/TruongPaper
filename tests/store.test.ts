@@ -1197,6 +1197,10 @@ describe('shared display selection', () => {
     emitMock.mockClear();
     listeners.get('ui://selected-monitor')!({ payload: { monitorId: 'M3' } });
     expect(useAppStore.getState().selectedMonitorId).toBe('M3');
+    // Incoming (peer) selections persist locally too, not just local picks:
+    // a restart must restore the peer's monitor, so the listener writes the
+    // same localStorage key selectMonitor writes.
+    expect(JSON.parse(localStorage.getItem('truongpaper.selectedMonitor')!)).toBe('M3');
     expect(emitMock).not.toHaveBeenCalled();
     // The originating window also receives its own event: a no-op.
     listeners.get('ui://selected-monitor')!({ payload: { monitorId: 'M3' } });
@@ -1240,6 +1244,42 @@ describe('shared display selection', () => {
     handler({ payload: { monitorId: 'M7', seq: seq + 2 } });
     expect(useAppStore.getState().selectedMonitorId).toBe('M7');
     expect(emitMock).not.toHaveBeenCalled();
+    // Garbage payloads are ignored ENTIRELY (no selection change AND no seq
+    // record): blank/non-string monitorId, and negative/float/string seq.
+    // Each garbage leg carries a HIGH seq so that, if it were recorded, the
+    // modest legitimate seq+3 below would be blocked as stale — its landing
+    // proves no garbage token was recorded.
+    for (const garbage of [
+      { monitorId: '   ', seq: seq + 900 },
+      { monitorId: 42, seq: seq + 901 },
+      { monitorId: null, seq: seq + 902 },
+      { monitorId: 'GARBAGE', seq: -1 },
+      { monitorId: 'GARBAGE', seq: seq + 903.5 },
+      { monitorId: 'GARBAGE', seq: String(seq + 904) },
+      { monitorId: 'GARBAGE', seq: Number.NaN },
+      null,
+      undefined,
+    ] as never[]) {
+      handler({ payload: garbage });
+      expect(useAppStore.getState().selectedMonitorId, JSON.stringify(garbage)).toBe('M7');
+    }
+    expect(emitMock).not.toHaveBeenCalled();
+    handler({ payload: { monitorId: 'M8', seq: seq + 3 } });
+    expect(useAppStore.getState().selectedMonitorId).toBe('M8');
+    // Minting is monotonic past a PEER-APPLIED token: after applying a
+    // far-future peer seq, our next local mint must be strictly greater
+    // than it (else the peer would drop our re-emit as stale), and a second
+    // mint strictly greater than the first.
+    handler({ payload: { monitorId: 'Mpeer', seq: seq + 1000 } });
+    expect(useAppStore.getState().selectedMonitorId).toBe('Mpeer');
+    emitMock.mockClear();
+    useAppStore.getState().selectMonitor('Mlocal');
+    const minted1 = (emitMock.mock.calls.find(([e]) => e === 'ui://selected-monitor')?.[1] as { monitorId: string; seq: number }).seq;
+    expect(minted1).toBeGreaterThan(seq + 1000);
+    emitMock.mockClear();
+    useAppStore.getState().selectMonitor('Mlocal2');
+    const minted2 = (emitMock.mock.calls.find(([e]) => e === 'ui://selected-monitor')?.[1] as { monitorId: string; seq: number }).seq;
+    expect(minted2).toBeGreaterThan(minted1);
   });
 
   it('records wallpaper errors and scene reports from events', async () => {

@@ -143,6 +143,20 @@ describe('PhotoSchemeColorControls', () => {
     expect(onChange).toHaveBeenLastCalledWith({ photoSchemeColor: '' });
   });
 
+  it('settings=null renders a disabled Loading placeholder (never poses as "Don’t change")', () => {
+    const onChange = vi.fn();
+    render(<PhotoSchemeColorControls settings={null} onChange={onChange} />);
+    const combo = screen.getByRole('combobox', { name: 'Windows color for photos' }) as HTMLButtonElement;
+    expect(combo.textContent).toContain('Loading settings…');
+    expect(combo.textContent).not.toContain('Don’t change');
+    expect(combo.disabled).toBe(true);
+    expect(document.querySelector('.view-subtitle')?.textContent).toBe('Loading settings…');
+    // Inert pre-load: activation emits nothing.
+    fireEvent.click(combo);
+    expect(onChange).not.toHaveBeenCalled();
+    expect(screen.queryByRole('option')).toBeNull();
+  });
+
   it('says when Settings turned the Windows color off', () => {
     render(<PhotoSchemeColorControls settings={settings({ adjustWindowsColor: false })} onChange={vi.fn()} />);
     expect(screen.getByText('Turned off in Settings › Windows color.')).toBeTruthy();

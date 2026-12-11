@@ -375,6 +375,48 @@ describe('VirtualGrid windowing', () => {
     } finally { restoreSize(); }
   });
 
+  it('narrow viewport (matchMedia ≤1150) uses the 190px minimum: at grid width 1140 that is 5 columns, not the wide 220px minimum’s 4', async () => {
+    // The width-1000 test above cannot distinguish the two minimums —
+    // floor((w+16)/(190+16)) and floor((w+16)/(220+16)) both give 4 at
+    // w=1000. At w=1140 they differ: narrow floor(1156/206)=5 cols, wide
+    // floor(1156/236)=4 cols. The narrow branch is driven by the matchMedia
+    // stub (innerWidth is pushed WIDE, 1400, so only the media query can
+    // select it — the innerWidth fallback would keep the 220px minimum).
+    const realMatchMedia = window.matchMedia;
+    const realInnerWidth = window.innerWidth;
+    window.matchMedia = ((query: string) => ({
+      matches: query.includes('1150'),
+      media: query,
+      onchange: null,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      addListener: () => {},
+      removeListener: () => {},
+      dispatchEvent: () => false,
+    })) as unknown as typeof window.matchMedia;
+    Object.defineProperty(window, 'innerWidth', { value: 1400, configurable: true });
+    const prevW = sizes.w;
+    sizes.w = 1140;
+    try {
+      render(<Harness />);
+      defineSize();
+      await remeasure();
+      const grid = screen.getByRole('group', { name: 'Test grid' });
+      // colWidth (1140-16*4)/5 = 215.2; rowHeight 215.2*0.625+112+20 = 266.5.
+      await waitFor(() => expect(grid.style.gridTemplateColumns).toBe('repeat(5, minmax(0, 1fr))'));
+      expect(tileEls()[0].getAttribute('aria-label')).toBe('Item 0');
+      // Rows 0..4 at height 600 (ceil(600/266.5)+2 = 5 rows × 5 cols = 25
+      // tiles); bottom padding (40 rows − 5) × 266.5.
+      expect(tileEls()).toHaveLength(25);
+      expect(parseFloat(grid.style.paddingBottom)).toBeCloseTo(35 * 266.5);
+    } finally {
+      restoreSize();
+      sizes.w = prevW;
+      window.matchMedia = realMatchMedia;
+      Object.defineProperty(window, 'innerWidth', { value: realInnerWidth, configurable: true });
+    }
+  });
+
   it('keyboard End scrolls to and focuses a tile that was not rendered', async () => {
     render(<Harness />);
     defineSize();
@@ -941,19 +983,89 @@ describe('shell', () => {
     // to carve out a drawer column. As shipped the slot is absolute and
     // with-inspector changes no columns, so the width stands.
     const themeCssForStub = readFileSync(join(process.cwd(), 'src/styles/theme.css'), 'utf8');
-    const slotIsAbsolute = /\.inspector-slot \{ position: absolute;/.test(themeCssForStub);
-    const withInspectorChangesColumns = /\.with-inspector[^{]*\{[^}]*grid-template-columns/.test(themeCssForStub);
+    // FULL-cascade derivation (not first-regex-match): parse every rule in
+    // theme.css with its @media (max-width) context, keep the rules that
+    // apply at the CURRENT jsdom viewport width, and let the LAST
+    // applicable declaration win — exactly how the stylesheet would lay
+    // out. The base rules alone are wrong at 1024px: the ≤1150px media
+    // band overrides the viewport padding (28px → 24px) and the drawer
+    // width (296px → 270px), and the open-state slot rule
+    // (.with-inspector .inspector-slot) must be consulted for a position
+    // override before concluding the slot stays absolute.
+    type CssRule = { selector: string; body: string; maxWidth: number | null };
+    const cssRules: CssRule[] = [];
+    const collectRules = (text: string, maxWidth: number | null): void => {
+      let i = 0;
+      while (i < text.length) {
+        const open = text.indexOf('{', i);
+        if (open < 0) break;
+        const head = text.slice(i, open).trim();
+        let depth = 0;
+        let j = open;
+        for (; j < text.length; j += 1) {
+          if (text[j] === '{') depth += 1;
+          else if (text[j] === '}') { depth -= 1; if (depth === 0) break; }
+        }
+        const body = text.slice(open + 1, j);
+        if (head.startsWith('@media')) {
+          const m = /max-width:\s*([\d.]+)px/.exec(head);
+          collectRules(body, m ? Number(m[1]) : Number.POSITIVE_INFINITY);
+        } else if (head && !head.startsWith('@')) {
+          for (const sel of head.split(',').map((s) => s.trim()).filter(Boolean)) {
+            cssRules.push({ selector: sel, body, maxWidth });
+          }
+        }
+        i = j + 1;
+      }
+    };
+    collectRules(themeCssForStub.replace(/\/\*[\s\S]*?\*\//g, ''), null);
+    const viewportW = window.innerWidth;
+    const subjectOf = (sel: string) => sel.split(/\s+/).at(-1) ?? sel;
+    const appliesAtViewport = (r: CssRule) => r.maxWidth === null || viewportW <= r.maxWidth;
+    const lastDecl = (pred: (r: CssRule) => boolean, prop: string): string | undefined => {
+      let value: string | undefined;
+      for (const r of cssRules) {
+        if (!appliesAtViewport(r) || !pred(r)) continue;
+        const m = new RegExp(`(?:^|;)\\s*${prop.replace(/-/g, '\\-')}\\s*:\\s*([^;]+)`).exec(r.body);
+        if (m) value = m[1].trim();
+      }
+      return value;
+    };
+    // Effective slot position WITH the inspector open: the base
+    // .inspector-slot rule plus the .with-inspector .inspector-slot
+    // override (ancestors require the open state) — the override sets no
+    // position today, so the base absolute stands; a future override
+    // would win here because it is later in the cascade.
+    const slotPositionOpen = lastDecl(
+      (r) => subjectOf(r.selector).includes('.inspector-slot'),
+      'position',
+    );
+    const slotIsAbsolute = slotPositionOpen === 'absolute';
+    // A columns carve requires a rule whose SUBJECT is the workspace body
+    // carrying .with-inspector (`.workspace-body.with-inspector` or a bare
+    // `.with-inspector` on the body element) — the descendant slot rule's
+    // subject is the slot, so it cannot carve a body column.
+    const withInspectorChangesColumns = cssRules.some((r) => appliesAtViewport(r)
+      && subjectOf(r.selector).includes('.with-inspector')
+      && /(?:^|;)\s*grid-template-columns\s*:/.test(r.body));
     expect(themeCssForStub).toMatch(/\.workspace-body \{ --drawer-width: 296px; position: relative; display: grid; grid-template-columns: minmax\(0, 1fr\);/);
     // Workspace padding in the derivation: the grid lives inside
-    // main.content-viewport, whose stylesheet padding (28px each side)
-    // reduces its available width — parse it from theme.css rather than
-    // assuming the raw jsdom viewport width.
-    const viewportPadding = Number(/\.content-viewport \{[^}]*padding: ([\d.]+)px/.exec(themeCssForStub)?.[1]);
+    // main.content-viewport; its EFFECTIVE horizontal padding at this
+    // viewport width (media bands applied, shorthand expanded — a
+    // two-value padding puts the horizontal value second) reduces the
+    // available width. At jsdom's 1024px the ≤1150px band gives 24px.
+    const paddingDecl = lastDecl((r) => subjectOf(r.selector).includes('.content-viewport'), 'padding') ?? '';
+    const paddingTokens = paddingDecl.split(/\s+/).filter(Boolean);
+    const viewportPadding = Number((paddingTokens[1] ?? paddingTokens[0] ?? '').replace(/px$/, ''));
     expect(viewportPadding, 'content-viewport padding parses from theme.css').toBeGreaterThan(0);
+    // Effective drawer width at this viewport (≤1150px band: 270px).
+    const drawerWidthDecl = lastDecl((r) => subjectOf(r.selector).includes('.workspace-body') && !subjectOf(r.selector).includes('.with-inspector'), '--drawer-width') ?? '';
+    const parsedDrawerWidth = Number(/([\d.]+)px/.exec(drawerWidthDecl)?.[1]);
+    expect(parsedDrawerWidth, '--drawer-width parses from theme.css').toBeGreaterThan(0);
     const realRect = HTMLElement.prototype.getBoundingClientRect;
     const baseWidth = window.innerWidth - 2 * viewportPadding;
     const baseHeight = window.innerHeight;
-    const DRAWER_WIDTH = 296; // .workspace-body --drawer-width
+    const DRAWER_WIDTH = parsedDrawerWidth; // effective .workspace-body --drawer-width at this viewport
     HTMLElement.prototype.getBoundingClientRect = function (this: HTMLElement) {
       if (!this.classList?.contains('wallpaper-grid')) return realRect.call(this);
       const slot = document.querySelector('.inspector-slot');
@@ -1002,7 +1114,18 @@ describe('shell', () => {
       expect(slot.closest('main')).toBeNull();
       expect(slot.parentElement?.classList.contains('with-inspector')).toBe(true);
       expect(themeCss).toMatch(/\.inspector-slot \{ position: absolute;/);
-      expect(themeCss).not.toMatch(/\.with-inspector[^{]*\{[^}]*grid-template-columns/);
+      // Full-cascade computed legs (the derivation the rect stub actually
+      // keyed on): with the inspector OPEN the effective slot position is
+      // still absolute — the .with-inspector .inspector-slot override sets
+      // no position, so the base rule stands — and no rule subjects the
+      // .with-inspector body to a columns carve. At this viewport the
+      // ≤1150px band also sets padding 24px / drawer 270px.
+      expect(slotPositionOpen).toBe('absolute');
+      expect(slotIsAbsolute).toBe(true);
+      expect(withInspectorChangesColumns).toBe(false);
+      expect(viewportPadding).toBe(24);
+      expect(parsedDrawerWidth).toBe(270);
+      expect(baseWidth).toBe(window.innerWidth - 2 * 24);
       const gridAfter = document.querySelector<HTMLElement>('.wallpaper-grid')!;
       // Same element, rect UNCHANGED from the initial measured value: the
       // drawer overlays the grid rather than reflowing it.

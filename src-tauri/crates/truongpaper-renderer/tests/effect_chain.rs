@@ -842,6 +842,54 @@ fn round12_zero_step_swap_is_kept_for_successors() {
 }
 
 #[test]
+fn round16_unknown_fbo_format_and_blend_warn_in_plan() {
+    let t = TempDir::new("fx-warnings16");
+    setup(&t);
+    // The layer's own material carries the unknown composite blend.
+    t.write(
+        "materials/sq.json",
+        r#"{ "passes": [ { "shader": "genericimage2", "blending": "sparkle", "textures": [null] } ] }"#,
+    );
+    t.write(
+        "materials/fx/weird.json",
+        r#"{ "passes": [ { "shader": "effects/blur", "textures": [null] } ] }"#,
+    );
+    t.write(
+        "effects/weird/effect.json",
+        r#"{ "fbos": [ { "name": "_rt_Odd", "scale": 2, "format": "rgba9999" } ],
+             "passes": [ { "material": "materials/fx/weird.json", "target": "_rt_Odd" } ] }"#,
+    );
+    t.write(
+        "scene.json",
+        r#"{ "general": { "orthogonalprojection": { "width": 1920, "height": 1080 } },
+              "objects": [ { "name": "L", "image": "models/sq.json",
+                             "effects": [ { "file": "effects/weird/effect.json" } ] } ] }"#,
+    );
+    let vfs = WeVirtualFileSystem::mount(t.path().to_path_buf(), t.path().join("core"));
+    let g = SceneGraph::load(&vfs, "scene.json", None, Vec2::new(1920.0, 1080.0)).unwrap();
+    let p = EffectChainPlan::build(&vfs, &g.layers[0], &g.user_props);
+    assert!(
+        p.warnings.iter().any(|w| w.contains("rgba9999")),
+        "{:?}",
+        p.warnings
+    );
+    assert!(
+        p.warnings.iter().any(|w| w.contains("sparkle")),
+        "{:?}",
+        p.warnings
+    );
+    // The fallbacks still apply: rgba8888 FBO, normal composite blend.
+    assert_eq!(p.fbos[0].format, wgpu::TextureFormat::Rgba8Unorm);
+    assert_eq!(
+        p.steps.last(),
+        Some(&EffectStep::Composite {
+            source: p.final_source().clone(),
+            blending: BlendMode::Normal,
+        })
+    );
+}
+
+#[test]
 fn integral_float_combo_strings_parse_like_numbers() {
     let m = truongpaper_renderer::scene_assets::MaterialFile::from_json_str(
         r#"{ "passes": [ { "shader": "x", "combos": { "A": "1.0", "B": "2", "C": "1.5" } } ] }"#,

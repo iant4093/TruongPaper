@@ -466,12 +466,42 @@ export const useAppStore = create<AppState>((set, get) => {
   /** An authoritative landing that actually (re-)adds an id spends its delete
    *  tombstone: later stale snapshots must not treat the re-added id as deleted.
    *  Ids with a delete invoke still in flight are skipped (see above). */
-  const spendDeletedWallpaperTombstones = (ids: Iterable<string>): void => {
+  const spendDeletedWallpaperTombstones = (
+    ids: Iterable<string>,
+    deleteInFlightAtStart?: ReadonlySet<string>,
+  ): void => {
     for (const id of ids) {
       if ((wallpaperDeleteInvokeInFlight.get(id) ?? 0) > 0) continue;
+      // A snapshot read while this id's delete invoke was still in flight
+      // may predate the row deletion even if the delete has since settled:
+      // carrying the id proves nothing about a legit re-add, so never spend
+      // on the strength of such a snapshot (fetch-start in-flight set).
+      if (deleteInFlightAtStart?.has(id)) continue;
       deletedWallpaperTombstones.delete(id);
     }
   };
+  /** Ids whose delete invoke was in flight at a fetch's start (captured
+   *  alongside the tombstone set at every landing site). */
+  const deleteInFlightIdsAtStart = (): Set<string> => new Set(
+    [...wallpaperDeleteInvokeInFlight].filter(([, count]) => count > 0).map(([id]) => id),
+  );
+  /** Whether `id` was deleted during a fetch flight: tombstoned now, and
+   *  either not tombstoned at capture or tombstoned-but-still-in-flight at
+   *  capture (a delete settling mid-flight must not resurrect from a
+   *  snapshot read before it landed). A delete that FAILED and was proven
+   *  pre-row drops its tombstone (`deleteWallpaper` catch), so it reads as
+   *  not-deleted here; a kept tombstone stays deleted. */
+  const wasDeletedDuringFlight = (
+    id: string,
+    tombstonesAtStart: ReadonlySet<string>,
+    deleteInFlightAtStart: ReadonlySet<string>,
+  ): boolean => deletedWallpaperTombstones.has(id)
+    && (!tombstonesAtStart.has(id) || deleteInFlightAtStart.has(id));
+  /** `wallpaper://changed` re-adds that arrived while the id's delete invoke
+   *  was still in flight: the spend (and upsert) is deferred until the
+   *  delete settles — discarded if the delete removed the row, flushed if
+   *  the delete failed with the row intact (see `deleteWallpaper`). */
+  const pendingWallpaperChangedReAdds = new Map<string, WallpaperItem>();
   /** Latest `setWallpaperFavorite` call per wallpaper, so a slow older success cannot
    *  overwrite a newer toggle's value (and a still-latest success can restore its own). */
   const favoriteSeqByWallpaper = new Map<string, number>();
@@ -500,10 +530,13 @@ export const useAppStore = create<AppState>((set, get) => {
   /** Trust prompts parked behind an occupied slot for a DIFFERENT monitor, in arrival
    *  order. Only the latest apply for its monitor may be promoted when the slot frees. */
   let queuedUntrustedApplications: Array<{ pending: PendingUntrustedApplication; seq: number }> = [];
-  /** In-flight `confirmApplicationTrust` runs by wallpaper id: a concurrent
-   *  second call for the same wallpaper shares the first run's outcome instead
-   *  of resolving immediately against the already-cleared pending slot. */
-  const confirmTrustInFlightByWallpaper = new Map<string, Promise<void>>();
+  /** In-flight `confirmApplicationTrust` runs keyed by PENDING IDENTITY
+   *  (wallpaperId + monitorId + applySeq + slot fingerprint): a concurrent
+   *  second call for the same pending shares the first run's outcome, while
+   *  a call for a DIFFERENT pending (newer apply, other monitor, refreshed
+   *  fingerprint) waits for the running confirm to settle and then runs its
+   *  own against the then-current slot instead of sharing a stale outcome. */
+  const confirmTrustInFlightByIdentity = new Map<string, { wallpaperId: string; promise: Promise<void> }>();
   /** Arrival tracking for `wallpaper://diagnostics`: a `loadAll` landing prunes only
    *  ids absent from BOTH the landed list and the arrivals during its flight. */
   let diagnosticsArrivalSeq = 0;
@@ -682,6 +715,27 @@ export const useAppStore = create<AppState>((set, get) => {
   const hasPendingWrites = (wallpaperId: string) =>
     wallpaperWrites.hasPending(`prop:${wallpaperId}:`)
     || wallpaperWrites.hasPending(adjustmentWriteKey(wallpaperId));
+
+  /** Flush a deferred `wallpaper://changed` re-add after its delete FAILED
+   *  with the row intact (the caller settles the in-flight marker first, so
+   *  the spend helper no longer skips the id): spend the tombstone and
+   *  upsert the deferred item, mirroring the changed handler's own
+   *  pending-writes guard. A still-flying concurrent delete keeps it
+   *  deferred. */
+  const flushPendingWallpaperChangedReAdd = (wallpaperId: string): void => {
+    const pendingItem = pendingWallpaperChangedReAdds.get(wallpaperId);
+    if (!pendingItem) return;
+    if ((wallpaperDeleteInvokeInFlight.get(wallpaperId) ?? 0) > 0) return;
+    pendingWallpaperChangedReAdds.delete(wallpaperId);
+    spendDeletedWallpaperTombstones([wallpaperId]);
+    liveWallpapersLandedSeq += 1;
+    set((state) => {
+      if (state.wallpapers.some((w) => w.wallpaperId === wallpaperId) && hasPendingWrites(wallpaperId)) {
+        return state;
+      }
+      return { wallpapers: upsertWallpaper(state.wallpapers, pendingItem) };
+    });
+  };
 
   /**
    * A freshly listed library with local edits preserved, field by field: only the
@@ -985,6 +1039,10 @@ export const useAppStore = create<AppState>((set, get) => {
       const startPhotoLandedSeq = livePhotoLandedSeq;
       const startWallpapersLandedSeq = liveWallpapersLandedSeq;
       const startSettingsSeq = settingsSeq;
+      // A write already in flight at load start: this snapshot's `settings_get`
+      // may have read before that write commits, so the snapshot is stale for
+      // settings even though neither seq moves before the write publishes.
+      const startSettingsInFlight = settingsInFlight;
       const startSettingsLandedSeq = settingsLandedSeq;
       const startSteamAccountLandedSeq = steamAccountLandedSeq;
       const startPlaylistsSeq = playlistsSeq;
@@ -994,6 +1052,7 @@ export const useAppStore = create<AppState>((set, get) => {
       const startDiagnosticsSeq = diagnosticsArrivalSeq;
       const diagnosticsAtLoadStart = new Set(Object.keys(get().diagnosticsByWallpaper ?? {}));
       const pendingWrites = capturePendingWrites(get().wallpapers);
+      const deleteInFlightAtLoadStart = deleteInFlightIdsAtStart();
       const pendingVolumes = pendingVolumeMonitorIds();
       const pendingVolumeSeq = wallpaperWrites.scheduleGeneration();
       if (light) {
@@ -1012,7 +1071,8 @@ export const useAppStore = create<AppState>((set, get) => {
         const photoStale = livePhotoLandedSeq !== startPhotoLandedSeq;
         const monitorsStale = liveMonitorsLandedSeq !== startMonitorsLandedSeq;
         const wallpapersStale = liveWallpapersLandedSeq !== startWallpapersLandedSeq;
-        const settingsStale = settingsSeq !== startSettingsSeq || settingsLandedSeq !== startSettingsLandedSeq;
+        const settingsStale = settingsSeq !== startSettingsSeq || settingsLandedSeq !== startSettingsLandedSeq
+          || startSettingsInFlight > 0;
         // Displays this snapshot removes (captured pre-landing): their per-monitor
         // landed seqs bump with the landing too, so an in-flight per-display list
         // fetch for one cannot re-insert it (same rule as `refreshLive`).
@@ -1056,7 +1116,7 @@ export const useAppStore = create<AppState>((set, get) => {
         if (!settingsStale) noteConfirmedSettings(settingsSeq, settings);
         // This authoritative snapshot actually landed for wallpapers: ids it carries
         // spend any earlier delete tombstone (a discarded/stale snapshot spends none).
-        if (!wallpapersStale) spendDeletedWallpaperTombstones(wallpapers.map((w) => w.wallpaperId));
+        if (!wallpapersStale) spendDeletedWallpaperTombstones(wallpapers.map((w) => w.wallpaperId), deleteInFlightAtLoadStart);
         emitSelectedMonitorRepairIfChanged(selectedBeforeLanding, selectedWasKnownBeforeLanding);
         // Landed-data epochs: this landing is fresher than any list fetch that
         // started before it (e.g. download completion), so those stale checks fire.
@@ -1092,7 +1152,8 @@ export const useAppStore = create<AppState>((set, get) => {
       const photoStale = livePhotoLandedSeq !== startPhotoLandedSeq;
       const monitorsStale = liveMonitorsLandedSeq !== startMonitorsLandedSeq;
       const wallpapersStale = liveWallpapersLandedSeq !== startWallpapersLandedSeq;
-      const settingsStale = settingsSeq !== startSettingsSeq || settingsLandedSeq !== startSettingsLandedSeq;
+      const settingsStale = settingsSeq !== startSettingsSeq || settingsLandedSeq !== startSettingsLandedSeq
+        || startSettingsInFlight > 0;
       const playlistsStale = playlistsSeq !== startPlaylistsSeq;
       const albumsStale = albumsSeq !== startAlbumsSeq;
       const presetsStale = presetsSeq !== startPresetsSeq;
@@ -1174,7 +1235,7 @@ export const useAppStore = create<AppState>((set, get) => {
       if (refreshLiveSeq === startLiveSeq) refreshLiveSeq += 1;
       relaunchInvalidatedRefreshLive();
       if (!settingsStale) noteConfirmedSettings(settingsSeq, settings);
-      if (!wallpapersStale) spendDeletedWallpaperTombstones(wallpapers.map((w) => w.wallpaperId));
+      if (!wallpapersStale) spendDeletedWallpaperTombstones(wallpapers.map((w) => w.wallpaperId), deleteInFlightAtLoadStart);
       emitSelectedMonitorRepairIfChanged(selectedBeforeLanding, selectedWasKnownBeforeLanding);
       if (savedAlbums) void migrateLegacyLists(savedAlbums);
   };
@@ -1185,9 +1246,22 @@ export const useAppStore = create<AppState>((set, get) => {
    * meanwhile. Stale queued entries are dropped. Called at every point the slot
    * settles empty (confirm success/failure without restore, dismiss, delete scrub).
    */
+  /** Whether a slot occupant no longer owns its prompt: superseded by a
+   *  newer apply for its monitor (seq mismatch), or its monitor is gone
+   *  from the live list. Such occupants are evicted (never promoted over,
+   *  never queued behind) at every slot-freeing point. */
+  const pendingOccupantStaleOrGone = (occupant: PendingUntrustedApplication): boolean =>
+    (occupant.applySeq !== undefined && applySeqByMonitor.get(occupant.monitorId) !== occupant.applySeq)
+    || !get().monitors.some((m) => m.monitorId === occupant.monitorId);
+
   const promoteQueuedUntrustedApplication = (): void => {
     while (queuedUntrustedApplications.length > 0) {
-      if (get().pendingUntrustedApplication) return;
+      const occupant = get().pendingUntrustedApplication;
+      if (occupant) {
+        if (!pendingOccupantStaleOrGone(occupant)) return;
+        // Evict the stale/gone occupant, then promote the queue head below.
+        set({ pendingUntrustedApplication: null });
+      }
       const [head, ...rest] = queuedUntrustedApplications;
       queuedUntrustedApplications = rest;
       if (deletedWallpaperTombstones.has(head.pending.wallpaperId)) continue;
@@ -1235,6 +1309,7 @@ export const useAppStore = create<AppState>((set, get) => {
       const startWallpapersLandedSeq = liveWallpapersLandedSeq;
       const presentAtStart = new Set(get().wallpapers.map((w) => w.wallpaperId));
       const tombstonesAtStart = new Set(deletedWallpaperTombstones);
+      const deleteInFlightAtStart = deleteInFlightIdsAtStart();
       // Diagnostics during-flight arrival guard, same logic as loadAll: arrivals
       // after this fetch started are fresher than the re-list and survive its prune.
       const startDiagnosticsSeq = diagnosticsArrivalSeq;
@@ -1257,7 +1332,7 @@ export const useAppStore = create<AppState>((set, get) => {
             // fetch start and gone now) must not come back from this snapshot.
             // A still-shown failed item keeps its targeted recovery above all.
             const resurrectsDeleted = (item: WallpaperItem) =>
-              (deletedWallpaperTombstones.has(item.wallpaperId) && !tombstonesAtStart.has(item.wallpaperId))
+              wasDeletedDuringFlight(item.wallpaperId, tombstonesAtStart, deleteInFlightAtStart)
               || (presentAtStart.has(item.wallpaperId)
                 && !state.wallpapers.some((w) => w.wallpaperId === item.wallpaperId));
             const fresh = wallpaperId ? listed.find((w) => w.wallpaperId === wallpaperId) : undefined;
@@ -1269,10 +1344,11 @@ export const useAppStore = create<AppState>((set, get) => {
               fresh && !resurrectsDeleted(fresh)
                 ? [fresh.wallpaperId]
                 : listed.filter((item) => !resurrectsDeleted(item)).map((item) => item.wallpaperId),
+              deleteInFlightAtStart,
             );
           } else {
             wallpapers = mergeListedWallpapers(state.wallpapers, listed, pendingWrites);
-            spendDeletedWallpaperTombstones(listed.map((item) => item.wallpaperId));
+            spendDeletedWallpaperTombstones(listed.map((item) => item.wallpaperId), deleteInFlightAtStart);
           }
           // The landed set owns the keyed-by-wallpaper maps: presets/diagnostics for
           // ids the landed list dropped (the failed item and any non-target drops
@@ -1314,16 +1390,33 @@ export const useAppStore = create<AppState>((set, get) => {
     steamLoginAttempt: 0,
     pendingUntrustedApplication: null,
     confirmApplicationTrust: async (wallpaperId) => {
-      // In-flight dedup: a concurrent call for the same wallpaper shares this
-      // run's outcome; a call for a different wallpaper waits for the running
-      // confirm to settle first, then re-reads the pending slot.
-      const existingSameRun = confirmTrustInFlightByWallpaper.get(wallpaperId);
-      if (existingSameRun) return existingSameRun;
-      const existingOtherRun = [...confirmTrustInFlightByWallpaper.values()][0];
+      // In-flight dedup keyed by pending identity (wallpaperId + monitorId +
+      // applySeq + fingerprint of the CURRENT slot snapshot): a concurrent
+      // call for the same pending shares this run's outcome; a call for a
+      // different pending waits for the running confirm to settle first,
+      // then re-reads the slot and runs its own confirm. When no matching
+      // slot is visible at entry (the running confirm already cleared it),
+      // a same-wallpaper run in flight IS this call's pending — share it.
+      const slotAtEntry = get().pendingUntrustedApplication;
+      let entryIdentityKey: string | null = null;
+      if (slotAtEntry && slotAtEntry.wallpaperId === wallpaperId) {
+        const parkedAtEntry = slotAtEntry as unknown as Record<string, unknown>;
+        const fingerprintAtEntry = [slotAtEntry.expectedFingerprint, slotAtEntry.fingerprint, parkedAtEntry.fingerprintSha256, parkedAtEntry.sha256]
+          .find((v): v is string => typeof v === 'string' && v.length > 0) ?? '';
+        entryIdentityKey = `${wallpaperId}\u0000${slotAtEntry.monitorId}\u0000${slotAtEntry.applySeq ?? ''}\u0000${fingerprintAtEntry}`;
+        const existingSameRun = confirmTrustInFlightByIdentity.get(entryIdentityKey);
+        if (existingSameRun) return existingSameRun.promise;
+      } else {
+        const existingSameWallpaperRun = [...confirmTrustInFlightByIdentity.values()]
+          .find((run) => run.wallpaperId === wallpaperId);
+        if (existingSameWallpaperRun) return existingSameWallpaperRun.promise;
+      }
+      const existingOtherRun = [...confirmTrustInFlightByIdentity.values()][0];
       if (existingOtherRun) {
-        try { await existingOtherRun; } catch { /* the other run's outcome is not ours */ }
+        try { await existingOtherRun.promise; } catch { /* the other run's outcome is not ours */ }
         return get().confirmApplicationTrust(wallpaperId);
       }
+      const runIdentityKey = entryIdentityKey ?? `${wallpaperId}\u0000\u0000no-slot`;
       let resolveSharedRun!: () => void;
       let rejectSharedRun!: (error: unknown) => void;
       const sharedRun = new Promise<void>((resolve, reject) => {
@@ -1331,7 +1424,7 @@ export const useAppStore = create<AppState>((set, get) => {
         rejectSharedRun = reject;
       });
       void sharedRun.catch(() => {});
-      confirmTrustInFlightByWallpaper.set(wallpaperId, sharedRun);
+      confirmTrustInFlightByIdentity.set(runIdentityKey, { wallpaperId, promise: sharedRun });
       let runFailed = false;
       let runError: unknown;
       try {
@@ -1364,8 +1457,7 @@ export const useAppStore = create<AppState>((set, get) => {
         // Mirror `parkUntrusted`: an occupant whose applySeq is no longer the
         // latest for ITS monitor is stale — evict it and take the slot instead
         // of queueing behind a ghost.
-        const occupantStale = occupant !== null && occupant.applySeq !== undefined
-          && applySeqByMonitor.get(occupant.monitorId) !== occupant.applySeq;
+        const occupantStale = occupant !== null && pendingOccupantStaleOrGone(occupant);
         if (!occupant || occupantStale) {
           set({ pendingUntrustedApplication: candidate });
           return;
@@ -1398,6 +1490,9 @@ export const useAppStore = create<AppState>((set, get) => {
         const expected = [pending.expectedFingerprint, pending.fingerprint, parked.fingerprintSha256, parked.sha256]
           .find((v): v is string => typeof v === 'string' && v.length > 0) ?? null;
         if (!expected) {
+          // Deleted while the trust checks flew: silent cancellation, not
+          // the fingerprint error toast (the wallpaper is gone).
+          if (deletedWallpaperTombstones.has(wallpaperId)) throw new CancelledError();
           missingParkedFingerprint = true;
           throw new Error('No executable fingerprint was captured when this prompt was shown; apply the wallpaper again to review the current program before trusting it.');
         }
@@ -1492,8 +1587,8 @@ export const useAppStore = create<AppState>((set, get) => {
         runError = error;
         throw error;
       } finally {
-        if (confirmTrustInFlightByWallpaper.get(wallpaperId) === sharedRun) {
-          confirmTrustInFlightByWallpaper.delete(wallpaperId);
+        if (confirmTrustInFlightByIdentity.get(runIdentityKey)?.promise === sharedRun) {
+          confirmTrustInFlightByIdentity.delete(runIdentityKey);
         }
         if (runFailed) rejectSharedRun(runError);
         else resolveSharedRun();
@@ -1580,6 +1675,9 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     initAppListeners: async (options) => {
+      // Pre-repair restored selection, captured BEFORE the initial loadAll
+      // repairs it: the post-load init emit must use this id (see below).
+      const restoredMonitorIdBeforeLoad = get().selectedMonitorId;
       let pendingDisplayUpdates: Array<() => void> | null = [];
       const updateDisplay = (update: () => void) => {
         if (pendingDisplayUpdates) pendingDisplayUpdates.push(update);
@@ -1604,13 +1702,27 @@ export const useAppStore = create<AppState>((set, get) => {
             liveMonitorsLandedSeq += 1;
             bumpMonitorsLanded([monitorId]);
             livePhotoLandedSeq += 1;
-            if (wallpaper && !(get().wallpapers.some((w) => w.wallpaperId === wallpaper.wallpaperId) && hasPendingWrites(wallpaper.wallpaperId))) {
+            // Tombstone guard for the wallpaper part of this event: tombstoned
+            // with the delete already SETTLED → ignore the upsert/spend
+            // entirely (a stale/queued event must not resurrect a deleted
+            // wallpaper or spend its tombstone). Tombstoned with the delete
+            // still IN FLIGHT → defer both: record the pending re-add, spent
+            // only when the delete settles (flushed on failure-with-row-intact,
+            // discarded on success — see `deleteWallpaper`).
+            const wallpaperTombstoned = wallpaper ? deletedWallpaperTombstones.has(wallpaper.wallpaperId) : false;
+            const wallpaperDeleteInFlight = wallpaper
+              ? (wallpaperDeleteInvokeInFlight.get(wallpaper.wallpaperId) ?? 0) > 0 : false;
+            const wallpaperBlocked = wallpaperTombstoned && !wallpaperDeleteInFlight;
+            const wallpaperDeferred = wallpaperTombstoned && wallpaperDeleteInFlight;
+            if (wallpaper && wallpaperDeferred) {
+              pendingWallpaperChangedReAdds.set(wallpaper.wallpaperId, wallpaper);
+            }
+            if (wallpaper && !wallpaperBlocked && !wallpaperDeferred && !(get().wallpapers.some((w) => w.wallpaperId === wallpaper.wallpaperId) && hasPendingWrites(wallpaper.wallpaperId))) {
               liveWallpapersLandedSeq += 1;
               // A `wallpaper://changed` event naming this wallpaper is an
               // authoritative re-add (the backend is showing it): spend its
               // delete tombstone so later stale snapshots do not treat the
-              // re-added id as deleted. Skipped while a delete invoke for the
-              // id is still in flight (the spend helper guards that).
+              // re-added id as deleted.
               spendDeletedWallpaperTombstones([wallpaper.wallpaperId]);
             }
             set((state) => ({
@@ -1626,7 +1738,8 @@ export const useAppStore = create<AppState>((set, get) => {
                   : m
               ),
               // Insert in backend (title) order; an item with pending edits keeps its local value.
-              wallpapers: wallpaper
+              // Tombstone-blocked/deferred wallpapers (above) never upsert here.
+              wallpapers: wallpaper && !wallpaperBlocked && !wallpaperDeferred
                 ? (state.wallpapers.some((w) => w.wallpaperId === wallpaper.wallpaperId) && hasPendingWrites(wallpaper.wallpaperId)
                     ? state.wallpapers
                     : upsertWallpaper(state.wallpapers, wallpaper))
@@ -1685,7 +1798,8 @@ export const useAppStore = create<AppState>((set, get) => {
           // (non-number, non-integer, negative, non-finite), ignores the event
           // ENTIRELY — no selection change and no seq record, so a garbage
           // token cannot block a later legitimate event.
-          if (!payload || typeof payload.monitorId !== 'string' || !payload.monitorId.trim()) return;
+          if (!payload || typeof payload.monitorId !== 'string' || !payload.monitorId.trim()
+            || payload.monitorId.trim() !== payload.monitorId) return;
           if (payload.seq !== undefined
             && (typeof payload.seq !== 'number' || !Number.isSafeInteger(payload.seq) || payload.seq < 0)) return;
           if (typeof payload.seq === 'number') {
@@ -1769,6 +1883,7 @@ export const useAppStore = create<AppState>((set, get) => {
             const startWallpapersLandedSeq = liveWallpapersLandedSeq;
             const presentAtStart = new Set(get().wallpapers.map((w) => w.wallpaperId));
             const tombstonesAtStart = new Set(deletedWallpaperTombstones);
+            const deleteInFlightAtStart = deleteInFlightIdsAtStart();
             void invoke<WallpaperItem[]>('library_list_wallpapers').then((listed) => {
               // Landed-epoch guard like the other landings: wallpaper data that landed
               // during this fetch (a favorite mark, a delete scrub, a changed event)
@@ -1780,7 +1895,7 @@ export const useAppStore = create<AppState>((set, get) => {
               if (!stale) {
                 // This authoritative snapshot carries the item, so any earlier delete
                 // tombstone for it is spent (a fresh re-download landed legitimately).
-                spendDeletedWallpaperTombstones(listed.map((item) => item.wallpaperId));
+                spendDeletedWallpaperTombstones(listed.map((item) => item.wallpaperId), deleteInFlightAtStart);
               }
               set((state) => {
                 if (stale) {
@@ -1790,11 +1905,12 @@ export const useAppStore = create<AppState>((set, get) => {
                   // Missing because it was deleted during the flight (tombstoned by
                   // `deleteWallpaper`, or present at fetch start and gone now) must
                   // not be resurrected; only a never-present download is added.
-                  const deletedDuringFlight = deletedWallpaperTombstones.has(downloaded.wallpaperId)
-                    && !tombstonesAtStart.has(downloaded.wallpaperId);
+                  const deletedDuringFlight = wasDeletedDuringFlight(
+                    downloaded.wallpaperId, tombstonesAtStart, deleteInFlightAtStart,
+                  );
                   if (deletedDuringFlight || presentAtStart.has(downloaded.wallpaperId)) return state;
                   // This stale upsert actually re-adds the id: spend its tombstone.
-                  spendDeletedWallpaperTombstones([downloaded.wallpaperId]);
+                  spendDeletedWallpaperTombstones([downloaded.wallpaperId], deleteInFlightAtStart);
                   return { wallpapers: upsertWallpaper(state.wallpapers, downloaded) };
                 }
                 const mergedListed = mergeListedWallpapers(state.wallpapers, listed, pendingWrites);
@@ -1860,10 +1976,15 @@ export const useAppStore = create<AppState>((set, get) => {
         // persisted selection (controls.rs seeds hotkey/tray targeting from
         // its setting at startup): emit the restored selection once so the
         // backend listener applies + persists it.
-        const restoredMonitorId = get().selectedMonitorId;
-        // Only a restored id that is a live monitor migrates into the backend:
-        // an unknown id (stale localStorage GDI name) is not re-emitted.
-        if (restoredMonitorId && get().monitors.some((m) => m.monitorId === restoredMonitorId)) {
+        const restoredMonitorId = restoredMonitorIdBeforeLoad;
+        // Only the PRE-REPAIR restored id migrates into the backend, and only
+        // when the landing kept it as the selection: if the load repaired an
+        // unknown restored id (stale localStorage GDI name) to the
+        // `monitors[0]` fallback, the init emit is suppressed entirely —
+        // broadcasting the fallback as a restored selection would overwrite
+        // the backend's own migrated selection.
+        if (restoredMonitorId && get().selectedMonitorId === restoredMonitorId
+          && get().monitors.some((m) => m.monitorId === restoredMonitorId)) {
           // Minted past the last applied token (never a blind `Date.now()`), through
           // the shared emit helper (no same-id early return).
           emitSelectedMonitorSelection(restoredMonitorId);
@@ -2012,6 +2133,7 @@ export const useAppStore = create<AppState>((set, get) => {
       const startWallpapersLandedSeq = liveWallpapersLandedSeq;
       const presentAtStart = new Set(get().wallpapers.map((w) => w.wallpaperId));
       const tombstonesAtStart = new Set(deletedWallpaperTombstones);
+      const deleteInFlightAtStart = deleteInFlightIdsAtStart();
       const listed = await invoke<WallpaperItem[]>('steam_sync_local_folders');
       // Wallpaper data that landed during the scan (a delete scrub, a favorite
       // mark, a load) is fresher than this scan's snapshot: skip resurrections
@@ -2021,18 +2143,18 @@ export const useAppStore = create<AppState>((set, get) => {
       const stale = liveWallpapersLandedSeq !== startWallpapersLandedSeq;
       liveWallpapersLandedSeq += 1;
       if (!stale) {
-        spendDeletedWallpaperTombstones(listed.map((item) => item.wallpaperId));
+        spendDeletedWallpaperTombstones(listed.map((item) => item.wallpaperId), deleteInFlightAtStart);
       }
       set((state) => {
         const candidates = stale
           ? listed.filter((item) =>
-              !((deletedWallpaperTombstones.has(item.wallpaperId) && !tombstonesAtStart.has(item.wallpaperId))
+              !(wasDeletedDuringFlight(item.wallpaperId, tombstonesAtStart, deleteInFlightAtStart)
                 || (presentAtStart.has(item.wallpaperId)
                   && !state.wallpapers.some((w) => w.wallpaperId === item.wallpaperId))))
           : listed;
         // Candidates this landing actually merges spend their tombstones (stale
         // candidates passed the during-flight delete guard above).
-        spendDeletedWallpaperTombstones(candidates.map((item) => item.wallpaperId));
+        spendDeletedWallpaperTombstones(candidates.map((item) => item.wallpaperId), deleteInFlightAtStart);
         return { wallpapers: mergeNewWallpapers(state.wallpapers, candidates) };
       });
     },
@@ -2081,8 +2203,16 @@ export const useAppStore = create<AppState>((set, get) => {
       try {
         await invoke('library_delete_wallpaper', { wallpaperId });
         markDeleteInvokeSettled();
+        // The row is gone: a changed re-add deferred during the flight is
+        // discarded (the scrub below removes the wallpaper regardless).
+        pendingWallpaperChangedReAdds.delete(wallpaperId);
       } catch (error) {
-        markDeleteInvokeSettled();
+        // FAILED deletes stay marked in-flight until the re-list/scrub
+        // recovery below has LANDED (finally): snapshot landings during the
+        // recovery flight must not spend this tombstone or resurrect from a
+        // snapshot read before the recovery decision.
+        let recoveryRowGone = false;
+        try {
         // The library entry can be gone even when its files could not be deleted (locked on
         // Windows), and the backend has already scrubbed playlists/monitors by then —
         // but only for post-row failures (see the `rowGone` check below): reload the
@@ -2093,6 +2223,7 @@ export const useAppStore = create<AppState>((set, get) => {
         const startWallpapersLandedSeq = liveWallpapersLandedSeq;
         const presentAtStart = new Set(get().wallpapers.map((w) => w.wallpaperId));
         const tombstonesAtStart = new Set(deletedWallpaperTombstones);
+        const deleteInFlightAtStart = deleteInFlightIdsAtStart();
         const listed = await invoke<WallpaperItem[]>('library_list_wallpapers').catch(() => null);
         // Backend `library_delete_wallpaper` ordering: pre-row aborts (row not in
         // the library, tombstone/owner-token writes, the row delete itself failing
@@ -2105,17 +2236,19 @@ export const useAppStore = create<AppState>((set, get) => {
         const rowGone = listed !== null
           ? !listed.some((w) => w.wallpaperId === wallpaperId)
           : errorMessage(error).startsWith('Removed from library but');
+        recoveryRowGone = rowGone;
         if (!rowGone) {
           // Row still there: leave local state intact. Drop this attempt's
           // tombstone when the row's intactness is PROVEN — the re-list
           // confirmed its presence, or the re-list failed but the error itself
-          // proves a pre-row abort from THIS call (the row was absent at the
-          // preamble, or recording the pending deletion failed before anything
-          // was touched) — so later landings are not blocked by a delete that
-          // never happened. A generic/uncertain error with a failed re-list
+          // proves a pre-row abort from THIS call (recording the pending
+          // deletion failed before anything was touched) — so later landings
+          // are not blocked by a delete that never happened. NOTE: an
+          // "is not in the library" error proves the row's ABSENCE (it was
+          // already gone at the preamble), not its intactness — the
+          // tombstone stays. A generic/uncertain error with a failed re-list
           // proves neither: keep the tombstone.
-          const provesPreRow = /is not in the library/.test(errorMessage(error))
-            || errorMessage(error).startsWith('Could not record the pending deletion');
+          const provesPreRow = errorMessage(error).startsWith('Could not record the pending deletion');
           if (listed !== null || provesPreRow) deletedWallpaperTombstones.delete(wallpaperId);
           throw error;
         }
@@ -2140,6 +2273,7 @@ export const useAppStore = create<AppState>((set, get) => {
             // Non-target ids this authoritative re-list carries spend their tombstones.
             spendDeletedWallpaperTombstones(
               listed.filter((item) => item.wallpaperId !== wallpaperId).map((item) => item.wallpaperId),
+              deleteInFlightAtStart,
             );
             return scrubDeletedWallpaper(
               state,
@@ -2150,15 +2284,23 @@ export const useAppStore = create<AppState>((set, get) => {
           const base = state.wallpapers.filter((w) => w.wallpaperId !== wallpaperId);
           const candidates = listed.filter((item) =>
             item.wallpaperId !== wallpaperId
-            && !((deletedWallpaperTombstones.has(item.wallpaperId) && !tombstonesAtStart.has(item.wallpaperId))
+            && !(wasDeletedDuringFlight(item.wallpaperId, tombstonesAtStart, deleteInFlightAtStart)
               || (presentAtStart.has(item.wallpaperId)
                 && !state.wallpapers.some((w) => w.wallpaperId === item.wallpaperId))));
-          spendDeletedWallpaperTombstones(candidates.map((item) => item.wallpaperId));
+          spendDeletedWallpaperTombstones(candidates.map((item) => item.wallpaperId), deleteInFlightAtStart);
           return scrubDeletedWallpaper(state, wallpaperId, mergeNewWallpapers(base, candidates));
         });
         purgeQueuedUntrustedApplications(wallpaperId);
         promoteQueuedUntrustedApplication();
         throw error;
+        } finally {
+          // Recovery has landed (or thrown): settle the in-flight marker now.
+          // Row gone → the deferred changed re-add is discarded; row intact →
+          // flush it (spend + upsert) now that the marker no longer blocks.
+          markDeleteInvokeSettled();
+          if (recoveryRowGone) pendingWallpaperChangedReAdds.delete(wallpaperId);
+          else flushPendingWallpaperChangedReAdd(wallpaperId);
+        }
       }
       // The backend scrubs the wallpaper out of every playlist (deleting playlists it
       // empties and falling their displays back to Photos); mirror that locally so no
@@ -2464,6 +2606,7 @@ export const useAppStore = create<AppState>((set, get) => {
           const pendingWrites = capturePendingWrites(get().wallpapers);
           const startWallpapersLandedSeq = liveWallpapersLandedSeq;
           const tombstonesAtStart = new Set(deletedWallpaperTombstones);
+          const deleteInFlightAtStart = deleteInFlightIdsAtStart();
           try {
             const listed = await invoke<WallpaperItem[]>('library_list_wallpapers');
             const fetched = Array.isArray(listed)
@@ -2476,11 +2619,12 @@ export const useAppStore = create<AppState>((set, get) => {
               // re-add — spend the tombstone and upsert. A tombstone added DURING
               // the fetch (a delete landed while the list was in flight) wins:
               // skip the upsert entirely.
-              const tombstonedDuringFetch = deletedWallpaperTombstones.has(fetched.wallpaperId)
-                && !tombstonesAtStart.has(fetched.wallpaperId);
+              const tombstonedDuringFetch = wasDeletedDuringFlight(
+                fetched.wallpaperId, tombstonesAtStart, deleteInFlightAtStart,
+              );
               if (!tombstonedDuringFetch) {
                 if (tombstonesAtStart.has(fetched.wallpaperId)) {
-                  spendDeletedWallpaperTombstones([fetched.wallpaperId]);
+                  spendDeletedWallpaperTombstones([fetched.wallpaperId], deleteInFlightAtStart);
                 }
                 // Landed-seq discipline: data that landed during the fetch is
                 // fresher than this snapshot. Only upsert when the id is still
@@ -2523,8 +2667,7 @@ export const useAppStore = create<AppState>((set, get) => {
           const occupant = get().pendingUntrustedApplication;
           // An occupant whose applySeq is no longer the latest for ITS monitor is
           // stale: evict it and take the slot instead of queueing behind a ghost.
-          const occupantStale = occupant !== null && occupant.applySeq !== undefined
-            && applySeqByMonitor.get(occupant.monitorId) !== occupant.applySeq;
+          const occupantStale = occupant !== null && pendingOccupantStaleOrGone(occupant);
           if (!occupant || occupantStale || occupant.monitorId === monitorId) {
             set({ pendingUntrustedApplication: pending });
           } else {
@@ -2560,6 +2703,8 @@ export const useAppStore = create<AppState>((set, get) => {
             if (!fingerprint) {
               // Superseded during the fingerprint await: cancelled, not a spurious error.
               if (applySeqByMonitor.get(monitorId) !== seq) throw new CancelledError();
+              // Deleted meanwhile: silent cancellation too, not the error toast.
+              if (deletedWallpaperTombstones.has(wallpaper.wallpaperId)) throw new CancelledError();
               // Abort BEFORE prompting (mirror `applicationTrust`): consent cannot
               // bind to bytes that could not be read, so never park a null fingerprint.
               throw new Error(`Could not read the current executable fingerprint of “${wallpaper.title ?? wallpaper.wallpaperId}” before prompting to trust it; refusing to ask.`);
@@ -2589,6 +2734,7 @@ export const useAppStore = create<AppState>((set, get) => {
             if (!trusted) parkUntrusted(fingerprint, true);
           } else if (libraryFetchFailed) {
             if (applySeqByMonitor.get(monitorId) !== seq) throw new CancelledError();
+            if (deletedWallpaperTombstones.has(source.wallpaperId)) throw new CancelledError();
             throw new Error(`Could not read the current executable fingerprint of “${source.wallpaperId}” before prompting to trust it; refusing to ask.`);
           }
         }
@@ -2722,6 +2868,7 @@ export const useAppStore = create<AppState>((set, get) => {
       const seq = (presetSaveSeqByWallpaper.get(presetKey) ?? 0) + 1;
       presetSaveSeqByWallpaper.set(presetKey, seq);
       const tombstonesAtStart = new Set(deletedWallpaperTombstones);
+      const deleteInFlightAtStart = deleteInFlightIdsAtStart();
       // The backend snapshots its stored values, so land every pending debounced write
       // for this wallpaper first or the preset would capture stale slider values.
       wallpaperWrites.flush(`prop:${wallpaperId}:`);
@@ -2738,9 +2885,13 @@ export const useAppStore = create<AppState>((set, get) => {
       const supersededByLanded = (presetLandedSeqByWallpaper.get(presetKey) ?? 0) > seq;
       // Tombstone added DURING the flight (the scrub-during-invoke case): a delete
       // that predates this save already failed backend-side at the invoke.
-      const tombstonedDuringFlight = deletedWallpaperTombstones.has(wallpaperId)
-        && !tombstonesAtStart.has(wallpaperId);
-      if (!supersededByLanded && !tombstonedDuringFlight) {
+      const tombstonedDuringFlight = wasDeletedDuringFlight(wallpaperId, tombstonesAtStart, deleteInFlightAtStart);
+      // Tombstone-suppressed is NOT a success: the delete removed the
+      // wallpaper (and its presets) while this save flew, so returning the
+      // preset would falsely report a saved preset. CancelledError (silent,
+      // no success/error toast), exactly like the parked-apply replays.
+      if (tombstonedDuringFlight) throw new CancelledError();
+      if (!supersededByLanded) {
         presetLandedSeqByWallpaper.set(presetKey, seq);
         presetsSeq += 1;
         set((state) => ({
@@ -2796,6 +2947,7 @@ export const useAppStore = create<AppState>((set, get) => {
         const startWallpapersLandedSeq = liveWallpapersLandedSeq;
         const presentAtStart = new Set(get().wallpapers.map((w) => w.wallpaperId));
         const tombstonesAtStart = new Set(deletedWallpaperTombstones);
+        const deleteInFlightAtStart = deleteInFlightIdsAtStart();
         const listed = await invoke<WallpaperItem[]>('library_list_wallpapers');
         set((state) => {
           // A landing during this re-list is fresher than the snapshot, and a
@@ -2803,15 +2955,14 @@ export const useAppStore = create<AppState>((set, get) => {
           // fetch start and gone now) must not be brought back by the preset
           // landing — skip the replace in both cases (the epoch bump above
           // already landed this preset).
-          const deletedDuringFlight = deletedWallpaperTombstones.has(wallpaperId)
-            && !tombstonesAtStart.has(wallpaperId);
+          const deletedDuringFlight = wasDeletedDuringFlight(wallpaperId, tombstonesAtStart, deleteInFlightAtStart);
           const goneNow = presentAtStart.has(wallpaperId)
             && !state.wallpapers.some((w) => w.wallpaperId === wallpaperId);
           if (liveWallpapersLandedSeq !== startWallpapersLandedSeq || deletedDuringFlight || goneNow) {
             return state;
           }
           if (listed.some((w) => w.wallpaperId === wallpaperId)) {
-            spendDeletedWallpaperTombstones([wallpaperId]);
+            spendDeletedWallpaperTombstones([wallpaperId], deleteInFlightAtStart);
           }
           return {
             wallpapers: replaceWallpaper(

@@ -558,21 +558,31 @@ export const SettingsView: React.FC = () => {
     };
   }, []);
 
+  // Update-check sequencing token: a check resolution landing after an
+  // install started (or after a newer check) is stale and must be discarded
+  // entirely — it must not overwrite the install's message/progress or flip
+  // the checking flag under it. Install bumps the token to invalidate any
+  // in-flight check and clears checking itself.
+  const updateCheckSeqRef = useRef(0);
   const runCheck = async () => {
+    const seq = ++updateCheckSeqRef.current;
     setSettingsBusy({ checking: true, updateMsg: null });
     try {
       const found = await checkForUpdate();
+      if (seq !== updateCheckSeqRef.current) return;
       setSettingsBusy({ updateMsg: found ? `TruongPaper ${found.version} is available` : 'You are on the latest version' });
     } catch (err) {
+      if (seq !== updateCheckSeqRef.current) return;
       setSettingsBusy({ updateMsg: err instanceof Error ? err.message : String(err) });
     } finally {
-      setSettingsBusy({ checking: false });
+      if (seq === updateCheckSeqRef.current) setSettingsBusy({ checking: false });
     }
   };
 
   const runInstall = async () => {
+    updateCheckSeqRef.current += 1;
     setInstalling(true);
-    setSettingsBusy({ updateMsg: 'Downloading update…' });
+    setSettingsBusy({ checking: false, updateMsg: 'Downloading update…' });
     try {
       await installUpdate((downloaded, total) => setSettingsBusy({ progress: { downloaded, total } }));
     } catch (err) {
@@ -686,7 +696,7 @@ export const SettingsView: React.FC = () => {
             <RefreshCw size={14} /> {checking ? 'Checking…' : 'Check for Updates'}
           </button>
           {update && (
-            <button type="button" className="button button-primary" disabled={!!progress || backupBusy || installing} onClick={() => void runInstall()}>
+            <button type="button" className="button button-primary" disabled={checking || !!progress || backupBusy || installing} onClick={() => void runInstall()}>
               <Download size={14} /> Install {update.version} & Restart
             </button>
           )}

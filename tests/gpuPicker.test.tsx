@@ -11,6 +11,7 @@ vi.mock('@tauri-apps/api/core', () => ({
 
 import { GpuPicker } from '../src/components/views/SettingsView';
 import { Dropdown } from '../src/components/Dropdown';
+import { popEscapeLayer, pushEscapeLayer } from '../src/lib/escapeStack';
 
 afterEach(() => { cleanup(); invokeMock.mockReset(); vi.useRealTimers(); });
 
@@ -264,6 +265,16 @@ describe('GpuPicker', () => {
     expect(onChange).toHaveBeenCalledWith('auto');
     expect(screen.queryByRole('listbox')).toBeNull();
     expect(document.activeElement).toBe(combo);
+    // AUTO-REPEAT of the choosing Enter press (a held Enter key): repeat
+    // keydowns must neither re-choose nor reopen the menu — the repeat
+    // guard (`event.repeat` + the held-choose ref) swallows them. Without
+    // it, the repeats would land as fresh Enters on the closed trigger
+    // and reopen/re-choose.
+    await act(async () => { fireEvent.keyDown(combo, { key: 'Enter', repeat: true }); });
+    await act(async () => { fireEvent.keyDown(combo, { key: 'Enter', repeat: true }); });
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('listbox')).toBeNull();
+    expect(combo.getAttribute('aria-expanded')).toBe('false');
     // Reopen with the keyboard and cancel out: no further change.
     await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
     expect(screen.getByRole('listbox')).toBeTruthy();
@@ -633,6 +644,16 @@ describe('GpuPicker', () => {
     await act(async () => { window.dispatchEvent(new Event('scroll')); });
     await vi.waitFor(() => expect(screen.queryByRole('listbox')).toBeNull());
     expect(combo.getAttribute('aria-expanded')).toBe('false');
+    // Reopen, then the EXACT left edge (right === 0, <=) closes — the
+    // horizontal twin of the exact-top case above; a `< 0` off-by-one
+    // would leave the menu floating at the boundary.
+    combo.getBoundingClientRect = () => rect(10);
+    await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
+    expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
+    combo.getBoundingClientRect = () => rect(10, -120); // right === 0 exactly
+    await act(async () => { window.dispatchEvent(new Event('scroll')); });
+    await vi.waitFor(() => expect(screen.queryByRole('listbox')).toBeNull());
+    expect(combo.getAttribute('aria-expanded')).toBe('false');
     // Reopen, then the EXACT right edge (left === innerWidth, >=) closes.
     combo.getBoundingClientRect = () => rect(10);
     await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
@@ -838,6 +859,37 @@ describe('GpuPicker', () => {
     }
   });
 
+  it('Escape layer competition via the REAL escape stack: two newer layers own Escape until both pop', async () => {
+    // Not a synthetic competitor listener: push two REAL layers onto the
+    // shared stack above the open dropdown's layer. Escape must close
+    // nothing while either newer layer is on top; popping one still
+    // leaves the other on top; only when the dropdown is top again does
+    // Escape close it.
+    const onChange = vi.fn();
+    const options: Array<readonly [string, string]> = [['a', 'Alpha'], ['b', 'Beta']];
+    await act(async () => { render(<Dropdown label="Test" value="a" options={options} onChange={onChange} />); });
+    const combo = screen.getByRole('combobox', { name: 'Test' });
+    combo.focus();
+    await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
+    expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
+    const layer1 = pushEscapeLayer();
+    const layer2 = pushEscapeLayer();
+    try {
+      await act(async () => { fireEvent.keyDown(combo, { key: 'Escape' }); });
+      expect(screen.getByRole('listbox', { name: 'Test' }), 'top layer (layer2) owns Escape').toBeTruthy();
+      popEscapeLayer(layer2);
+      await act(async () => { fireEvent.keyDown(combo, { key: 'Escape' }); });
+      expect(screen.getByRole('listbox', { name: 'Test' }), 'layer1 still on top').toBeTruthy();
+      popEscapeLayer(layer1);
+      await act(async () => { fireEvent.keyDown(combo, { key: 'Escape' }); });
+      expect(screen.queryByRole('listbox'), 'dropdown top again: Escape closes it').toBeNull();
+      expect(onChange).not.toHaveBeenCalled();
+    } finally {
+      popEscapeLayer(layer2);
+      popEscapeLayer(layer1);
+    }
+  });
+
   it('outside pointerdown and outside focusin each dismiss the open dropdown; inside pointerdown does not', async () => {
     const onChange = vi.fn();
     const options: Array<readonly [string, string]> = [['a', 'Alpha'], ['b', 'Beta']];
@@ -997,6 +1049,39 @@ describe('GpuPicker', () => {
     await vi.waitFor(() => expect(screen.getAllByRole('option').findIndex((o) => o.className.includes('is-highlighted'))).toBe(1));
     await act(async () => { fireEvent.keyDown(combo, { key: 'Enter' }); });
     expect(onChange).toHaveBeenCalledWith('b');
+  });
+
+  it('tracks the active option by VALUE across insert/remove/reorder before it: Enter chooses the tracked option, not the index', async () => {
+    // Active = Gamma (index 2). Each leg mutates the list BEFORE the
+    // active row while the menu stays open; a pure-index highlight would
+    // silently point at a different option and Enter would choose it.
+    const base: Array<readonly [string, string]> = [['a', 'Alpha'], ['b', 'Beta'], ['c', 'Gamma']];
+    const highlightedText = () => screen.getAllByRole('option').find((o) => o.className.includes('is-highlighted'))?.textContent;
+    const legs: Array<{ name: string; mutated: Array<readonly [string, string]> }> = [
+      { name: 'insert before active', mutated: [['x', 'Xray'], ['a', 'Alpha'], ['b', 'Beta'], ['c', 'Gamma']] },
+      { name: 'remove before active', mutated: [['b', 'Beta'], ['c', 'Gamma']] },
+      { name: 'reorder before active', mutated: [['b', 'Beta'], ['a', 'Alpha'], ['c', 'Gamma']] },
+    ];
+    for (const leg of legs) {
+      const onChange = vi.fn();
+      const { rerender } = render(<Dropdown label="Test" value="a" options={base} onChange={onChange} />);
+      const combo = screen.getByRole('combobox', { name: 'Test' });
+      combo.focus();
+      await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
+      await act(async () => { fireEvent.keyDown(combo, { key: 'End' }); });
+      expect(highlightedText(), leg.name).toBe('Gamma');
+      await act(async () => { rerender(<Dropdown label="Test" value="a" options={leg.mutated} onChange={onChange} />); });
+      // The highlight followed Gamma to its new index…
+      await vi.waitFor(() => expect(highlightedText(), leg.name).toBe('Gamma'));
+      expect(combo.getAttribute('aria-activedescendant'), leg.name)
+        .toBe(screen.getAllByRole('option').find((o) => o.textContent === 'Gamma')!.id);
+      // …and Enter chooses Gamma ('c'), not whichever option now sits at
+      // the stale index 2.
+      await act(async () => { fireEvent.keyDown(combo, { key: 'Enter' }); });
+      expect(onChange, leg.name).toHaveBeenCalledTimes(1);
+      expect(onChange, leg.name).toHaveBeenCalledWith('c');
+      cleanup();
+    }
   });
 
   it('says a one-GPU Mac always uses its GPU', async () => {

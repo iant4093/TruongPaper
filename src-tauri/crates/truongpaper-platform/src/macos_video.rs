@@ -418,6 +418,65 @@ unsafe impl Encode for VideoSize {
     const ENCODING: Encoding = Encoding::Struct("CGSize", &[f64::ENCODING, f64::ENCODING]);
 }
 
+/// Standardizes a track `preferredTransform` (one of the 8 dihedral
+/// orientations: 0/90/180/270 degrees, each optionally mirrored) for use
+/// in a video-composition layer instruction at natural size `natural`:
+/// the linear part is kept, but `tx`/`ty` are recomputed so the linear
+/// map of the coded rect `[0, W] x [0, H]` lands exactly in
+/// `[0, render_w] x [0, render_h]` (`render_w`/`render_h` are the
+/// transformed ranges — swapped relative to `natural` for the
+/// quarter-turn/transpose orientations). File-provided translations are
+/// not trusted: encoders variously omit them, or express them against
+/// the coded (unrotated) dimensions, which stranded rotated clips partly
+/// or wholly outside a render size computed from the linear part alone.
+/// The caller must have validated `natural` (finite, positive); a
+/// non-finite linear part is returned unchanged (the composition then
+/// fails/resolves as before rather than inventing a translation).
+fn standardized_preferred_transform(
+    transform: AffineTransform,
+    natural: VideoSize,
+) -> (AffineTransform, VideoSize) {
+    if !(transform.a.is_finite()
+        && transform.b.is_finite()
+        && transform.c.is_finite()
+        && transform.d.is_finite())
+    {
+        return (transform, natural);
+    }
+    // CGAffineTransform maps (x, y) to (a*x + c*y + tx, b*x + d*y + ty);
+    // range the linear part (without tx/ty) over the coded rect corners.
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for &(x, y) in &[
+        (0.0, 0.0),
+        (natural.width, 0.0),
+        (0.0, natural.height),
+        (natural.width, natural.height),
+    ] {
+        let mapped_x = transform.a * x + transform.c * y;
+        let mapped_y = transform.b * x + transform.d * y;
+        min_x = min_x.min(mapped_x);
+        min_y = min_y.min(mapped_y);
+        max_x = max_x.max(mapped_x);
+        max_y = max_y.max(mapped_y);
+    }
+    let standardized = AffineTransform {
+        a: transform.a,
+        b: transform.b,
+        c: transform.c,
+        d: transform.d,
+        tx: -min_x,
+        ty: -min_y,
+    };
+    let render_size = VideoSize {
+        width: max_x - min_x,
+        height: max_y - min_y,
+    };
+    (standardized, render_size)
+}
+
 /// Applies the first video track's `preferredTransform` (rotation/flip metadata) through an
 /// `AVMutableVideoComposition`, so frames come out upright at the composition render size.
 /// Best-effort: any missing piece leaves the item uncomposed (coded orientation).
@@ -503,7 +562,13 @@ fn apply_preferred_transform(item: &AnyObject) -> bool {
         let Some(layer_instruction) = layer_instruction else {
             return false;
         };
-        let _: () = msg_send![&*layer_instruction, setTransform: transform, atTime: kCMTimeZero];
+        // Standardize tx/ty against the natural size (see
+        // `standardized_preferred_transform`): the file's translation is
+        // unreliable across the 8 orientations, and the render size below
+        // is the transformed range, so the instruction transform must map
+        // the coded rect into exactly that range.
+        let (standardized, render_size) = standardized_preferred_transform(transform, natural);
+        let _: () = msg_send![&*layer_instruction, setTransform: standardized, atTime: kCMTimeZero];
         let layer_array: Option<Retained<AnyObject>> =
             msg_send![class!(NSArray), arrayWithObject: &*layer_instruction];
         let Some(layer_array) = layer_array else {
@@ -517,15 +582,6 @@ fn apply_preferred_transform(item: &AnyObject) -> bool {
             return false;
         };
         let _: () = msg_send![&*composition, setInstructions: &*instructions];
-        let swapped = transform.b.abs() > 0.5 || transform.c.abs() > 0.5;
-        let render_size = if swapped {
-            VideoSize {
-                width: natural.height,
-                height: natural.width,
-            }
-        } else {
-            natural
-        };
         let _: () = msg_send![&*composition, setRenderSize: render_size];
         // `videoComposition` returns frameDuration = kCMTimeZero; without an
         // explicit duration the composition has no frame timing. Use the
@@ -1485,6 +1541,67 @@ mod tests {
             let d = composition_frame_duration(fps);
             assert_eq!((d.value, d.timescale), (1, 30), "fps {fps}");
             assert!(d.is_valid());
+        }
+    }
+
+    #[test]
+    fn standardized_transform_maps_all_8_orientations_into_render_size() {
+        // (a, b, c, d, expected tx, expected ty, expected render w, h) for a
+        // 1920x1080 coded frame. Input tx/ty are deliberately garbage: the
+        // standardized translation must be recomputed from the linear part.
+        let natural = VideoSize {
+            width: 1920.0,
+            height: 1080.0,
+        };
+        let cases = [
+            (1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1920.0, 1080.0),
+            (0.0, 1.0, -1.0, 0.0, 1080.0, 0.0, 1080.0, 1920.0),
+            (-1.0, 0.0, 0.0, -1.0, 1920.0, 1080.0, 1920.0, 1080.0),
+            (0.0, -1.0, 1.0, 0.0, 0.0, 1920.0, 1080.0, 1920.0),
+            (-1.0, 0.0, 0.0, 1.0, 1920.0, 0.0, 1920.0, 1080.0),
+            (1.0, 0.0, 0.0, -1.0, 0.0, 1080.0, 1920.0, 1080.0),
+            (0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1080.0, 1920.0),
+            (0.0, -1.0, -1.0, 0.0, 1080.0, 1920.0, 1080.0, 1920.0),
+        ];
+        for (a, b, c, d, tx, ty, rw, rh) in cases {
+            let transform = AffineTransform {
+                a,
+                b,
+                c,
+                d,
+                tx: 9999.0,
+                ty: -555.0,
+            };
+            let (standardized, render) = standardized_preferred_transform(transform, natural);
+            assert_eq!(
+                (
+                    standardized.a,
+                    standardized.b,
+                    standardized.c,
+                    standardized.d
+                ),
+                (a, b, c, d),
+                "linear part changed for ({a},{b},{c},{d})"
+            );
+            assert_eq!(
+                (standardized.tx, standardized.ty),
+                (tx, ty),
+                "tx/ty for ({a},{b},{c},{d})"
+            );
+            assert_eq!(
+                (render.width, render.height),
+                (rw, rh),
+                "render size for ({a},{b},{c},{d})"
+            );
+            // Every coded corner maps inside the render rect, touching edges.
+            for &(x, y) in &[(0.0, 0.0), (1920.0, 0.0), (0.0, 1080.0), (1920.0, 1080.0)] {
+                let mx = a * x + c * y + standardized.tx;
+                let my = b * x + d * y + standardized.ty;
+                assert!(
+                    (0.0..=rw).contains(&mx) && (0.0..=rh).contains(&my),
+                    "corner ({x},{y}) -> ({mx},{my}) outside {rw}x{rh} for ({a},{b},{c},{d})"
+                );
+            }
         }
     }
 

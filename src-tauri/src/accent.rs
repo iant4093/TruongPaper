@@ -266,12 +266,42 @@ mod imp {
 
     /// Whether the entry `display_id` actually draws (the renderer's
     /// span/pin decision, [`crate::host::WallpaperHost::routed_entry_id`])
-    /// currently holds wallpaper `wallpaper_id`.
-    fn drawn_entry_holds_wallpaper(state: &AppState, display_id: &str, wallpaper_id: &str) -> bool {
+    /// currently holds `item`: the `wallpaper_id` field *and* an active
+    /// runtime of the kind the item's type installs must match — a stale
+    /// `wallpaper_id` left on a Photo/Webview entry by an earlier apply is
+    /// not this wallpaper being drawn.
+    fn drawn_entry_holds_wallpaper(
+        state: &AppState,
+        display_id: &str,
+        item: &WallpaperItem,
+    ) -> bool {
         let drawn = state.host.routed_entry_id(display_id);
         state.host.monitor(&drawn).is_some_and(|rt| {
-            rt.wallpaper_id.as_deref() == Some(wallpaper_id)
-                && !matches!(rt.active, ActiveRuntime::None)
+            if rt.wallpaper_id.as_deref() != Some(item.wallpaper_id.as_str()) {
+                return false;
+            }
+            use truongpaper_renderer::WallpaperRuntimeKind;
+            match crate::host::runtime_kind_for(&item.wallpaper_type) {
+                Ok(WallpaperRuntimeKind::Scene) => matches!(rt.active, ActiveRuntime::Scene(_)),
+                Ok(WallpaperRuntimeKind::Web) => matches!(
+                    &rt.active,
+                    ActiveRuntime::Webview {
+                        kind: crate::host::WebviewKind::Web,
+                        ..
+                    }
+                ),
+                Ok(WallpaperRuntimeKind::Video) => matches!(
+                    &rt.active,
+                    ActiveRuntime::Webview {
+                        kind: crate::host::WebviewKind::Video,
+                        ..
+                    }
+                ),
+                Ok(WallpaperRuntimeKind::Application) => {
+                    matches!(rt.active, ActiveRuntime::Application { .. })
+                }
+                Err(_) => false,
+            }
         })
     }
 
@@ -286,6 +316,18 @@ mod imp {
                     if installed.as_path() == path
             )
         })
+    }
+
+    /// Snapshot of the primary display's drawn entry (entry id, active
+    /// runtime, wallpaper id), for change rechecks across a sequence bump.
+    fn primary_drawn_snapshot(
+        app: &AppHandle,
+        state: &AppState,
+    ) -> Option<(String, ActiveRuntime, Option<String>)> {
+        let primary = live_monitors(app).into_iter().find(|m| m.is_primary)?;
+        let drawn = state.host.routed_entry_id(&primary.id);
+        let rt = state.host.monitor(&drawn)?;
+        Some((drawn, rt.active, rt.wallpaper_id))
     }
 
     /// The span source `item`'s apply actually landed on, when it routed
@@ -313,7 +355,10 @@ mod imp {
             return None;
         }
         let rt = state.host.monitor(&routed)?;
-        (rt.active.span_eligible()
+        // The routed entry must actually be running this scene: a Photo
+        // entry there is span-eligible too, but its stale `wallpaper_id`
+        // field is not this Scene apply landing.
+        (matches!(rt.active, ActiveRuntime::Scene(_))
             && rt.wallpaper_id.as_deref() == Some(item.wallpaper_id.as_str()))
         .then_some(routed)
     }
@@ -323,20 +368,23 @@ mod imp {
         let Some(state) = app.try_state::<AppState>() else {
             return;
         };
-        // Primary-drawn check: the target itself, or the span source this
-        // apply landed on (a scene applied *via* a secondary display draws
-        // on the primary when the span source is primary, so its scheme
-        // color is the primary's accent even though the target was not).
-        // Each candidate is verified against the entry it actually draws:
-        // a primary target pinned to another wallpaper does not draw this
-        // apply's runtime (it landed on the span source), so crediting it
-        // would tint the desktop from a wallpaper not on screen.
-        let on_primary = (is_primary(app, monitor_id)
-            && drawn_entry_holds_wallpaper(&state, monitor_id, &item.wallpaper_id))
-            || landed_span_source(&state, monitor_id, item).is_some_and(|routed| {
-                is_primary(app, &routed)
-                    && drawn_entry_holds_wallpaper(&state, &routed, &item.wallpaper_id)
-            });
+        // Primary-drawn check: the entry this apply landed on (the target,
+        // or the span source it routed to) must be the entry the primary
+        // display actually draws. That covers a scene applied *via* a
+        // secondary display drawing on the primary when the span source is
+        // primary, and the mirror case: the span source is a *secondary*
+        // display which the primary draws through span, so the primary's
+        // accent is this apply's even though neither the target nor the
+        // landed entry is primary itself. A primary pinned to another
+        // wallpaper draws its own entry, not the landed one, so it is not
+        // credited (its drawn-entry check below would fail the kind/id
+        // match for this item in any case).
+        let landed =
+            landed_span_source(&state, monitor_id, item).unwrap_or_else(|| monitor_id.to_string());
+        let on_primary = live_monitors(app).iter().filter(|m| m.is_primary).any(|m| {
+            state.host.routed_entry_id(&m.id) == landed
+                && drawn_entry_holds_wallpaper(&state, &m.id, item)
+        });
         if !enabled(&state) || !on_primary {
             return;
         }
@@ -365,6 +413,12 @@ mod imp {
         let Some(state) = app.try_state::<AppState>() else {
             return;
         };
+        // Bump before the install, unconditionally: pre-install the drawn
+        // entry cannot hold this photo yet, so the routed check below would
+        // otherwise return without bumping and a `refresh` stable pair
+        // captured across the install could land over the new photo. The
+        // post-install `photo_installed` bump re-drives/supersedes again.
+        PHOTO_SEQ.fetch_add(1, Ordering::AcqRel);
         // Pre-install: the photo has not landed yet, so routing is the
         // apply-time decision for a span-eligible (photo) runtime.
         let routed = state.host.route_apply(monitor_id, true);
@@ -378,7 +432,7 @@ mod imp {
         routed: &str,
         path: &Path,
         decoded: Option<&RgbaImageData>,
-    ) {
+    ) -> bool {
         // Photos are span-eligible: a photo shown via a secondary display
         // draws from the span source, so the routed entry counts for the
         // primary check exactly like in `wallpaper_applied`. Each candidate
@@ -393,9 +447,10 @@ mod imp {
                 && is_primary(app, routed)
                 && drawn_entry_holds_photo(state, routed, path));
         if !enabled(state) || !on_primary {
-            return;
+            return false;
         }
         photo_color(app, state, path, decoded);
+        true
     }
 
     /// The photo at `path` has just been *installed* on `monitor_id` (the
@@ -427,12 +482,18 @@ mod imp {
         path: &Path,
         decoded: Option<&RgbaImageData>,
     ) {
-        PHOTO_SEQ.fetch_add(1, Ordering::AcqRel);
+        // Snapshot the primary's drawn entry before the bump, for the
+        // recheck below.
+        let state_opt = app.try_state::<AppState>();
+        let drawn_before = state_opt
+            .as_ref()
+            .and_then(|state| primary_drawn_snapshot(app, state));
+        let bumped_seq = PHOTO_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
         // Install-time routing: resolved from the incoming photo runtime's
         // eligibility below and verified against the entry that holds this
         // exact photo — a span publish between show and install must not
         // re-attribute the accent to the wrong display.
-        let Some(state) = app.try_state::<AppState>() else {
+        let Some(state) = state_opt else {
             return;
         };
         // Incoming-route attribution (like `landed_span_source`): the
@@ -462,7 +523,24 @@ mod imp {
                 routed = monitor_id.to_string();
             }
         }
-        photo_shown_routed(app, &state, monitor_id, &routed, path, decoded);
+        if !photo_shown_routed(app, &state, monitor_id, &routed, path, decoded) {
+            // Not driven for this photo (not primary, or accent disabled):
+            // the bump above still superseded any claim that landed between
+            // `set_photo` and here — including one for whatever the primary
+            // actually draws. Recheck the primary's drawn entry after the
+            // bump: if it changed across the bump, or it is a different entry
+            // than this photo's (the usual not-primary case, where its claim
+            // in the window was just superseded), re-drive the accent from
+            // the primary's drawn runtime instead of stranding the stale
+            // color. With no primary drawn entry, a gated supersede is all
+            // that remains.
+            let drawn_after = primary_drawn_snapshot(app, &state);
+            if drawn_after.is_some() || drawn_after != drawn_before {
+                refresh(app);
+            } else {
+                supersede_queued_broadcasts_gated(Some(bumped_seq));
+            }
+        }
     }
 
     fn photo_color(
@@ -550,6 +628,15 @@ mod imp {
                 }
             }
         }
+    }
+
+    /// The span source changed (`WallpaperHost::set_span_source`): bump the photo
+    /// sequence so any claim tracked against the old routing aborts, then re-drive
+    /// the accent from whatever the primary now draws (the span toggle can change
+    /// the primary's drawn entry with no apply involved).
+    pub fn span_source_changed(app: &AppHandle) {
+        PHOTO_SEQ.fetch_add(1, Ordering::AcqRel);
+        refresh(app);
     }
 
     /// Re-reads the primary display's wallpaper (after a property or settings change).
@@ -682,9 +769,11 @@ mod imp {
     }
 
     pub fn refresh(_app: &AppHandle) {}
+
+    pub fn span_source_changed(_app: &AppHandle) {}
 }
 
-pub use imp::{photo_installed, photo_shown, refresh, wallpaper_applied};
+pub use imp::{photo_installed, photo_shown, refresh, span_source_changed, wallpaper_applied};
 
 #[cfg(test)]
 mod tests {

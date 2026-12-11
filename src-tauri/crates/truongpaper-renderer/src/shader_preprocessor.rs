@@ -497,10 +497,14 @@ pub fn apply_linked_varying_compatibility(vert_src: &str, frag_src: &str) -> Str
     }
     let array_dims = declared_array_names(&upgraded_src);
     let fn_returns = declared_function_return_widths(&upgraded_src);
-    upgraded_src
-        .lines()
-        .map(|line| {
-            rewrite_linked_assignments(line, &upgraded_names, &widths, &array_dims, &fn_returns)
+    // Logical lines, not physical ones: an assignment split after `=`
+    // (`v_X =\n rhs;`) has no `;` on the name's line, so the per-line
+    // rewrite never recognised it and the vec2 RHS reached the upgraded
+    // vec4 varying unwidened (a GLSL width error).
+    logical_line_chunks(&upgraded_src)
+        .iter()
+        .map(|(_, chunk)| {
+            rewrite_linked_assignments(chunk, &upgraded_names, &widths, &array_dims, &fn_returns)
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -710,7 +714,17 @@ fn declared_array_names(src: &str) -> HashMap<String, usize> {
             // Plain declaration: remember it as a conflicting shape so a
             // same-named array declaration elsewhere drops the name (and
             // an array seen first is dropped when the plain one arrives).
-            dims.entry(name.to_string()).or_insert(None);
+            // `or_insert` alone kept an earlier array shape when the plain
+            // shadow came second — indexing in the shadowing scope then
+            // classified by the array scope's bracket count.
+            match dims.entry(name.to_string()) {
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(None);
+                }
+                std::collections::hash_map::Entry::Occupied(mut e) => {
+                    e.insert(None);
+                }
+            }
             return;
         }
         let count = head.matches('[').count().max(1);
@@ -955,6 +969,27 @@ fn declared_integer_names(src: &str) -> HashSet<String> {
             )
     };
     let mut names: HashSet<String> = HashSet::new();
+    // Names also declared with a non-integer type (a shadowing local or
+    // parameter of float/bool/vec type): keeping them as integer names
+    // made the typed modulo rewrite skip a float `%` in the shadowing
+    // scope (and vice versa). Like `declared_vector_widths`, a conflict
+    // drops the name entirely; a later integer declaration in another
+    // scope does not resurrect it.
+    let mut shadowed: HashSet<String> = HashSet::new();
+    macro_rules! record_int {
+        ($name:expr) => {
+            if !shadowed.contains($name) {
+                names.insert($name.to_string());
+            }
+        };
+    }
+    macro_rules! record_nonint {
+        ($name:expr) => {{
+            let n = $name.to_string();
+            names.remove(&n);
+            shadowed.insert(n);
+        }};
+    }
     fn strip_qualifiers<'a>(rest: &'a str) -> &'a str {
         strip_qualifier_words(
             rest,
@@ -989,13 +1024,19 @@ fn declared_integer_names(src: &str) -> HashSet<String> {
             let (Some(ty), Some(declarators)) = (parts.next(), parts.next()) else {
                 continue;
             };
-            if !is_int_ty(ty) {
-                continue;
-            }
-            for declarator in split_top_level_commas(declarators) {
-                let name = clean_name(declarator);
-                if is_ident(&name) {
-                    names.insert(name);
+            if is_int_ty(ty) {
+                for declarator in split_top_level_commas(declarators) {
+                    let name = clean_name(declarator);
+                    if is_ident(&name) {
+                        record_int!(&name);
+                    }
+                }
+            } else if is_known_ty(ty) {
+                for declarator in split_top_level_commas(declarators) {
+                    let name = clean_name(declarator);
+                    if is_ident(&name) {
+                        record_nonint!(&name);
+                    }
                 }
             }
         }
@@ -1039,11 +1080,13 @@ fn declared_integer_names(src: &str) -> HashSet<String> {
                     };
                     if is_known_ty(first) {
                         inherited_is_int = Some(is_int_ty(first));
-                        if is_int_ty(first) {
-                            if let Some(name_tok) = parts.next() {
-                                let name = clean_name(name_tok);
-                                if is_ident(&name) {
-                                    names.insert(name);
+                        if let Some(name_tok) = parts.next() {
+                            let name = clean_name(name_tok);
+                            if is_ident(&name) {
+                                if is_int_ty(first) {
+                                    record_int!(&name);
+                                } else {
+                                    record_nonint!(&name);
                                 }
                             }
                         }
@@ -1052,7 +1095,12 @@ fn declared_integer_names(src: &str) -> HashSet<String> {
                     if inherited_is_int == Some(true) {
                         let name = clean_name(first);
                         if is_ident(&name) {
-                            names.insert(name);
+                            record_int!(&name);
+                        }
+                    } else if inherited_is_int == Some(false) {
+                        let name = clean_name(first);
+                        if is_ident(&name) {
+                            record_nonint!(&name);
                         }
                     }
                 }
@@ -1380,9 +1428,12 @@ fn widening_rhs_width_depth(
             .next_back()
             .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == ')' || c == ']');
         if before_ok
-            && (2..=4).contains(&swizzle.len())
+            && (1..=4).contains(&swizzle.len())
             && swizzle.chars().all(|c| "xyzwrgba".contains(c))
         {
+            // Length 1 (`arr[i].x`, `getPos().x`) is a scalar component:
+            // the old 2..=4 range let it fall through to the width-2
+            // fallback below and wrapped it in a 3-component `vec4(...)`.
             return Some(swizzle.len());
         }
     }
@@ -1491,6 +1542,31 @@ fn widening_rhs_width_depth(
                 }
                 return Some(fn_returns.get(name).copied().unwrap_or(4));
             }
+        }
+    }
+    // Indexing a call/group result (`getPos()[0]`, `(expr)[i]`): the
+    // trailing index selects one component of the result vector, so the
+    // width is scalar — the bare-call check above misses it (its `)`
+    // does not end the RHS) and the width-2 fallback wrapped it in a
+    // 3-component `vec4(...)`. Ident-base indexing was resolved earlier
+    // (array element vs vector component via `array_dims`).
+    if rhs.ends_with(']') {
+        let bytes = rhs.as_bytes();
+        let mut end = rhs.len();
+        let mut stripped_any = false;
+        loop {
+            let trimmed = rhs[..end].trim_end();
+            if !trimmed.ends_with(']') {
+                break;
+            }
+            let Some(open) = matching_open_before(bytes, trimmed.len() - 1, b'[', b']') else {
+                break;
+            };
+            end = open;
+            stripped_any = true;
+        }
+        if stripped_any && rhs[..end].trim_end().ends_with(')') {
+            return Some(1);
         }
     }
     Some(2)
@@ -1857,7 +1933,47 @@ fn widen_narrow_binary_operand_depth(
                 break;
             };
             let inner = &expr[open + 1..close];
-            if let Some(changed) = widen_narrow_binary_operand_depth(
+            // A call interior is recursed per argument (split at top-level
+            // commas): recursing the whole interior as one expression let
+            // the root-operator split run across an argument boundary
+            // (`f(v_X + uv, s)` widened `uv, s` together; `f(a, v_X + uv)`
+            // widened nothing usable).
+            let is_call = open_ch == b'('
+                && expr[..open]
+                    .trim_end()
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+            if is_call {
+                let args = split_top_level_commas(inner);
+                let mut changed_args: Vec<String> = Vec::with_capacity(args.len());
+                let mut any = false;
+                for arg in &args {
+                    let trimmed = arg.trim();
+                    match widen_narrow_binary_operand_depth(
+                        trimmed,
+                        var_name,
+                        widths,
+                        array_dims,
+                        fn_returns,
+                        depth + 1,
+                    ) {
+                        Some(changed) => {
+                            any = true;
+                            changed_args.push(changed);
+                        }
+                        None => changed_args.push(trimmed.to_string()),
+                    }
+                }
+                if any {
+                    return Some(format!(
+                        "{}{}{}",
+                        &expr[..=open],
+                        changed_args.join(", "),
+                        &expr[close..]
+                    ));
+                }
+            } else if let Some(changed) = widen_narrow_binary_operand_depth(
                 inner,
                 var_name,
                 widths,
@@ -2642,8 +2758,14 @@ fn innermost_call_total_args(src: &str, at: usize) -> Option<usize> {
 }
 
 /// Width of a vector constructor spelling (`vec4`, `CAST3`, …), if exact.
+/// Sampling builtins (`texture`, `tex2D`, …) return vec4, so a texcoord
+/// next to one must not truncate (the neighbour width is 4, not unknown).
 fn texcoord_ctor_width(word: &str) -> Option<usize> {
     match word {
+        "texture" | "texture2D" | "textureProj" | "textureLod" | "textureProjLod"
+        | "textureGrad" | "textureProjGrad" | "tex2D" | "tex2DLod" | "tex2DProj" | "tex2DGrad" => {
+            Some(4)
+        }
         "vec2" | "float2" | "int2" | "uint2" | "bool2" | "ivec2" | "uvec2" | "bvec2" | "CAST2" => {
             Some(2)
         }
@@ -2659,9 +2781,15 @@ fn texcoord_ctor_width(word: &str) -> Option<usize> {
 
 /// Known width of the factor at the start of `s` (the operand after an
 /// operator): constructor, declared identifier (swizzle/index suffixes
-/// applied), grouping parens recursed, numeric literal = 1. Calls and
-/// unknown shapes yield `None`.
-fn texcoord_right_operand_width(s: &str, widths: &HashMap<String, usize>) -> Option<usize> {
+/// applied), grouping parens recursed, numeric literal = 1. Calls take
+/// their width from the constructor/builtin table or the shader's own
+/// declared function return widths (`fn_returns`); unknown shapes yield
+/// `None`.
+fn texcoord_right_operand_width(
+    s: &str,
+    widths: &HashMap<String, usize>,
+    fn_returns: &HashMap<String, usize>,
+) -> Option<usize> {
     let mut t = s.trim_start();
     loop {
         if let Some(rest) = t
@@ -2683,7 +2811,7 @@ fn texcoord_right_operand_width(s: &str, widths: &HashMap<String, usize>) -> Opt
     }
     if bytes[0] == b'(' {
         let close = matching_close_after(bytes, 0, b'(', b')')?;
-        let inner_w = texcoord_right_operand_width(&t[1..close], widths);
+        let inner_w = texcoord_right_operand_width(&t[1..close], widths, fn_returns);
         let rest = t[close + 1..].trim_start();
         if let Some(sw) = rest.strip_prefix('.') {
             let run = sw.chars().take_while(|c| "xyzwrgba".contains(*c)).count();
@@ -2703,7 +2831,7 @@ fn texcoord_right_operand_width(s: &str, widths: &HashMap<String, usize>) -> Opt
     let word = &t[..end];
     let rest = t[end..].trim_start();
     if rest.starts_with('(') {
-        return texcoord_ctor_width(word);
+        return texcoord_ctor_width(word).or_else(|| fn_returns.get(word).copied());
     }
     if let Some(sw) = rest.strip_prefix('.') {
         let run = sw.chars().take_while(|c| "xyzwrgba".contains(*c)).count();
@@ -2718,7 +2846,11 @@ fn texcoord_right_operand_width(s: &str, widths: &HashMap<String, usize>) -> Opt
 
 /// Known width of the factor at the end of `s` (the operand before an
 /// operator); see [`texcoord_right_operand_width`].
-fn texcoord_left_operand_width(s: &str, widths: &HashMap<String, usize>) -> Option<usize> {
+fn texcoord_left_operand_width(
+    s: &str,
+    widths: &HashMap<String, usize>,
+    fn_returns: &HashMap<String, usize>,
+) -> Option<usize> {
     let t = s.trim_end();
     if t.is_empty() {
         return None;
@@ -2738,9 +2870,9 @@ fn texcoord_left_operand_width(s: &str, widths: &HashMap<String, usize>) -> Opti
         }
         let word = &before[start..];
         if word.is_empty() {
-            return texcoord_left_operand_width(&t[open + 1..t.len() - 1], widths);
+            return texcoord_left_operand_width(&t[open + 1..t.len() - 1], widths, fn_returns);
         }
-        return texcoord_ctor_width(word);
+        return texcoord_ctor_width(word).or_else(|| fn_returns.get(word).copied());
     }
     if last == b']' {
         let open = matching_open_before(bytes, bytes.len() - 1, b'[', b']')?;
@@ -2790,6 +2922,10 @@ fn truncate_arithmetic_texcoord(src: &str) -> String {
     // texcoord passed to a narrower parameter (`vec2 uvOf(vec2 uv)`).
     let param_widths = declared_function_param_widths(src);
     let tex_widths = declared_vector_widths(src);
+    // Declared helper return widths, so a call neighbour (`helper(...)`
+    // returning vec4) counts at its real width in the neighbour checks
+    // below instead of reading as unknown (which truncated beside it).
+    let fn_returns = declared_function_return_widths(src);
     let mut out = String::with_capacity(src.len() + 16);
     // Processed text of all previous lines: a sampling call split across lines
     // (`texture(t,\n v_TexCoord)`) must still see its enclosing call (and the
@@ -2942,6 +3078,7 @@ fn truncate_arithmetic_texcoord(src: &str) -> String {
                         texcoord_right_operand_width(
                             &after_trim[next_op.map_or(0, char::len_utf8)..],
                             &tex_widths,
+                            &fn_returns,
                         )
                     } else {
                         None
@@ -2949,9 +3086,9 @@ fn truncate_arithmetic_texcoord(src: &str) -> String {
                     let prev_is_op = matches!(prev, Some('*' | '/' | '+' | '-' | '%'));
                     let left_w = if prev_is_op {
                         let b = before.trim_end();
-                        b.len()
-                            .checked_sub(1)
-                            .and_then(|end| texcoord_left_operand_width(&b[..end], &tex_widths))
+                        b.len().checked_sub(1).and_then(|end| {
+                            texcoord_left_operand_width(&b[..end], &tex_widths, &fn_returns)
+                        })
                     } else {
                         None
                     };
@@ -3061,13 +3198,15 @@ fn truncate_arithmetic_texcoord(src: &str) -> String {
                     .iter()
                     .find_map(|op| lhs_text.strip_suffix(op))
                     .unwrap_or(lhs_text);
-                if let Some(w) = texcoord_left_operand_width(base, &tex_widths) {
+                if let Some(w) = texcoord_left_operand_width(base, &tex_widths, &fn_returns) {
                     other_widths.push(w);
                 }
             } else if prev.is_some_and(is_op) {
                 let b = before.trim_end();
                 if b.len() > 1 {
-                    if let Some(w) = texcoord_left_operand_width(&b[..b.len() - 1], &tex_widths) {
+                    if let Some(w) =
+                        texcoord_left_operand_width(&b[..b.len() - 1], &tex_widths, &fn_returns)
+                    {
                         other_widths.push(w);
                     }
                 }
@@ -3077,7 +3216,7 @@ fn truncate_arithmetic_texcoord(src: &str) -> String {
                 if let Some(rest) = a.strip_prefix(|c: char| {
                     c == '*' || c == '/' || c == '+' || c == '-' || c == '%'
                 }) {
-                    if let Some(w) = texcoord_right_operand_width(rest, &tex_widths) {
+                    if let Some(w) = texcoord_right_operand_width(rest, &tex_widths, &fn_returns) {
                         other_widths.push(w);
                     }
                 }
@@ -4197,6 +4336,42 @@ fn convert_plain_scalar_statement(
             .unwrap_or(0);
         let stmt = &segment[boundary..];
         let stripped = crate::shader_compat::strip_braceless_prefix(stmt);
+        // `case <expr>:` / `default:` labels are statements too: strip the
+        // label (through its top-level `:`) or the label text becomes the
+        // LHS (`case 0: x`) and the conversion below never fires. The
+        // stripped slice already advances past the label, so the
+        // `core_start` computation below (segment prefix length) and the
+        // verbatim re-emission of `segment[..core_start]` keep the label.
+        let stripped = {
+            let word_end = stripped
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(stripped.len());
+            if matches!(&stripped[..word_end], "case" | "default") {
+                let bytes = stripped.as_bytes();
+                let (mut depth, mut colon) = (0i32, None);
+                for (i, &b) in bytes.iter().enumerate().skip(word_end) {
+                    match b {
+                        b'(' | b'[' | b'{' => depth += 1,
+                        b')' | b']' | b'}' => depth -= 1,
+                        b':' if depth <= 0 => {
+                            colon = Some(i + 1);
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                match colon {
+                    Some(end) => {
+                        let rest = &stripped[end..];
+                        let skip = rest.len() - rest.trim_start().len();
+                        &stripped[end + skip..]
+                    }
+                    None => stripped,
+                }
+            } else {
+                stripped
+            }
+        };
         let core_start = boundary + (stmt.len() - stripped.len());
         let core = stripped.trim();
         // Return type for THIS segment's statement: a joined chunk can
@@ -6651,7 +6826,51 @@ fn upgrade_to_naga_glsl450(
         let mut in_main_signature = false;
 
         let mut attr_loc = 0u32;
-        for line in src.lines() {
+        let src_lines: Vec<&str> = src.lines().collect();
+        let mut line_idx = 0usize;
+        while line_idx < src_lines.len() {
+            // Grouped varying declarations split after a comma across
+            // lines (`varying vec4 a,\n b;`): accumulate the continuation
+            // lines (comments stripped per line) until the terminating
+            // `;`, so every declarator gets its layout line instead of
+            // the tail leaking into the body as a bare `b;`.
+            let mut line_owned: Option<String> = None;
+            {
+                let first = src_lines[line_idx].trim();
+                let first_code = first.split("//").next().unwrap_or(first).trim();
+                let is_varying_start = parse_varying_decl(first_code).is_some()
+                    || strip_qualifier_words(
+                        first_code,
+                        &[
+                            "highp",
+                            "mediump",
+                            "lowp",
+                            "flat",
+                            "smooth",
+                            "centroid",
+                            "noperspective",
+                            "sample",
+                        ],
+                    )
+                    .strip_prefix("varying")
+                    .is_some_and(|rest| rest.starts_with(char::is_whitespace));
+                if is_varying_start && !first_code.contains(';') && first_code.ends_with(',') {
+                    let mut acc = first_code.to_string();
+                    let mut j = line_idx + 1;
+                    while j < src_lines.len() && !acc.contains(';') {
+                        let cont = src_lines[j].trim();
+                        let cont_code = cont.split("//").next().unwrap_or(cont).trim();
+                        acc.push(' ');
+                        acc.push_str(cont_code);
+                        j += 1;
+                    }
+                    line_owned = Some(acc);
+                    line_idx = j;
+                } else {
+                    line_idx += 1;
+                }
+            }
+            let line = line_owned.as_deref().unwrap_or(src_lines[line_idx - 1]);
             let t = line.trim();
             if t.starts_with("#version")
                 || t == "#define attribute in"
@@ -7937,5 +8156,75 @@ mod compat_tests {
             src.matches('\n').count(),
             "{out}"
         );
+    }
+
+    #[test]
+    fn round16_linked_scalar_postfix_split_assignments_and_call_args() {
+        let vert = |rhs: &str| {
+            format!(
+                "varying vec2 v_X;\nvec4 getPos() {{ return vec4(0.0); }}\nvoid main() {{ vec4 arr[4]; v_X = {rhs}; }}"
+            )
+        };
+        let frag = "varying vec4 v_X;\nvoid main() { }\n";
+        // Scalar LHS postfixes take three fillers, not two.
+        let out = apply_linked_varying_compatibility(&vert("arr[i].x"), frag);
+        assert!(
+            out.contains("v_X = vec4(arr[i].x, 0.0, 0.0, 1.0);"),
+            "{out}"
+        );
+        let out = apply_linked_varying_compatibility(&vert("getPos()[0]"), frag);
+        assert!(
+            out.contains("v_X = vec4(getPos()[0], 0.0, 0.0, 1.0);"),
+            "{out}"
+        );
+        // Split-after-`=` assignment converts as one logical line.
+        let vert_split = "varying vec2 v_X;\nvoid main() { v_X =\n  vec2(1.0); }";
+        let out = apply_linked_varying_compatibility(vert_split, frag);
+        assert!(out.contains("v_X = vec4(vec2(1.0), 0.0, 1.0);"), "{out}");
+        // Binary narrowing is per call argument, never across commas.
+        let out = apply_linked_varying_compatibility(&vert("g(v_X + uv, s)"), frag);
+        assert!(out.contains("g(v_X + vec4(uv, 0.0, 0.0), s)"), "{out}");
+        let out = apply_linked_varying_compatibility(&vert("g(a, v_X + uv)"), frag);
+        assert!(out.contains("g(a, v_X + vec4(uv, 0.0, 0.0))"), "{out}");
+        // Shadow conflicts drop the name in both collectors: a plain
+        // declaration after an array drops its array shape, and a
+        // non-integer declaration drops an integer name.
+        assert!(!declared_array_names("vec4 a[4];\nfloat a;\n").contains_key("a"));
+        assert!(declared_array_names("vec4 a[4];\n").contains_key("a"));
+        assert!(!declared_integer_names("int x;\nfloat x;\n").contains("x"));
+        assert!(declared_integer_names("int x;\n").contains("x"));
+    }
+
+    #[test]
+    fn round16_texcoord_call_neighbours_and_case_labels_and_grouped_varying() {
+        // Call neighbours count at their real width: texture() and a
+        // declared vec4 helper suppress the truncation.
+        let frag = "varying vec4 v_TexCoord;\nuniform sampler2D t;\nvoid main() { vec4 c = v_TexCoord * texture(t, v_TexCoord.xy); }\n";
+        let out = apply_fragment_texcoord_compatibility(frag);
+        assert!(out.contains("v_TexCoord * texture("), "{out}");
+        let frag = "varying vec4 v_TexCoord;\nvec4 helper(vec2 uv) { return vec4(uv, 0.0, 1.0); }\nvoid main() { vec4 c = v_TexCoord * helper(v_TexCoord.xy); }\n";
+        let out = apply_fragment_texcoord_compatibility(frag);
+        assert!(out.contains("v_TexCoord * helper("), "{out}");
+        // Case/default labels are stripped for plain-assignment cores.
+        let out = apply_scalar_conversion_compatibility(
+            "int x;\nvoid f() { switch (y) { case 0: x = step(a, b); break; default: x = step(a, b); } }",
+        );
+        assert!(out.contains("case 0: x = int(step(a, b));"), "{out}");
+        assert!(out.contains("default: x = int(step(a, b));"), "{out}");
+        // Grouped varying split after a comma converts per declarator.
+        let vert = "varying vec4 v_A,\n    v_B;\nvoid main() {}\n";
+        let frag = "varying vec4 v_A,\n    v_B;\nvoid main() {}\n";
+        let (v450, f450, _, _) = upgrade_to_naga_glsl450(vert, frag);
+        assert!(
+            v450.contains("layout(location = 0) out vec4 v_A;"),
+            "{v450}"
+        );
+        assert!(
+            v450.contains("layout(location = 1) out vec4 v_B;"),
+            "{v450}"
+        );
+        assert!(f450.contains("layout(location = 0) in vec4 v_A;"), "{f450}");
+        assert!(f450.contains("layout(location = 1) in vec4 v_B;"), "{f450}");
+        assert!(!v450.contains("\n    v_B;"), "{v450}");
     }
 }

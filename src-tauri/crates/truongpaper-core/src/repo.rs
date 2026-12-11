@@ -432,8 +432,13 @@ pub fn photo_kept_path(path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-pub fn remove_cached_photo_files(path: &Path) {
-    let _ = try_remove_cached_photo_files(path);
+/// Removes a cached photo's final file and every sibling (see
+/// [`try_remove_cached_photo_files`]). Surfaces the result: `true` only
+/// when the final and every sibling are actually gone, so callers that
+/// already flipped `file_present` can restore the row on `false`
+/// instead of silently orphaning surviving bytes.
+pub fn remove_cached_photo_files(path: &Path) -> bool {
+    try_remove_cached_photo_files(path)
 }
 
 /// All kept-replacement siblings of a cached final file: the canonical
@@ -506,7 +511,8 @@ pub fn try_remove_cached_photo_files(path: &Path) -> bool {
     !siblings.iter().any(|sibling| sibling.exists())
 }
 
-/// Total bytes of derived preview thumbnails (`*.preview-v1.jpg`) belonging
+/// Total bytes of derived preview sidecars (`*.preview-v1.jpg` plus the
+/// `.fp` fingerprint beside it) belonging
 /// to *non-favorite, present* cache rows, counted toward the cache budget
 /// like kept replacements: they are real disk bytes the DB rows never
 /// account for, and eviction (`try_remove_cached_photo_files`) deletes them
@@ -526,10 +532,26 @@ fn preview_files_bytes(conn: &Connection, app_data_dir: &Path) -> CoreResult<u64
         .collect::<Result<Vec<_>, _>>()?;
     let mut total = 0u64;
     for rel_path in paths {
-        let preview = photo_preview_path(&app_data_dir.join(rel_path));
-        total = total.saturating_add(std::fs::metadata(preview).map(|m| m.len()).unwrap_or(0));
+        let full = app_data_dir.join(rel_path);
+        total = total.saturating_add(preview_sidecar_bytes(&full));
     }
     Ok(total)
+}
+
+/// Bytes of a final file's derived sidecars that eviction deletes with
+/// it: the preview thumbnail plus its `.fp` fingerprint sidecar. Both
+/// hold real disk bytes no DB row accounts for, so the budget total and
+/// the per-eviction credit must include both or they squat outside the
+/// budget (the `.fp` is small but permanent).
+fn preview_sidecar_bytes(full_path: &Path) -> u64 {
+    std::fs::metadata(photo_preview_path(full_path))
+        .map(|m| m.len())
+        .unwrap_or(0)
+        .saturating_add(
+            std::fs::metadata(photo_preview_fingerprint_path(full_path))
+                .map(|m| m.len())
+                .unwrap_or(0),
+        )
 }
 
 /// Kept-replacement bytes per final file for `rel_paths`, from a single
@@ -650,7 +672,19 @@ pub fn upsert_cached_photo(conn: &Connection, photo: &NewCachedPhoto) -> CoreRes
     )?;
     let mut pending: Vec<String> = get_setting(&tx, SETTING_PENDING_FAVORITES)?.unwrap_or_default();
     if let Some(at) = pending.iter().position(|id| *id == photo.id) {
-        set_favorite(&tx, &photo.id, true)?;
+        // A blacklist landing since the pending favorite was recorded
+        // wins over the consume: never favorite a blacklisted row (the
+        // row above just (re)inserted it present). The pending id is
+        // still consumed so it cannot linger and fire on a later
+        // download either.
+        let blacklisted: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM photos_blacklist WHERE photo_id = ?1)",
+            params![photo.id],
+            |r| r.get(0),
+        )?;
+        if !blacklisted {
+            set_favorite(&tx, &photo.id, true)?;
+        }
         pending.swap_remove(at);
         set_setting(&tx, SETTING_PENDING_FAVORITES, &pending)?;
     }
@@ -683,6 +717,14 @@ pub fn restore_favorites(conn: &Connection, photo_ids: &[String]) -> CoreResult<
             |r| r.get(0),
         )?;
         if blacklisted {
+            // Purge any pending id recorded before the blacklist landed:
+            // leaving it would let a later download consume it into a
+            // favorite (the upsert recheck is the backstop, not the
+            // primary cleanup).
+            if let Some(at) = pending.iter().position(|id| id == photo_id) {
+                pending.swap_remove(at);
+                pending_dirty = true;
+            }
             continue;
         }
         let updated = tx.execute(
@@ -1464,10 +1506,10 @@ pub fn plan_cache_eviction(
 
 /// [`plan_cache_eviction`] excluding `excluded_ids` from selection (their
 /// bytes still count toward the budget total — they are on disk — but
-/// they are never chosen again). The unlocked evictor re-plans with the
-/// ids whose removal already failed (or that turned out unclaimable)
-/// excluded, so selection continues past them within the same call
-/// instead of stopping short of the budget.
+/// they are never chosen again). Both evictors re-plan with the ids whose
+/// removal already failed (or that turned out unclaimable) excluded, so
+/// selection continues past them within the same call instead of
+/// stopping short of the budget.
 fn plan_cache_eviction_excluding(
     conn: &Connection,
     app_data_dir: &Path,
@@ -1531,9 +1573,7 @@ fn plan_cache_eviction_excluding(
         // all of their bytes count toward what this eviction frees. Kept
         // bytes come from the plan's single batched scan above.
         let kept_bytes: u64 = kept_bytes_by_path.get(&full_path).copied().unwrap_or(0);
-        let preview_bytes = std::fs::metadata(photo_preview_path(&full_path))
-            .map(|m| m.len())
-            .unwrap_or(0);
+        let preview_bytes = preview_sidecar_bytes(&full_path);
         selected.push((id, full_path));
         bytes_to_free = bytes_to_free
             .saturating_sub(file_bytes)
@@ -1562,28 +1602,54 @@ pub fn evict_old_cached_files_preserving_history(
     max_cache_bytes: u64,
     currently_displayed_ids: &[String],
 ) -> CoreResult<Vec<String>> {
-    let plan = plan_cache_eviction(
-        conn,
-        app_data_dir,
-        incoming_bytes,
-        max_cache_bytes,
-        currently_displayed_ids,
-    )?;
-    let mut evicted = Vec::with_capacity(plan.len());
-    for (id, path) in plan {
-        // Only mark the row gone when the file actually went: a removal that
-        // failed (locked file) leaves `file_present = 1` truthful, and the
-        // photo stays evictable on a later pass instead of leaving an orphan
-        // file no row accounts for.
-        if !try_remove_cached_photo_files(&path) {
-            tracing::warn!(
-                "photo cache eviction could not remove {}; leaving its row present",
-                path.display()
-            );
-            continue;
+    // Re-plan past failures within this same call, like the unlocked
+    // evictor: ids whose removal failed are excluded from the next plan
+    // so selection continues to later candidates until the budget is
+    // met or candidates are exhausted — instead of under-freeing by
+    // exactly the failed candidate's bytes.
+    let mut excluded_ids: Vec<String> = Vec::new();
+    let mut evicted: Vec<String> = Vec::new();
+    loop {
+        let plan = plan_cache_eviction_excluding(
+            conn,
+            app_data_dir,
+            incoming_bytes,
+            max_cache_bytes,
+            currently_displayed_ids,
+            &excluded_ids,
+        )?;
+        if plan.is_empty() {
+            break;
         }
-        mark_file_evicted(conn, &id)?;
-        evicted.push(id);
+        for (id, path) in plan {
+            // Only mark the row gone when the final file actually went:
+            // a removal that failed with the final still present (locked
+            // file) leaves `file_present = 1` truthful, and the photo
+            // stays evictable on a later pass instead of leaving an
+            // orphan file no row accounts for. A failure with the final
+            // already gone (only a sibling survived) marks it gone too —
+            // the row must not claim a deleted final is present.
+            if !try_remove_cached_photo_files(&path) {
+                if path.exists() {
+                    tracing::warn!(
+                        "photo cache eviction could not remove {}; leaving its row present",
+                        path.display()
+                    );
+                    excluded_ids.push(id);
+                    continue;
+                }
+                tracing::warn!(
+                    "photo cache eviction removed {} but a sibling survived; marking its row evicted",
+                    path.display()
+                );
+                mark_file_evicted(conn, &id)?;
+                excluded_ids.push(id.clone());
+                evicted.push(id);
+                continue;
+            }
+            mark_file_evicted(conn, &id)?;
+            evicted.push(id);
+        }
     }
     Ok(evicted)
 }
@@ -1648,7 +1714,7 @@ pub fn evict_old_cached_files_preserving_history_unlocked(
                 // `file_present = 0` after a successful removal only.
                 if try_remove_cached_photo_files(&path) {
                     evicted.push(id);
-                } else {
+                } else if path.exists() {
                     tracing::warn!(
                         "photo cache eviction could not remove {}; restoring its row to present",
                         path.display()
@@ -1657,14 +1723,31 @@ pub fn evict_old_cached_files_preserving_history_unlocked(
                     // as the flip: a blacklist landing while the removal was
                     // attempted outside the lock also leaves `file_present = 0`,
                     // and restoring it would resurrect a blacklisted row as
-                    // present (and evictable) again.
+                    // present (and evictable) again. The final-file stat is
+                    // rechecked under the same lock: a sibling-only failure
+                    // (final deleted, preview/kept survived) must not flip
+                    // the row back to present — it would claim a deleted
+                    // final file is on disk.
                     let conn = db.lock();
-                    let _ = conn.execute(
+                    if path.exists() {
+                        let _ = conn.execute(
                     "UPDATE photos_cache SET file_present = 1 WHERE id = ?1 AND file_present = 0 \
                      AND NOT EXISTS (SELECT 1 FROM photos_blacklist WHERE photo_id = ?1)",
                     params![id],
                 );
+                    }
                     excluded_ids.push(id);
+                } else {
+                    // The final file is actually gone (only a sibling
+                    // survived the removal): the claim's `file_present = 0`
+                    // already tells the truth, so keep it and count the id
+                    // evicted rather than resurrecting the row as present.
+                    tracing::warn!(
+                        "photo cache eviction removed {} but a sibling survived; leaving its row evicted",
+                        path.display()
+                    );
+                    excluded_ids.push(id.clone());
+                    evicted.push(id);
                 }
             } else {
                 // Favorited/displayed/blacklisted since the plan (or otherwise
@@ -1738,6 +1821,14 @@ pub fn blacklist_photo(
         "UPDATE photos_cache SET file_present = 0, is_favorite = 0 WHERE id = ?1",
         params![photo_id],
     )?;
+    // Purge any pending favorite for this id in the same transaction:
+    // a later download of the blacklisted photo must not consume it
+    // into a favorite.
+    let mut pending: Vec<String> = get_setting(&tx, SETTING_PENDING_FAVORITES)?.unwrap_or_default();
+    if let Some(at) = pending.iter().position(|id| id == photo_id) {
+        pending.swap_remove(at);
+        set_setting(&tx, SETTING_PENDING_FAVORITES, &pending)?;
+    }
     tx.commit()?;
     Ok(abs_path)
 }
@@ -2523,6 +2614,123 @@ mod tests {
             get_cached_photo(&conn, "c").unwrap().unwrap().file_present,
             "budget met after b: c stays"
         );
+    }
+
+    #[test]
+    fn locked_eviction_continues_past_a_failed_removal_in_the_same_call() {
+        let mut conn = db();
+        let dir = TempDir::new();
+        for (i, id) in ["a", "b", "c"].iter().enumerate() {
+            add(&conn, &dir, &photo(id, "s", 1, 1, 100, i as i64));
+            mark_photo_shown(&mut conn, id).unwrap();
+        }
+        for (id, shown_at) in [("a", 1), ("b", 2), ("c", 3)] {
+            conn.execute(
+                "UPDATE photos_cache SET last_shown_at = ?1 WHERE id = ?2",
+                params![shown_at, id],
+            )
+            .unwrap();
+        }
+        // The oldest candidate's removal fails (final path is a directory).
+        // The first plan picks only "a" (300 bytes against a 200 budget);
+        // the same call must re-plan past it and evict "b" instead.
+        let a_path = dir.0.join("wallpapers/photos/a.jpg");
+        std::fs::remove_file(&a_path).unwrap();
+        std::fs::create_dir(&a_path).unwrap();
+        let evicted =
+            evict_old_cached_files_preserving_history(&conn, &dir.0, 0, 200, &[]).unwrap();
+        assert_eq!(evicted, vec!["b".to_string()]);
+        assert!(
+            get_cached_photo(&conn, "a").unwrap().unwrap().file_present,
+            "failed removal leaves the row present"
+        );
+        assert!(
+            !get_cached_photo(&conn, "b").unwrap().unwrap().file_present,
+            "the replacement candidate was evicted"
+        );
+        assert!(
+            get_cached_photo(&conn, "c").unwrap().unwrap().file_present,
+            "budget met after b: c stays"
+        );
+    }
+
+    #[test]
+    fn unlocked_eviction_sibling_failure_does_not_resurrect_the_row() {
+        let mut conn = db();
+        let dir = TempDir::new();
+        add(&conn, &dir, &photo("a", "s", 1, 1, 100, 0));
+        mark_photo_shown(&mut conn, "a").unwrap();
+        // The final file is removable but its preview path is a
+        // directory: removal surfaces false with the final actually
+        // gone. The claimed row must stay evicted, not flip back to
+        // present claiming a deleted final.
+        let final_path = dir.0.join("wallpapers/photos/a.jpg");
+        std::fs::create_dir(photo_preview_path(&final_path)).unwrap();
+        let shared = Arc::new(Mutex::new(conn));
+        let evicted =
+            evict_old_cached_files_preserving_history_unlocked(&shared, &dir.0, 0, 0, &[]).unwrap();
+        assert_eq!(evicted, vec!["a".to_string()]);
+        assert!(!final_path.exists(), "the final itself was removed");
+        let conn = shared.lock();
+        assert!(
+            !get_cached_photo(&conn, "a").unwrap().unwrap().file_present,
+            "sibling-only failure keeps the row evicted"
+        );
+    }
+
+    #[test]
+    fn preview_bytes_include_the_fp_sidecar() {
+        let conn = db();
+        let dir = TempDir::new();
+        add(&conn, &dir, &photo("a", "s", 1, 1, 100, 0));
+        add(&conn, &dir, &photo("fav", "s", 1, 1, 100, 1));
+        set_favorite(&conn, "fav", true).unwrap();
+        let photos = dir.0.join("wallpapers/photos");
+        for id in ["a", "fav"] {
+            let final_path = photos.join(format!("{id}.jpg"));
+            std::fs::write(photo_preview_path(&final_path), vec![0u8; 10]).unwrap();
+            std::fs::write(photo_preview_fingerprint_path(&final_path), vec![0u8; 7]).unwrap();
+        }
+        // Only the non-favorite row's preview + .fp count (10 + 7).
+        assert_eq!(preview_files_bytes(&conn, &dir.0).unwrap(), 17);
+    }
+
+    #[test]
+    fn blacklist_purges_pending_favorites_and_upsert_rechecks_the_blacklist() {
+        let conn = db();
+        let dir = TempDir::new();
+        let pending = |conn: &Connection| -> Vec<String> {
+            get_setting(conn, SETTING_PENDING_FAVORITES)
+                .ok()
+                .flatten()
+                .unwrap_or_default()
+        };
+        // A pending favorite for a not-yet-downloaded photo.
+        restore_favorites(&conn, &["pend".to_string()]).unwrap();
+        assert_eq!(pending(&conn), vec!["pend".to_string()]);
+        // Blacklisting purges the pending id in the same transaction.
+        blacklist_photo(&conn, &dir.0, "pend").unwrap();
+        assert!(pending(&conn).is_empty(), "blacklist purges pending");
+        // A restore naming the blacklisted id purges (never re-adds) it.
+        set_setting(&conn, SETTING_PENDING_FAVORITES, &vec!["pend".to_string()]).unwrap();
+        restore_favorites(&conn, &["pend".to_string()]).unwrap();
+        assert!(
+            pending(&conn).is_empty(),
+            "restore purges blacklisted pending"
+        );
+        // Even a pending id that slipped back in is rechecked at
+        // consume time: the download lands present but not favorite,
+        // and the pending id is consumed.
+        set_setting(&conn, SETTING_PENDING_FAVORITES, &vec!["pend".to_string()]).unwrap();
+        upsert_cached_photo(&conn, &photo("pend", "s", 1, 1, 10, 2)).unwrap();
+        assert!(
+            !get_cached_photo(&conn, "pend")
+                .unwrap()
+                .unwrap()
+                .is_favorite,
+            "blacklisted download stays unfavorited"
+        );
+        assert!(pending(&conn).is_empty(), "pending id consumed");
     }
 
     #[test]

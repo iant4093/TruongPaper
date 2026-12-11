@@ -179,25 +179,38 @@ fn compat_fold(c: char) -> Option<char> {
         | 0x33DE
         | 0x33DF
         // Remaining solidus skeletons (UTS #39 single-codepoint '/'
-        // skeletons that are punctuation/symbols, not letters/radicals):
-        // Philippine punctuation, caret insertion point, box diagonal,
-        // mathematical rising diagonal, big solidus, musical notation
-        // symbol, vertical kana repeat upper half, fullwidth solidus.
+        // skeletons): Philippine punctuation, caret insertion point, box
+        // diagonal, mathematical rising diagonal, big solidus, musical
+        // notation symbol, vertical kana repeat upper half, fullwidth and
+        // halfwidth solidus, plus the remaining confusables.txt entries
+        // whose skeleton is exactly '/' (2CC6/2CC7, 2F03, 30CE, 31D2/31D3,
+        // 4E3F) and 29F6, whose skeleton is '/' + combining macron (the
+        // folded segment still carries the hidden separator).
         | 0x1735
         | 0x2041
         | 0x2571
         | 0x27CB
+        | 0x29F6
         | 0x29F8
         | 0x1D23A
         | 0x3033
-        | 0xFF0F => '/',
+        | 0x2CC6
+        | 0x2CC7
+        | 0x2F03
+        | 0x30CE
+        | 0x31D2
+        | 0x31D3
+        | 0x4E3F
+        | 0xFF0F
+        | 0xFF89 => '/',
         // Reverse-solidus skeletons (UTS #39 single-codepoint '\\'
-        // skeletons, punctuation/symbols): set minus, box back-diagonal,
-        // mathematical falling diagonal, reverse solidus operator, big
-        // reverse solidus, musical notation symbols, small/fullwidth
-        // reverse solidus.
-        0x2216 | 0x2572 | 0x27CD | 0x29F5 | 0x29F9 | 0xFE68 | 0xFF3C | 0x1D20F
-        | 0x1D23B => '\\',
+        // skeletons): set minus, box back-diagonal, mathematical falling
+        // diagonal, reverse solidus operator, big reverse solidus,
+        // musical notation symbols, small/fullwidth reverse solidus, plus
+        // the remaining confusables.txt entries whose skeleton is exactly
+        // '\\' (2F02, 31D4, 4E36).
+        0x2216 | 0x2572 | 0x27CD | 0x29F5 | 0x29F9 | 0x2F02 | 0x31D4 | 0x4E36 | 0xFE68
+        | 0xFF3C | 0x1D20F | 0x1D23B => '\\',
         // Tilde skeletons (UTS #39 single-codepoint '~' skeletons):
         // swung dash, wave dash, small tilde, Greek perispomeni, fullwidth
         // tilde, tilde operator.
@@ -239,12 +252,20 @@ fn compat_fold(c: char) -> Option<char> {
         0x1FBF0..=0x1FBF9 => char::from_digit(cp - 0x1FBF0, 10)?,
         // Small low-line forms fold to `_` (ﹳ/ﹴ/﹎/﹏, joining FE4D in
         // the callers' explicit arms), plus the UTS #39 low-line skeletons
-        // Arabic tatweel (U+0640) and NKO lajanyalan (U+07FA).
-        0xFE33 | 0xFE34 | 0xFE4D | 0xFE4E | 0xFE4F | 0x0640 | 0x07FA => '_',
+        // Arabic tatweel (U+0640), NKO lajanyalan (U+07FA), fullwidth low
+        // line (FF3F) and the Egyptian hieroglyph skeleton (U+145C1).
+        0xFE33 | 0xFE34 | 0xFE4D | 0xFE4E | 0xFE4F | 0x0640 | 0x07FA | 0xFF3F | 0x145C1 => '_',
+        // Dollar skeletons (UTS #39): Armenian dram sign (0586) and the
+        // small dollar sign (FE69); fullwidth forms ride the FF01–FF5E
+        // arms in the callers.
+        0x0586 | 0xFE69 => '$',
         // Comma forms fold to ASCII `,`: vertical/small commas and the
         // ideographic commas (FE11/FE51/U+3001/U+FF64) that DOS layers
-        // treat as comma junk.
-        0xFE10 | 0xFE50 | 0xFE11 | 0xFE51 | 0x3001 | 0xFF64 => ',',
+        // treat as comma junk, plus the remaining UTS #39 comma skeletons
+        // (cedilla 00B8, Arabic marks 060D/066B, low-9 quote 201A, 2E12,
+        // A4F9, 16F53; fullwidth FF0C rides the callers' FF arms).
+        0xFE10 | 0xFE50 | 0xFE11 | 0xFE51 | 0x3001 | 0xFF64 | 0x00B8 | 0x060D | 0x066B | 0x201A
+        | 0x2E12 | 0xA4F9 | 0x16F53 | 0xFF0C => ',',
         // Vertical ideographic full stop folds to `.`.
         0xFE12 => '.',
         _ => match c {
@@ -436,6 +457,12 @@ fn compat_fold_str(c: char) -> Option<String> {
         '\u{2101}' => "a/s",
         '\u{2105}' => "c/o",
         '\u{2106}' => "c/u",
+        // Multi-solidus skeletons (UTS #39): triple/double solidus and
+        // double reverse-solidus operators fold to the repeated separator.
+        '\u{2AFB}' => "///",
+        '\u{2AFD}' => "//",
+        '\u{244A}' => "\\\\",
+        '\u{2CF9}' => "\\\\",
         // Double-colon-equal folds to the colon pair: a folded segment
         // carrying it is an ADS-style colon segment.
         '\u{2A74}' => "::",
@@ -663,10 +690,39 @@ pub fn fold_str(s: &str) -> String {
             | '\u{1393}'
             | '\u{1015B}'
             | '\u{11DD9}'
-            | '\u{A4FD}' => ':'.to_lowercase().collect::<Vec<_>>(),
+            | '\u{A4FD}'
+            // Remaining UTS #39 ':' skeletons (fullwidth rides the FF arm).
+            | '\u{0903}'
+            | '\u{0A83}'
+            | '\u{11002}'
+            | '\u{11082}'
+            | '\u{11182}'
+            | '\u{115BE}'
+            | '\u{116AC}'
+            | '\u{11838}' => ':'.to_lowercase().collect::<Vec<_>>(),
             '\u{FE68}' => '\\'.to_lowercase().collect::<Vec<_>>(),
             '\u{FE4D}' => '_'.to_lowercase().collect::<Vec<_>>(),
-            '\u{FE69}' => '$'.to_lowercase().collect::<Vec<_>>(),
+            // Dollar skeletons: small dollar sign and Armenian dram (0586).
+            '\u{FE69}' | '\u{0586}' => '$'.to_lowercase().collect::<Vec<_>>(),
+            // Default-ignorable code points DELETE in the fold (UTS #39
+            // skeleton step): ZWSP/ZWNJ/ZWJ, word joiner, soft hyphen,
+            // combining grapheme joiner, Arabic letter mark, Mongolian
+            // vowel separator and free variation selectors, bidi
+            // controls (LRM/RLM, embeddings/overrides, isolates),
+            // variation selectors (FE00–FE0F, E0100–E01EF) and tags
+            // (E0001, E0020–E007F) all vanish, so `__vi<ZWSP>deo…` or
+            // `COM<SHY>1` cannot hide their letters behind them.
+            '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{180B}'..='\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{E0000}'..='\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
+            | '\u{E0100}'..='\u{E01EF}' => Vec::new(),
             // Unicode space separators (Zs, incl. NBSP and ideographic
             // space) fold to a plain space for the trailing/leading-junk
             // checks that follow — plus the other Unicode whitespace the
@@ -748,10 +804,12 @@ pub fn fold_dos_char(c: char) -> char {
         '\u{FE55}' | '\u{FE13}' | '\u{FE30}' | '\u{02F8}' | '\u{A789}' | '\u{2236}'
         | '\u{205A}' | '\u{02D0}' | '\u{0589}' | '\u{0703}' | '\u{0704}' | '\u{1361}'
         | '\u{16EC}' | '\u{05C3}' | '\u{1803}' | '\u{1809}' | '\u{1D108}' | '\u{0831}'
-        | '\u{10AF5}' | '\u{1123A}' | '\u{1393}' | '\u{1015B}' | '\u{11DD9}' | '\u{A4FD}' => ':',
+        | '\u{10AF5}' | '\u{1123A}' | '\u{1393}' | '\u{1015B}' | '\u{11DD9}' | '\u{A4FD}'
+        | '\u{0903}' | '\u{0A83}' | '\u{11002}' | '\u{11082}' | '\u{11182}' | '\u{115BE}'
+        | '\u{116AC}' | '\u{11838}' => ':',
         '\u{FE68}' => '\\',
         '\u{FE4D}' => '_',
-        '\u{FE69}' => '$',
+        '\u{FE69}' | '\u{0586}' => '$',
         // Dotted/dotless I fold to plain `I` in the DOS fold too
         // (`to_uppercase` alone leaves `İ` unchanged), Kelvin sign → `K`.
         '\u{0130}' | '\u{0131}' => 'I',
@@ -1414,13 +1472,34 @@ impl WeVirtualFileSystem {
         // alias `__VIDE~<digits>.HT…` — which Windows resolves to the same
         // directory entry — is reserved as well; an ASCII-only equality (or a
         // `~1`-only check) missed both.
-        // Reserved-compare variant: two-dot leaders (U+2025, U+FE30) fold
-        // to a SINGLE dot for this comparison only, so
-        // `__video_host__‥html` is judged the reserved page. The traversal
-        // checks in `sanitize_virtual_path` keep the stock `..` folding
-        // (a leader-only segment stays a `..` traversal segment there).
-        let reserved_rel = rel.replace(['\u{2025}', '\u{FE30}'], ".");
-        let folded_rel = fold_case(&reserved_rel);
+        // Reserved-compare variant: ALL multi-dot leaders (U+2025 two-dot,
+        // U+2026 ellipsis, U+FE19 vertical ellipsis, U+FE30 vertical
+        // two-dot, U+22EF midline ellipsis) fold to a SINGLE dot for this
+        // comparison only, and every literal dot RUN (`..`, `...`, folded
+        // fullwidth dots) collapses to one dot, so `__video_host__‥html`,
+        // `__video_host__…html` and literal `__video_host__..html` /
+        // `__video_host__...html` spellings are all judged the reserved
+        // page. The traversal checks in `sanitize_virtual_path` keep the
+        // stock `..` folding (a leader-only segment stays a `..` segment
+        // there).
+        let reserved_rel = rel.replace(
+            ['\u{2025}', '\u{FE30}', '\u{2026}', '\u{FE19}', '\u{22EF}'],
+            ".",
+        );
+        let folded_raw = fold_case(&reserved_rel);
+        let mut folded_rel = String::with_capacity(folded_raw.len());
+        let mut prev_dot = false;
+        for ch in folded_raw.chars() {
+            if ch == '.' {
+                if prev_dot {
+                    continue;
+                }
+                prev_dot = true;
+            } else {
+                prev_dot = false;
+            }
+            folded_rel.push(ch);
+        }
         // Strip any ADS suffix (`name.html:hidden`) and folded trailing
         // dot/space/tab/comma junk before comparing, so those spellings
         // are still judged as the reserved page.
@@ -1659,6 +1738,44 @@ mod tests {
             vfs.read_bytes("__vi\u{0307}deo_host__.html").unwrap(),
             builtin
         );
+        // Fold-then-strip U+0307 for non-ASCII i sources (roman numeral,
+        // fullwidth and dotless i all fold to plain `i`).
+        assert_eq!(fold_case("\u{2160}\u{0307}"), "i");
+        assert_eq!(fold_case("\u{FF29}\u{0307}"), "i");
+        assert_eq!(fold_case("\u{0131}\u{0307}"), "i");
+        // Reserved compare collapses ALL multi-dot leaders and literal
+        // dot runs (`..`, `...`) to the single host dot.
+        for p in [
+            "__video_host__\u{2026}html",
+            "__video_host__\u{FE19}html",
+            "__video_host__\u{22EF}html",
+            "__video_host__..html",
+            "__video_host__...html",
+        ] {
+            assert_eq!(vfs.read_bytes(p).unwrap(), builtin, "{p}");
+        }
+        // Default-ignorable code points delete in the fold (UTS #39
+        // skeleton): ZWSP inside the reserved name still resolves to the
+        // builtin, and a mixed ignorable string folds away entirely.
+        assert_eq!(
+            vfs.read_bytes("__vi\u{200B}deo_host__.html").unwrap(),
+            builtin
+        );
+        assert_eq!(
+            fold_case("a\u{200B}b\u{00AD}c\u{FE0F}d\u{E0100}e\u{2060}f\u{061C}g\u{180E}h"),
+            "abcdefgh"
+        );
+        // Completed UTS #39 skeleton sets and multi-solidus expansions.
+        assert_eq!(fold_str("a\u{FF89}b"), "a/b");
+        assert_eq!(fold_str("a\u{0586}b"), "a$b");
+        assert_eq!(fold_str("a\u{00B8}b"), "a,b");
+        assert_eq!(fold_str("a\u{0903}b"), "a:b");
+        assert_eq!(fold_str("a\u{145C1}b"), "a_b");
+        assert_eq!(fold_str("a\u{2AFB}b"), "a///b");
+        assert_eq!(fold_str("a\u{2AFD}b"), "a//b");
+        assert_eq!(fold_str("a\u{244A}b"), "a\\\\b");
+        assert!(WeVirtualFileSystem::sanitize_virtual_path("a\u{2AFD}b").is_err());
+        assert!(WeVirtualFileSystem::sanitize_virtual_path("a\u{244A}b").is_err());
         // Roman-numeral / parenthesized-digit / ordinal compatibility folds.
         assert_eq!(fold_dos_char('\u{216D}'), 'c');
         assert_eq!(fold_dos_char('\u{2474}'), '1');

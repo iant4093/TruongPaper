@@ -105,6 +105,12 @@ describe('load', () => {
     expect(cmds).not.toContain('photo_list_albums');
     expect(cmds).not.toContain('wallpaper_list_presets');
     expect(cmds).not.toContain('photo_add_album');
+    // LEGACY KEY SURVIVAL: the light load neither migrates NOR consumes the
+    // pre-backend localStorage albums — the seeded key is byte-identical
+    // afterwards, so a later FULL load can still migrate it exactly once.
+    // (Asserting only "no photo_add_album call" would pass even if the
+    // light path silently deleted the un-migrated albums.)
+    expect(localStorage.getItem('truongpaper.savedAlbums')).toBe(JSON.stringify([{ albumSlug: 'never-migrated' }]));
     expect(useAppStore.getState().loaded).toBe(true);
   });
 

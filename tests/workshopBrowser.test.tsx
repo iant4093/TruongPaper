@@ -82,10 +82,20 @@ it('previews a result and downloads only after the explicit button', async () =>
   expect(useAppStore.getState().inspectedWorkshop).toMatchObject({ workshopId: item.workshopId });
   expect(screen.getByRole('alert').textContent).toContain('Disk full while writing the download');
 });
-it('offers Sign in (without opening it) when previewing needs a Steam login', async () => {
-  // Real Rust string (commands/steam.rs saved_username: "Sign in to Steam
-  // first (QR code or username/password)") — the FIRST alternative of the
-  // browser's login-error regex /^(sign in to steam|steam login required)/i.
+it('offers Sign in (without opening it) when previewing needs a Steam login [DEFENSIVE-ONLY pin]', async () => {
+  // HONESTY NOTE: the inspect path CANNOT emit this string today.
+  // fetch_workshop_preview (truongpaper-steam metadata.rs) queries the
+  // UNAUTHENTICATED Steam Web API; every error it can produce is a
+  // workshop/Steam-response error (oversized/unreadable response, result
+  // code, banned, wrong AppID, mismatched item, parse errors) — never a
+  // login error. "Sign in to Steam first (QR code or username/password)"
+  // is a real Rust string but from saved_username on the DOWNLOAD path
+  // (commands/steam.rs), not the inspect path. The browser's
+  // /^(sign in to steam|steam login required)/i arm is therefore pinned
+  // here as DEFENSIVE-ONLY behavior: if a future backend/wrapper ever
+  // surfaces a login-worded inspect failure, the Sign in offer appears.
+  // This test pins that defensive UI behavior, not a reachable claim
+  // about today's inspect errors. FIRST regex alternative.
   const loginError = 'Sign in to Steam first (QR code or username/password)';
   invokeMock.mockImplementation(async (cmd: string) => {
     if (cmd === 'steam_browse_workshop') return page;
@@ -116,10 +126,13 @@ it('offers Sign in (without opening it) when previewing needs a Steam login', as
   expect(screen.queryByText(loginError)).toBeNull();
   expect(screen.queryByRole('button', { name: 'Sign in' })).toBeNull();
 });
-it('offers Sign in for the SECOND login-error alternative ("Steam login required")', async () => {
-  // The other arm of the same regex — a login-worded inspect failure must
-  // offer Sign in exactly like the Rust "Sign in to Steam first…" string
-  // above (dropping either alternative from the regex loses one leg).
+it('offers Sign in for the SECOND login-error alternative ("Steam login required") [DEFENSIVE-ONLY pin]', async () => {
+  // The other arm of the same WorkshopBrowser regex — a login-worded
+  // inspect failure must offer Sign in exactly like the first alternative
+  // above (dropping either alternative loses one leg). DEFENSIVE-ONLY
+  // for the same reason as that pin: "Steam login required" appears
+  // NOWHERE in the Rust sources and the unauthenticated inspect path
+  // cannot emit it today; this pins the retained regex arm's behavior.
   invokeMock.mockImplementation(async (cmd: string) => {
     if (cmd === 'steam_browse_workshop') return page;
     if (cmd === 'steam_guest_availability') return {};
@@ -133,17 +146,43 @@ it('offers Sign in for the SECOND login-error alternative ("Steam login required
   expect(screen.getByRole('button', { name: 'Sign in' })).toBeTruthy();
   expect(useAppStore.getState().authModalOpen).toBe(false);
 });
+it('WorkshopPreviewModal opens auth for the SECOND login-error alternative on a Steam download ("Steam login required")', async () => {
+  // The modal's download-failure regex /^(sign in to steam|steam login
+  // required)/i (source === 'steam' only): BOTH arms must open the auth
+  // sheet here too. Arm 1 ("Sign in to Steam first…", the real
+  // saved_username download string) is pinned by the download test above;
+  // this is arm 2 in the MODAL (the browser-side arm-2 pin above covers
+  // WorkshopBrowser's inspect-error regex — a component-local regex edit
+  // dropping one arm in either component must fail its own pin).
+  invokeMock.mockImplementation(async (cmd: string) => {
+    if (cmd === 'steam_browse_workshop') return page;
+    if (cmd === 'steam_guest_availability') return {};
+    if (cmd === 'steam_download_workshop_item') throw new Error('Steam login required');
+    return item;
+  });
+  render(<><WorkshopBrowser /><WorkshopPreviewModal /></>);
+  const result = await screen.findByRole('button', { name: 'Preview Test mountain' });
+  await act(async () => { fireEvent.click(result); });
+  expect(await screen.findByRole('dialog', { name: 'Workshop Preview' })).toBeTruthy();
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Download with Steam' })); });
+  expect(invokeMock).toHaveBeenCalledWith('steam_download_workshop_item', { urlOrId: item.workshopId, source: 'steam' });
+  expect(useAppStore.getState().authModalOpen).toBe(true);
+  // The preview is kept behind the auth sheet, like arm 1.
+  expect(useAppStore.getState().inspectedWorkshop).toMatchObject({ workshopId: item.workshopId });
+});
 it('hides Sign in when the failed inspect error is NOT a login error', async () => {
   invokeMock.mockImplementation(async (cmd: string) => {
     if (cmd === 'steam_browse_workshop') return page;
     if (cmd === 'steam_guest_availability') return {};
-    if (cmd === 'steam_inspect_url') throw new Error('Workshop item not found');
+    // The REAL not-found string the inspect path emits
+    // (parse_published_file_details: result != 1 bail), for this item's id.
+    if (cmd === 'steam_inspect_url') throw new Error(`Workshop item #${item.workshopId} was not found (Steam result code 9)`);
     return {};
   });
   render(<WorkshopBrowser />);
   const result = await screen.findByRole('button', { name: 'Preview Test mountain' });
   await act(async () => { fireEvent.click(result); });
-  expect(await screen.findByText('Workshop item not found')).toBeTruthy();
+  expect(await screen.findByText(`Workshop item #${item.workshopId} was not found (Steam result code 9)`)).toBeTruthy();
   // The error shows, but no Sign in offer (signing in cannot fix a missing
   // item) and no auth sheet.
   expect(screen.queryByRole('button', { name: 'Sign in' })).toBeNull();

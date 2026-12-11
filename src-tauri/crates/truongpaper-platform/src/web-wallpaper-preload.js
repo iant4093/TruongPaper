@@ -70,6 +70,32 @@
   let cachedProps = null;
   let cachedGeneral = null;
   let propertyListener = undefined;
+  // Copy own enumerable keys via defineProperty (never plain assignment /
+  // Object.assign): an own `__proto__` key from JSON must stay an own data
+  // property instead of invoking Object.prototype's __proto__ setter and
+  // replacing the target's prototype (losing the property entirely).
+  const assignOwnKeys = (target, source) => {
+    if (!source || typeof source !== 'object') return target;
+    for (const key of Object.keys(source)) {
+      Object.defineProperty(target, key, {
+        value: source[key],
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
+    }
+    return target;
+  };
+  // Shallow copy handed to a callback on each delivery (regular dispatch
+  // and every replay path): delivery records keep the original payload
+  // identity for dedupe, while the callback receives its own top-level
+  // copy, so a callback mutating its argument cannot corrupt the buffered
+  // `cachedProps`/`cachedGeneral` objects later replays are built from.
+  const copyPayloadForDelivery = (payload) => {
+    if (!payload || typeof payload !== 'object') return payload;
+    if (Array.isArray(payload)) return payload.slice();
+    return assignOwnKeys({}, payload);
+  };
   // Successful deliveries per listener+method: a small bounded set of
   // {fn, payload} pairs (by identity), so the late-appearance watcher below
   // can replay a buffered payload to a newly-appearing method exactly once —
@@ -365,7 +391,7 @@
         // watcher would replay the same payload again on its next tick.
         // Recorded with the exact payload passed, like the per-fn record.
         recordWatcherReplay(listener, name, payload);
-        fn.call(listener, payload);
+        fn.call(listener, copyPayloadForDelivery(payload));
       } catch (err) {
         // Mark the attempt per-fn (like accessor replay) as well as
         // fn-agnostically (per method name): a stable throwing fn must not
@@ -466,7 +492,17 @@
         try { return unwrapFallbackWrapper(ownDesc.get.call(listener)); }
         catch (err) { return undefined; }
       }
-      if (ownDesc.get === own.getter) {
+      // Bridge-owned requires BOTH halves of our accessor to still match:
+      // a partial redefinition that kept our getter but replaced/removed
+      // the setter (or vice versa) is not ours as a pair — assignments no
+      // longer flow through our setter into the box, so the box is stale
+      // and must not win. Such a descriptor falls through to the
+      // prototype walk below (and is recaptured on re-instrumentation)
+      // instead of being treated as bridge-owned on the getter alone.
+      const bridgeOwned = !!own.getter
+        && ownDesc.get === own.getter
+        && ownDesc.set === own.setter;
+      if (bridgeOwned) {
         // A value assigned through our setter (`own.hasOwn`) normally wins
         // over the original getter captured at instrumentation time: the
         // page's later assignment replaces the method the getter used to
@@ -652,7 +688,7 @@
             // duplicate-apply via the inner accessor replay.
             recordDelivery(listener, name, current, payload);
             recordWatcherReplay(listener, name, payload);
-            current.call(listener, payload);
+            current.call(listener, copyPayloadForDelivery(payload));
           } catch (err) {
             // Mark the attempt per-fn (like accessor replay) as well as
             // fn-agnostically (per method name + payload): a throwing
@@ -777,6 +813,18 @@
           own.sourceSetter = undefined;
           own.sourceSetterFromPrototype = false;
           own.hadPrototypeSetterAtAssignment = false;
+        } else if (existing && existing.get && existing.get === own.getter && existing.set !== own.setter) {
+          // Partial redefinition: our getter survived but the setter was
+          // replaced (or removed). Not bridge-owned as a pair (see
+          // `resolveListenerMethod`), so recapture the foreign setter for
+          // the accessor installed below — installing it must not silently
+          // discard the new setter's side effects. The box itself (an
+          // assignment made through our old setter, any source getter) is
+          // preserved; `own.getter`/`own.setter` are refreshed to the new
+          // pair once that installation is verified below.
+          own.sourceSetter = typeof existing.set === 'function' ? existing.set : undefined;
+          own.sourceSetterFromPrototype = false;
+          own.hadPrototypeSetterAtAssignment = false;
         } else if (existing && existing.get && existing.get !== own.getter) {
           own.sourceGetter = existing.get;
           // Getter+setter foreign accessor: installing our accessor below
@@ -792,9 +840,12 @@
           own.hadPrototypeSetterAtAssignment = false;
           own.hasOwn = false;
           own.value = undefined;
-        } else if (existing && !existing.get && existing.set) {
-          // Setter-only foreign accessor: there is no getter to capture the
-          // method through, so clear the (possibly stale, reused) box and
+        } else if (existing && !existing.get && existing.set && existing.set !== own.setter) {
+          // Setter-only foreign accessor (not our setter left behind by a
+          // partial getter removal — that case falls through, preserving
+          // the box, and the full accessor below is reinstalled): there is
+          // no getter to capture the method through, so clear the
+          // (possibly stale, reused) box and
           // preserve the foreign setter below instead of overwriting its
           // descriptor (see the `preserveForeignSetter` guard).
           own.hasOwn = false;
@@ -805,9 +856,18 @@
           own.hadPrototypeSetterAtAssignment = false;
           preserveForeignSetter = true;
         } else if (!existing) {
+          // No own descriptor on re-instrumentation (our accessor was
+          // deleted, or never installed): clear the reused box entirely —
+          // `hasOwn` plus the stale bridge getter/setter identities, so a
+          // later descriptor reusing the old getter function is not
+          // mistaken for our (both-halves-matching) accessor. The new
+          // pair below reclaims `own.getter`/`own.setter` only once its
+          // installation is descriptor-verified.
           own.hasOwn = false;
           own.value = undefined;
           own.sourceGetter = undefined;
+          own.getter = undefined;
+          own.setter = undefined;
           // No own descriptor: our accessor shadows any prototype setter
           // (setter-only or getter+setter). Capture the nearest one so
           // assignments through our setter still run its side effects;
@@ -880,7 +940,7 @@
           // must not duplicate-apply via the inner replay.
           recordDelivery(listener, name, effectiveFn, payload);
           recordWatcherReplay(listener, name, payload);
-          targetFn.call(listener, payload);
+          targetFn.call(listener, copyPayloadForDelivery(payload));
         } catch (err) {
           // Record the attempt per-fn as well as fn-agnostically: a stable
           // throwing fn resolved by the watcher on its next tick must not be
@@ -1104,7 +1164,10 @@
   // Called by Rust backend on startup and whenever user changes a property in PropertyInspector
   window.__truongpaper_dispatch_properties = function (propsPayload, generalSettings) {
     if (propsPayload) {
-      cachedProps = Object.assign({}, cachedProps, propsPayload);
+      // Own-key merge via defineProperty (`assignOwnKeys`): Object.assign
+      // would route an own `__proto__` key through the prototype setter,
+      // replacing this object's prototype instead of storing the property.
+      cachedProps = assignOwnKeys(assignOwnKeys({}, cachedProps), propsPayload);
     }
     if (generalSettings) {
       cachedGeneral = generalSettings;

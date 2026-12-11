@@ -104,10 +104,15 @@ export const LocalImport: React.FC<{
       menuPointerDownRef.current = !!(target instanceof Node && root.current?.contains(target));
       const item = target instanceof Element ? target.closest<HTMLElement>('.menu-popover .menu-item') : null;
       pressedItemRef.current = item;
-      // pressedInside is the pressed ITEM element only: wider ancestors
-      // (the popover padding, the trigger button) made the drag-off rect
-      // check fire for presses that never targeted an item.
-      const insideEl = item && root.current?.contains(item) ? item : null;
+      // Track the press origin for ALL presses inside the root: an item
+      // press uses the item element, a trigger/popover-padding press uses
+      // the trigger/popover surface — so a drag-off release closes whenever
+      // the press began inside the popover/trigger (the rect check in
+      // pointerUp), not only for item-origin presses.
+      const insideEl = item && root.current?.contains(item) ? item
+        : target instanceof Element && root.current?.contains(target)
+          ? ((target.closest('.menu-popover') ?? triggerRef.current) as HTMLElement | null)
+          : null;
       pressedInsideRef.current = insideEl;
       menuItemPressRef.current = !!item;
       pressedPointerIdRef.current = pid;
@@ -265,7 +270,13 @@ export const LocalImport: React.FC<{
   };
 
   return (
-    <span className="local-import" ref={root}>
+    <span className="local-import" ref={root}
+      onKeyDown={(event) => {
+        // Enter/Space auto-repeat guard for ANY focused descendant (trigger
+        // AND menuitems — the trigger's own guard below covers only itself):
+        // a held key must not machine-gun picks or menu toggles.
+        if (event.repeat && (event.key === 'Enter' || event.key === ' ' || event.key === 'Spacebar')) event.preventDefault();
+      }}>
       <button ref={triggerRef} type="button" className="button" aria-haspopup="menu" aria-expanded={choosing} disabled={busy}
         onKeyDown={(event) => {
           // Holding Enter/Space must not machine-gun the menu open/closed
@@ -284,8 +295,8 @@ export const LocalImport: React.FC<{
       </button>
       {choosing && (
         <div className="menu-popover" role="menu" aria-label="Import from computer">
-          <button type="button" role="menuitem" className="menu-item" onClick={() => void pick('folder')}>Folder with project.json</button>
-          <button type="button" role="menuitem" className="menu-item" onClick={() => void pick('video')}>Video file</button>
+          <button type="button" role="menuitem" className="menu-item" disabled={busy} onClick={() => void pick('folder')}>Folder with project.json</button>
+          <button type="button" role="menuitem" className="menu-item" disabled={busy} onClick={() => void pick('video')}>Video file</button>
         </div>
       )}
     </span>

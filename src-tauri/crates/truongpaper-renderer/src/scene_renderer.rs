@@ -1438,11 +1438,20 @@ fn sprite_quad_indices(quads: usize) -> Vec<u16> {
 }
 
 /// `ui_editor_properties_refract_amount` of a material pass (the stock default is 0.05).
+/// Goes through [`json_value_floats`] so string (`"0.5"`), bound
+/// (`{"value": …}` / user-bound) and array forms read like every other
+/// material constant instead of only plain JSON numbers.
 fn refract_amount(constants: &HashMap<String, Value>) -> f32 {
     constants
         .get("ui_editor_properties_refract_amount")
-        .and_then(Value::as_f64)
-        .map(|v| v as f32)
+        .and_then(json_value_floats)
+        .and_then(|mut v| {
+            if v.is_empty() {
+                None
+            } else {
+                Some(v.remove(0))
+            }
+        })
         .filter(|v| v.is_finite())
         .unwrap_or(0.05)
 }
@@ -1919,6 +1928,18 @@ struct TexHeaderDims {
     /// image): the packer buffer coexists with the part being decoded
     /// and is not covered by any per-image estimate above.
     atlas_packed_bytes: u64,
+    /// RGBA bytes of the largest probed payload image (`pw*ph*4`, max
+    /// over every image, not just the first): atlas packing decodes one
+    /// part at a time (native buffer + its RGBA result live together),
+    /// so a large later part's RGBA must be charged even when the
+    /// first image is tiny — the `payload_width/height` fields only
+    /// carry the first image's dims.
+    payload_max_area_bytes: u64,
+    /// Largest reserved capacity of a wide-retry (256 MiB head) probe
+    /// buffer: the retry allocation itself (LZ4 head capacity, charged
+    /// at the bytes actually reserved) coexists with the file bytes
+    /// during the estimate and was previously uncounted.
+    probe_wide_capacity_bytes: u64,
 }
 
 /// Bounded head read for payload header probes (JPEG SOF scans, PNG IHDR,
@@ -2234,8 +2255,18 @@ fn mp4_structural_dims(buf: &[u8]) -> Option<(i32, i32)> {
 /// a fabricated `tkhd` byte pattern inside `mdat` data in the same window
 /// must not win merely for appearing first.
 fn mp4_tail_linked_dims(tail: &[u8]) -> Option<(i32, i32)> {
+    // Occurrence/iteration caps, mirroring `mp4_structural_dims`: the tail
+    // window is 64 MiB of mostly `mdat` bytes, and a crafted window of
+    // repeated `moov` patterns (each with a plausible size word) otherwise
+    // re-walks child boxes per occurrence — quadratic estimator CPU.
+    // Hitting a cap charges worst-case dims (the unseen remainder could
+    // hold any track size), exactly like the structural walk's caps.
+    const MAX_TAIL_MOOV_OCCURRENCES: usize = 1024;
+    const MAX_TAIL_VISITED: usize = 10_000;
     let mut linked: Option<(i32, i32)> = None;
     let mut from = 0usize;
+    let mut occurrences = 0usize;
+    let mut visited = 0usize;
     while from + 4 <= tail.len() {
         let Some(rel) = tail[from..]
             .windows(4)
@@ -2243,6 +2274,10 @@ fn mp4_tail_linked_dims(tail: &[u8]) -> Option<(i32, i32)> {
         else {
             break;
         };
+        occurrences += 1;
+        if occurrences > MAX_TAIL_MOOV_OCCURRENCES {
+            return Some((16384, 16384));
+        }
         let idx = from + rel;
         from = idx + 4;
         if idx < 4 {
@@ -2258,9 +2293,17 @@ fn mp4_tail_linked_dims(tail: &[u8]) -> Option<(i32, i32)> {
         let (mut best, mut area) = ((0i32, 0i32), 0u64);
         let mut pos = payload;
         while let Some((child_end, child_ty, child_payload)) = mp4_read_box(tail, pos, box_end) {
+            visited += 1;
+            if visited > MAX_TAIL_VISITED {
+                return Some((16384, 16384));
+            }
             if &child_ty == b"trak" {
                 let mut tpos = child_payload;
                 while let Some((tk_end, tk_ty, _)) = mp4_read_box(tail, tpos, child_end) {
+                    visited += 1;
+                    if visited > MAX_TAIL_VISITED {
+                        return Some((16384, 16384));
+                    }
                     if &tk_ty == b"tkhd" {
                         if let Some((w, h)) = mp4_tkhd_at(tail, tpos, tk_end) {
                             if w <= 16384 && h <= 16384 {
@@ -2777,6 +2820,8 @@ fn parse_tex_header_dims_with_cancel(
         } else {
             0
         },
+        payload_max_area_bytes: 0,
+        probe_wide_capacity_bytes: 0,
     };
     if image_count == 0 {
         return Some(dims);
@@ -2952,6 +2997,21 @@ fn parse_tex_header_dims_with_cancel(
                     None
                 };
                 let charge_payload: &[u8] = wide_payload.as_deref().unwrap_or(&payload);
+                if wide_payload.is_some() {
+                    // Charge the wide probe's reserved capacity (the LZ4
+                    // head reserves `min(decompressed, PROBE_SCAN_BYTES)`
+                    // bytes whether or not the decoded prefix fills it):
+                    // the allocation itself is live during the estimate.
+                    let capacity = (decomp as u64).min(PROBE_SCAN_BYTES as u64);
+                    dims.probe_wide_capacity_bytes = dims.probe_wide_capacity_bytes.max(capacity);
+                }
+                // Largest single part's RGBA (atlas parts decode one at a
+                // time next to their native buffer; see the field doc).
+                dims.payload_max_area_bytes = dims.payload_max_area_bytes.max(
+                    u64::from(pw as u32)
+                        .saturating_mul(u64::from(ph as u32))
+                        .saturating_mul(4),
+                );
                 // Native-side estimate per image at the format's real
                 // bytes-per-pixel (16F/float/WebP retained planes are
                 // larger than the flat RGBA8 assumption).
@@ -3034,8 +3094,12 @@ fn tex_estimated_rgba_bytes_with_cancel(
                 .saturating_add(dims.mip_total_bytes)
                 .saturating_add(dims.payload_estimate_bytes)
                 .saturating_add(dims.atlas_packed_bytes)
+                .saturating_add(dims.probe_wide_capacity_bytes)
                 .saturating_add(decompressed)
-                .saturating_add(rgba)
+                // The largest probed part's RGBA coexists with its native
+                // buffer during atlas packing; the header-picked `rgba`
+                // only sees the first image's dims.
+                .saturating_add(rgba.max(dims.payload_max_area_bytes))
         };
         if dims.is_mp4 {
             // Header dims, the embedded track's own dims, the decompressed
@@ -5762,6 +5826,74 @@ impl SceneRenderer {
         // A multi-pass effect with one broken pass would feed its later passes empty or
         // wrongly sized intermediates (tiled, shrunken copies of the layer). Skip it as a whole.
         if !failed_effects.is_empty() {
+            // Pre-effect ping-pong buffer per effect, tracked through the
+            // plan's steps: bare `swap` command passes produce no step
+            // (they only toggle the planner's `current`), so the
+            // simulated current is resynced at each pass from its slot-0
+            // binding (the planner's current when the pass was built).
+            // The buffer holding a failed effect's input is the current
+            // at its first step *before* any of its own swaps — with an
+            // odd number of bare swaps before the failed pass, that is
+            // the pass's target itself (already holding the input), not
+            // the other buffer the old static `other(target)` picked.
+            let mut pre_effect: HashMap<usize, RenderTargetId> = HashMap::new();
+            {
+                let mut current_pp = RenderTargetId::FboA;
+                for step in &plan.steps {
+                    match step {
+                        EffectStep::DrawBase { into } => {
+                            current_pp = into.clone();
+                        }
+                        EffectStep::Pass(p) => {
+                            pre_effect
+                                .entry(p.effect_index)
+                                .or_insert_with(|| current_pp.clone());
+                            let planner_before = match p.textures.get(&0) {
+                                Some(TextureBinding::Target(t))
+                                    if matches!(t, RenderTargetId::FboA | RenderTargetId::FboB) =>
+                                {
+                                    t.clone()
+                                }
+                                _ => current_pp.clone(),
+                            };
+                            current_pp = if p.swaps {
+                                p.target.clone()
+                            } else {
+                                planner_before
+                            };
+                        }
+                        EffectStep::Copy {
+                            target,
+                            swap,
+                            effect_index,
+                            ..
+                        } => {
+                            pre_effect
+                                .entry(*effect_index)
+                                .or_insert_with(|| current_pp.clone());
+                            if *swap {
+                                current_pp = target.clone();
+                            }
+                        }
+                        EffectStep::Composite { .. } => {}
+                    }
+                }
+            }
+            // Passthrough source for a failed swapping step: the
+            // pre-effect buffer, unless it already *is* the target
+            // (then the step is a no-op — copying the other buffer over
+            // it would replace the input with stale contents).
+            let passthrough_source =
+                |effect_index: usize, target: &RenderTargetId| -> Option<RenderTargetId> {
+                    let source = pre_effect.get(&effect_index)?;
+                    if source == target
+                        || !matches!(source, RenderTargetId::FboA | RenderTargetId::FboB)
+                    {
+                        None
+                    } else {
+                        Some(source.clone())
+                    }
+                };
             for (step, gpu) in plan.steps.iter().zip(steps.iter_mut()) {
                 // Copy steps belonging to a failed effect are cleared too:
                 // they would otherwise copy the failed effect's stale
@@ -5779,24 +5911,16 @@ impl SceneRenderer {
                 } = step
                 {
                     if failed_effects.contains(effect_index) {
-                        *gpu = if *swap
-                            && matches!(target, RenderTargetId::FboA | RenderTargetId::FboB)
-                        {
-                            let source = if *target == RenderTargetId::FboA {
-                                RenderTargetId::FboB
-                            } else {
-                                RenderTargetId::FboA
-                            };
-                            GpuStep::Copy {
+                        *gpu = match passthrough_source(*effect_index, target).filter(|_| *swap) {
+                            Some(source) => GpuStep::Copy {
                                 draw: self.make_simple_draw(
                                     device,
                                     self.target_binding(&source, &targets, None).view,
                                 ),
                                 source,
                                 target: target.clone(),
-                            }
-                        } else {
-                            GpuStep::Pass(None)
+                            },
+                            None => GpuStep::Pass(None),
                         };
                     }
                     continue;
@@ -5805,22 +5929,16 @@ impl SceneRenderer {
                 if !failed_effects.contains(&p.effect_index) {
                     continue;
                 }
-                *gpu = if p.swaps {
-                    let source = if p.target == RenderTargetId::FboA {
-                        RenderTargetId::FboB
-                    } else {
-                        RenderTargetId::FboA
-                    };
-                    GpuStep::Copy {
+                *gpu = match passthrough_source(p.effect_index, &p.target).filter(|_| p.swaps) {
+                    Some(source) => GpuStep::Copy {
                         draw: self.make_simple_draw(
                             device,
                             self.target_binding(&source, &targets, None).view,
                         ),
                         source,
                         target: p.target.clone(),
-                    }
-                } else {
-                    GpuStep::Pass(None)
+                    },
+                    None => GpuStep::Pass(None),
                 };
             }
         }
@@ -6189,6 +6307,33 @@ impl SceneRenderer {
             self.full_frame_stale
                 .store(true, std::sync::atomic::Ordering::Relaxed);
         }
+    }
+
+    /// Copies a non-scene destination (a composition group's target,
+    /// already holding the group backdrop plus any members drawn so
+    /// far) into the `full_frame` scratch the refract bind group
+    /// samples, so refracting sets inside a group execute against the
+    /// group backdrop instead of being skipped. The copy marks
+    /// `full_frame` stale: the next scene copy refreshes it.
+    fn copy_target_to_full_frame(&self, encoder: &mut wgpu::CommandEncoder, dest: &GpuTarget) {
+        let (w, h) = (
+            dest.width.min(self.full_frame.width),
+            dest.height.min(self.full_frame.height),
+        );
+        if w == 0 || h == 0 {
+            return;
+        }
+        encoder.copy_texture_to_texture(
+            dest.texture.as_image_copy(),
+            self.full_frame.texture.as_image_copy(),
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.full_frame_stale
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Copies the scene into `full_frame` unless it already holds the current scene.
@@ -6745,10 +6890,6 @@ impl SceneRenderer {
                     }
                     if let Some(refract) = &set.refract {
                         idx += 1;
-                        // The scene copy only matches the scene target; group targets skip it.
-                        if !std::ptr::eq(dest, &self.scene) {
-                            continue;
-                        }
                         let Some((_, pipeline)) = &self.particle_refract else {
                             continue;
                         };
@@ -6756,7 +6897,17 @@ impl SceneRenderer {
                         let Some(group) = &refract.group else {
                             continue;
                         };
-                        self.copy_scene_to_full_frame(encoder);
+                        // Backdrop refresh: the scene copy for the scene
+                        // target, or the destination's own current contents
+                        // (group backdrop + members drawn so far) copied
+                        // into the same scratch for a composition group —
+                        // refracting sets in a group execute against the
+                        // group backdrop instead of being skipped.
+                        if std::ptr::eq(dest, &self.scene) {
+                            self.copy_scene_to_full_frame(encoder);
+                        } else {
+                            self.copy_target_to_full_frame(encoder, dest);
+                        }
                         self.mark_drawn(dest);
                         run_pass(encoder, "scene_particles_refract", &dest.view, None, |rp| {
                             rp.set_pipeline(pipeline);
@@ -7658,6 +7809,37 @@ mod hostile_size_tests {
         let px = 100u64 * 100;
         let est = tex_payload_native_estimate(&webp, 100, 100);
         assert!(est >= px * 4 + px * 4 * 2, "{est}");
+    }
+
+    #[test]
+    fn round16_mp4_tail_occurrence_cap_and_refract_amount_forms() {
+        // A tail window of repeated plausible `moov` boxes hits the
+        // occurrence cap and charges worst-case dims instead of
+        // walking child boxes per occurrence.
+        let mut tail = Vec::new();
+        for _ in 0..2000 {
+            tail.extend(8u32.to_be_bytes());
+            tail.extend(b"moov");
+        }
+        assert_eq!(mp4_tail_linked_dims(&tail), Some((16384, 16384)));
+        // Refract amount reads string and bound-object forms, not only
+        // plain numbers.
+        let mut c: HashMap<String, Value> = HashMap::new();
+        c.insert(
+            "ui_editor_properties_refract_amount".into(),
+            Value::String("0.25".into()),
+        );
+        assert!((refract_amount(&c) - 0.25).abs() < 1e-6);
+        c.insert(
+            "ui_editor_properties_refract_amount".into(),
+            Value::parse(r#"{"value": 0.75}"#).unwrap(),
+        );
+        assert!((refract_amount(&c) - 0.75).abs() < 1e-6);
+        c.insert(
+            "ui_editor_properties_refract_amount".into(),
+            Value::String("not-a-number".into()),
+        );
+        assert!((refract_amount(&c) - 0.05).abs() < 1e-6);
     }
 }
 

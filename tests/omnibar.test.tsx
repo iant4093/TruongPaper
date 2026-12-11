@@ -63,17 +63,47 @@ describe('parseImportLink classification', () => {
  *  DataTransferItemList.item() API (a handler using either must see the
  *  same event). One helper so every stub in this file is shaped alike. */
 function realisticClipboardData(text: string) {
-  const item = { kind: 'string', type: 'text/plain', getAsString: (cb: (s: string) => void) => cb(text) };
+  const item = {
+    kind: 'string', type: 'text/plain',
+    getAsString: (cb: (s: string) => void) => cb(text),
+    // A text item carries no file: getAsFile() is null (a file paste would
+    // carry a real File here instead).
+    getAsFile: () => null,
+  };
   const items = [item] as typeof item[] & { item: (index: number) => typeof item | null };
   items.item = (index: number) => items[index] ?? null;
+  // FileList shape: index access PLUS .item(i) (null out of range), like
+  // DataTransferItemList.item() above — handlers using either API must
+  // see the same (empty, for a text paste) file list.
+  const files = [] as unknown as unknown[] & { item: (index: number) => unknown };
+  files.item = (index: number) => files[index] ?? null;
   return {
-    getData: () => text,
+    getData: (_format?: string) => text,
     setData: () => {},
     types: ['text/plain'],
-    files: [],
+    files,
     items,
   };
 }
+
+describe('realisticClipboardData shape', () => {
+  it('exposes FileList.item() and DataTransferItem.getAsFile()/item() like a browser DataTransfer', () => {
+    const data = realisticClipboardData('hello');
+    expect(data.getData('text/plain')).toBe('hello');
+    expect(data.types).toEqual(['text/plain']);
+    // FileList: empty for a text paste, via BOTH access forms.
+    expect(data.files).toHaveLength(0);
+    expect(data.files.item(0)).toBeNull();
+    expect((data.files as unknown[])[0]).toBeUndefined();
+    // ItemList: index access and .item() agree; a string item has no file.
+    expect(data.items[0].getAsFile()).toBeNull();
+    expect(data.items.item(0)?.getAsFile()).toBeNull();
+    expect(data.items.item(1)).toBeNull();
+    let viaItem = '';
+    data.items.item(0)!.getAsString((s) => { viaItem = s; });
+    expect(viaItem).toBe('hello');
+  });
+});
 
 /** A real paste event, plus the insertion jsdom cannot perform itself:
  *  the browser sets the input value (native setter, so React's value
@@ -325,6 +355,11 @@ describe('<WorkshopImport />', () => {
     const input = screen.getByRole('textbox', { name: 'Ian Truong Photography album link or slug' });
     const pasted = 'https://iantruongphotography.com/album/cape-horn-11-7';
     await pasteInto(input as HTMLInputElement, pasted);
+    // INTERMEDIATE pin: the paste itself must NOT have submitted anything —
+    // photo_add_album fires only on the explicit submit below (a
+    // paste-triggered submit/add would pass the final assertions while
+    // double-adding on a real paste+submit).
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'photo_add_album')).toHaveLength(0);
     await act(async () => { fireEvent.submit(input.closest('form')!); });
     expect(invokeMock).toHaveBeenCalledWith('photo_add_album', { urlOrSlug: 'cape-horn-11-7', displayName: undefined });
     expect(useAppStore.getState().savedAlbums.map((a) => a.albumSlug)).toEqual(['cape-horn-11-7']);

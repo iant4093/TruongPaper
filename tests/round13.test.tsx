@@ -51,11 +51,18 @@ describe('useModalFocus', () => {
     expect(document.activeElement).toBe(middle);
   });
 
-  it('pulls focus back in when it was dropped to the body', () => {
+  it('pulls focus back in when it was dropped to the body (Tab → first, Shift+Tab → last: direction-aware)', () => {
     const { getByText } = render(<Dialog onClose={() => {}} />);
     (document.activeElement as HTMLElement).blur();
     fireEvent.keyDown(document, { key: 'Tab' });
     expect(document.activeElement).toBe(getByText('first'));
+    // DIRECTION pin: Shift+Tab dropped to <body> pulls back to the LAST
+    // tabbable control, not the first — a direction-blind pull-in (always
+    // items[0]) would land on 'first' here. Focus would stay on <body>
+    // if the handler were gone at all.
+    (document.activeElement as HTMLElement).blur();
+    fireEvent.keyDown(document, { key: 'Tab', shiftKey: true });
+    expect(document.activeElement).toBe(getByText('last'));
   });
 
   it('one Escape closes only the confirm dialog opened over a modal', async () => {

@@ -600,7 +600,11 @@ type OutlineCacheKey = (usize, u32, u32, u32, u32, u32);
 /// retain unbounded curve memory for the call's duration.
 #[derive(Default)]
 struct OutlineCache {
-    map: HashMap<OutlineCacheKey, Rc<CachedOutline>>,
+    /// `None` entries are negative-cache rejections (expansion bomb,
+    /// missing outline, over the curve cap): without them every repeat
+    /// of a rejected glyph within one rasterize re-paid the full
+    /// parse (or the raw-table expansion walk) per occurrence.
+    map: HashMap<OutlineCacheKey, Option<Rc<CachedOutline>>>,
     bytes: usize,
 }
 
@@ -627,6 +631,12 @@ const OUTLINE_PARSE_BASE_COST: u64 = 64;
 /// Expanded composite-component nodes one glyph's `glyf` component tree
 /// may touch before the outline parse is refused outright.
 const MAX_EXPANDED_GLYPH_COMPONENTS: usize = 1024;
+/// Expanded outline points one glyph may touch (simple-glyph point
+/// counts summed per component reference): a single simple glyph can
+/// declare 65535 points in a few hundred bytes, which the node count
+/// alone never sees. 16384 aligns with [`MAX_OUTLINE_CURVES`], past
+/// which the post-parse cap rejects the outline anyway.
+const MAX_EXPANDED_GLYPH_POINTS: usize = 16_384;
 
 fn sfnt_be_u16(data: &[u8], at: usize) -> Option<u16> {
     let b = data.get(at..at + 2)?;
@@ -639,28 +649,48 @@ fn sfnt_be_u32(data: &[u8], at: usize) -> Option<u32> {
 }
 
 /// `(offset, end)` of an sfnt table in a raw face slice, bounds-checked.
-/// `None` for anything unrecognised (TTC containers, CFF faces without
-/// the table, malformed directories) — callers fail open to the
-/// post-parse curve cap.
-fn sfnt_table_range(data: &[u8], tag: &[u8; 4]) -> Option<(usize, usize)> {
-    if data.get(..4) == Some(b"ttcf".as_slice()) {
+/// `None` for anything unrecognised (CFF faces without the table,
+/// malformed directories) — callers fail open to the post-parse curve
+/// cap.
+/// `sfnt_table_range_at` for the face starting at `base` (TTC face offsets
+/// are absolute from the file start). Duplicate records resolve LAST
+/// wins, mirroring ttf-parser's `collect_tables` (each record
+/// overwrites the previous assignment): a crafted first `glyf` record
+/// pointing at a benign table must not shadow the last record the
+/// parser actually parses outlines from.
+fn sfnt_table_range_at(data: &[u8], base: usize, tag: &[u8; 4]) -> Option<(usize, usize)> {
+    if base == 0 && data.get(..4) == Some(b"ttcf".as_slice()) {
         return None;
     }
-    let num_tables = sfnt_be_u16(data, 4)? as usize;
+    let num_tables = sfnt_be_u16(data, base.checked_add(4)?)? as usize;
+    let mut found: Option<(usize, usize)> = None;
+    let mut seen = false;
     for i in 0..num_tables {
-        let rec = 12usize.checked_add(i.checked_mul(16)?)?;
-        if data.get(rec..rec + 4)? != tag {
+        let rec = base.checked_add(12)?.checked_add(i.checked_mul(16)?)?;
+        let Some(rec_tag) = data.get(rec..rec + 4) else {
+            break;
+        };
+        if rec_tag != tag {
             continue;
         }
-        let off = sfnt_be_u32(data, rec + 8)? as usize;
-        let len = sfnt_be_u32(data, rec + 12)? as usize;
-        let end = off.checked_add(len)?;
-        if end > data.len() {
-            return None;
+        seen = true;
+        found = None;
+        let (Some(off), Some(len)) = (sfnt_be_u32(data, rec + 8), sfnt_be_u32(data, rec + 12))
+        else {
+            continue;
+        };
+        let (off, len) = (off as usize, len as usize);
+        if let Some(end) = off.checked_add(len) {
+            if end <= data.len() {
+                found = Some((off, end));
+            }
         }
-        return Some((off, end));
     }
-    None
+    if seen {
+        found
+    } else {
+        None
+    }
 }
 
 /// Whether `glyph_id`'s composite expansion in the raw `glyf` table
@@ -676,16 +706,48 @@ fn sfnt_table_range(data: &[u8], tag: &[u8; 4]) -> Option<(usize, usize)> {
 /// to the existing post-parse caps. The visit counter bounds the check
 /// itself, cycles included.
 fn glyph_expansion_exceeds_cap(data: &[u8], glyph_id: u32) -> bool {
-    let Some((glyf_off, glyf_end)) = sfnt_table_range(data, b"glyf") else {
+    // Every face of a TTC container is checked (bounded at 64 faces,
+    // mirroring `font_faces_from_bytes`): `font_data()` yields the
+    // whole container without the face index, so a bomb in any face's
+    // same-id glyph refuses the parse — conservative, and legit faces
+    // sharing a glyph id never approach the caps.
+    let mut bases: Vec<usize> = Vec::new();
+    if data.get(..4) == Some(b"ttcf".as_slice()) {
+        let num_faces = sfnt_be_u32(data, 8).unwrap_or(0).min(64) as usize;
+        for i in 0..num_faces {
+            if let Some(off) = sfnt_be_u32(data, 12 + 4 * i) {
+                bases.push(off as usize);
+            }
+        }
+        if bases.is_empty() {
+            return false;
+        }
+    } else {
+        bases.push(0);
+    }
+    bases
+        .iter()
+        .any(|&base| glyph_expansion_exceeds_cap_in_face(data, base, glyph_id))
+}
+
+fn glyph_expansion_exceeds_cap_in_face(data: &[u8], base: usize, glyph_id: u32) -> bool {
+    let Some((glyf_off, glyf_end)) = sfnt_table_range_at(data, base, b"glyf") else {
+        // No glyf table: a CFF face bounds its charstring expansion
+        // instead (see `cff_expansion_exceeds_cap`).
+        return match sfnt_table_range_at(data, base, b"CFF ") {
+            Some((cff_off, cff_end)) => {
+                cff_expansion_exceeds_cap(&data[cff_off..cff_end], glyph_id)
+            }
+            None => false,
+        };
+    };
+    let Some((loca_off, _loca_end)) = sfnt_table_range_at(data, base, b"loca") else {
         return false;
     };
-    let Some((loca_off, _loca_end)) = sfnt_table_range(data, b"loca") else {
+    let Some((head_off, _)) = sfnt_table_range_at(data, base, b"head") else {
         return false;
     };
-    let Some((head_off, _)) = sfnt_table_range(data, b"head") else {
-        return false;
-    };
-    let Some((maxp_off, _)) = sfnt_table_range(data, b"maxp") else {
+    let Some((maxp_off, _)) = sfnt_table_range_at(data, base, b"maxp") else {
         return false;
     };
     let Some(num_glyphs) = sfnt_be_u16(data, maxp_off + 4) else {
@@ -715,6 +777,7 @@ fn glyph_expansion_exceeds_cap(data: &[u8], glyph_id: u32) -> bool {
         Some((start, end))
     };
     let mut visited = 0usize;
+    let mut expanded_points = 0usize;
     let mut stack = vec![glyph_id];
     while let Some(gid) = stack.pop() {
         visited += 1;
@@ -728,11 +791,33 @@ fn glyph_expansion_exceeds_cap(data: &[u8], glyph_id: u32) -> bool {
             continue;
         }
         let contours = sfnt_be_u16(data, start).map(|v| v as i16);
-        if !matches!(contours, Some(c) if c < 0) {
-            continue;
+        match contours {
+            // Simple glyph: charge its point count (last endPt + 1) per
+            // reference, so a 65535-point glyph referenced repeatedly
+            // expands past the bound in the pre-check, not after parse.
+            Some(c) if c > 0 => {
+                let n = c as usize;
+                if let Some(last) = sfnt_be_u16(data, start + 10 + 2 * (n - 1)) {
+                    expanded_points = expanded_points.saturating_add(last as usize + 1);
+                    if expanded_points > MAX_EXPANDED_GLYPH_POINTS {
+                        return true;
+                    }
+                }
+            }
+            Some(c) if c < 0 => {}
+            _ => continue,
         }
         // Composite glyph: walk component records (flags, glyph id, args,
         // optional scale), pushing each referenced glyph for expansion.
+        // Argument consumption follows the TrueType spec: word args
+        // (0x0001) take 4 bytes, byte args 2. Scale-flag precedence
+        // mirrors ttf-parser's composite iterator: two-by-two (0x0080,
+        // 8 bytes) wins over x-and-y scale (0x0040, 4) over uniform
+        // scale (0x0008, 2) when several bits are set — a crafted
+        // multi-bit record otherwise desyncs the walk from the parser.
+        if !matches!(contours, Some(c) if c < 0) {
+            continue;
+        }
         let mut p = start + 10;
         loop {
             if p + 4 > end {
@@ -743,20 +828,333 @@ fn glyph_expansion_exceeds_cap(data: &[u8], glyph_id: u32) -> bool {
             };
             stack.push(comp as u32);
             p += 4;
-            if flags & 0x0001 != 0 {
-                p += 2;
-            }
-            p += if flags & 0x0008 != 0 {
-                2
+            p += if flags & 0x0001 != 0 { 4 } else { 2 };
+            p += if flags & 0x0080 != 0 {
+                8
             } else if flags & 0x0040 != 0 {
                 4
-            } else if flags & 0x0080 != 0 {
-                8
+            } else if flags & 0x0008 != 0 {
+                2
             } else {
                 0
             };
             if flags & 0x0020 == 0 {
                 break;
+            }
+        }
+    }
+    false
+}
+
+/// One CFF INDEX: entry byte ranges (absolute in the CFF table) plus
+/// the offset just past the index. Malformed shapes (non-monotonic or
+/// out-of-table offsets) fail closed to `None` (callers fail open).
+fn cff_index_entries(data: &[u8], start: usize) -> Option<(Vec<(usize, usize)>, usize)> {
+    let count = sfnt_be_u16(data, start)? as usize;
+    let offsets_start = start.checked_add(3)?;
+    if count == 0 {
+        return Some((Vec::new(), start.checked_add(2)?));
+    }
+    let off_size = *data.get(offsets_start - 1)? as usize;
+    if !(1..=4).contains(&off_size) {
+        return None;
+    }
+    let data_start = offsets_start.checked_add((count + 1).checked_mul(off_size)?)?;
+    let read_off = |i: usize| -> Option<usize> {
+        let at = offsets_start.checked_add(i.checked_mul(off_size)?)?;
+        let mut v = 0usize;
+        for k in 0..off_size {
+            v = (v << 8) | *data.get(at + k)? as usize;
+        }
+        Some(v)
+    };
+    let mut entries = Vec::with_capacity(count);
+    let mut prev = read_off(0)?;
+    if prev == 0 {
+        return None;
+    }
+    for i in 0..count {
+        let next = read_off(i + 1)?;
+        if next < prev {
+            return None;
+        }
+        let s = data_start.checked_add(prev - 1)?;
+        let e = data_start.checked_add(next - 1)?;
+        if e > data.len() {
+            return None;
+        }
+        entries.push((s, e));
+        prev = next;
+    }
+    let end = data_start.checked_add(prev - 1)?;
+    if end > data.len() {
+        return None;
+    }
+    Some((entries, end))
+}
+
+/// One DICT/Type2 number at `*i` (both encodings share these ranges),
+/// advancing `*i` past it.
+fn cff_number(data: &[u8], i: &mut usize) -> Option<f64> {
+    let b = *data.get(*i)?;
+    match b {
+        28 => {
+            let bytes = data.get(*i + 1..*i + 3)?;
+            let v = i16::from_be_bytes([bytes[0], bytes[1]]) as f64;
+            *i += 3;
+            Some(v)
+        }
+        32..=246 => {
+            *i += 1;
+            Some(b as f64 - 139.0)
+        }
+        247..=250 => {
+            let n = *data.get(*i + 1)? as f64;
+            *i += 2;
+            Some((b - 247) as f64 * 256.0 + n + 108.0)
+        }
+        251..=254 => {
+            let n = *data.get(*i + 1)? as f64;
+            *i += 2;
+            Some(-((b - 251) as f64 * 256.0 + n + 108.0))
+        }
+        255 => {
+            let bytes = data.get(*i + 1..*i + 5)?;
+            let v = i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f64 / 65536.0;
+            *i += 5;
+            Some(v)
+        }
+        _ => None,
+    }
+}
+
+/// Top DICT scan: `(CharStrings offset, Private DICT (size, offset), is_cid)`.
+fn cff_top_dict(data: &[u8]) -> Option<(Option<usize>, Option<(usize, usize)>, bool)> {
+    let mut operands: Vec<f64> = Vec::new();
+    let mut charstrings = None;
+    let mut private = None;
+    let mut cid = false;
+    let mut i = 0usize;
+    while i < data.len() {
+        let b = data[i];
+        if b == 12 {
+            let op2 = *data.get(i + 1)?;
+            if op2 == 30 {
+                cid = true; // ROS: CID-keyed font
+            }
+            i += 2;
+            operands.clear();
+        } else if b <= 21 {
+            match b {
+                17 => {
+                    charstrings = operands.last().filter(|v| **v >= 0.0).map(|v| *v as usize);
+                }
+                18 if operands.len() >= 2 => {
+                    let (size, off) = (operands[0], operands[1]);
+                    if size >= 0.0 && off >= 0.0 {
+                        private = Some((size as usize, off as usize));
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+            operands.clear();
+        } else {
+            operands.push(cff_number(data, &mut i)?);
+        }
+    }
+    Some((charstrings, private, cid))
+}
+
+/// Private DICT scan: the `Subrs` offset (op 19), if present.
+fn cff_private_subrs(data: &[u8]) -> Option<usize> {
+    let mut operands: Vec<f64> = Vec::new();
+    let mut subrs = None;
+    let mut i = 0usize;
+    while i < data.len() {
+        let b = data[i];
+        if b == 12 {
+            let _ = data.get(i + 1)?;
+            i += 2;
+            operands.clear();
+        } else if b <= 21 {
+            if b == 19 {
+                subrs = operands.last().filter(|v| **v >= 0.0).map(|v| *v as usize);
+            }
+            i += 1;
+            operands.clear();
+        } else {
+            operands.push(cff_number(data, &mut i)?);
+        }
+    }
+    subrs
+}
+
+/// Token scan of one Type2 charstring: operator count plus subroutine
+/// calls `(is_local, raw_index_operand)`. The operand stack is tracked
+/// only up to call sites (the index is the stack top at the call op);
+/// path operators clear it, calls leave the rest for the subr.
+struct CffScan {
+    ops: usize,
+    calls: Vec<(bool, f64)>,
+}
+
+fn cff_scan_charstring(cs: &[u8]) -> CffScan {
+    let mut scan = CffScan {
+        ops: 0,
+        calls: Vec::new(),
+    };
+    let mut stack: Vec<f64> = Vec::new();
+    let mut i = 0usize;
+    while i < cs.len() {
+        let b = cs[i];
+        if b == 28 || b >= 32 {
+            match cff_number(cs, &mut i) {
+                Some(v) => stack.push(v),
+                None => break,
+            }
+            continue;
+        }
+        match b {
+            10 | 29 => {
+                scan.ops += 1;
+                if let Some(v) = stack.pop() {
+                    scan.calls.push((b == 10, v));
+                }
+                i += 1;
+            }
+            11 | 14 => {
+                scan.ops += 1;
+                break;
+            }
+            12 => {
+                scan.ops += 1;
+                i += 2;
+                stack.clear();
+            }
+            _ => {
+                scan.ops += 1;
+                i += 1;
+                stack.clear();
+            }
+        }
+    }
+    scan
+}
+
+fn cff_subr_bias(count: usize) -> f64 {
+    // Mirrors ttf-parser `calc_subroutine_bias`.
+    if count < 1240 {
+        107.0
+    } else if count < 33_900 {
+        1131.0
+    } else {
+        32768.0
+    }
+}
+
+/// Whether expanding `glyph_id`'s CFF charstring (with local/global
+/// subroutine calls, depth-capped at ttf-parser's nesting limit of 10)
+/// exceeds the expanded-ops/visits bound or carries an oversized
+/// charstring — checked before `outline()` executes the charstring
+/// interpreter, whose subroutine DAG expands exponentially from a
+/// tiny table otherwise. CID fonts' per-FD local subroutines are not
+/// resolved here (their calls count as leaf visits; the glyph
+/// charstring length cap and global subroutines still bound them).
+fn cff_expansion_exceeds_cap(cff: &[u8], glyph_id: u32) -> bool {
+    const MAX_CFF_CHARSTRING_BYTES: usize = 64 * 1024;
+    const MAX_CFF_EXPANDED_OPS: u64 = 65_536;
+    const MAX_CFF_EXPANDED_VISITS: u64 = 4096;
+    let Some(&hdr_size) = cff.get(2) else {
+        return false;
+    };
+    let hdr_size = hdr_size as usize;
+    if hdr_size < 4 || hdr_size > cff.len() {
+        return false;
+    }
+    let Some((_, after_name)) = cff_index_entries(cff, hdr_size) else {
+        return false;
+    };
+    let Some((top_dicts, after_top)) = cff_index_entries(cff, after_name) else {
+        return false;
+    };
+    let Some((_, after_strings)) = cff_index_entries(cff, after_top) else {
+        return false;
+    };
+    let Some((global_ranges, _)) = cff_index_entries(cff, after_strings) else {
+        return false;
+    };
+    let Some(&(td_s, td_e)) = top_dicts.first() else {
+        return false;
+    };
+    let Some((charstrings_off, private, cid)) = cff_top_dict(&cff[td_s..td_e]) else {
+        return false;
+    };
+    let Some(charstrings_off) = charstrings_off else {
+        return false;
+    };
+    let Some((charstrings, _)) = cff_index_entries(cff, charstrings_off) else {
+        return false;
+    };
+    let Some(&(cs_s, cs_e)) = charstrings.get(glyph_id as usize) else {
+        return false;
+    };
+    let glyph_cs = &cff[cs_s..cs_e];
+    if glyph_cs.len() > MAX_CFF_CHARSTRING_BYTES {
+        return true;
+    }
+    let glyph_scan = cff_scan_charstring(glyph_cs);
+    // Local subroutines (non-CID only; see the doc comment).
+    let local_ranges: Vec<(usize, usize)> = if cid {
+        Vec::new()
+    } else {
+        match private.and_then(|(size, off)| {
+            let dict = cff.get(off..off.checked_add(size)?)?;
+            let sub_off = cff_private_subrs(dict)?;
+            cff_index_entries(cff, off.checked_add(sub_off)?).map(|(v, _)| v)
+        }) {
+            Some(v) => v,
+            None => Vec::new(),
+        }
+    };
+    let local_scans: Vec<CffScan> = local_ranges
+        .iter()
+        .map(|&(s, e)| cff_scan_charstring(&cff[s..e]))
+        .collect();
+    let global_scans: Vec<CffScan> = global_ranges
+        .iter()
+        .map(|&(s, e)| cff_scan_charstring(&cff[s..e]))
+        .collect();
+    let resolve = |is_local: bool, raw: f64| -> Option<&CffScan> {
+        let scans = if is_local {
+            &local_scans
+        } else {
+            &global_scans
+        };
+        let biased = raw + cff_subr_bias(scans.len());
+        if biased < 0.0 || biased.fract() != 0.0 {
+            return None;
+        }
+        scans.get(biased as usize)
+    };
+    let mut expanded_ops: u64 = 0;
+    let mut visits: u64 = 0;
+    let mut stack: Vec<(&CffScan, u8)> = vec![(&glyph_scan, 0)];
+    while let Some((scan, depth)) = stack.pop() {
+        expanded_ops = expanded_ops.saturating_add(scan.ops as u64);
+        if expanded_ops > MAX_CFF_EXPANDED_OPS {
+            return true;
+        }
+        for &(is_local, raw) in &scan.calls {
+            visits += 1;
+            if visits > MAX_CFF_EXPANDED_VISITS {
+                return true;
+            }
+            if depth >= 10 {
+                continue;
+            }
+            if let Some(sub) = resolve(is_local, raw) {
+                stack.push((sub, depth + 1));
             }
         }
     }
@@ -791,10 +1189,23 @@ fn cached_outline_glyph<F: Font>(
         glyph.position.y.to_bits(),
     );
     if let Some(outlined) = cache.map.get(&key) {
-        return Some(outlined.clone());
+        return outlined.clone();
     }
     if *budget == 0 {
         return None;
+    }
+    // Records a rejection in the negative cache (flat entry charge),
+    // once per glyph id: repeats return from the map above without
+    // re-walking the expansion check or re-parsing the outline. Each
+    // rejection site returns immediately after invoking this.
+    macro_rules! cache_rejection {
+        () => {
+            if cache.map.len() < 8192 && cache.bytes.saturating_add(128) <= MAX_OUTLINE_CACHE_BYTES
+            {
+                cache.bytes = cache.bytes.saturating_add(128);
+                cache.map.insert(key, None);
+            }
+        };
     }
     // Pre-outline component bound: refuse composite-expansion bombs
     // before `outline()` pays the expansion (see
@@ -802,10 +1213,12 @@ fn cached_outline_glyph<F: Font>(
     // (`FontVec`/`FontRef`) implement `font_data()` over the raw face.
     if glyph_expansion_exceeds_cap(font.font_data(), glyph.id.0 as u32) {
         *budget = budget.saturating_sub(OUTLINE_PARSE_BASE_COST);
+        cache_rejection!();
         return None;
     }
     let Some(outline) = font.outline(glyph.id) else {
         *budget = budget.saturating_sub(OUTLINE_PARSE_BASE_COST);
+        cache_rejection!();
         return None;
     };
     let curve_points: usize = outline
@@ -820,6 +1233,7 @@ fn cached_outline_glyph<F: Font>(
     *budget = budget.saturating_sub(OUTLINE_PARSE_BASE_COST.saturating_add(curve_points as u64));
     let curve_count = outline.curves.len();
     if curve_count > MAX_OUTLINE_CURVES {
+        cache_rejection!();
         return None;
     }
     // Capacity-based accounting: the retained allocation is the curve
@@ -841,7 +1255,7 @@ fn cached_outline_glyph<F: Font>(
     if cache.map.len() < 8192 && cache.bytes.saturating_add(entry_bytes) <= MAX_OUTLINE_CACHE_BYTES
     {
         cache.bytes = cache.bytes.saturating_add(entry_bytes);
-        cache.map.insert(key, rc.clone());
+        cache.map.insert(key, Some(rc.clone()));
     }
     Some(rc)
 }
@@ -896,10 +1310,15 @@ fn blit(
         // Per-draw curve-replay charge: `draw` replays every curve
         // segment through the rasterizer on every blit, cache hits
         // included (the parse charge in `cached_outline_glyph` is
-        // once per miss). Without it, a repeated glyph with many
-        // curves but a tiny pixel box replayed unboundedly for the
-        // price of its pixels alone.
-        let charge = (full_area as u64).max(1).saturating_add(curve_count as u64);
+        // once per miss), and scanline filling touches each segment
+        // per row of the glyph bounds. Charge curves × height rows
+        // (plus the pixel area): without the row factor, a repeated
+        // glyph with many curves but a tiny pixel box replayed
+        // unboundedly for the price of its pixels alone.
+        let rows = (max_y - min_y).ceil().clamp(0.0, u64::MAX as f64) as u64;
+        let charge = (full_area as u64)
+            .max(1)
+            .saturating_add((curve_count as u64).saturating_mul(rows));
         if charge > *budget {
             return;
         }
@@ -1441,6 +1860,158 @@ mod tests {
         // Cache hit: no further parse charge.
         let second = cached_outline_glyph(&font, glyph, &mut cache, &mut budget);
         assert!(second.is_some());
+        assert_eq!(budget, after_first);
+    }
+
+    /// Minimal sfnt builder: header + records (duplicate tags allowed,
+    /// in order) + concatenated table data. Returns the font bytes and
+    /// each table's `(offset, end)` in record order.
+    fn build_sfnt(tables: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend(0x0001_0000u32.to_be_bytes());
+        out.extend((tables.len() as u16).to_be_bytes());
+        out.extend([0u8; 6]);
+        let header_len = 12 + 16 * tables.len();
+        let mut offset = header_len;
+        let mut ranges = Vec::new();
+        for (tag, data) in tables {
+            out.extend(tag.iter().copied());
+            out.extend(0u32.to_be_bytes());
+            out.extend((offset as u32).to_be_bytes());
+            out.extend((data.len() as u32).to_be_bytes());
+            ranges.push((offset as u32, (offset + data.len()) as u32));
+            offset += data.len();
+        }
+        assert_eq!(out.len(), header_len);
+        for (_, data) in tables {
+            out.extend(data.iter().copied());
+        }
+        let _ = ranges;
+        out
+    }
+
+    fn simple_glyph(last_end_pt: u16) -> Vec<u8> {
+        let mut g = Vec::new();
+        g.extend(1i16.to_be_bytes()); // numberOfContours
+        g.extend([0u8; 8]); // bbox
+        g.extend(last_end_pt.to_be_bytes());
+        g.extend(0u16.to_be_bytes()); // instructionLength
+        g
+    }
+
+    fn sfnt_with_glyf(glyf: Vec<u8>, loca_entries: &[u16]) -> Vec<u8> {
+        let mut head = vec![0u8; 54];
+        head[50..52].copy_from_slice(&0i16.to_be_bytes()); // short loca
+        let num_glyphs = (loca_entries.len() - 1) as u16;
+        let mut maxp = vec![0u8; 6];
+        maxp[4..6].copy_from_slice(&num_glyphs.to_be_bytes());
+        let mut loca = Vec::new();
+        for e in loca_entries {
+            loca.extend(e.to_be_bytes());
+        }
+        build_sfnt(&[
+            (b"glyf", glyf),
+            (b"loca", loca),
+            (b"head", head),
+            (b"maxp", maxp),
+        ])
+    }
+
+    #[test]
+    fn round16_sfnt_last_record_wins_and_glyf_points_bound() {
+        // Duplicate `glyf` records: the LAST range wins (ttf-parser
+        // collect semantics), fetched here via the range helper and
+        // exercised end-to-end through the expansion pre-check.
+        let small = simple_glyph(0);
+        let bomb = simple_glyph(20_000);
+        let mut head = vec![0u8; 54];
+        head[50..52].copy_from_slice(&0i16.to_be_bytes());
+        let mut maxp = vec![0u8; 6];
+        maxp[4..6].copy_from_slice(&1u16.to_be_bytes());
+        let mut loca_v = Vec::new();
+        loca_v.extend(0u16.to_be_bytes());
+        loca_v.extend(((small.len() / 2) as u16).to_be_bytes());
+        let font = build_sfnt(&[
+            (b"glyf", small.clone()),
+            (b"loca", loca_v.clone()),
+            (b"head", head.clone()),
+            (b"maxp", maxp.clone()),
+            (b"glyf", bomb.clone()),
+        ]);
+        // glyf ranges: first table right after header (5 records), the
+        // LAST glyf record points at the bomb table.
+        let bomb_off = 12 + 16 * 5 + small.len() + loca_v.len() + head.len() + maxp.len();
+        assert_eq!(
+            sfnt_table_range_at(&font, 0, b"glyf"),
+            Some((bomb_off, bomb_off + bomb.len()))
+        );
+        assert!(glyph_expansion_exceeds_cap(&font, 0));
+        // Simple-glyph point counts count in the expansion bound.
+        let bomb_font = sfnt_with_glyf(bomb.clone(), &[0, (bomb.len() / 2) as u16]);
+        assert!(glyph_expansion_exceeds_cap(&bomb_font, 0));
+        let ok_font = sfnt_with_glyf(simple_glyph(100), &[0, 6]);
+        assert!(!glyph_expansion_exceeds_cap(&ok_font, 0));
+    }
+
+    #[test]
+    fn round16_composite_walk_args_and_scale_precedence() {
+        // Component 0: MORE|WORDS|SCALE(0x08)|TWO_BY_TWO(0x80) -> word
+        // args (4 bytes) + two-by-two scale (8 bytes, ttf-parser
+        // precedence) land exactly on component 1 (gid 2, the bomb).
+        let mut glyf = Vec::new();
+        glyf.extend((-1i16).to_be_bytes());
+        glyf.extend([0u8; 8]);
+        glyf.extend(0x00a9u16.to_be_bytes()); // flags
+        glyf.extend(1u16.to_be_bytes()); // gid 1 (tiny simple glyph)
+        glyf.extend([0u8; 4]); // word args
+        glyf.extend([0u8; 8]); // two-by-two scale
+        glyf.extend(0x0000u16.to_be_bytes()); // flags: last, byte args
+        glyf.extend(2u16.to_be_bytes()); // gid 2 (points bomb)
+        glyf.extend([0u8; 2]); // byte args
+        let g0_len = glyf.len();
+        let g1 = simple_glyph(0);
+        let g1_len = g1.len();
+        glyf.extend(g1);
+        let g2 = simple_glyph(20_000);
+        let g2_len = g2.len();
+        glyf.extend(g2);
+        let font = sfnt_with_glyf(
+            glyf,
+            &[
+                0,
+                (g0_len / 2) as u16,
+                ((g0_len + g1_len) / 2) as u16,
+                ((g0_len + g1_len + g2_len) / 2) as u16,
+            ],
+        );
+        assert!(glyph_expansion_exceeds_cap(&font, 0));
+        assert!(!glyph_expansion_exceeds_cap(&font, 1));
+    }
+
+    #[test]
+    fn round16_rejected_outlines_are_negative_cached() {
+        let vfs = WeVirtualFileSystem::mount(
+            std::env::temp_dir(),
+            std::env::temp_dir().join("truongpaper-test-core"),
+        );
+        let Ok(font) = load_font(&vfs, None) else {
+            return;
+        };
+        let scale = PxScale::from(20.0);
+        let mut glyph = font
+            .as_scaled(scale)
+            .glyph_id('A')
+            .with_scale_and_position(scale, point(0.0, 0.0));
+        glyph.id = ab_glyph::GlyphId(0xFFFF);
+        let mut cache = OutlineCache::default();
+        let mut budget: u64 = 1_000_000;
+        let first = cached_outline_glyph(&font, glyph.clone(), &mut cache, &mut budget);
+        assert!(first.is_none());
+        let after_first = budget;
+        assert!(after_first < 1_000_000, "rejection must drain the budget");
+        // Negative-cache hit: no second parse charge.
+        let second = cached_outline_glyph(&font, glyph, &mut cache, &mut budget);
+        assert!(second.is_none());
         assert_eq!(budget, after_first);
     }
 

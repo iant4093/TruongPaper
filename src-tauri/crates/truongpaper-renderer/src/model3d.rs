@@ -146,17 +146,34 @@ fn normal_matrix(model: Mat4) -> Mat4 {
     // shader normalises normals, so a positive rescale preserves every
     // direction (and the det sign flip for mirrored models) while keeping
     // all entries finite in [-1, 1].
-    let exact: Vec<f32> = cof.iter().map(|&c| (c / det) as f32).collect::<Vec<_>>();
-    // Finite-but-huge entries also take the rescaled path: the shader
-    // normalises with `length()` in f32, whose squares overflow around
-    // 1e19 even though the entries themselves are finite f32. Tiny
-    // nonzero entries (<1e-12, huge model scales) take it too: their
-    // squares underflow the same normalisation toward denormals/zero,
-    // while the rescaled cofactor path (a positive uniform rescale)
-    // preserves every direction at magnitudes the shader handles.
-    let exact_ok = exact
-        .iter()
-        .all(|v| v.is_finite() && v.abs() <= 1e19 && (*v == 0.0 || v.abs() >= 1e-12));
+    let exact_f64: Vec<f64> = cof.iter().map(|&c| c / det).collect();
+    let exact: Vec<f32> = exact_f64.iter().map(|&c| c as f32).collect::<Vec<_>>();
+    // Matrix-level bounds, not entrywise: the shader normalises `M*n`
+    // for unit normals `n` with an f32 `length()`, whose squares
+    // overflow around 1e19 and underflow toward denormals near 1e-12.
+    // What matters is the transformed length of basis vectors (matrix
+    // columns) and the range of each output component over the unit
+    // sphere (matrix rows): a 1e-13 entry inside a unit-norm column is
+    // harmless (the entrywise check needlessly rescaled it), while
+    // three 1e19 entries in one column overflow `length()` even though
+    // every entry passes. Either bound failing takes the rescaled
+    // cofactor path below (a positive uniform rescale preserving every
+    // direction at magnitudes the shader handles).
+    let exact_ok = exact.iter().all(|v| v.is_finite())
+        && (0..3).all(|col| {
+            let norm = ((0..3)
+                .map(|row| exact_f64[row * 3 + col].powi(2))
+                .sum::<f64>())
+            .sqrt();
+            norm.is_finite() && norm >= 1e-12 && norm <= 1e19
+        })
+        && (0..3).all(|row| {
+            let norm = ((0..3)
+                .map(|col| exact_f64[row * 3 + col].powi(2))
+                .sum::<f64>())
+            .sqrt();
+            norm.is_finite() && norm >= 1e-12 && norm <= 1e19
+        });
     let entries: [f32; 9] = if exact_ok {
         exact.try_into().unwrap()
     } else {
@@ -415,18 +432,17 @@ const MAX_DEPTH_TARGETS: usize = 8;
 /// Keying by size alone shared one depth buffer — cleared once per frame — across
 /// different same-sized colour targets, so the second target depth-tested against the
 /// first target's stale depth.
-type DepthKey = (usize, u32, u32);
+type DepthKey = (u128, u32, u32);
 
 /// Cache key for a caller-supplied colour identity: offset by one so key
 /// 0 stays reserved for the pre-created initial depth target and caller
 /// identities 0 and 1 map to distinct keys (1 and 2) instead of
-/// colliding through a `max(1)` clamp.
+/// colliding through a `max(1)` clamp. The `u128` head keeps the offset
+/// collision-free at the top of the range: `saturating_add(1)` on a
+/// `usize` head mapped both `MAX-1` and `MAX` caller identities to the
+/// same key, sharing one depth buffer across two colour targets.
 fn depth_cache_key(color_identity: usize, size: (u32, u32)) -> DepthKey {
-    (
-        color_identity.saturating_add(1),
-        size.0.max(1),
-        size.1.max(1),
-    )
+    (color_identity as u128 + 1, size.0.max(1), size.1.max(1))
 }
 
 /// Per-target depth buffers plus which targets have been cleared this frame.
@@ -760,7 +776,7 @@ impl ModelResources {
                 // this frame's cleared set is stale. Budget pressure below
                 // is unaffected (it already only evicts uncleared targets;
                 // if none remain the charge check skips the draw).
-                let exempt = |k: &(usize, u32, u32)| {
+                let exempt = |k: &DepthKey| {
                     *k == (0, self.initial_depth_size.0, self.initial_depth_size.1) || *k == key
                 };
                 let at = cache
@@ -1454,6 +1470,12 @@ mod tests {
         assert_ne!(k0, k1);
         assert_ne!(k0, (0, 64, 32));
         assert_ne!(k1, (0, 64, 32));
+        // Saturation corner: MAX-1 and MAX stay distinct (u128 head).
+        assert_ne!(
+            depth_cache_key(usize::MAX - 1, (64, 32)),
+            depth_cache_key(usize::MAX, (64, 32))
+        );
+        assert_ne!(depth_cache_key(usize::MAX, (64, 32)), (0, 64, 32));
     }
 
     #[test]

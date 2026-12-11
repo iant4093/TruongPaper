@@ -174,29 +174,36 @@ export const PlaylistEditor: React.FC<{
     return capped ? items.slice(0, MAX_PLAYLIST_ITEMS) : items;
   };
   const toggle = (wallpaperId: string) => {
-    if (!chosen.has(wallpaperId) && draft.items.length >= MAX_PLAYLIST_ITEMS) { setLimitHit(true); return; }
+    const draftWorkshop = draft.items.filter((i) => i.kind === 'workshop');
+    const draftPhotos = draft.items.filter((i) => i.kind === 'photo_api_draw');
+    const fullWorkshop = fullList(draftWorkshop, stash.workshop);
+    const effectivePhotos = draftPhotos.length > 0 ? fullList(draftPhotos, stash.photos) : stash.photos;
+    // Toggle-on guard considers the FULL stash lists (not the capped view):
+    // the view can sit under the cap while the full lists are already at it
+    // (past-cap items the view would admit on the next rebuild), and adding
+    // past that must still refuse with the hint.
+    if (!chosen.has(wallpaperId) && fullWorkshop.length + effectivePhotos.length >= MAX_PLAYLIST_ITEMS) { setLimitHit(true); return; }
     setLimitHit(false);
     // Commit from STASH-AWARE full lists (never the capped draft prefix):
     // toggle on the full workshop list so items past the cap survive.
     const nextWorkshop = chosen.has(wallpaperId)
-      ? fullList(draft.items.filter((i) => i.kind === 'workshop'), stash.workshop).filter((i) => !(i.kind === 'workshop' && i.wallpaperId === wallpaperId))
-      : [...fullList(draft.items.filter((i) => i.kind === 'workshop'), stash.workshop), { kind: 'workshop' as const, wallpaperId }];
-    const draftPhotos = draft.items.filter((i) => i.kind === 'photo_api_draw');
-    const effectivePhotos = draftPhotos.length > 0 ? fullList(draftPhotos, stash.photos) : stash.photos;
+      ? fullWorkshop.filter((i) => !(i.kind === 'workshop' && i.wallpaperId === wallpaperId))
+      : [...fullWorkshop, { kind: 'workshop' as const, wallpaperId }];
     commitStash(
       nextWorkshop,
       effectivePhotos,
       effectivePhotos.length > 0 || stash.photosExplicit === true,
     );
-    // Rebuild the VIEW from the full list (capped): freeing a slot by
+    // Rebuild the VIEW from the full lists (capped): freeing a slot by
     // toggling off re-admits the next past-cap stash item dynamically
-    // instead of leaving the hole in the on-screen draft. On-screen photos
-    // stay the draft's own draws (an explicit zero must not gain photos).
+    // instead of leaving the hole in the on-screen draft — for photos too
+    // (the full effective list, not just the draft's on-screen draws), so
+    // freed space admits past-cap photos when there is room for them.
     const viewItems: PlaylistItem[] = draft.mode === 'photos_only'
       ? draft.items
       : draft.mode === 'workshop_only'
         ? nextWorkshop
-        : [...draftPhotos, ...nextWorkshop];
+        : [...effectivePhotos, ...nextWorkshop];
     const items = capItems(viewItems);
     noteInternalItems(items);
     onChange({ ...draft, items });
@@ -277,16 +284,21 @@ export const PlaylistEditor: React.FC<{
             <input type="number" className="text-input" min={0} max={10} value={photoDraws} aria-label="Photos per round" disabled={disabled}
               onChange={(e) => {
                 const wanted = Math.max(0, Math.min(10, Number(e.target.value) || 0));
-                const workshop = draft.items.filter((i) => i.kind === 'workshop');
+                // Rebuild from the FULL stash workshop list (not the capped
+                // view prefix): committing from the view alone would destroy
+                // past-cap items, and the combined cap must be measured
+                // against the full list the rebuild starts from.
+                const workshop = fullList(draft.items.filter((i) => i.kind === 'workshop'), stash.workshop);
                 // Cap the combined total at the backend limit, with the hint.
                 const n = Math.min(wanted, Math.max(0, MAX_PLAYLIST_ITEMS - workshop.length));
-                setLimitHit(n < wanted);
                 const photos = Array.from({ length: n }, () => ({ kind: 'photo_api_draw' as const }));
                 // Keep the stash current: a later mode switch must restore these picks.
                 // Even 0 is explicit: mark it so a later mixed switch keeps 0 draws.
-                commitStash(fullList(workshop, stash.workshop), photos, true);
-                noteInternalItems([...photos, ...workshop]);
-                onChange({ ...draft, items: [...photos, ...workshop] });
+                commitStash(workshop, photos, true);
+                const items = capItems([...photos, ...workshop]);
+                if (n < wanted) setLimitHit(true);
+                noteInternalItems(items);
+                onChange({ ...draft, items });
               }} />
           </label>
         )}

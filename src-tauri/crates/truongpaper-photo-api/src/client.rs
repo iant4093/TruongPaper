@@ -61,7 +61,13 @@ pub fn parse_retry_after(value: &str) -> Option<Duration> {
     // reject): `u64::from_str` alone accepts a leading `+`.
     let value = value.trim_matches(|c| c == ' ' || c == '\t');
     if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
-        return value.parse::<u64>().ok().map(Duration::from_secs);
+        // Saturate at `u64::MAX` instead of rejecting an overflowing digit
+        // string as `None`: a huge delta-seconds value is still a deliberate
+        // server throttle, and the limiter caps the effective cooldown.
+        let secs = value.bytes().fold(0u64, |acc, b| {
+            acc.saturating_mul(10).saturating_add(u64::from(b - b'0'))
+        });
+        return Some(Duration::from_secs(secs));
     }
     let epoch_secs = parse_http_date_epoch_secs(value)?;
     let now_secs = std::time::SystemTime::now()
@@ -1526,6 +1532,16 @@ mod tests {
         assert_eq!(parse_retry_after("\t120\t"), Some(Duration::from_secs(120)));
         assert_eq!(parse_retry_after("12 0"), None);
         assert_eq!(parse_retry_after("\u{00A0}120"), None);
+        // Overflowing digit strings saturate at u64::MAX (the limiter caps
+        // the effective cooldown), never drop to None.
+        assert_eq!(
+            parse_retry_after("99999999999999999999999999999"),
+            Some(Duration::from_secs(u64::MAX))
+        );
+        assert_eq!(
+            parse_retry_after("18446744073709551615"),
+            Some(Duration::from_secs(u64::MAX))
+        );
         // Strict IMF-fixdate widths and weekday name.
         assert_eq!(parse_retry_after("Xyz, 21 Oct 2026 07:28:00 GMT"), None);
         assert_eq!(parse_retry_after("Wed, 1 Oct 2026 07:28:00 GMT"), None);

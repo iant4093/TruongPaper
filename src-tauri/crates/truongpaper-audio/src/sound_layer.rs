@@ -190,11 +190,13 @@ pub fn plan_scene_sounds<R: Rng + ?Sized>(
 }
 
 /// A `Single` layer that finished playing naturally (its tick/pause prune
-/// removed it): its plan identity (name + candidate list). A later replan
-/// with the same identity must not replay it (see `play_plans`); a changed
-/// identity (or a fresh start of that name) supersedes the record.
+/// removed it): its plan identity (name + same-name occurrence index +
+/// candidate list). A later replan with the same identity must not replay
+/// it (see `play_plans`); a changed identity (or a fresh start of that
+/// same occurrence) supersedes only that occurrence's record.
 struct FinishedSingle {
     object_name: String,
+    occurrence: usize,
     candidates: Vec<(String, std::sync::Arc<[u8]>)>,
 }
 
@@ -204,6 +206,10 @@ struct ActiveLayer {
     plan: SoundLayerPlan,
     /// Index into `plan.candidates` of the file currently playing.
     index: usize,
+    /// Same-name occurrence index this layer occupies (its slot among the
+    /// same-name plans of the last `play_plans` call); a natural finish
+    /// records the finished-Single under this occurrence.
+    occurrence: usize,
     /// When the next file should start (set once the current handle stops).
     next_at: Option<std::time::Instant>,
 }
@@ -282,9 +288,11 @@ impl<B: Backend> SceneSoundPlayer<B> {
     /// changed sound is retuned (the new candidate starts, then the old handle
     /// stops), layers absent from `plans` are stopped, and new layers start —
     /// except a naturally finished `Single` layer, which is not replayed on a
-    /// later replan with the same identity (name + candidates): it is tracked
-    /// in `finished_singles` when tick/pause prunes it, and only a changed
-    /// identity (or a fresh start of that name) clears the record.
+    /// later replan with the same identity (name + same-name occurrence +
+    /// candidates): suppression is by occurrence index regardless of any
+    /// same-name live match, it is tracked in `finished_singles` when
+    /// tick/pause prunes it, and only a changed identity (or a fresh start
+    /// of that same occurrence) clears that occurrence's record.
     /// Returns the number of active layers afterwards.
     pub fn play_plans(&mut self, plans: Vec<SoundLayerPlan>) -> usize {
         if let Some(first) = plans.first() {
@@ -308,10 +316,6 @@ impl<B: Backend> SceneSoundPlayer<B> {
             }
         }
         let mut plan_occurrences: HashMap<String, usize> = HashMap::new();
-        // Finished-Single suppressions spent in this call, per identity:
-        // (object_name, candidates, count) — multiplicity matters when
-        // several identical same-name Singles finished.
-        let mut suppressed: Vec<(String, Vec<(String, std::sync::Arc<[u8]>)>, usize)> = Vec::new();
         let mut result: Vec<ActiveLayer> = Vec::new();
         for plan in plans {
             let occurrence = {
@@ -322,6 +326,20 @@ impl<B: Backend> SceneSoundPlayer<B> {
                 *n += 1;
                 v
             };
+            // Finished-Single suppression by occurrence index: a finished
+            // record for THIS same-name occurrence (name + occurrence +
+            // candidates) suppresses this plan regardless of any same-name
+            // match below — a live layer belonging to another occurrence
+            // must not be consumed to replay this finished occurrence.
+            if plan.mode == SoundPlaybackMode::Single
+                && self.finished_singles.iter().any(|f| {
+                    f.object_name == plan.object_name
+                        && f.occurrence == occurrence
+                        && f.candidates == plan.candidates
+                })
+            {
+                continue;
+            }
             // Candidate-aware match first (an old layer already on this
             // plan's first candidate keeps its position even when same-name
             // layers swapped order), then the same-occurrence old layer,
@@ -353,32 +371,6 @@ impl<B: Backend> SceneSoundPlayer<B> {
                         .is_some_and(|layer| layer.plan.object_name == plan.object_name)
                 });
             }
-            // Finished-Single suppression: no live layer matched, and this
-            // plan's identity already finished naturally — do not replay it.
-            if match_idx.is_none() && plan.mode == SoundPlaybackMode::Single {
-                let total_finished = self
-                    .finished_singles
-                    .iter()
-                    .filter(|f| {
-                        f.object_name == plan.object_name && f.candidates == plan.candidates
-                    })
-                    .count();
-                let already = suppressed
-                    .iter()
-                    .find(|(name, cands, _)| *name == plan.object_name && *cands == plan.candidates)
-                    .map(|(_, _, count)| *count)
-                    .unwrap_or(0);
-                if already < total_finished {
-                    if let Some(entry) = suppressed.iter_mut().find(|(name, cands, _)| {
-                        *name == plan.object_name && *cands == plan.candidates
-                    }) {
-                        entry.2 += 1;
-                    } else {
-                        suppressed.push((plan.object_name.clone(), plan.candidates.clone(), 1));
-                    }
-                    continue;
-                }
-            }
             match match_idx {
                 Some(idx) => {
                     let mut old = old_layers[idx].take().expect("matched layer present");
@@ -399,6 +391,7 @@ impl<B: Backend> SceneSoundPlayer<B> {
                     match keep_index {
                         Some(new_index) => {
                             old.index = new_index;
+                            old.occurrence = occurrence;
                             old.plan = plan;
                             if !self.paused
                                 && old.handle.state() != kira::sound::PlaybackState::Stopped
@@ -424,14 +417,17 @@ impl<B: Backend> SceneSoundPlayer<B> {
                             old.handle.stop(Tween::default());
                             match played {
                                 Some((handle, index)) => {
-                                    // A fresh Single start supersedes any
-                                    // finished record for this name.
+                                    // A fresh Single start supersedes only
+                                    // this occurrence's finished record.
                                     if plan.mode == SoundPlaybackMode::Single {
                                         let name = plan.object_name.clone();
-                                        self.finished_singles.retain(|f| f.object_name != name);
+                                        self.finished_singles.retain(|f| {
+                                            !(f.object_name == name && f.occurrence == occurrence)
+                                        });
                                     }
                                     old.handle = handle;
                                     old.index = index;
+                                    old.occurrence = occurrence;
                                     old.plan = plan;
                                     old.next_at = None;
                                     result.push(old);
@@ -456,12 +452,15 @@ impl<B: Backend> SceneSoundPlayer<B> {
                         Some((handle, index)) => {
                             if plan.mode == SoundPlaybackMode::Single {
                                 let name = plan.object_name.clone();
-                                self.finished_singles.retain(|f| f.object_name != name);
+                                self.finished_singles.retain(|f| {
+                                    !(f.object_name == name && f.occurrence == occurrence)
+                                });
                             }
                             result.push(ActiveLayer {
                                 handle,
                                 plan,
                                 index,
+                                occurrence,
                                 next_at: None,
                             })
                         }
@@ -473,10 +472,19 @@ impl<B: Backend> SceneSoundPlayer<B> {
                 }
             }
         }
-        // Finished records for names absent from this plan set lapse: a
-        // name that disappears and later reappears is a fresh request.
-        self.finished_singles
-            .retain(|f| plan_names.iter().any(|n| n == &f.object_name));
+        // Finished records for names absent from this plan set lapse, as do
+        // records whose same-name occurrence is beyond this plan set: a name
+        // (or occurrence) that disappears and later reappears is a fresh
+        // request.
+        let mut plan_counts: HashMap<String, usize> = HashMap::new();
+        for n in &plan_names {
+            *plan_counts.entry(n.clone()).or_insert(0) += 1;
+        }
+        self.finished_singles.retain(|f| {
+            plan_counts
+                .get(&f.object_name)
+                .is_some_and(|count| f.occurrence < *count)
+        });
         for mut slot in old_layers.into_iter().flatten() {
             slot.handle.stop(Tween::default());
         }
@@ -487,10 +495,16 @@ impl<B: Backend> SceneSoundPlayer<B> {
 
     /// Records a naturally finished `Single` layer so later replans with
     /// the same identity do not replay it (see [`Self::play_plans`]).
+    #[cfg(test)]
     fn record_finished_single(&mut self, plan: &SoundLayerPlan) {
+        self.record_finished_single_at(plan, 0);
+    }
+
+    fn record_finished_single_at(&mut self, plan: &SoundLayerPlan, occurrence: usize) {
         debug_assert_eq!(plan.mode, SoundPlaybackMode::Single);
         self.finished_singles.push(FinishedSingle {
             object_name: plan.object_name.clone(),
+            occurrence,
             candidates: plan.candidates.clone(),
         });
     }
@@ -598,7 +612,8 @@ impl<B: Backend> SceneSoundPlayer<B> {
                 // Natural finish: remember the identity so a replan with
                 // the same candidates does not replay this Single.
                 let finished_plan = self.layers[i].plan.clone();
-                self.record_finished_single(&finished_plan);
+                let occurrence = self.layers[i].occurrence;
+                self.record_finished_single_at(&finished_plan, occurrence);
                 self.layers.remove(i);
                 continue;
             }
@@ -698,17 +713,17 @@ impl<B: Backend> SceneSoundPlayer<B> {
         // that should resume, so they are kept (tick advances them when due).
         // The prune is a natural finish too: record each pruned Single so a
         // later replan does not replay it (tick would have recorded it).
-        let finished_singles: Vec<SoundLayerPlan> = self
+        let finished_singles: Vec<(SoundLayerPlan, usize)> = self
             .layers
             .iter()
             .filter(|l| {
                 l.plan.mode == SoundPlaybackMode::Single
                     && l.handle.state() == kira::sound::PlaybackState::Stopped
             })
-            .map(|l| l.plan.clone())
+            .map(|l| (l.plan.clone(), l.occurrence))
             .collect();
-        for plan in &finished_singles {
-            self.record_finished_single(plan);
+        for (plan, occurrence) in &finished_singles {
+            self.record_finished_single_at(plan, *occurrence);
         }
         self.layers.retain(|l| {
             l.plan.mode != SoundPlaybackMode::Single
@@ -741,6 +756,24 @@ impl<B: Backend> SceneSoundPlayer<B> {
                 let volume = effective_volume(layer.plan.layer_volume, layer.plan.master_volume);
                 layer.handle.set_volume(volume, Tween::default());
             }
+        }
+    }
+
+    /// Silences every active sound WITHOUT discarding playback state: the
+    /// layers (with their candidate indices) and the finished-Single
+    /// records are all kept, unlike [`Self::stop_all`]. Used when the
+    /// owning host/window is lost but the same player may resume later:
+    /// every handle is paused (and the player marked paused, starting the
+    /// pause clock `set_paused(false)` uses to shift inter-delay
+    /// deadlines), so nothing sounds while suspended and a later resume
+    /// continues in place. No finished Single is pruned or recorded here.
+    pub fn suspend_all_preserving(&mut self) {
+        if !self.paused {
+            self.paused_since = Some(std::time::Instant::now());
+            self.paused = true;
+        }
+        for layer in &mut self.layers {
+            layer.handle.pause(Tween::default());
         }
     }
 
@@ -1142,6 +1175,26 @@ mod tests {
             player.play_plans(vec![make_plan("Bell", &changed, SoundPlaybackMode::Single)]),
             1,
             "stop_all clears finished records"
+        );
+        // suspend_all_preserving silences without discarding layers,
+        // candidate indices, or finished records (owner-loss path).
+        player.suspend_all_preserving();
+        assert_eq!(player.layers.len(), 1, "suspend keeps the layer");
+        assert!(player.paused, "suspend marks the player paused");
+        player.set_paused(false);
+        let finished_plan = player.layers[0].plan.clone();
+        player.record_finished_single_at(&finished_plan, player.layers[0].occurrence);
+        player.layers.remove(0);
+        player.suspend_all_preserving();
+        assert_eq!(
+            player.finished_singles.len(),
+            1,
+            "suspend keeps finished records"
+        );
+        assert_eq!(
+            player.play_plans(vec![make_plan("Bell", &changed, SoundPlaybackMode::Single)]),
+            0,
+            "finished record survives suspend and still suppresses its occurrence"
         );
         player.stop_all();
     }

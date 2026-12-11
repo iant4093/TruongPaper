@@ -469,6 +469,35 @@ describe('services/updates', () => {
     expect(m.availableUpdate()?.version).toBe('1.2.0');
   });
 
+  it('an ASYNC-REJECTING close() on the deferred install-finally path does not reject the install (nor surface an unhandled rejection)', async () => {
+    const m = await freshModule();
+    const downloaded = fakeUpdate();
+    checkMock.mockResolvedValueOnce(downloaded);
+    await m.checkForUpdate();
+    let releaseInstall!: () => void;
+    const installGate = new Promise<void>((resolve) => { releaseInstall = resolve; });
+    downloaded.install.mockImplementation(() => installGate);
+    // The deferred close returns a REJECTED promise (the real plugin API is
+    // async): closeUpdate must attach a catch so neither the install's
+    // finally nor an unhandled rejection breaks the restart flow. The
+    // sync-throw twin above does not cover the promise leg.
+    downloaded.close.mockRejectedValue(new Error('deferred async close boom'));
+    const installing = m.installUpdate(() => {});
+    await vi.waitFor(() => expect(downloaded.install).toHaveBeenCalledTimes(1));
+    const newer = fakeUpdate();
+    newer.version = '1.2.0';
+    checkMock.mockResolvedValueOnce(newer);
+    await m.checkForUpdate();
+    expect(downloaded.close).not.toHaveBeenCalled();
+    releaseInstall();
+    await expect(installing).resolves.toBeUndefined();
+    expect(downloaded.close).toHaveBeenCalledTimes(1);
+    // Let the rejected close promise settle: it must have been caught
+    // internally (vitest fails the run on an unhandled rejection).
+    await vi.waitFor(() => expect(invokeMock).toHaveBeenCalledWith('restart_app_after_update'));
+    expect(m.availableUpdate()?.version).toBe('1.2.0');
+  });
+
   it('closes a replaced update immediately when no install is using it', async () => {
     const m = await freshModule();
     const first = fakeUpdate();

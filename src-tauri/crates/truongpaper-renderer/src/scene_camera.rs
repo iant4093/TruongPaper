@@ -9,7 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use glam::{EulerRot, Mat3, Quat, Vec3};
+use glam::{EulerRot, Mat3, Mat4, Quat, Vec3, Vec4};
 use truongpaper_we_formats::{
     parse_vec3_or, resolve_bound_bool, resolve_bound_value, resolve_json_binding, SceneObject,
     UserPropertyMap,
@@ -31,6 +31,12 @@ pub struct CameraView {
     pub center: Vec3,
     pub up: Vec3,
     pub fov_degrees: Option<f32>,
+    /// Inverse world matrix, set only when the composed ancestor chain
+    /// mirrors (`det < 0`, e.g. a negative-scale parent): an
+    /// eye/center/up look-at basis is always a proper rotation and
+    /// cannot represent the reflection, so the view must come from the
+    /// inverse world matrix itself. `None` for ordinary cameras.
+    pub view_matrix: Option<Mat4>,
 }
 
 /// Collects every object with a `camera` key from the raw scene JSON, in scene order.
@@ -229,6 +235,12 @@ fn fov_value(v: &Value, props: &UserPropertyMap) -> Option<f32> {
     // so unwrap `value` objects here (recursively, for nested bindings, with
     // a bounded number of unwrap rounds so a cyclic nesting cannot spin).
     let mut current = raw;
+    // Outermost binding default, carried across unwrap rounds: a user
+    // binding resolving to a non-numeric object (`{"script": …}` stored
+    // property) reaches the Object arm rounds later, where the
+    // then-current object has no `value` of its own — the original
+    // binding's default must still win over giving up.
+    let mut carried_default: Option<serde_json::Value> = None;
     for _ in 0..32 {
         // User bindings resolve FIRST, every round: when a `user` binding's
         // default (or a user property's stored value) is itself a nested
@@ -249,6 +261,9 @@ fn fov_value(v: &Value, props: &UserPropertyMap) -> Option<f32> {
             .and_then(|o| o.get("value"))
             .filter(|v| !v.is_null())
             .cloned();
+        if carried_default.is_none() {
+            carried_default = binding_default.clone();
+        }
         match resolve_json_binding(&current, props) {
             // Finite-only: a numeric resolution that overflows f32
             // (`1e39` → ∞) is a failed conversion, so it takes the
@@ -283,7 +298,14 @@ fn fov_value(v: &Value, props: &UserPropertyMap) -> Option<f32> {
                 } else {
                     match obj.get("value") {
                         Some(inner) => current = inner.clone(),
-                        None => return None,
+                        // No `value` on the resolved object: fall back to
+                        // this round's binding default, then the carried
+                        // outermost default, like every other
+                        // non-numeric kind above (instead of failing).
+                        None => match binding_default.or_else(|| carried_default.clone()) {
+                            Some(inner) if inner != current => current = inner,
+                            _ => return None,
+                        },
                     }
                 }
             }
@@ -613,6 +635,31 @@ fn active_camera_inner(
             orient * Vec3::Y,
             orient * Vec3::X,
         );
+        // Mirrored ancestor chain (`det(orient) < 0`): carry the inverse
+        // world matrix as the view instead of reducing to
+        // eye/center/up, whose look-at basis would silently un-mirror
+        // the image. Non-finite inverses fall back to the basis triple.
+        let view_matrix = {
+            // `orient` here is the f32 Mat3 of composed axis columns.
+            let cols64: [[f64; 3]; 3] = [orient.x_axis, orient.y_axis, orient.z_axis]
+                .map(|v| [v.x as f64, v.y as f64, v.z as f64]);
+            let (c0, c1, c2) = (cols64[0], cols64[1], cols64[2]);
+            let det = c0[0] * (c1[1] * c2[2] - c1[2] * c2[1])
+                - c0[1] * (c1[0] * c2[2] - c1[2] * c2[0])
+                + c0[2] * (c1[0] * c2[1] - c1[1] * c2[0]);
+            if det < 0.0 {
+                let world = Mat4::from_cols(
+                    orient.x_axis.extend(0.0),
+                    orient.y_axis.extend(0.0),
+                    orient.z_axis.extend(0.0),
+                    Vec4::new(eye.x, eye.y, eye.z, 1.0),
+                );
+                let inv = world.inverse();
+                inv.is_finite().then_some(inv)
+            } else {
+                None
+            }
+        };
         Some(CameraView {
             eye,
             center,
@@ -622,6 +669,7 @@ fn active_camera_inner(
                 .as_ref()
                 .and_then(|f| fov_value(f, props))
                 .filter(|f| *f > 1.0 && *f < 179.0),
+            view_matrix,
         })
     })
 }

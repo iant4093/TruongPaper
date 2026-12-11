@@ -621,10 +621,50 @@ export const PlaylistsView: React.FC<{
         };
         const readFreshAdjustments = (): Record<string, unknown> | undefined =>
           useAppStore.getState().wallpapers.find((w) => w.wallpaperId === preset.wallpaperId)?.adjustments as unknown as Record<string, unknown> | undefined;
+        // Property rollback, PER KEY with drain + generation recheck each
+        // round: a debounced prop write scheduled during the rollback must
+        // be drained and its fresh value re-read (a during-rollback edit is
+        // preserved, exactly as the snapshot above preserves during-RESTORE
+        // edits) before the next invoke for that key — a single whole-object
+        // pass would let a write landing mid-pass resurrect the imported
+        // value for its key after that key was already rolled back. Loops
+        // until a round sees nothing scheduled during its invoke; if a key
+        // never quiesces (bounded), the rollback honestly fails.
+        const writePropRollbackPerKey = async (): Promise<void> => {
+          let firstError: unknown = null;
+          let failed = false;
+          const noteError = (err: unknown): void => { if (!failed) { failed = true; firstError = err; } };
+          for (const propKey of Object.keys(effectiveRollback)) {
+            const fullKey = `prop:${preset.wallpaperId}:${propKey}`;
+            let target = effectiveRollback[propKey];
+            let keyFailed = false;
+            let quiescent = false;
+            for (let attempt = 0; attempt < 25 && !quiescent; attempt += 1) {
+              try { await wallpaperWrites.drain(`prop:${preset.wallpaperId}:`); }
+              catch (err) { noteError(err); keyFailed = true; }
+              const freshNow = useAppStore.getState().wallpapers.find((w) => w.wallpaperId === preset.wallpaperId);
+              if (freshNow && Object.hasOwn(freshNow.userProperties, propKey)) {
+                const freshValue = freshNow.userProperties[propKey];
+                if (freshValue !== undefined && !sameValue(freshValue, importedProps[propKey]) && !sameValue(freshValue, rollbackProps[propKey])) {
+                  target = freshValue;
+                }
+              }
+              const generationBeforeInvoke = wallpaperWrites.scheduleGeneration();
+              try {
+                await invoke('monitor_update_property', { wallpaperId: preset.wallpaperId, propKey, propValue: target });
+              } catch (err) { noteError(err); keyFailed = true; break; }
+              const scheduledDuringInvoke = wallpaperWrites.keysScheduledSince(fullKey, generationBeforeInvoke).length > 0
+                || wallpaperWrites.hasPending(fullKey);
+              if (!scheduledDuringInvoke) quiescent = true;
+            }
+            if (!quiescent && !keyFailed) noteError(new Error(`Property “${propKey}” kept changing during rollback`));
+          }
+          if (failed) throw firstError;
+        };
         // Adjustments roll back independently: a property-rollback failure
         // must not strand the (now imported) adjustments live as well.
         let rolledBack = true;
-        try { await writeProps(effectiveRollback, true); } catch { rolledBack = false; }
+        try { await writePropRollbackPerKey(); } catch { rolledBack = false; }
         // Drain debounced adjustment writes (bounded passes), then re-read
         // adjustments AFTER the prop writes; invoke the merged whole object
         // only when no adjustment write was scheduled during the invoke's
@@ -633,14 +673,20 @@ export const PlaylistsView: React.FC<{
         // after ours and resurrect the imported adjustments, so drain it
         // and re-invoke the recomputed merge (its edit stays preserved).
         try {
-          for (let pass = 0; pass < 3; pass += 1) {
+          // Loop until quiescent (generation rechecked every round), with a
+          // generous bound: if adjustments never quiesce the rollback FAILS
+          // honestly instead of reporting success over a still-scheduled
+          // write that would resurrect the imported adjustments.
+          let adjustmentsQuiescent = false;
+          for (let pass = 0; pass < 100 && !adjustmentsQuiescent; pass += 1) {
             try { await wallpaperWrites.drain(adjustmentWriteKey(preset.wallpaperId)); } catch { /* best effort: the re-read below still sees local state */ }
             const generationBeforeInvoke = wallpaperWrites.scheduleGeneration();
             await invoke('monitor_update_adjustments', { wallpaperId: preset.wallpaperId, adjustments: fresh ? mergeAdjustments(readFreshAdjustments()) : snapshotAdjustments });
             const scheduledDuringInvoke = wallpaperWrites.keysScheduledSince(adjustmentWriteKey(preset.wallpaperId), generationBeforeInvoke).length > 0
               || wallpaperWrites.hasPending(adjustmentWriteKey(preset.wallpaperId));
-            if (!scheduledDuringInvoke) break;
+            if (!scheduledDuringInvoke) adjustmentsQuiescent = true;
           }
+          if (!adjustmentsQuiescent) rolledBack = false;
         } catch { rolledBack = false; }
         return rolledBack;
       } catch {

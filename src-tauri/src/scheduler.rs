@@ -1220,9 +1220,6 @@ impl RotationScheduler {
                     // discard+revert the retry loop performs when a stored
                     // retry no longer fits. Without it the unshown index
                     // stays queued (and in `positions`) as if shown.
-                    self.revision_deferred_positions.remove(&m.monitor_id);
-                    self.position_changes
-                        .retain(|(id, _, _)| id != &m.monitor_id);
                     if let Some(prev) = self.position_prev.remove(&m.monitor_id) {
                         let still_on_playlist = matches!(
                             &m.source,
@@ -1233,6 +1230,9 @@ impl RotationScheduler {
                             self.positions.insert(m.monitor_id.clone(), prev);
                         }
                     }
+                    // Last, once `s`/`playable_ids` borrows are dead: the
+                    // helper (mark + per-entry origins + queued changes).
+                    self.discard_deferred_position(&m.monitor_id);
                 }
                 continue;
             }
@@ -1306,7 +1306,8 @@ impl RotationScheduler {
         }
 
         // Failed rotations whose retry is due. A newer plan or a changed source supersedes them.
-        let playable_ids = self.playable_workshop_ids.as_ref();
+        // `playable_ids` is re-borrowed per retry below (not held across the
+        // loop) so the no-fallback discard can call the `&mut self` helper.
         let mut waiting = Vec::new();
         for (retry, due) in std::mem::take(&mut self.retries) {
             let Some(m) = monitors.iter().find(|m| m.monitor_id == retry.monitor_id) else {
@@ -1322,6 +1323,7 @@ impl RotationScheduler {
             }
             if due <= now {
                 if m.renderable {
+                    let playable_ids = self.playable_workshop_ids.as_ref();
                     // The retry was planned against an older snapshot: revalidate it
                     // against the current playlist (mode + playability + item identity)
                     // and fall through to the current playable item when it no longer
@@ -1353,13 +1355,7 @@ impl RotationScheduler {
                                 // The end-of-plan mirror refresh republishes
                                 // the reverted index.
                                 self.failures.remove(&retry.monitor_id);
-                                // `discard_deferred_position`, inlined
-                                // field-wise: `playable_ids` still borrows
-                                // `self` immutably across this loop, so the
-                                // `&mut self` helper cannot run here.
-                                self.revision_deferred_positions.remove(&retry.monitor_id);
-                                self.position_changes
-                                    .retain(|(id, _, _)| id != &retry.monitor_id);
+                                self.discard_deferred_position(&retry.monitor_id);
                                 if let Some(prev) = self.position_prev.remove(&retry.monitor_id) {
                                     let still_on_playlist =
                                         self.monitors.get(&retry.monitor_id).is_some_and(|s| {
@@ -1426,6 +1422,7 @@ impl RotationScheduler {
                 }
             }
         }
+        let playable_ids = self.playable_workshop_ids.as_ref();
         for m in monitors {
             let Some(s) = self.monitors.get(&m.monitor_id) else {
                 continue;
@@ -2369,15 +2366,30 @@ pub fn note_manual_rotation(monitor_id: Option<&str>, restart_playlist: bool) {
         // stamp post-manual generations for a manual action whose timer /
         // playlist restart the scheduler never applies. Both locks are
         // held here, so the revert is atomic against the tick's drain.
-        let evicted = notes.remove(0);
-        match &evicted.monitor_id {
-            Some(id) => {
-                if let Some(g) = generations.per_monitor.get_mut(id) {
-                    *g = g.saturating_sub(1);
+        // Never evict a note relevant to the incoming one — same monitor,
+        // or either side global (a global note overlaps every monitor):
+        // reverting that bump while the incoming bump only replaces it
+        // for its own target would silently drop the evicted note's
+        // restart/timer effect for the monitors the incoming note does
+        // not cover the same way. Evict the oldest *other*-monitor note
+        // instead, or let the queue grow past the cap when none exists.
+        let evict_at = notes.iter().position(|note| {
+            matches!(
+                (&note.monitor_id, monitor_id),
+                (Some(note_id), Some(incoming_id)) if note_id != incoming_id
+            )
+        });
+        if let Some(at) = evict_at {
+            let evicted = notes.remove(at);
+            match &evicted.monitor_id {
+                Some(id) => {
+                    if let Some(g) = generations.per_monitor.get_mut(id) {
+                        *g = g.saturating_sub(1);
+                    }
                 }
-            }
-            None => {
-                generations.global = generations.global.saturating_sub(1);
+                None => {
+                    generations.global = generations.global.saturating_sub(1);
+                }
             }
         }
     }
@@ -2453,29 +2465,17 @@ fn take_manual_notes_with_snapshot() -> (Vec<ManualNote>, ManualGenerationsSnaps
 /// display itself, so no sibling shared a group — yet the next GPU apply
 /// would route them all onto the span source, and a manual bump on any of
 /// them must supersede the others' plans through that shared entry.
+/// Grouping follows where an incoming GPU apply would LAND
+/// (`route_apply` semantics), not the installed runtime: `route_apply`
+/// deliberately ignores the target's *current* pinned runtime (it keys on
+/// the incoming runtime), so a Web/Video/Application-pinned target still
+/// groups with the span source its next GPU apply would land on.
 fn routed_entry_for_group(host: &crate::host::WallpaperHost, monitor_id: &str) -> String {
     let installed = host.routed_entry_id(monitor_id);
     if installed != monitor_id {
         return installed;
     }
-    // `route_apply` deliberately ignores the target's *current* pinned
-    // runtime (it keys on the incoming runtime), but group membership must
-    // follow the host decision table for what is drawn: a Web/Video/
-    // Application-pinned own entry draws per-display, never via the span
-    // source, so it is not grouped with the source. Only an unpinned
-    // target falls back to the apply-time route decision.
-    let pinned = host.monitor(monitor_id).is_some_and(|rt| {
-        matches!(
-            rt.active,
-            crate::host::ActiveRuntime::Webview { .. }
-                | crate::host::ActiveRuntime::Application { .. }
-        )
-    });
-    if pinned {
-        monitor_id.to_string()
-    } else {
-        host.route_apply(monitor_id, true)
-    }
+    host.route_apply(monitor_id, true)
 }
 
 /// [`take_manual_notes_with_snapshot`] plus, per tick monitor, the manual
@@ -2804,6 +2804,7 @@ async fn run_tick(
     for id in scheduler
         .monitors
         .keys()
+        .chain(scheduler.positions.keys())
         .chain(scheduler.position_prev.keys())
         .chain(scheduler.failures.keys())
         .chain(scheduler.revision_deferred_positions.iter())
@@ -2842,14 +2843,15 @@ async fn run_tick(
         // manual/source takeover in that tick's `plan` then discards the
         // queued change wholesale, losing the confirmed advance from the
         // database while its item is on screen.
+        let manual_current = manual_generation_current_routed(&plan, None);
         let executed_success = !outcome.failed
             && !outcome.still_running
             && !outcome.revision_dropped
             && !outcome.superseded
             && !scheduler.is_stale(&plan)
-            && manual_generation_current_routed(&plan, None);
+            && manual_current;
         let monitor_id = plan.monitor_id.clone();
-        note_outcome(scheduler, plan, outcome, Instant::now());
+        note_outcome(scheduler, plan, outcome, Instant::now(), manual_current);
         if executed_success {
             let deferred = scheduler.take_deferred_position_changes(&monitor_id);
             persist_position_changes(&state, scheduler, deferred, true);
@@ -2901,14 +2903,15 @@ async fn run_tick(
         return;
     }
     for (plan, outcome) in execute(app, plans, clone_photos).await {
+        let manual_current = manual_generation_current_routed(&plan, None);
         let executed_success = !outcome.failed
             && !outcome.still_running
             && !outcome.revision_dropped
             && !outcome.superseded
             && !scheduler.is_stale(&plan)
-            && manual_generation_current_routed(&plan, None);
+            && manual_current;
         let monitor_id = plan.monitor_id.clone();
-        note_outcome(scheduler, plan, outcome, Instant::now());
+        note_outcome(scheduler, plan, outcome, Instant::now(), manual_current);
         if executed_success {
             let deferred = scheduler.take_deferred_position_changes(&monitor_id);
             persist_position_changes(&state, scheduler, deferred, true);
@@ -2974,6 +2977,7 @@ fn note_outcome(
     plan: PlannedRotation,
     outcome: PlanOutcome,
     now: Instant,
+    manual_current: bool,
 ) {
     if outcome.still_running {
         return;
@@ -2988,14 +2992,18 @@ fn note_outcome(
         // due immediately — the stale item must be replaced on the next
         // tick, not after `RETRY_DELAY`.
         scheduler.note_failed_with_delay(plan, now, Duration::ZERO);
-    } else if outcome.superseded {
+    } else if outcome.superseded || !manual_current {
         // Dropped without executing because a manual/source change (or
-        // shutdown) superseded it. Neither confirm the advance (success
-        // would clear `position_prev` and release deferred positions) nor
-        // retry it. Clean its bookkeeping now, at outcome time: when the
-        // superseding note names the routed span source or a sibling, the
-        // next tick's own-monitor manual handling never matches this
-        // monitor, so its retry/deferred/`position_prev` would linger.
+        // shutdown) superseded it — or it executed, but the same
+        // manual-generation verdict `run_tick` used for `executed_success`
+        // says a manual action superseded it meanwhile. Either way,
+        // neither confirm the advance (success would clear
+        // `position_prev` as shown and release deferred positions for
+        // persistence) nor retry it. Clean its bookkeeping now, at
+        // outcome time: when the superseding note names the routed span
+        // source or a sibling, the next tick's own-monitor manual
+        // handling never matches this monitor, so its
+        // retry/deferred/`position_prev` would linger.
         scheduler.discard_superseded_advance(&plan);
     } else if outcome.failed {
         scheduler.note_failed(plan, now);
@@ -3589,10 +3597,10 @@ mod tests {
     fn a_rotation_still_running_is_not_retried() {
         let t0 = Instant::now();
         let mut s = RotationScheduler::new(0);
-        note_outcome(&mut s, photo_plan("m"), PLAN_STILL_RUNNING, t0);
+        note_outcome(&mut s, photo_plan("m"), PLAN_STILL_RUNNING, t0, true);
         assert!(s.retries.is_empty());
         assert!(s.failures.is_empty());
-        note_outcome(&mut s, photo_plan("m"), PLAN_FAILED, t0);
+        note_outcome(&mut s, photo_plan("m"), PLAN_FAILED, t0, true);
         assert_eq!(s.retries.len(), 1);
     }
 
@@ -4272,8 +4280,14 @@ mod tests {
     #[test]
     fn manual_notes_are_bounded() {
         let _guard = MANUAL_NOTES_TEST_LOCK.lock();
-        for _ in 0..(MAX_PENDING_MANUAL_NOTES + 10) {
-            note_manual_rotation(Some("X"), false);
+        let _ = take_manual_notes();
+        // Distinct monitors: each incoming note evicts the oldest
+        // *other*-monitor note, keeping the queue bounded. (A flood for
+        // one monitor instead grows past the cap — same-monitor and
+        // global-relevant notes are never evicted; see
+        // `manual_note_eviction_reverts_the_evicted_generation_bump`.)
+        for i in 0..(MAX_PENDING_MANUAL_NOTES + 10) {
+            note_manual_rotation(Some(&format!("BOUND-X-{i}")), false);
         }
         assert!(take_manual_notes().len() <= MAX_PENDING_MANUAL_NOTES);
     }
@@ -4497,14 +4511,14 @@ mod tests {
         let t0 = Instant::now();
         let mut sch = RotationScheduler::new(0);
         // The initial still-running outcome is (correctly) not retried yet...
-        note_outcome(&mut sch, photo_plan("m"), PLAN_STILL_RUNNING, t0);
+        note_outcome(&mut sch, photo_plan("m"), PLAN_STILL_RUNNING, t0, true);
         assert!(sch.retries.is_empty());
         // ...but when the detached task finishes failing, that outcome is recorded.
         queue_detached_outcome(photo_plan("m"), PLAN_FAILED);
         let drained = take_detached_outcomes();
         assert_eq!(drained.len(), 1);
         for (plan, outcome) in drained {
-            note_outcome(&mut sch, plan, outcome, t0);
+            note_outcome(&mut sch, plan, outcome, t0, true);
         }
         assert_eq!(sch.retries.len(), 1);
         assert_eq!(sch.next_wake(), Some(t0 + RETRY_DELAY));
@@ -4519,18 +4533,18 @@ mod tests {
         let launch = s.plan(t0, &monitors, 0, false);
         assert_eq!(launch.len(), 1);
         assert!(launch[0].seq > 0);
-        note_outcome(&mut s, launch[0].clone(), PLAN_STILL_RUNNING, t0);
+        note_outcome(&mut s, launch[0].clone(), PLAN_STILL_RUNNING, t0, true);
         assert!(s.retries.is_empty());
         // A newer plan supersedes the still-running launch rotation.
         let newer = s.plan(secs(t0, 60), &monitors, 0, false);
         assert_eq!(newer.len(), 1);
         assert!(newer[0].seq > launch[0].seq);
         // The launch rotation's late detached failure is stale: no retry.
-        note_outcome(&mut s, launch[0].clone(), PLAN_FAILED, secs(t0, 60));
+        note_outcome(&mut s, launch[0].clone(), PLAN_FAILED, secs(t0, 60), true);
         assert!(s.retries.is_empty());
         assert!(s.failures.is_empty());
         // The newer plan's failure is recorded...
-        note_outcome(&mut s, newer[0].clone(), PLAN_FAILED, secs(t0, 60));
+        note_outcome(&mut s, newer[0].clone(), PLAN_FAILED, secs(t0, 60), true);
         assert_eq!(s.retries.len(), 1);
         // ...and the stale plan's late success must not clear that bookkeeping.
         note_outcome(
@@ -4538,6 +4552,7 @@ mod tests {
             launch[0].clone(),
             PlanOutcome::default(),
             secs(t0, 60),
+            true,
         );
         assert_eq!(s.retries.len(), 1);
         assert!(s.failures.contains_key("m"));
@@ -4812,7 +4827,47 @@ mod tests {
         let launch = sch.plan(t0, &ticks, 0, false); // advance 0 -> 1
         assert!(sch.take_persistable_position_changes(&launch).is_empty());
         assert!(sch.revision_deferred_positions.contains("A"));
-        note_outcome(&mut sch, launch[0].clone(), PLAN_SUPERSEDED, secs(t0, 1));
+        note_outcome(
+            &mut sch,
+            launch[0].clone(),
+            PLAN_SUPERSEDED,
+            secs(t0, 1),
+            true,
+        );
+        assert!(sch.retries.is_empty());
+        assert!(!sch.failures.contains_key("A"));
+        assert!(!sch.position_prev.contains_key("A"));
+        assert!(!sch.revision_deferred_positions.contains("A"));
+        assert!(
+            sch.position_changes.iter().all(|(id, _, _)| id != "A"),
+            "superseded deferred advance must not persist later"
+        );
+        assert_eq!(sch.playlist_index("A"), Some(0));
+        assert_eq!(sch.positions.get("A"), Some(&("p1".to_string(), 0)));
+    }
+
+    #[test]
+    fn manual_superseded_success_outcome_discards_instead_of_confirming() {
+        let _guard = MANUAL_NOTES_TEST_LOCK.lock();
+        let t0 = Instant::now();
+        let p = playlist(PlaylistMode::Mixed, vec![ws("a"), ws("b"), ws("c")]);
+        let ticks = [playlist_tick("A", &p)];
+        let mut sch = RotationScheduler::new(0);
+        let launch = sch.plan(t0, &ticks, 0, false); // advance 0 -> 1
+        assert!(sch.take_persistable_position_changes(&launch).is_empty());
+        assert!(sch.revision_deferred_positions.contains("A"));
+        assert_eq!(sch.position_prev.get("A"), Some(&("p1".to_string(), 0)));
+        // The plan executed, but the manual-generation verdict `run_tick`
+        // computed for `executed_success` is false: the outcome must be
+        // treated as superseded (advance discarded + position reverted),
+        // not as a success confirming the unshown advance.
+        note_outcome(
+            &mut sch,
+            launch[0].clone(),
+            PlanOutcome::default(),
+            secs(t0, 1),
+            false,
+        );
         assert!(sch.retries.is_empty());
         assert!(!sch.failures.contains_key("A"));
         assert!(!sch.position_prev.contains_key("A"));
@@ -4948,12 +5003,15 @@ mod tests {
     }
 
     #[test]
-    fn routed_group_entry_stays_on_a_pinned_own_entry() {
+    fn routed_group_entry_follows_route_apply_for_a_pinned_target() {
         let host = crate::host::WallpaperHost::new();
         host.set_span_source(Some("SRC".into()));
-        // SIB draws its own pinned Web runtime per-display: the host
-        // decision table keeps it on its own entry, so the group fallback
-        // must not route it to the span source either.
+        // SIB draws its own pinned Web runtime per-display (installed
+        // attribution stays on SIB), but grouping follows where an
+        // incoming GPU apply would LAND: `route_apply` keys on the
+        // incoming runtime and ignores the target's current pin, so a
+        // GPU apply to SIB routes to the span source and SIB groups
+        // with it.
         host.set_runtime(
             "SIB",
             crate::host::ActiveRuntime::Webview {
@@ -4965,7 +5023,8 @@ mod tests {
             false,
         );
         assert_eq!(host.routed_entry_id("SIB"), "SIB");
-        assert_eq!(routed_entry_for_group(&host, "SIB"), "SIB");
+        assert_eq!(host.route_apply("SIB", true), "SRC");
+        assert_eq!(routed_entry_for_group(&host, "SIB"), "SRC");
         assert_eq!(routed_entry_for_group(&host, "SRC"), "SRC");
     }
 
@@ -5209,9 +5268,21 @@ mod tests {
             newer[0].seq,
             launch[0].seq
         );
-        note_outcome(&mut after, launch[0].clone(), PLAN_FAILED, secs(t0, 60));
+        note_outcome(
+            &mut after,
+            launch[0].clone(),
+            PLAN_FAILED,
+            secs(t0, 60),
+            true,
+        );
         assert!(after.retries.is_empty(), "pre-restart outcome is stale");
-        note_outcome(&mut after, newer[0].clone(), PLAN_FAILED, secs(t0, 60));
+        note_outcome(
+            &mut after,
+            newer[0].clone(),
+            PLAN_FAILED,
+            secs(t0, 60),
+            true,
+        );
         assert_eq!(after.retries.len(), 1);
     }
 
@@ -5473,6 +5544,7 @@ mod tests {
             plans[0].clone(),
             PLAN_REVISION_DROPPED,
             secs(t0, 2),
+            true,
         );
         assert_eq!(sch.position_prev.get("A"), Some(&("p1".to_string(), 1)));
         assert_eq!(sch.retries.len(), 1, "revision-dropped plan is retried");
@@ -5508,6 +5580,7 @@ mod tests {
             plans[0].clone(),
             PlanOutcome::default(),
             secs(t0, 2),
+            true,
         );
         assert!(!sch.revision_deferred_positions.contains("A"));
         assert_eq!(
@@ -5569,6 +5642,52 @@ mod tests {
         let _guard = MANUAL_NOTES_TEST_LOCK.lock();
         let _ = take_manual_notes();
         let before = manual_generations_for("EVICT-MON").0;
+        let other_before = manual_generations_for("EVICT-OTHER").0;
+        {
+            let mut generations = MANUAL_GENERATIONS.lock();
+            *generations
+                .per_monitor
+                .entry("EVICT-OTHER".to_string())
+                .or_insert(0) += MAX_PENDING_MANUAL_NOTES as u64;
+            let mut notes = MANUAL_NOTES.lock();
+            notes.clear();
+            for _ in 0..MAX_PENDING_MANUAL_NOTES {
+                notes.push(ManualNote {
+                    monitor_id: Some("EVICT-OTHER".to_string()),
+                    restart_playlist: false,
+                });
+            }
+        }
+        // One more note for a different monitor evicts the oldest
+        // other-monitor note: its bump is reverted while the new note's
+        // bump lands on its own monitor.
+        note_manual_rotation(Some("EVICT-MON"), false);
+        assert_eq!(
+            manual_generations_for("EVICT-OTHER").0,
+            other_before + MAX_PENDING_MANUAL_NOTES as u64 - 1,
+            "evicted other-monitor bump reverted"
+        );
+        assert_eq!(manual_generations_for("EVICT-MON").0, before + 1);
+        assert_eq!(MANUAL_NOTES.lock().len(), MAX_PENDING_MANUAL_NOTES);
+        // Snapshot and batch agree: no evicted bump lingers without its
+        // note (the drained batch holds MAX-1 other notes + the new one,
+        // and the snapshot generations match exactly those counts).
+        let (notes, snapshot) = take_manual_notes_with_snapshot();
+        assert_eq!(
+            notes
+                .iter()
+                .filter(|n| n.monitor_id.as_deref() == Some("EVICT-OTHER"))
+                .count(),
+            MAX_PENDING_MANUAL_NOTES - 1
+        );
+        assert_eq!(
+            snapshot.per_monitor.get("EVICT-OTHER"),
+            Some(&(other_before + MAX_PENDING_MANUAL_NOTES as u64 - 1))
+        );
+        assert_eq!(snapshot.per_monitor.get("EVICT-MON"), Some(&(before + 1)));
+        // A queue holding only same-monitor notes never evicts one of
+        // them: with no other-monitor candidate the queue grows past
+        // the cap instead (and the generation keeps matching the count).
         {
             let mut generations = MANUAL_GENERATIONS.lock();
             *generations
@@ -5584,28 +5703,19 @@ mod tests {
                 });
             }
         }
-        // One more note evicts the oldest un-drained note: its bump is
-        // reverted while the new note's bump lands, netting zero.
         let queued_generation = manual_generations_for("EVICT-MON").0;
         note_manual_rotation(Some("EVICT-MON"), false);
-        assert_eq!(manual_generations_for("EVICT-MON").0, queued_generation);
-        assert_eq!(queued_generation, before + MAX_PENDING_MANUAL_NOTES as u64);
-        // Snapshot and batch agree: the drained batch holds exactly
-        // MAX_PENDING_MANUAL_NOTES bumps' worth of notes for this monitor
-        // and the snapshot generation matches that count (no evicted bump
-        // lingers without its note).
-        let (notes, snapshot) = take_manual_notes_with_snapshot();
         assert_eq!(
-            notes
-                .iter()
-                .filter(|n| n.monitor_id.as_deref() == Some("EVICT-MON"))
-                .count(),
-            MAX_PENDING_MANUAL_NOTES
+            manual_generations_for("EVICT-MON").0,
+            queued_generation + 1,
+            "same-monitor note is not evicted, so no bump is reverted"
         );
         assert_eq!(
-            snapshot.per_monitor.get("EVICT-MON"),
-            Some(&(before + MAX_PENDING_MANUAL_NOTES as u64))
+            MANUAL_NOTES.lock().len(),
+            MAX_PENDING_MANUAL_NOTES + 1,
+            "queue grows past the cap when no other-monitor note can go"
         );
+        let _ = take_manual_notes();
     }
 
     #[test]

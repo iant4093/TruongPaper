@@ -319,6 +319,14 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     // deleted) elsewhere since this draft was seeded — warn and don't
     // overwrite (the Playlists view's save reconciliation, mirrored here).
     const storeCopy = useAppStore.getState().playlists.find((p) => p.playlistId === draft.playlistId);
+    // Edit-base resync (revert/exact-publish paths): if the draft has become
+    // IDENTICAL to the current store copy (the user reverted every edit, or
+    // an exact publish landed), the base is simply stale — resync it to the
+    // current copy instead of warning "changed elsewhere" over a draft that
+    // no longer diverges from anything.
+    if (storeCopy && JSON.stringify(draftRef.current) === JSON.stringify(storeCopy)) {
+      baseJsonRef.current = JSON.stringify(storeCopy);
+    }
     if (!storeCopy || JSON.stringify(storeCopy) !== baseJsonRef.current) {
       toast.error(new Error(storeCopy
         ? 'This playlist was changed elsewhere. Your unsaved edits are kept — compare before saving, or use Undo changes to discard them.'
@@ -379,6 +387,11 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     if (!(await confirmAction(`Delete the playlist “${playlist.name}”?`, 'Delete playlist'))) return;
     if (savingRef.current || deletingRef.current || isAnyPlaylistsBusy()) return;
     const deletingFor = playlist.playlistId;
+    // Snapshot of the DELETED playlist as shown at delete time: the
+    // failed-delete-after-switch warning below compares the draft against
+    // THIS (what would actually be discarded), not against the playlist the
+    // user switched TO.
+    const deletingSnapshot = playlist;
     let deletedOk = false;
     deletingRef.current = true;
     setDeleting(true);
@@ -428,9 +441,14 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
       // change deferred while deleting must land now (success, or failure
       // after a switch), with the same discarded-edits warning on failure.
       const pendingFor = pendingResetRef.current;
+      // A CLEAN draft (identical to the edit base) on a same-playlist
+      // failure also resyncs: apply the deferred reset and move the base to
+      // the current playlist instead of stranding a stale draft/base pair
+      // that every later save would recheck and reject.
+      const draftClean = JSON.stringify(draftRef.current) === baseJsonRef.current;
       if (pendingFor !== null && pendingFor === playlistRef.current.playlistId
-        && (deletedOk || pendingFor !== deletingFor)) {
-        if (!deletedOk && JSON.stringify(draftRef.current) !== JSON.stringify(playlistRef.current)) {
+        && (deletedOk || pendingFor !== deletingFor || draftClean)) {
+        if (!deletedOk && pendingFor !== deletingFor && JSON.stringify(draftRef.current) !== JSON.stringify(deletingSnapshot)) {
           toast.error(new Error(`Your unsaved edits to “${draftRef.current.name}” were discarded because a different playlist is now shown.`), 'Playlist changed');
         }
         pendingResetRef.current = null;

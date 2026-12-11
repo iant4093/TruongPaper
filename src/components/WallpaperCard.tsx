@@ -71,6 +71,41 @@ export const endWallpaperFavorite = (wallpaperId: string): void => {
   notifyFavoritePending();
 };
 
+/**
+ * Library-removal writes in flight, keyed by wallpaper id — a shared
+ * registry like the favorite writes above, so the details drawer's Remove
+ * guards this card's star (and vice versa): starring a wallpaper while its
+ * removal is in flight would race the delete. Held as an external store for
+ * the same remount reason as the favorite registry.
+ */
+let wallpaperRemovingSnapshot: ReadonlySet<string> = new Set();
+const wallpaperRemovingListeners = new Set<() => void>();
+const notifyWallpaperRemoving = () => { wallpaperRemovingListeners.forEach((l) => l()); };
+const subscribeWallpaperRemoving = (listener: () => void): (() => void) => {
+  wallpaperRemovingListeners.add(listener);
+  return () => { wallpaperRemovingListeners.delete(listener); };
+};
+const getWallpaperRemovingSnapshot = (): ReadonlySet<string> => wallpaperRemovingSnapshot;
+export const useWallpaperRemovingSet = (): ReadonlySet<string> =>
+  useSyncExternalStore(subscribeWallpaperRemoving, getWallpaperRemovingSnapshot, getWallpaperRemovingSnapshot);
+export const useWallpaperRemoving = (wallpaperId: string): boolean =>
+  useWallpaperRemovingSet().has(wallpaperId);
+export const isWallpaperRemoving = (wallpaperId: string): boolean => wallpaperRemovingSnapshot.has(wallpaperId);
+/** Claim a removal for `wallpaperId`; false when one is already running. */
+export const beginWallpaperRemoving = (wallpaperId: string): boolean => {
+  if (wallpaperRemovingSnapshot.has(wallpaperId)) return false;
+  wallpaperRemovingSnapshot = new Set(wallpaperRemovingSnapshot).add(wallpaperId);
+  notifyWallpaperRemoving();
+  return true;
+};
+export const endWallpaperRemoving = (wallpaperId: string): void => {
+  if (!wallpaperRemovingSnapshot.has(wallpaperId)) return;
+  const next = new Set(wallpaperRemovingSnapshot);
+  next.delete(wallpaperId);
+  wallpaperRemovingSnapshot = next;
+  notifyWallpaperRemoving();
+};
+
 /** Whether any modal is open in the DOM right now (shared, observed once). */
 export const anyModalOpenInDom = (): boolean =>
   typeof document !== 'undefined' && !!document.querySelector('[aria-modal="true"], .modal-backdrop');
@@ -168,6 +203,9 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
   // Favorite write in flight (shared registry above): the star is disabled
   // until the write settles, across remounts and on the drawer's toggle.
   const favoritePending = useWallpaperFavoritePending(id);
+  // A drawer Remove in flight for this wallpaper (shared removing registry)
+  // disables the star just like a favorite write does.
+  const removing = useWallpaperRemoving(id);
   const idRef = useRef(id);
   idRef.current = id;
   const starRef = useRef<HTMLButtonElement>(null);
@@ -248,6 +286,11 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
       const target = event.target;
       if (target instanceof Node && cardRef.current && !cardRef.current.contains(target) && !inModal(target)) { applyAwayRef.current = true; starAwayRef.current = true; }
     };
+    // Touch-scroll / page-scroll away tracking, same rule as wheel-away.
+    const onTouchScroll = (event: Event) => {
+      const target = event.target;
+      if (target instanceof Node && cardRef.current && !cardRef.current.contains(target) && !inModal(target)) { applyAwayRef.current = true; starAwayRef.current = true; }
+    };
     // Keyboard scroll/navigation on <body> during an apply/favorite flight
     // is a move away too: PageDown/Up/Home/End/Space and ALL FOUR arrow keys
     // with focus lost to the body set the same away flags wheel/pointer-away
@@ -264,6 +307,8 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
     };
     document.addEventListener('keydown', onKeyDown, true);
     document.addEventListener('wheel', onWheel, true);
+    document.addEventListener('touchmove', onTouchScroll, true);
+    document.addEventListener('scroll', onTouchScroll, true);
     document.addEventListener('focusin', onFocusIn);
     document.addEventListener('pointerdown', onPointerDown, true);
     document.addEventListener('mousedown', onPointerDown, true);
@@ -279,6 +324,8 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
     return () => {
       document.removeEventListener('keydown', onKeyDown, true);
       document.removeEventListener('wheel', onWheel, true);
+      document.removeEventListener('touchmove', onTouchScroll, true);
+      document.removeEventListener('scroll', onTouchScroll, true);
       document.removeEventListener('focusin', onFocusIn);
       document.removeEventListener('pointerdown', onPointerDown, true);
       document.removeEventListener('mousedown', onPointerDown, true);
@@ -326,6 +373,10 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
       if ((applyDisabled || wasDisabled) && !applying) modalSuppressedRecoveryRef.current = true;
       return;
     }
+    // Normal restore: focus is back on Apply itself (never left, or landed
+    // back there) — consume any modal-suppressed record so a stale deferred
+    // recovery cannot fire on a later cycle.
+    if (activeEl === applyRef.current) modalSuppressedRecoveryRef.current = false;
     // Focus that is on a real control now (anything that is neither lost to
     // <body> nor still on this Apply button) ends recovery rights in EVERY
     // branch: a stale had-focus must not later reclaim focus the user has
@@ -387,6 +438,9 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
             // Space on the tile never scrolls the page, even while disabled
             // (a disabled tile's Space is then simply a no-op).
             if (isSpace) event.preventDefault();
+            // Held-down repeat must not machine-gun applies: only the
+            // initial Enter/Space press activates the tile.
+            if (event.repeat) return;
             if (canApply && !active && !applying) onApply(id);
           }}>
           {thumb}{chips}
@@ -394,13 +448,14 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
         {favorite !== undefined && onFavorite && (
           <button type="button" ref={starRef} className={`wallpaper-star${favorite ? ' is-on' : ''}`} aria-pressed={favorite}
             aria-label={favorite ? `Remove ${title} from favorites` : `Add ${title} to favorites`}
-            disabled={favoritePending} aria-busy={favoritePending || undefined}
+            disabled={favoritePending || removing} aria-busy={favoritePending || removing || undefined}
             onFocus={() => { starHadFocusRef.current = true; starAwayRef.current = false; applyHadFocusRef.current = false; }}
             onBlur={(event) => {
               if (favoritePendingRenderRef.current) return;
               if (!(event.relatedTarget instanceof Node && event.currentTarget.closest('.wallpaper-card')?.contains(event.relatedTarget))) starHadFocusRef.current = false;
             }}
             onClick={async () => {
+              if (removing || isWallpaperRemoving(id)) return;
               if (!beginWallpaperFavorite(id)) return;
               try { await onFavorite(id, !favorite); }
               catch { /* the parent surfaces the failure */ }
@@ -490,7 +545,7 @@ const DownloadCardBase: React.FC<DownloadCardProps> = ({
           {failed ? (
             <>
               <button type="button" className="button wallpaper-apply" disabled={retrying} aria-label={`Retry download: ${title}`} aria-busy={retrying} onClick={() => onRetry(workshopId)}>{retrying ? 'Retrying…' : 'Retry'}</button>
-              <button type="button" className="button" disabled={retrying} aria-label={`Dismiss download: ${title}`} aria-busy={retrying} onClick={() => onDismiss(workshopId)}>Dismiss</button>
+              <button type="button" className="button" disabled={retrying} aria-label={`Dismiss download: ${title}`} onClick={() => onDismiss(workshopId)}>Dismiss</button>
             </>
           ) : (
             <button type="button" className="button wallpaper-apply" disabled={cancelling}

@@ -16,8 +16,23 @@ import {
 } from './depotdownloader-pins.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const host = execFileSync('rustc', ['-vV'], { encoding: 'utf8' }).match(/^host: (.+)$/m)?.[1];
-const target = process.env.TAURI_ENV_TARGET_TRIPLE || host;
+// Consult the supplied triple ($TAURI_ENV_TARGET_TRIPLE) BEFORE probing
+// rustc: when a triple is supplied the probe is skipped entirely, so a
+// missing rustc cannot fail a build that already knows its target. When
+// a probe IS needed it goes through $RUSTC (Cargo's own override) rather
+// than a hardcoded `rustc` name.
+const suppliedTriple = process.env.TAURI_ENV_TARGET_TRIPLE?.trim() || undefined;
+const rustcExe = process.env.RUSTC?.trim() || 'rustc';
+let host;
+if (!suppliedTriple) {
+  try {
+    host = execFileSync(rustcExe, ['-vV'], { encoding: 'utf8' }).match(/^host: (.+)$/m)?.[1];
+  } catch (err) {
+    throw new Error(`Cannot determine the host target triple: ${rustcExe} -vV failed (${err instanceof Error ? err.message : String(err)}) and TAURI_ENV_TARGET_TRIPLE is not set.`);
+  }
+  if (!host) throw new Error(`Cannot determine the host target triple: no "host:" line in ${rustcExe} -vV output and TAURI_ENV_TARGET_TRIPLE is not set.`);
+}
+const target = suppliedTriple || host;
 
 // pinForTarget throws for unconfigured targets (fail closed, no download).
 const { zipName, zipSha256, exeName, exeSha256 } = pinForTarget(target);

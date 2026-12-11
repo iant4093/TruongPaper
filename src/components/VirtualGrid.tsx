@@ -54,8 +54,17 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
   // width; the inline column count must derive from that responsive
   // minimum (by media query / viewport, or a container narrow enough to
   // only occur there), not override it with the desktop minimum.
-  const [narrowViewport, setNarrowViewport] = useState(() =>
-    typeof window !== 'undefined' && typeof window.innerWidth === 'number' && window.innerWidth <= 1150);
+  // Lazy-init from matchMedia itself (not the rounded innerWidth): the
+  // media query sees fractional CSS widths the first render must already
+  // agree with, instead of flashing the desktop column count at ≤1150px.
+  const [narrowViewport, setNarrowViewport] = useState(() => {
+    try {
+      return window.matchMedia?.('(max-width: 1150px)').matches
+        ?? (typeof window !== 'undefined' && typeof window.innerWidth === 'number' && window.innerWidth <= 1150);
+    } catch {
+      return typeof window !== 'undefined' && typeof window.innerWidth === 'number' && window.innerWidth <= 1150;
+    }
+  });
   useEffect(() => {
     if (typeof window === 'undefined') return;
     let media: MediaQueryList | null = null;

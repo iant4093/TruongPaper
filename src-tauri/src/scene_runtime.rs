@@ -1303,11 +1303,22 @@ impl SceneRuntime {
                 .layers
                 .iter()
                 .position(|l| l.object_index == index);
+            // Volume for a Sound-kind layer is the graph sound layer's; for any
+            // other kind (or no graph layer) `sound_plans` falls back to the
+            // object's bound volume resolved against user properties, so the
+            // signature must track that same value — 0.0 there hid bound-volume
+            // changes from the flush gate.
+            let object_volume = obj.volume.as_ref().map_or(1.0, |bound| {
+                truongpaper_we_formats::scene_schema::resolve_bound_value(
+                    bound,
+                    &self.graph.user_props,
+                )
+            });
             let (visible, volume) = match layer_index {
                 Some(li) => {
                     let volume = match &self.graph.layers[li].kind {
                         SceneLayerKind::Sound { volume, .. } => *volume,
-                        _ => 0.0,
+                        _ => object_volume,
                     };
                     (self.graph.effective_visible(li), volume)
                 }
@@ -1316,12 +1327,7 @@ impl SceneRuntime {
                         &obj.visible,
                         &self.graph.user_props,
                     ),
-                    obj.volume.as_ref().map_or(1.0, |bound| {
-                        truongpaper_we_formats::scene_schema::resolve_bound_value(
-                            bound,
-                            &self.graph.user_props,
-                        )
-                    }),
+                    object_volume,
                 ),
             };
             signature.push((index, visible, volume.to_bits()));
@@ -1619,17 +1625,24 @@ impl SceneRuntime {
             self.strike_layer_exchange();
             return Err(err);
         }
+        // Per-phase read-back token: bump the exchange sequence between the
+        // sync phase and the read-back phase so a strike recorded by an earlier
+        // phase of this top-level exchange (a pull before this push, a cursor
+        // redelivery) cannot suppress this read-back — `readback_struck` below
+        // then starts unset and is set only by a trap in this read-back itself,
+        // for the layer that actually trapped.
+        self.exchange_seq = self.exchange_seq.wrapping_add(1);
         // `__sync` catches per-layer setField failures (frozen/non-configurable
         // layer fields) and returns Ok overall: verify by read-back and mark
         // synced only the layers whose script-side state actually landed.
         // Failed layers stay dirty and are retried next push (and surfaced
         // as an error) instead of being silently marked written.
         //
-        // Read-back strikes once per exchange, per layer, enabled-owner
+        // Read-back strikes once per phase, per layer, enabled-owner
         // layers only: a whole-set `layer_states()` read re-strikes inside
-        // the engine even when this exchange already struck its trap
-        // (`exchange_struck_seq` set by an earlier pull/strike in the same
-        // exchange), and an ownerless layer's trap would be attributed by
+        // the engine even when this read-back already struck its trap
+        // (`exchange_struck_seq` set by the trapping read below, in this
+        // phase's sequence), and an ownerless layer's trap would be attributed by
         // the engine to its pinned last-running slot — striking an
         // innocent script for a layer nobody owns. Per-layer reads for
         // enabled owners attribute the trap correctly; the first trapping

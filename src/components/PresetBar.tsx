@@ -10,20 +10,34 @@ import { isAnyPlaylistsBusy, setPlaylistsBusy, usePlaylistsBusy } from './playli
 
 /** Save/apply REGISTER in the shared playlists-busy registry (not only
  *  consult it), so a playlist save/import/delete started from the view
- *  waits for a preset write in flight here instead of racing it. The claim
- *  count is module-level (like the registry) so it stays correct across a
- *  drawer remount mid-flight, and only the last release clears the flag. */
-let presetBusyClaims = 0;
-const claimPresetBusy = (): void => {
-  presetBusyClaims += 1;
+ *  waits for a preset write in flight here instead of racing it. Claims are
+ *  module-level (like the registry) so they stay correct across a drawer
+ *  remount mid-flight, and only the last release clears the flag. Each bar
+ *  INSTANCE claims under a unique mount token: "busy by others" checks THIS
+ *  token (a second bar's own claim must disable this bar, not pose as its
+ *  own claim), so own-claim checks are per-token, never a shared counter. */
+let presetBusyClaimSeq = 0;
+const presetBusyClaimsByToken = new Map<string, number>();
+const presetBusyClaimCount = (): number => {
+  let total = 0;
+  for (const count of presetBusyClaimsByToken.values()) total += count;
+  return total;
+};
+const claimPresetBusy = (token: string): void => {
+  presetBusyClaimsByToken.set(token, (presetBusyClaimsByToken.get(token) ?? 0) + 1);
   setPlaylistsBusy({ savingDraft: true });
 };
-const releasePresetBusy = (): void => {
-  presetBusyClaims = Math.max(0, presetBusyClaims - 1);
-  if (presetBusyClaims === 0) setPlaylistsBusy({ savingDraft: false });
+const releasePresetBusy = (token: string): void => {
+  const current = presetBusyClaimsByToken.get(token) ?? 0;
+  if (current <= 1) presetBusyClaimsByToken.delete(token);
+  else presetBusyClaimsByToken.set(token, current - 1);
+  if (presetBusyClaimCount() === 0) setPlaylistsBusy({ savingDraft: false });
 };
 
 export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) => {
+  // Unique mount token for this instance's busy claims (see registry above).
+  const [busyToken] = useState(() => `preset-bar-${++presetBusyClaimSeq}`);
+  const ownPresetClaims = (): number => presetBusyClaimsByToken.get(busyToken) ?? 0;
   const presets = useAppStore((s) => s.presetsByWallpaper[wallpaperId]) ?? [];
   const savePreset = useAppStore((s) => s.savePreset);
   const applyPreset = useAppStore((s) => s.applyPreset);
@@ -58,7 +72,7 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
   // Busy by OTHERS: our own preset claims hold the registry flag too, and
   // must not disable this bar's own dropdown (queued applies are chosen
   // while an earlier apply is still in flight).
-  const sharedBusy = presetBusyClaims === 0
+  const sharedBusy = ownPresetClaims() === 0
     && (playlistsBusy.savingDraft || playlistsBusy.importingPlaylists || playlistsBusy.deletingPlaylist);
   const controlsDisabled = saving || applyPending > 0 || sharedBusy;
   const disablingRenderRef = useRef(false);
@@ -92,11 +106,15 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
     };
     document.addEventListener('pointerdown', onAway, true);
     document.addEventListener('wheel', onAway, true);
+    document.addEventListener('touchmove', onAway, true);
+    document.addEventListener('scroll', onAway, true);
     document.addEventListener('keydown', onKeyDown, true);
     document.addEventListener('focusin', onFocusIn, true);
     return () => {
       document.removeEventListener('pointerdown', onAway, true);
       document.removeEventListener('wheel', onAway, true);
+      document.removeEventListener('touchmove', onAway, true);
+      document.removeEventListener('scroll', onAway, true);
       document.removeEventListener('keydown', onKeyDown, true);
       document.removeEventListener('focusin', onFocusIn, true);
     };
@@ -132,19 +150,19 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
     const submittedName = nameRef.current.trim();
     // Busy by OTHERS only: our own preset claims holding the registry must
     // not block a further preset write queuing behind them in the chain.
-    if (!submittedName || saving || (presetBusyClaims === 0 && isAnyPlaylistsBusy())) return;
+    if (!submittedName || saving || (ownPresetClaims() === 0 && isAnyPlaylistsBusy())) return;
     const selectedAtStart = selectedRef.current;
     setSaving(true);
     // Register in the shared busy registry BEFORE the first await (the
     // guard above saw it free synchronously, so no external holder can
     // interleave): view saves/imports/deletes now wait this save out.
-    claimPresetBusy();
+    claimPresetBusy(busyToken);
     try {
       // A save snapshots the live wallpaper: chain it behind any pending apply
       // so it captures the applied state, not a mid-apply race.
       await applyChainRef.current;
       // Busy by OTHERS only: our own claim holds the registry flag now.
-      if (presetBusyClaims === 0 && isAnyPlaylistsBusy()) { setMsg('Saving, importing or deleting is in progress — try again in a moment.'); setMsgError(true); return; }
+      if (ownPresetClaims() === 0 && isAnyPlaylistsBusy()) { setMsg('Saving, importing or deleting is in progress — try again in a moment.'); setMsgError(true); return; }
       const preset = await savePreset(wallpaperId, submittedName);
       // Apply the completion only to fields the user has not touched during the flight.
       if (nameRef.current.trim() === submittedName) setName('');
@@ -156,7 +174,7 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
       setMsg(errorMessage(err));
       setMsgError(true);
     } finally {
-      releasePresetBusy();
+      releasePresetBusy(busyToken);
       setSaving(false);
     }
   };
@@ -167,7 +185,7 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
   const onApply = (presetId: string) => {
     // Busy by OTHERS only (see onSave): queued applies behind an in-flight
     // preset apply must still queue/seq-skip, not be refused outright.
-    if (presetBusyClaims === 0 && isAnyPlaylistsBusy()) return;
+    if (ownPresetClaims() === 0 && isAnyPlaylistsBusy()) return;
     setSelected(presetId);
     // Bump on every choice — including "Choose a preset" (clear) — so a late failure
     // from the previous apply cannot roll the selection back over the newer choice.
@@ -176,7 +194,7 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
     // Register synchronously at choice time (the guard above saw the
     // registry free): a view write started while this apply queues in the
     // chain must wait it out, not land between queue and execution.
-    claimPresetBusy();
+    claimPresetBusy(busyToken);
     setApplyPending((n) => n + 1);
     const task = applyChainRef.current
       .then(async () => {
@@ -185,7 +203,7 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
         // bail and roll the selection back so the same preset can be picked
         // again once the registry frees.
         // Busy by OTHERS only: this apply's own claim holds the flag.
-        if (presetBusyClaims === 0 && isAnyPlaylistsBusy()) {
+        if (ownPresetClaims() === 0 && isAnyPlaylistsBusy()) {
           if (selectedRef.current === presetId) setSelected(appliedIdRef.current);
           return;
         }
@@ -203,7 +221,7 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
         setSelected(appliedIdRef.current);
         toast.error(err, 'Could not apply the preset');
       })
-      .finally(() => { releasePresetBusy(); setApplyPending((n) => Math.max(0, n - 1)); });
+      .finally(() => { releasePresetBusy(busyToken); setApplyPending((n) => Math.max(0, n - 1)); });
     applyChainRef.current = task;
   };
 

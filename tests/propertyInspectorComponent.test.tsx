@@ -175,6 +175,19 @@ describe('<PropertyInspector />', () => {
     fireEvent.keyDown(document, { key: 'k', ctrlKey: true, isComposing: true });
     expect(onPropertyChange).not.toHaveBeenCalled();
     expect(toggleButton.textContent).toContain('Press a key…');
+    // Dead-key compositions, unidentified keys, and the IME keyCode-229
+    // signal are likewise not a chosen shortcut: none assigns, and the
+    // capture STAYS armed for the real key choice that follows.
+    for (const dead of [
+      { key: 'Dead', ctrlKey: true },
+      { key: 'Unidentified', ctrlKey: true },
+      { key: 'k', ctrlKey: true, keyCode: 229 },
+    ]) {
+      fireEvent.keyDown(document, dead);
+      expect(onPropertyChange, JSON.stringify(dead)).not.toHaveBeenCalled();
+      expect(toggleButton.textContent, JSON.stringify(dead)).toContain('Press a key…');
+      expect(toggleButton.getAttribute('aria-pressed'), JSON.stringify(dead)).toBe('true');
+    }
     // Space is a real assignable key, named 'space' (not a literal ' ').
     fireEvent.keyDown(document, { key: ' ', ctrlKey: true });
     expect(onPropertyChange).toHaveBeenCalledWith('toggle', 'ctrl+space');
@@ -758,6 +771,13 @@ describe('<PropertyInspector />', () => {
     cleanup();
     renderInspector({ enable_rain: false, mode: 0 }, nestedProject);
     expect(screen.queryByText('Nested Echo')).toBeNull();
+    cleanup();
+    // Completing the truth table: rain ON + mode 2 is (true || true) &&
+    // true = true — shown. (The legs above pin the two false rows; this
+    // pins the remaining true row so visibility is proven to follow the
+    // nested value in both directions.)
+    renderInspector({ enable_rain: true, mode: 2 }, nestedProject);
+    expect(screen.getByText('Nested Echo')).toBeTruthy();
   });
 
   it('applies a color from the in-app picker as one WE-encoded update', () => {

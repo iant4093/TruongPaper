@@ -1133,20 +1133,26 @@ fn zip_entry_count_eocd(
                 // Past the budget the scan stops (fail closed below).
                 const MAX_ZIP64_SCAN_WORK_BYTES: u64 = 64 * 1024 * 1024;
                 let scan_work = zip64_scan_work;
-                // Budget entry check: the global ZIP64 scan budget is
-                // charged across every EOCD candidate, so a candidate
-                // arriving after it is spent fails closed BEFORE its scan
-                // starts — even when its range would produce zero record
-                // hits (a zero-hit scan still reads the whole range).
-                if *scan_work > MAX_ZIP64_SCAN_WORK_BYTES {
-                    return None;
+                // Budget entry reserve: reserve the locator range bytes
+                // (`locator_abs - loc_offset`) against the global ZIP64
+                // scan budget BEFORE scanning starts, and fail closed with
+                // the over-cap sentinel when the reserve does not fit — a
+                // zero-hit scan still reads the whole range, so charging
+                // only on hits (or after the fact) would spend unbounded
+                // sequential work before accounting for it. The per-hit
+                // charges below then cover only the 56-byte probe reads
+                // and the sector/walk estimates, never the range again.
+                let range_bytes = locator_abs.saturating_sub(loc_offset);
+                if scan_work.saturating_add(range_bytes) > MAX_ZIP64_SCAN_WORK_BYTES {
+                    return Some((u64::MAX, 0));
                 }
+                *scan_work = scan_work.saturating_add(range_bytes);
                 let mut walk_failed = false;
-                // Sequential scan bytes are charged to the same global
-                // budget as they are spent (per hit: the distance scanned
-                // since the last hit; trailing bytes after the last hit
-                // are charged after the scan below).
-                let mut scan_charged_to = loc_offset;
+                // Set only by the budget-exhaustion returns in the scan
+                // callback below (probe/sector/walk charges): those paths
+                // fail closed with the sentinel after the scan, unlike a
+                // genuine walk failure, which falls back to the next EOCD.
+                let mut budget_exhausted = false;
                 scan_sigs_in_range(
                     file,
                     loc_offset,
@@ -1157,11 +1163,11 @@ fn zip_entry_count_eocd(
                         if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
                             return false;
                         }
-                        *scan_work = scan_work
-                            .saturating_add(pos.saturating_sub(scan_charged_to))
-                            .saturating_add(56);
-                        scan_charged_to = pos;
+                        // Sequential range bytes were reserved at entry;
+                        // charge only this hit's 56-byte probe read here.
+                        *scan_work = scan_work.saturating_add(56);
                         if *scan_work > MAX_ZIP64_SCAN_WORK_BYTES {
+                            budget_exhausted = true;
                             walk_failed = true;
                             return false;
                         }
@@ -1195,6 +1201,7 @@ fn zip_entry_count_eocd(
                         }
                         *scan_work = scan_work.saturating_add(record_size.saturating_sub(44));
                         if *scan_work > MAX_ZIP64_SCAN_WORK_BYTES {
+                            budget_exhausted = true;
                             walk_failed = true;
                             return false;
                         }
@@ -1306,6 +1313,7 @@ fn zip_entry_count_eocd(
                         if !zip64_walk_cache.contains_key(&walk_key) {
                             *scan_work = scan_work.saturating_add(walk_work);
                             if *scan_work > MAX_ZIP64_SCAN_WORK_BYTES {
+                                budget_exhausted = true;
                                 walk_failed = true;
                                 return false;
                             }
@@ -1340,11 +1348,13 @@ fn zip_entry_count_eocd(
                         false
                     },
                 );
-                if selected.is_none() && !walk_failed && stage_a_disk_failed.is_none() {
-                    // Charge the sequential scan bytes past the last hit
-                    // (the scan read them to exhaustion) to the budget.
-                    *scan_work =
-                        scan_work.saturating_add(locator_abs.saturating_sub(scan_charged_to));
+                // Sequential range bytes were reserved at entry (no
+                // trailing charge here). Budget exhaustion in the probe,
+                // sector, or walk charges fails closed with the sentinel
+                // instead of falling back to the next EOCD candidate,
+                // whose separate plain-path budget could still validate.
+                if budget_exhausted && selected.is_none() {
+                    return Some((u64::MAX, 0));
                 }
                 if let Some(abuts) = stage_a_disk_failed {
                     // The stage-A-selected record fails zip's later disk
@@ -1358,9 +1368,10 @@ fn zip_entry_count_eocd(
                     return Some(found);
                 }
                 // No stage-A record selected (or the selected record's
-                // walk failed / the work budget stopped the scan): this EOCD
-                // candidate is rejected and the outer backwards scan
-                // tries the next EOCD, mirroring zip's fallback.
+                // walk failed): this EOCD candidate is rejected and the
+                // outer backwards scan tries the next EOCD, mirroring
+                // zip's fallback. (Budget exhaustion returned the
+                // sentinel above and never reaches here.)
                 let _ = walk_failed;
                 return None;
             }
@@ -1409,36 +1420,36 @@ fn zip_entry_count_eocd(
                     Some((_, f)) if f.is_some_and(|p| p < eocd_abs) => f,
                     Some((searched_end, _)) if searched_end >= eocd_abs => None,
                     _ => {
-                        // Pre-check the global plain-work budget BEFORE
-                        // scanning on a cache miss: charge the estimated
-                        // range size up front and fail this candidate
-                        // closed when it does not fit, instead of spending
-                        // the scan and discarding the result after.
-                        let estimate = eocd_abs.saturating_sub(cd_off);
-                        if plain_work.saturating_add(estimate) > MAX_PLAIN_WORK_BYTES {
-                            None
-                        } else {
-                            let f = find_first_sig_in_range(
-                                file,
-                                cd_off,
-                                eocd_abs,
-                                b"PK\x01\x02",
-                                cancelled,
-                            );
-                            // Charge the sequential scan bytes actually read
-                            // to the global plain-work budget (once, here at
-                            // cache insertion; cache hits below are free).
-                            let scanned = f
-                                .map(|pos| pos.saturating_add(4).saturating_sub(cd_off))
-                                .unwrap_or_else(|| eocd_abs.saturating_sub(cd_off));
-                            *plain_work = plain_work.saturating_add(scanned);
-                            first_cdfh_cache.insert(cd_off, (eocd_abs, f));
-                            if *plain_work > MAX_PLAIN_WORK_BYTES {
-                                None
-                            } else {
-                                f
-                            }
+                        // Charge the first-CDFH scan INCREMENTALLY to the
+                        // global plain-work budget as it advances, by the
+                        // actual scan stop position — not by the full
+                        // range estimate up front (a first CDFH near
+                        // `cd_off` costs only the bytes up to it, however
+                        // far away the EOCD is): cap this scan at the
+                        // remaining budget, and fail closed with the
+                        // sentinel when the cap is hit without a hit.
+                        let remaining = MAX_PLAIN_WORK_BYTES.saturating_sub(*plain_work);
+                        let scan_end = eocd_abs.min(cd_off.saturating_add(remaining));
+                        let f = find_first_sig_in_range(
+                            file,
+                            cd_off,
+                            scan_end,
+                            b"PK\x01\x02",
+                            cancelled,
+                        );
+                        if f.is_none() && scan_end < eocd_abs {
+                            return Some((u64::MAX, 0));
                         }
+                        // Charge the sequential scan bytes actually read
+                        // (to the hit, or to `scan_end` when there is none)
+                        // to the global budget, once, here at cache
+                        // insertion; cache hits below are free.
+                        let scanned = f
+                            .map(|pos| pos.saturating_add(4).saturating_sub(cd_off))
+                            .unwrap_or_else(|| scan_end.saturating_sub(cd_off));
+                        *plain_work = plain_work.saturating_add(scanned);
+                        first_cdfh_cache.insert(cd_off, (eocd_abs, f));
+                        f
                     }
                 };
                 found?
@@ -1468,7 +1479,7 @@ fn zip_entry_count_eocd(
                 .min(len.saturating_sub(cd_start));
             *plain_work = plain_work.saturating_add(walk_work);
             if *plain_work > MAX_PLAIN_WORK_BYTES {
-                return None;
+                return Some((u64::MAX, 0));
             }
             let walked = cd_walk_end(
                 file,

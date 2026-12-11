@@ -76,13 +76,19 @@ export const TrayApp: React.FC = () => {
 
   const [initAttempt, setInitAttempt] = useState(0);
   const initFailedRef = useRef(false);
+  // Init-attempt token: only the LATEST init attempt may write
+  // initFailedRef — a zombie attempt settling late (after a newer attempt
+  // already spoke) must neither resurrect a stale failure nor clear a
+  // newer attempt's failure.
+  const initSeqRef = useRef(0);
   useEffect(() => {
     let cancelled = false;
     let cleanup: (() => void) | undefined;
     const seq = ++refreshSeqRef.current;
+    const initSeq = ++initSeqRef.current;
     void initAppListeners({ light: true })
       .then((fn) => {
-        initFailedRef.current = false;
+        if (initSeq === initSeqRef.current) initFailedRef.current = false;
         // A successful (re)init clears the init-failure error it supersedes,
         // seq-guarded so a newer action's error is never erased. The focus
         // handler's refresh seq is captured before this effect runs, so a
@@ -94,7 +100,7 @@ export const TrayApp: React.FC = () => {
       .catch((error) => {
         // Remember the failure: the focus handler below re-attempts init on
         // the next focus instead of leaving listeners dead until remount.
-        initFailedRef.current = true;
+        if (initSeq === initSeqRef.current) initFailedRef.current = true;
         if (!cancelled && seq === refreshSeqRef.current) setActionError(`Could not load TruongPaper status: ${String(error)}`);
       });
     return () => {
@@ -150,6 +156,15 @@ export const TrayApp: React.FC = () => {
         if (cancelled) return;
         windowFocusFallback = onFocused;
         window.addEventListener('focus', windowFocusFallback);
+        // Already-focused retry, mirrored from the registration-success
+        // completion above: the DOM focus event never fires for the focus
+        // already held, so a failed init would never retry while focused.
+        let focusedNow = false;
+        try { focusedNow = document.hasFocus(); } catch { focusedNow = !document.hidden; }
+        if (focusedNow && initFailedRef.current) {
+          initFailedRef.current = false;
+          setInitAttempt((n) => n + 1);
+        }
       });
     return () => {
       cancelled = true;
@@ -226,6 +241,13 @@ export const TrayApp: React.FC = () => {
     setActionError(null);
     selectMonitor(monitorId);
   };
+  // Automatic reselection (the selected display vanished; activeMonitor fell
+  // back to the first remaining display) routes through switchDisplay's
+  // clearing too, so the previous display's action error cannot follow it.
+  useEffect(() => {
+    if (activeMonitorId) switchDisplay(activeMonitorId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeMonitorId]);
 
   const showPhotos = async () => {
     // Next is ignored while a load retry is in flight on this display

@@ -340,8 +340,47 @@ fn import_backup_marker_path(aside: &Path) -> PathBuf {
 /// file is missing/unreadable/unparseable — a legacy pre-marker aside).
 fn import_backup_marker_time(marker: &Path) -> Option<SystemTime> {
     let text = std::fs::read_to_string(marker).ok()?;
-    let secs: u64 = text.trim().parse().ok()?;
+    // First line only: the marker may carry a second origin-identity line
+    // (see `write_import_backup_marker_with_origin`).
+    let secs: u64 = text.lines().next()?.trim().parse().ok()?;
     Some(SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
+}
+
+/// Stable identity string of the folder at `path` (device/inode on Unix,
+/// modified/created times elsewhere), for recording an aside's origin
+/// folder in its marker file.
+fn dir_identity_string(path: &Path) -> Option<String> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        return Some(format!("{}:{}", meta.dev(), meta.ino()));
+    }
+    #[cfg(not(unix))]
+    {
+        let nanos = |time: std::io::Result<SystemTime>| {
+            time.ok()
+                .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        };
+        return Some(format!(
+            "{}:{}",
+            nanos(meta.modified()),
+            nanos(meta.created())
+        ));
+    }
+}
+
+/// Origin-folder identity recorded in the aside's marker file (second
+/// line), when present.
+fn import_backup_origin_identity(aside: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(import_backup_marker_path(aside)).ok()?;
+    text.lines()
+        .nth(1)
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
 }
 
 /// Creation time of the aside at `aside`, from its marker file.
@@ -352,12 +391,26 @@ fn import_backup_created_at(aside: &Path) -> Option<SystemTime> {
 /// Records `aside`'s creation time in its marker file (best effort: a
 /// failed write only loses the freshness signal, the startup sweep still
 /// recovers a markerless aside).
+#[cfg(test)]
 fn write_import_backup_marker(aside: &Path) {
+    write_import_backup_marker_with_origin(aside, Some(aside));
+}
+
+/// As [`write_import_backup_marker`], plus the identity of `origin` (the
+/// previous-copy folder being moved aside to `aside`) on a second marker
+/// line, so the startup sweep can tell the original folder from a
+/// swapped-in refused copy at the destination (see `sweep_import_asides`).
+fn write_import_backup_marker_with_origin(aside: &Path, origin: Option<&Path>) {
     let Ok(elapsed) = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH) else {
         return;
     };
+    let mut content = format!("{}\n", elapsed.as_secs());
+    if let Some(identity) = origin.and_then(dir_identity_string) {
+        content.push_str(&identity);
+        content.push('\n');
+    }
     let marker = import_backup_marker_path(aside);
-    if let Err(err) = std::fs::write(&marker, format!("{}\n", elapsed.as_secs())) {
+    if let Err(err) = std::fs::write(&marker, content) {
         tracing::warn!(
             "could not record the creation time of the import aside {}: {err}",
             aside.display()
@@ -469,7 +522,10 @@ struct ImportRestoreOutcome {
 fn restore_import_backup(new_dir: &Path, dest: &Path, backup: &Path) -> ImportRestoreOutcome {
     let _dest_cover = register_wallpaper_importing(dest);
     let _new_dir_cover = (new_dir != dest).then(|| register_wallpaper_importing(new_dir));
-    let mut new_dir_cleared = new_dir == dest;
+    // Starts false even when `new_dir == dest`: the shared removal below
+    // is attempted and may fail, leaving the refused copy at `dest` — it
+    // only counts as cleared once that removal is verified (`dest` gone).
+    let mut new_dir_cleared = false;
     if new_dir != dest {
         if remove_dir_all_retry(new_dir) {
             new_dir_cleared = true;
@@ -1416,8 +1472,9 @@ pub async fn library_import_local(
                     // Creation marker first, then the move: the destination is
                     // already covered by this import's importing registration
                     // (taken before the copy/aside span), so no delete removal
-                    // can interpose in the aside-move window.
-                    write_import_backup_marker(&aside);
+                    // can interpose in the aside-move window. The marker also
+                    // records `dest`'s identity (the aside's origin folder).
+                    write_import_backup_marker_with_origin(&aside, Some(dest));
                     match std::fs::rename(dest, &aside) {
                         Ok(()) => backup = Some((dest.clone(), aside)),
                         Err(err) => {
@@ -1454,14 +1511,34 @@ pub async fn library_import_local(
                         Some(None) => false,
                     }
                 };
-                match &captured_folder {
-                    Some(folder) => swapped_in(folder).then(|| root.join(folder)),
-                    None => {
-                        // The source was unplannable at capture time, so there
-                        // is no captured folder: fall back to a sole
-                        // new/changed child (excluding this import's own
-                        // aside/staging names). Several changed children
-                        // cannot be attributed to this call — clean none.
+                // The captured folder is the cleanup destination only when
+                // a copy was actually swapped in *there* (it exists now
+                // and is new/identity-changed vs the snapshot). Otherwise
+                // fall back to the actual swapped-in child by snapshot
+                // diff — but only when the captured folder cannot be an
+                // untouched pre-existing folder (no captured folder, or
+                // the captured folder is now missing, e.g. aside-moved
+                // while a mid-copy source change swapped into a
+                // differently-planned folder): an unchanged existing
+                // captured folder proves a pre-swap failure, and no other
+                // changed sibling is attributed to this call. Several
+                // changed children cannot be attributed — clean none.
+                let captured_swapped = match &captured_folder {
+                    Some(folder) => {
+                        swapped_in(folder) && std::fs::symlink_metadata(root.join(folder)).is_ok()
+                    }
+                    None => false,
+                };
+                if captured_swapped {
+                    captured_folder.as_ref().map(|folder| root.join(folder))
+                } else {
+                    let captured_missing = match &captured_folder {
+                        Some(folder) => std::fs::symlink_metadata(root.join(folder)).is_err(),
+                        None => true,
+                    };
+                    if !captured_missing {
+                        None
+                    } else {
                         let mut changed: Vec<String> = Vec::new();
                         if let Ok(entries) = std::fs::read_dir(&root) {
                             for entry in entries.flatten() {
@@ -1524,7 +1601,11 @@ pub async fn library_import_local(
                         }
                         outcome.dest_restored
                     }
-                    None => true,
+                    // No aside to restore from: nothing was verifiably
+                    // restored at the planned destination, so a swapped-in
+                    // copy there (the actual cleanup destination) must be
+                    // removed (and tombstoned on failure) like any other.
+                    None => false,
                 };
                 if let Some(actual) = actual_cleanup_dest {
                     // Never remove the just-restored planned destination
@@ -1605,29 +1686,27 @@ pub async fn library_import_local(
             {
                 refused_deleting = true;
                 // Completed (vs still in flight): the per-folder generation
-                // moved (only a completed delete bumps it) and the tombstone
-                // is already cleared, i.e. the row is gone and the delete
-                // ran to completion. The deleting-set registration is *not*
-                // required to be gone: the delete holds it until its function
-                // returns, after the bump + tombstone clear, so in that final
-                // window the registration is still present while the delete
-                // is already complete — requiring its absence there let the
-                // rollback below restore the previous copy and resurrect the
-                // folder. Only the per-folder snapshot proves *this* folder
-                // completed — a global-counter change may be an unrelated
-                // folder's delete, and the rollback below must not throw away
-                // the planned folder's aside copy on that suspicion alone.
-                // Decides the rollback below (a completed delete keeps no
-                // copy).
+                // moved — only a completed delete bumps it (persisted before
+                // any tombstone clear, regardless of that clear's outcome),
+                // so the bump alone proves completion; requiring the
+                // tombstone to already be gone would miss a completed
+                // delete whose clear failed/never ran and let the rollback
+                // below restore the previous copy over it, resurrecting
+                // the deleted folder. The deleting-set registration is
+                // likewise not required to be gone: the delete holds it
+                // until its function returns, after the bump, so in that
+                // final window the registration is still present while the
+                // delete is already complete. Only the per-folder snapshot
+                // proves *this* folder completed — a global-counter change
+                // may be an unrelated folder's delete, and the rollback
+                // below must not throw away the planned folder's aside
+                // copy on that suspicion alone. Decides the rollback below
+                // (a completed delete keeps no copy).
                 refused_delete_completed = import_guard.is_some()
                     && dest_matches_planned
                     && wallpaper_completed_delete_changed_since(
                         &found.install_dir,
                         import_generation,
-                    )
-                    && !tombstone_covers(
-                        &db::pending_delete_dirs(&conn).unwrap_or_default(),
-                        &found.install_dir,
                     );
                 return Err(
                     "That wallpaper is being deleted; please try importing it again in a moment"
@@ -2166,10 +2245,17 @@ fn sweep_import_asides(conn: &rusqlite::Connection, local_root: &Path) {
             // Distinguish a tombstoned stranded destination from a
             // legitimately swapped-in copy: when a tombstone covers
             // `dest` *and* a live row still denotes it, the folder at
-            // `dest` is the refused copy a failed rollback could not
-            // restore over (the live row is the previous copy's), so the
-            // aside is restored OVER it (dest removed first) instead of
-            // being discarded as superseded. Any read failure leaves the
+            // `dest` is normally the refused copy a failed rollback could
+            // not restore over (the live row is the previous copy's), so
+            // the aside is restored OVER it (dest removed first) instead
+            // of being discarded as superseded. Two identity checks keep
+            // a legitimately committed copy at `dest` from being mistaken
+            // for that refused copy: a live-row override marker covering
+            // `dest` (set by a commit whose tombstone clear failed, which
+            // asserts the folder at `dest` is the live row's own copy),
+            // and the aside marker's recorded origin identity matching
+            // `dest` itself (the folder at `dest` *is* the original copy
+            // the aside was made from). Any read failure leaves the
             // aside for a later sweep rather than guessing.
             let dest_string = dest.to_string_lossy().into_owned();
             let stranded = match (
@@ -2177,7 +2263,16 @@ fn sweep_import_asides(conn: &rusqlite::Connection, local_root: &Path) {
                 live_row_dirs_covering(conn, &dest_string),
             ) {
                 (Ok(pending), Ok(live_rows)) => {
-                    tombstone_covers(&pending, &dest_string) && !live_rows.is_empty()
+                    let dest_is_origin =
+                        import_backup_origin_identity(&path).is_some_and(|origin| {
+                            dir_identity_string(&dest).as_deref() == Some(origin.as_str())
+                        });
+                    let override_present =
+                        !live_row_override_keys_covering(conn, &dest_string).is_empty();
+                    tombstone_covers(&pending, &dest_string)
+                        && !live_rows.is_empty()
+                        && !override_present
+                        && !dest_is_origin
                 }
                 (Err(err), _) => {
                     tracing::warn!(
@@ -2242,11 +2337,23 @@ fn sweep_import_asides(conn: &rusqlite::Connection, local_root: &Path) {
                     continue;
                 }
             };
+            // A pending-delete read failure defers the sweep for this
+            // aside (fail closed, keep it): reading it as "no tombstone"
+            // could restore a deleted folder from its aside below.
+            let pending_dirs = match db::pending_delete_dirs(conn) {
+                Ok(pending) => pending,
+                Err(err) => {
+                    tracing::warn!(
+                        "startup sweep could not read pending deletes for aside {} ({err}); \
+                         leaving it for a later sweep",
+                        path.display()
+                    );
+                    continue;
+                }
+            };
             let deleted = live_rows.is_empty()
-                && (tombstone_covers(
-                    &db::pending_delete_dirs(conn).unwrap_or_default(),
-                    &dest_string,
-                ) || wallpaper_completed_delete_generation(&dest_string) != 0);
+                && (tombstone_covers(&pending_dirs, &dest_string)
+                    || wallpaper_completed_delete_generation(&dest_string) != 0);
             if deleted {
                 if std::fs::remove_dir_all(&path).is_ok()
                     || std::fs::symlink_metadata(&path).is_err()
@@ -2270,6 +2377,44 @@ fn sweep_import_asides(conn: &rusqlite::Connection, local_root: &Path) {
             }
         }
     }
+}
+
+/// Whether an import aside for `dir` is still pending restore over the
+/// folder at `dir`: an aside naming `dir`'s folder remains in `local_root`
+/// after [`sweep_import_asides`] ran, and the folder at `dir` is not the
+/// aside's recorded origin folder. That is the refused-copy state whose
+/// restore failed (locked destination): the pending sweep must keep the
+/// tombstone so a later sweep can retry the restore, instead of clearing
+/// it for a live row denoting the refused copy. A live-row override
+/// marker covering `dir` asserts the folder there is the live row's own
+/// copy, so it never defers. A markerless-origin aside still pending is
+/// unverifiable and defers (fail closed).
+fn import_aside_still_pending_for_dir(
+    conn: &rusqlite::Connection,
+    local_root: &Path,
+    dir: &str,
+) -> bool {
+    if !live_row_override_keys_covering(conn, dir).is_empty() {
+        return false;
+    }
+    let Some(folder) = Path::new(dir).file_name() else {
+        return false;
+    };
+    let folder = folder.to_string_lossy();
+    let Ok(entries) = std::fs::read_dir(local_root) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if import_backup_folder(&name).as_deref() != Some(folder.as_ref()) {
+            continue;
+        }
+        return match import_backup_origin_identity(&entry.path()) {
+            Some(origin) => dir_identity_string(Path::new(dir)).as_deref() != Some(origin.as_str()),
+            None => true,
+        };
+    }
+    false
 }
 
 /// Startup sweep for [`db::pending_delete_dirs`]: retries folder removals that a crash or a
@@ -2308,6 +2453,18 @@ pub fn sweep_pending_deletes(conn: &rusqlite::Connection, app_data_dir: &Path) {
             }
         };
         if !live_rows.is_empty() {
+            // Not when the folder is a refused copy whose restore from
+            // its aside is still pending (see
+            // `import_aside_still_pending_for_dir`): clearing here would
+            // license that copy as the live row's folder and lose the
+            // tombstone a later aside restore needs.
+            if import_aside_still_pending_for_dir(conn, &local_root, &dir) {
+                tracing::warn!(
+                    "startup sweep keeps the pending delete for '{dir}': an import aside \
+                     is still pending restore over the folder there"
+                );
+                continue;
+            }
             match clear_pending_delete_dir(conn, &dir) {
                 Ok(()) => {
                     clear_live_row_overrides_canonical(conn, &dir);

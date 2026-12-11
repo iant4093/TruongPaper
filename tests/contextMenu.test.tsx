@@ -3,6 +3,7 @@
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ContextMenu, contextMenuItems } from '../src/components/ContextMenu';
+import { popEscapeLayer, pushEscapeLayer } from '../src/lib/escapeStack';
 
 const actions = (over: Partial<Parameters<typeof contextMenuItems>[1]> = {}) => ({
   next: vi.fn(),
@@ -60,6 +61,33 @@ describe('context menu', () => {
     expect(screen.queryByRole('menu')).toBeNull();
   });
 
+  it('clamps near-edge opens inside the window (right/bottom edges pull back, left/top floor at 4px)', async () => {
+    render(<ContextMenu onOpenSettings={() => {}} />);
+    const openAt = async (x: number, y: number) => {
+      await act(async () => {
+        document.body.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: x, clientY: y }));
+      });
+      return screen.getByRole('menu');
+    };
+    const close = async () => { await act(async () => { fireEvent.keyDown(screen.getByRole('menu'), { key: 'Escape' }); }); };
+    // Beyond the right/bottom clamp (jsdom rect is 0-sized, so the clamp
+    // is innerWidth-4 / innerHeight-4): the menu pulls back inside.
+    let menu = await openAt(window.innerWidth + 50, window.innerHeight + 50);
+    expect(menu.style.left).toBe(`${window.innerWidth - 4}px`);
+    expect(menu.style.top).toBe(`${window.innerHeight - 4}px`);
+    await close();
+    // At the very corner (0,0): floored at 4px, never off-window negative.
+    menu = await openAt(0, 0);
+    expect(menu.style.left).toBe('4px');
+    expect(menu.style.top).toBe('4px');
+    await close();
+    // Interior point passes through untouched.
+    menu = await openAt(100, 80);
+    expect(menu.style.left).toBe('100px');
+    expect(menu.style.top).toBe('80px');
+    await close();
+  });
+
   it('moves with ArrowDown/ArrowUp/Home/End wrapping past disabled items, focuses on open, and runs with Enter/Space', async () => {
     const openSettings = vi.fn();
     render(<ContextMenu onOpenSettings={openSettings} />);
@@ -73,6 +101,15 @@ describe('context menu', () => {
     // highlighted entry from this linkage, not from the visual class alone.
     const activeDescendant = () => screen.getByRole('menu').getAttribute('aria-activedescendant');
     const highlightedId = () => screen.getAllByRole('menuitem').find((i) => i.className.includes('is-highlighted'))?.id;
+    expect(activeDescendant()).toBeNull();
+    // FRESH menu (no highlight yet): Enter/Space must be harmless no-ops —
+    // no crash, nothing runs, and the menu stays open for a real choice.
+    await act(async () => { fireEvent.keyDown(menu, { key: 'Enter' }); });
+    expect(screen.getByRole('menu')).toBeTruthy();
+    expect(openSettings).not.toHaveBeenCalled();
+    await act(async () => { fireEvent.keyDown(menu, { key: ' ' }); });
+    expect(screen.getByRole('menu')).toBeTruthy();
+    expect(openSettings).not.toHaveBeenCalled();
     expect(activeDescendant()).toBeNull();
     // No display in the store here, so Next is disabled and must be skipped.
     await act(async () => { fireEvent.keyDown(menu, { key: 'ArrowDown' }); });
@@ -404,6 +441,38 @@ describe('context menu', () => {
     await act(async () => { fireEvent.contextMenu(document.body); });
     await act(async () => { fireEvent.keyDown(screen.getByRole('menu'), { key: 'Escape' }); });
     expect(screen.queryByRole('menu')).toBeNull();
+  });
+
+  it('Escape layer competition via the REAL escape stack: two newer layers own Escape until both pop, then Escape closes and restores focus', async () => {
+    const opener = document.createElement('button');
+    opener.textContent = 'opener';
+    document.body.appendChild(opener);
+    opener.focus();
+    render(<ContextMenu onOpenSettings={() => {}} />);
+    try {
+      await act(async () => { fireEvent.contextMenu(opener); });
+      expect(screen.getByRole('menu')).toBeTruthy();
+      expect(document.activeElement).toBe(screen.getByRole('menu'));
+      const layer1 = pushEscapeLayer();
+      const layer2 = pushEscapeLayer();
+      try {
+        await act(async () => { fireEvent.keyDown(document.activeElement!, { key: 'Escape' }); });
+        expect(screen.getByRole('menu'), 'top layer (layer2) owns Escape').toBeTruthy();
+        popEscapeLayer(layer2);
+        await act(async () => { fireEvent.keyDown(document.activeElement!, { key: 'Escape' }); });
+        expect(screen.getByRole('menu'), 'layer1 still on top').toBeTruthy();
+        expect(document.activeElement).toBe(screen.getByRole('menu'));
+        popEscapeLayer(layer1);
+        await act(async () => { fireEvent.keyDown(document.activeElement!, { key: 'Escape' }); });
+        expect(screen.queryByRole('menu'), 'menu top again: Escape closes it').toBeNull();
+        expect(document.activeElement).toBe(opener);
+      } finally {
+        popEscapeLayer(layer2);
+        popEscapeLayer(layer1);
+      }
+    } finally {
+      opener.remove();
+    }
   });
 
   it('Escape at window capture beats a modal competitor and restores focus to the opener; Tab closes the same way', async () => {

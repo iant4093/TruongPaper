@@ -1464,10 +1464,40 @@ fn stale_backup_siblings(backup: &Path) -> Vec<PathBuf> {
 }
 
 fn cleanup_stale_backup_siblings(backup: &Path) {
-    for sibling in stale_backup_siblings(backup) {
-        // Siblings are preserved folders; their generation-marker files
-        // share the prefix and are removed as plain files.
-        let _ = std::fs::remove_dir_all(&sibling);
+    let siblings = stale_backup_siblings(backup);
+    // Siblings are preserved folders; their generation-marker files share
+    // the prefix. A sibling folder's marker is removed only once the
+    // folder itself is actually gone: discarding the marker while a
+    // locked folder remains would lose the completed-delete generation
+    // evidence recovery needs for that remaining copy.
+    let mut remaining_dirs: Vec<PathBuf> = Vec::new();
+    for sibling in &siblings {
+        if sibling.to_string_lossy().ends_with(".deleted-generation") {
+            continue;
+        }
+        let _ = std::fs::remove_dir_all(sibling);
+        if std::fs::symlink_metadata(sibling).is_ok() {
+            let _ = std::fs::remove_file(sibling);
+        }
+        if std::fs::symlink_metadata(sibling).is_ok() {
+            tracing::warn!(
+                "could not remove stale backup sibling {}; retaining its generation marker",
+                sibling.display()
+            );
+            remaining_dirs.push(sibling.clone());
+        }
+    }
+    for sibling in &siblings {
+        let Some(base) = sibling
+            .to_string_lossy()
+            .strip_suffix(".deleted-generation")
+            .map(PathBuf::from)
+        else {
+            continue;
+        };
+        if remaining_dirs.contains(&base) {
+            continue;
+        }
         let _ = std::fs::remove_file(sibling);
     }
 }
@@ -1500,8 +1530,28 @@ fn restore_first_stale_sibling(backup: &Path) {
         if Some(&sibling) == first_dir.as_ref() {
             continue;
         }
+        // A generation-marker file goes only once its sibling folder is
+        // gone (see `cleanup_stale_backup_siblings`).
+        if let Some(base) = sibling
+            .to_string_lossy()
+            .strip_suffix(".deleted-generation")
+            .map(PathBuf::from)
+        {
+            if std::fs::symlink_metadata(&base).is_ok() {
+                let _ = std::fs::remove_dir_all(&base);
+                if std::fs::symlink_metadata(&base).is_ok() {
+                    tracing::warn!(
+                        "could not remove stale backup sibling {}; retaining its generation marker",
+                        base.display()
+                    );
+                    continue;
+                }
+            }
+            let _ = std::fs::remove_file(&sibling);
+            continue;
+        }
         let _ = std::fs::remove_dir_all(&sibling);
-        let _ = std::fs::remove_file(sibling);
+        let _ = std::fs::remove_file(&sibling);
     }
 }
 
@@ -1659,10 +1709,22 @@ fn install_staged(staged: &Path, target: &Path, backup: &Path) -> std::io::Resul
     }
     match std::fs::rename(staged, target) {
         Ok(()) => {
-            // Swap verified: only now may the preserved older backup go.
+            // Swap verified: only now may the preserved older backup go,
+            // and its generation marker only once the folder is gone.
             if let Some(stale) = &stale_backup {
-                let _ = std::fs::remove_dir_all(stale);
-                remove_stale_backup_marker(stale);
+                match std::fs::remove_dir_all(stale) {
+                    Ok(()) => remove_stale_backup_marker(stale),
+                    Err(_err) if std::fs::symlink_metadata(stale).is_err() => {
+                        remove_stale_backup_marker(stale)
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            "could not remove the preserved stale backup {} ({err}); \
+                             retaining its generation marker for the next cleanup pass",
+                            stale.display()
+                        );
+                    }
+                }
             }
             Ok(())
         }
@@ -2398,9 +2460,21 @@ pub async fn steam_download_workshop_item(
             let (rollback_dir, rollback_backup) = (out_dir.clone(), backup_dir.clone());
             let _ = tokio::task::spawn_blocking(move || {
                 let _ = std::fs::remove_dir_all(&rollback_dir);
-                let _ = std::fs::remove_dir_all(&rollback_backup);
-                remove_backup_generation_marker(&rollback_backup);
-                cleanup_stale_backup_siblings(&rollback_backup);
+                // Marker + siblings go only once the backup itself is
+                // gone: a failed removal retains the generation evidence
+                // for `recover_install_leftovers`.
+                let backup_gone = std::fs::remove_dir_all(&rollback_backup).is_ok()
+                    || std::fs::symlink_metadata(&rollback_backup).is_err();
+                if backup_gone {
+                    remove_backup_generation_marker(&rollback_backup);
+                    cleanup_stale_backup_siblings(&rollback_backup);
+                } else {
+                    tracing::warn!(
+                        "could not remove the refused download backup {}; \
+                         retaining its generation marker and stale siblings",
+                        rollback_backup.display()
+                    );
+                }
             })
             .await;
             crate::commands::library::reapply_wallpaper(&app, &state, &wallpaper_id, &showing)
@@ -2603,9 +2677,22 @@ pub async fn steam_download_workshop_item(
         // A failure here only leaves it for `recover_install_leftovers`.
         let committed_backup = backup_dir.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            let _ = std::fs::remove_dir_all(&committed_backup);
-            remove_backup_generation_marker(&committed_backup);
-            cleanup_stale_backup_siblings(&committed_backup);
+            // Marker + siblings go only once the committed backup is
+            // gone; a failed removal leaves them for
+            // `recover_install_leftovers` instead of discarding the
+            // generation evidence for a copy that is still on disk.
+            let backup_gone = std::fs::remove_dir_all(&committed_backup).is_ok()
+                || std::fs::symlink_metadata(&committed_backup).is_err();
+            if backup_gone {
+                remove_backup_generation_marker(&committed_backup);
+                cleanup_stale_backup_siblings(&committed_backup);
+            } else {
+                tracing::warn!(
+                    "could not remove the committed backup {}; \
+                     retaining its generation marker and stale siblings",
+                    committed_backup.display()
+                );
+            }
         })
         .await;
         // Commit succeeded: only now do the released monitors go back on

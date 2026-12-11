@@ -23,7 +23,7 @@ use crate::desktop_host::{
 use crate::host::{ActiveRuntime, MonitorRuntime, WallpaperHost, WebviewKind};
 use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
@@ -526,6 +526,16 @@ fn resume_allowed(label: &str) -> bool {
     suspend_gate_open(gate.get(label).and_then(|g| g.4), Instant::now())
 }
 
+/// Clears both suspend-gate backoffs (unconfirmed-suspend retry and
+/// failed-resume backoff) for `label`: a fresh page load starts with a clean
+/// gate, so neither stale timestamp delays its first suspend/resume.
+fn clear_suspend_backoff(label: &str) {
+    if let Some(entry) = SUSPEND_GATE.lock().get_mut(label) {
+        entry.1 = None;
+        entry.4 = None;
+    }
+}
+
 /// Registers a new request for `label` and returns its sequence number and outcome
 /// atomic. A suspend closes the gate until its completion (or [`SUSPEND_RETRY`]); a
 /// resume opens it.
@@ -960,6 +970,14 @@ fn navigate_home(window: &tauri::WebviewWindow, home_url: &tauri::Url) -> bool {
 /// resets the streak (Finished handler).
 fn home_after_finished_failure(window: &tauri::WebviewWindow, home_url: &tauri::Url) {
     let label = window.label();
+    // Currency snapshot for the recheck after the navigation below: a load
+    // starting/finishing (or a replacement) during it bumps the generation
+    // (or changes the token), making this failure's streak writes stale.
+    let currency_before = WINDOWS
+        .lock()
+        .values()
+        .find(|w| w.label == label)
+        .map(|w| (w.host_token.clone(), w.load_generation));
     // The streak lives outside `WINDOWS` (see `HOME_FAILURE_STREAK`): this
     // handler can run before the first-load entry is inserted or after it
     // was removed, and the pacing must survive both.
@@ -983,11 +1001,34 @@ fn home_after_finished_failure(window: &tauri::WebviewWindow, home_url: &tauri::
         return;
     }
     let navigated = navigate_home(window, home_url);
-    let failures = if within_grace { streak + 1 } else { 1 };
-    let at = Instant::now();
-    HOME_FAILURE_STREAK
+    let currency_now = WINDOWS
         .lock()
-        .insert(label.to_string(), (failures, Some(at)));
+        .values()
+        .find(|w| w.label == label)
+        .map(|w| (w.host_token.clone(), w.load_generation));
+    if currency_before.is_some() && currency_now != currency_before {
+        // The window's currency changed while navigating (a new load
+        // started/finished, or a replacement took the label): inserting the
+        // streak computed from the pre-navigation snapshot (or marking the
+        // new page not-loaded) would corrupt the new page's state. The new
+        // load's own handlers own its streak/state from here.
+        return;
+    }
+    // Recompute from the streak entry as it stands now (another failure may
+    // have updated it during the navigation), rather than inserting counts
+    // derived from the stale snapshot read at entry.
+    let at = Instant::now();
+    let failures = {
+        let mut streaks = HOME_FAILURE_STREAK.lock();
+        let (current_streak, current_last) = streaks.get(label).copied().unwrap_or_default();
+        let failures = if current_last.is_some_and(|last| last.elapsed() < HOME_LOAD_GRACE) {
+            current_streak + 1
+        } else {
+            1
+        };
+        streaks.insert(label.to_string(), (failures, Some(at)));
+        failures
+    };
     if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == label) {
         w.finished_home_failures = failures;
         w.finished_home_at = Some(at);
@@ -1297,11 +1338,16 @@ pub async fn show(
     let load_scripts = spec.on_load_scripts.clone();
     let loaded = Arc::new(AtomicBool::new(false));
     let page_loaded = loaded.clone();
-    // Atomic load-start state for the window inserted below: a Started
-    // landing before the insert (no `WINDOWS` entry yet) must survive it
-    // as `awaiting_home` (see the insert), not be lost with the lookup.
-    let load_started = Arc::new(AtomicBool::new(false));
+    // Atomic load-start sequence for the window inserted below: a Started
+    // landing before (or during) the insert (no `WINDOWS` entry yet) must
+    // survive it as `awaiting_home` (see the insert), not be lost with the
+    // lookup. A boolean loses a Started+Finished pair landing during the
+    // insert; the sequence (bumped per Started, with the last Finished
+    // start recorded separately) does not.
+    let load_started = Arc::new(AtomicU64::new(0));
     let page_started = load_started.clone();
+    let load_finished = Arc::new(AtomicU64::new(0));
+    let page_finished = load_finished.clone();
     let kind = spec.kind;
     // Per-window token gating the preload's host controls; handed to the page closure after
     // each load finishes (see the page-load handler) and sent with every bridge script.
@@ -1350,7 +1396,7 @@ pub async fn show(
                 // `awaiting_home` and would otherwise miss a spontaneous
                 // reload entirely. A load that finishes clears
                 // `awaiting_home` in the Finished handler below.
-                page_started.store(true, Ordering::Release);
+                page_started.fetch_add(1, Ordering::AcqRel);
                 page_loaded.store(false, Ordering::Release);
                 if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == load_label) {
                     w.load_generation = w.load_generation.wrapping_add(1);
@@ -1500,6 +1546,27 @@ pub async fn show(
                     _ => break,
                 }
             }
+            // Final re-read after the cap: a reuse landing during the last
+            // capped round updated the store after that round's delivery, so
+            // one last bounded round delivers the latest scripts to this
+            // page instead of marking it loaded on the stale set.
+            if scripts_delivered && adoption_rounds >= 8 {
+                let current = WINDOWS
+                    .lock()
+                    .values()
+                    .find(|w| w.label == load_label)
+                    .map(|w| w.on_load_scripts.clone());
+                if let Some(current) = current {
+                    if current != handler_scripts {
+                        handler_scripts = current;
+                        let mut delivered = true;
+                        for js in &handler_scripts {
+                            delivered &= eval_with_retry(&window, js);
+                        }
+                        scripts_delivered = delivered;
+                    }
+                }
+            }
             if !scripts_delivered {
                 tracing::warn!(
                     "page load on {} finished but its load scripts could not be delivered; \
@@ -1524,13 +1591,14 @@ pub async fn show(
             // page as loaded. Setting it at load-finish, before the token/scripts
             // below, passed that gate for a page that then failed both.
             page_loaded.store(true, Ordering::Release);
-            page_started.store(false, Ordering::Release);
+            page_finished.store(page_started.load(Ordering::Acquire), Ordering::Release);
             // Any successful finish clears the pacing streak, even a
             // pre-insert first load whose handler found no `WINDOWS`
             // entry yet (the streak lives outside it): tying the clear
             // to the entry block below left pre-insert failures pacing
             // a page that had since loaded fine.
             HOME_FAILURE_STREAK.lock().remove(&load_label);
+            clear_suspend_backoff(&load_label);
             if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == load_label) {
                 w.loaded = true;
                 // Fresh page: its stage cover is up again (reveal pending) and
@@ -1757,7 +1825,9 @@ pub async fn show(
     // derive `awaiting_home` from the atomic started/loaded pair instead
     // of inserting a clean `false` that strands a hung reload.
     let inserted_loaded = loaded.load(Ordering::Acquire);
-    let awaiting_home = load_started.load(Ordering::Acquire) && !inserted_loaded;
+    let started_before_insert = load_started.load(Ordering::Acquire);
+    let awaiting_home =
+        started_before_insert != load_finished.load(Ordering::Acquire) && !inserted_loaded;
     let _previous = WINDOWS.lock().insert(
         spec.monitor_id.clone(),
         WebWindow {
@@ -1785,20 +1855,37 @@ pub async fn show(
             host_token,
         },
     );
-    // Recheck the started/loaded pair after the insert, under the
-    // `WINDOWS` lock: a load that Started *during* the insert (its handler
-    // found no entry and could only set the atomics) must not be masked by
-    // the clean snapshot inserted above — mark it awaiting-home here. A
-    // Started landing after this recheck finds the entry and sets the
-    // awaiting state itself (its handler takes the same lock).
+    // Recheck the started sequence after the insert, under the `WINDOWS`
+    // lock: a load that Started *during* the insert (its handler found no
+    // entry and could only bump the sequence) must not be masked by the
+    // clean snapshot inserted above — a sequence mismatch whose latest
+    // start has not finished marks it awaiting-home here. A Started landing
+    // after this recheck finds the entry and sets the awaiting state itself
+    // (its handler takes the same lock). A start that also Finished during
+    // the insert syncs the entry to the loaded pair instead.
     {
         let mut windows = WINDOWS.lock();
-        if load_started.load(Ordering::Acquire) && !loaded.load(Ordering::Acquire) {
+        let started_now = load_started.load(Ordering::Acquire);
+        let finished_now = load_finished.load(Ordering::Acquire);
+        if started_now != started_before_insert
+            && started_now != finished_now
+            && !loaded.load(Ordering::Acquire)
+        {
             if let Some(w) = windows.values_mut().find(|w| w.label == label) {
                 w.loaded = false;
                 w.awaiting_home = true;
                 w.home_queued_generation = Some(w.load_generation);
                 w.home_queued_at = Some(Instant::now());
+            }
+        } else if started_now != started_before_insert
+            && started_now == finished_now
+            && loaded.load(Ordering::Acquire)
+        {
+            if let Some(w) = windows.values_mut().find(|w| w.label == label) {
+                w.loaded = true;
+                w.awaiting_home = false;
+                w.home_queued_generation = None;
+                w.home_queued_at = None;
             }
         }
     }
@@ -2482,29 +2569,49 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
             // (see `EVAL_RETRIES`): token-checked per incarnation; a
             // failure re-queues and dirties the next pass. Sequence-checked
             // against the window's recorded load-script history: a retry
-            // whose exact script is no longer in the history was
-            // superseded by a newer forward for the same property/script
-            // key (`record_on_load_script` strips superseded keys), so
-            // replaying it would revert the newer value — drop it. A
-            // script still recorded (no newer same-key forward landed)
-            // retries as before.
+            // whose exact script is still recorded retries as-is; a retry
+            // superseded only in part (a newer forward landed for some of
+            // its property keys, and `record_on_load_script` stripped those
+            // keys from the recorded copy) retries the retained dispatch
+            // scripts carrying its non-overlapping keys — replaying the
+            // original would revert the newer values, and dropping it would
+            // lose the retained keys' live delivery. A retry with no
+            // retained keys left was fully superseded: drop it.
             {
                 let pending: Vec<(String, String, String)> =
                     std::mem::take(&mut *EVAL_RETRIES.lock());
                 for (label, token, js) in pending {
-                    let current = {
+                    let recorded_scripts = {
                         let windows = WINDOWS.lock();
                         windows
                             .values()
-                            .find(|w| w.label == label)
-                            .is_some_and(|w| {
-                                w.host_token == token
-                                    && w.on_load_scripts.iter().any(|recorded| recorded == &js)
-                            })
+                            .find(|w| w.label == label && w.host_token == token)
+                            .map(|w| w.on_load_scripts.clone())
                     };
-                    if current && !eval(&app, &label, &js) {
-                        queue_eval_retry(&label, &token, &js);
-                        dispatch_dirty = true;
+                    let Some(recorded_scripts) = recorded_scripts else {
+                        continue;
+                    };
+                    let mut effective: Vec<String> = Vec::new();
+                    if recorded_scripts.iter().any(|recorded| recorded == &js) {
+                        effective.push(js.clone());
+                    } else if let Some((payload, _general)) = dispatch_payload(&js) {
+                        for recorded in &recorded_scripts {
+                            if let Some((recorded_payload, _)) = dispatch_payload(recorded) {
+                                if !recorded_payload.is_empty()
+                                    && recorded_payload
+                                        .iter()
+                                        .all(|(key, value)| payload.get(key) == Some(value))
+                                {
+                                    effective.push(recorded.clone());
+                                }
+                            }
+                        }
+                    }
+                    for script in effective {
+                        if !eval(&app, &label, &script) {
+                            queue_eval_retry(&label, &token, &script);
+                            dispatch_dirty = true;
+                        }
                     }
                 }
             }
@@ -2531,25 +2638,48 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
                     })
                     .collect();
                 let attached = host.live_renderer_attached();
+                // Candidates judged stale by the snapshot runtime. The
+                // destroy decision below re-reads the runtime (with no
+                // `WINDOWS` lock held, preserving the host-before-WINDOWS
+                // lock order) so a runtime change landing between the
+                // snapshot and the removal cannot condemn a window that
+                // matches again now.
+                let candidates: Vec<(String, String, String)> = WINDOWS
+                    .lock()
+                    .iter()
+                    .filter_map(|(id, window)| {
+                        // A window added since the snapshot is judged on the next pass.
+                        let (_, token) = runtimes.get(id)?;
+                        // Replaced since the snapshot: keep it for a later pass, where it
+                        // is judged against a fresh runtime read.
+                        if window.host_token != *token {
+                            return None;
+                        }
+                        let rt = runtimes[id].0.as_ref();
+                        (!(window_matches_host(window, rt) || keep_outgoing_window(rt, attached)))
+                            .then(|| (id.clone(), window.label.clone(), window.host_token.clone()))
+                    })
+                    .collect();
                 let mut stale = Vec::new();
-                WINDOWS.lock().retain(|id, window| {
-                    // A window added since the snapshot is judged on the next pass.
-                    let Some((rt, token)) = runtimes.get(id) else {
-                        return true;
+                for (id, label, token) in candidates {
+                    // Re-read the runtime at the destroy decision.
+                    let rt = host.monitor(&id);
+                    let attached_now = host.live_renderer_attached();
+                    let mut windows = WINDOWS.lock();
+                    let Some(window) = windows.get_mut(&id) else {
+                        continue;
                     };
-                    // Replaced since the snapshot: keep it for a later pass, where it
-                    // is judged against a fresh runtime read.
-                    if window.host_token != *token {
-                        return true;
+                    if window.host_token != token || window.label != label {
+                        continue;
                     }
-                    let rt = rt.as_ref();
-                    if window_matches_host(window, rt) || keep_outgoing_window(rt, attached) {
-                        true
-                    } else {
-                        stale.push((window.label.clone(), window.host_token.clone()));
-                        false
+                    if window_matches_host(window, rt.as_ref())
+                        || keep_outgoing_window(rt.as_ref(), attached_now)
+                    {
+                        continue;
                     }
-                });
+                    windows.remove(&id);
+                    stale.push((label, token));
+                }
                 stale
             };
             for (label, token) in stale {

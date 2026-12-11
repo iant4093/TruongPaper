@@ -5,6 +5,7 @@ import { useModalFocus } from '../lib/useModalFocus';
 import { CancelledError, TOAST_ERROR_MS, TOAST_MS, toast, useFeedback, type ConfirmRequest, type Toast } from '../store/feedback';
 import { toast as feedbackToast } from '../store/feedback';
 import { useAppStore, type PendingUntrustedApplication } from '../store/useAppStore';
+import type { WallpaperSource } from '../types/ipc';
 
 /** At most this many toasts on screen; the rest wait their turn in the queue below. */
 const MAX_VISIBLE_TOASTS = 3;
@@ -20,44 +21,113 @@ const safeToastId = (entry: unknown): number | null => {
     return typeof id === 'number' && Number.isFinite(id) ? id : null;
   } catch { return null; }
 };
-const isValidToast = (entry: unknown): entry is Toast => {
+// Snapshot-at-validation: every field is read ONCE into a plain copy of
+// primitives, so a foreign entry whose getters return different (or
+// throwing) values on re-read cannot pass validation and then change shape
+// at render. Render paths only ever see these plain copies.
+const snapshotToast = (entry: unknown): Toast | null => {
   try {
-    if (!entry || typeof entry !== 'object') return false;
+    if (!entry || typeof entry !== 'object') return null;
     const t = entry as Toast;
-    if (safeToastId(t) === null) return false;
-    if (typeof t.message !== 'string') return false;
-    if (t.tone !== 'info' && t.tone !== 'success' && t.tone !== 'error') return false;
-    if (t.undo !== undefined && typeof t.undo !== 'function') return false;
-    return true;
-  } catch { return false; }
+    const id = t.id;
+    if (typeof id !== 'number' || !Number.isFinite(id)) return null;
+    const message = t.message;
+    if (typeof message !== 'string') return null;
+    const tone = t.tone;
+    if (tone !== 'info' && tone !== 'success' && tone !== 'error') return null;
+    const undo = t.undo;
+    if (undo !== undefined && typeof undo !== 'function') return null;
+    return undo !== undefined ? { id, message, tone, undo } : { id, message, tone };
+  } catch { return null; }
 };
+const isValidToast = (entry: unknown): entry is Toast => snapshotToast(entry) !== null;
+// Deduped by finite id within the batch (first wins): duplicate-id entries
+// never both enter the host queue / banner (seen-sets stay aligned).
 const safeToasts = (list: unknown): Toast[] => {
   try {
     if (!Array.isArray(list)) return [];
-    return list.filter(isValidToast);
+    const seen = new Set<number>();
+    const out: Toast[] = [];
+    for (const entry of list) {
+      const snap = snapshotToast(entry);
+      if (!snap || seen.has(snap.id)) continue;
+      seen.add(snap.id);
+      out.push(snap);
+    }
+    return out;
   } catch { return []; }
 };
-const isValidConfirm = (entry: unknown): entry is ConfirmRequest => {
+const snapshotConfirm = (entry: unknown): ConfirmRequest | null => {
   try {
-    if (!entry || typeof entry !== 'object') return false;
+    if (!entry || typeof entry !== 'object') return null;
     const r = entry as ConfirmRequest;
-    if (safeToastId(r) === null) return false;
-    if (typeof r.title !== 'string' || typeof r.confirmLabel !== 'string') return false;
-    if (r.message !== undefined && typeof r.message !== 'string') return false;
-    return true;
-  } catch { return false; }
+    const id = r.id;
+    if (typeof id !== 'number' || !Number.isFinite(id)) return null;
+    const title = r.title;
+    const confirmLabel = r.confirmLabel;
+    if (typeof title !== 'string' || typeof confirmLabel !== 'string') return null;
+    const message = r.message;
+    if (message !== undefined && typeof message !== 'string') return null;
+    const resolve = r.resolve;
+    return { id, title, message, confirmLabel, resolve: typeof resolve === 'function' ? resolve : () => {} };
+  } catch { return null; }
 };
-const isValidPending = (entry: unknown): entry is PendingUntrustedApplication => {
+// Strict pending validation, snapshotted: non-empty ids, and a
+// kind-specific source id (workshop sources must name THIS wallpaper;
+// playlist sources must name a playlist; photo_api carries no id).
+const snapshotPending = (entry: unknown): PendingUntrustedApplication | null => {
   try {
-    if (!entry || typeof entry !== 'object') return false;
+    if (!entry || typeof entry !== 'object') return null;
     const p = entry as PendingUntrustedApplication;
-    if (typeof p.wallpaperId !== 'string' || typeof p.monitorId !== 'string') return false;
-    const source = p.source as { kind?: unknown } | null | undefined;
-    if (!source || typeof source !== 'object' || typeof source.kind !== 'string') return false;
-    if (p.fingerprint !== undefined && p.fingerprint !== null && typeof p.fingerprint !== 'string') return false;
-    if (p.expectedFingerprint !== undefined && p.expectedFingerprint !== null && typeof p.expectedFingerprint !== 'string') return false;
-    return true;
-  } catch { return false; }
+    const wallpaperId = p.wallpaperId;
+    const monitorId = p.monitorId;
+    if (typeof wallpaperId !== 'string' || !wallpaperId.trim() || typeof monitorId !== 'string' || !monitorId.trim()) return null;
+    const sourceRaw = p.source as { kind?: unknown; wallpaperId?: unknown; playlistId?: unknown } | null | undefined;
+    if (!sourceRaw || typeof sourceRaw !== 'object') return null;
+    let source: WallpaperSource;
+    if (sourceRaw.kind === 'workshop') {
+      const sid = sourceRaw.wallpaperId;
+      if (typeof sid !== 'string' || !sid.trim() || sid !== wallpaperId) return null;
+      source = { kind: 'workshop', wallpaperId: sid };
+    } else if (sourceRaw.kind === 'playlist') {
+      const sid = sourceRaw.playlistId;
+      if (typeof sid !== 'string' || !sid.trim()) return null;
+      source = { kind: 'playlist', playlistId: sid };
+    } else if (sourceRaw.kind === 'photo_api') {
+      source = { kind: 'photo_api' };
+    } else {
+      return null;
+    }
+    const fingerprint = p.fingerprint;
+    if (fingerprint !== undefined && fingerprint !== null && typeof fingerprint !== 'string') return null;
+    const expectedFingerprint = p.expectedFingerprint;
+    if (expectedFingerprint !== undefined && expectedFingerprint !== null && typeof expectedFingerprint !== 'string') return null;
+    const applySeq = p.applySeq;
+    const probeParked = p.probeParked;
+    return {
+      wallpaperId, monitorId, source, fingerprint, expectedFingerprint,
+      ...(typeof applySeq === 'number' && Number.isFinite(applySeq) ? { applySeq } : {}),
+      ...(typeof probeParked === 'boolean' ? { probeParked } : {}),
+    };
+  } catch { return null; }
+};
+/** Title lookup with own-property reads only: an inherited title (or a
+ *  throwing getter) never poses as this wallpaper's title. */
+const safeWallpaperTitle = (list: unknown, wallpaperId: string): string | undefined => {
+  try {
+    if (!Array.isArray(list)) return undefined;
+    for (const w of list) {
+      try {
+        if (!w || typeof w !== 'object') continue;
+        if (!Object.hasOwn(w, 'wallpaperId')) continue;
+        if ((w as { wallpaperId?: unknown }).wallpaperId !== wallpaperId) continue;
+        if (!Object.hasOwn(w, 'title')) return undefined;
+        const title = (w as { title?: unknown }).title;
+        return typeof title === 'string' && title.length > 0 ? title : undefined;
+      } catch { continue; }
+    }
+  } catch { /* foreign list: no title */ }
+  return undefined;
 };
 
 /** Last known pointer position, tracked from module load so a toast/banner
@@ -106,7 +176,12 @@ function pointerInsideElement(el: HTMLElement, point: { x: number; y: number } |
   return true;
 }
 
-const ToastItem: React.FC<{ toast: Toast; index: number; onDismiss: (index: number) => void }> = ({ toast, index, onDismiss: dismissAt }) => {
+const ToastItem: React.FC<{ toast: Toast; index: number; onDismiss: (index: number) => void }> = ({ toast, index, onDismiss: dismissAtRaw }) => {
+  // Safe-call wrapper: a foreign/non-function dismiss (or one that throws)
+  // must never escape into timer/click handlers.
+  const dismissAt = useCallback((i: number) => {
+    try { if (typeof dismissAtRaw === 'function') dismissAtRaw(i); } catch { /* dismiss guarded */ }
+  }, [dismissAtRaw]);
   // Index via ref: a dismissal ahead of this toast shifts its index, and
   // re-running the auto-dismiss effect for that shift would restart its
   // timer (an 8s error surviving past its deadline).
@@ -183,7 +258,7 @@ const ToastItem: React.FC<{ toast: Toast; index: number; onDismiss: (index: numb
           onClick={async () => {
             // Await the undo before dismissing: on failure keep the toast (and say so)
             // instead of silently losing both the action and the chance to retry.
-            if (!toast.undo || undoing) return;
+            if (typeof toast.undo !== 'function' || undoing) return;
             const hadFocus = document.activeElement === undoRef.current;
             undoAwayRef.current = false;
             undoingRef.current = true;
@@ -242,10 +317,28 @@ const ConfirmDialogContent: React.FC<{ request: ConfirmRequest }> = ({ request }
 /** Keyed by request identity, so a replaced confirm dialog remounts and refocuses Cancel. */
 const ConfirmDialog: React.FC = () => {
   const request = useFeedback((s) => s.confirm);
-  // Validate finite id + render shape before render: a foreign/malformed
-  // entry (NaN id, non-string title/label) is skipped, never rendered.
-  if (!isValidConfirm(request)) return null;
-  return <ConfirmDialogContent key={request.id} request={request} />;
+  // Validate finite id + render shape before render (snapshotted): a
+  // foreign/malformed entry (NaN id, non-string title/label) is never
+  // rendered — and is ANSWERED/EVICTED via the store helper below instead
+  // of squatting in `confirm` forever (an unrendered malformed entry would
+  // otherwise block every later confirm and the untrusted prompt).
+  const snapshot = snapshotConfirm(request);
+  const evictedRef = useRef<unknown>(null);
+  useEffect(() => {
+    if (!request || snapshot || evictedRef.current === request) return;
+    evictedRef.current = request;
+    try {
+      const id = safeToastId(request);
+      if (id !== null) {
+        const answer = useFeedback.getState().answer;
+        if (typeof answer === 'function') answer(false, id);
+      } else {
+        useFeedback.setState((state) => (state.confirm === request ? { confirm: null } : state));
+      }
+    } catch { /* eviction guarded: renders null regardless */ }
+  }, [request, snapshot]);
+  if (!snapshot) return null;
+  return <ConfirmDialogContent key={snapshot.id} request={snapshot} />;
 };
 
 /**
@@ -279,7 +372,7 @@ const UntrustedApplicationPromptContent: React.FC<{
   const applyMonitorSource = useAppStore((s) => s.applyMonitorSource);
   const dismiss = useAppStore((s) => s.dismissUntrustedApplication);
   const wallpapersRaw = useAppStore((s) => s.wallpapers);
-  const title = (Array.isArray(wallpapersRaw) ? wallpapersRaw.find((w) => w?.wallpaperId === pending.wallpaperId)?.title : undefined);
+  const title = safeWallpaperTitle(wallpapersRaw, pending.wallpaperId);
   const [confirming, setConfirming] = useState(false);
   // A failed attempt keeps this prompt (wrapper-held) with its inline error so it can be
   // retried; that retained state is not "busy" — the error text is how a remount after a
@@ -335,27 +428,39 @@ const UntrustedApplicationPromptContent: React.FC<{
     // queued behind this held prompt, and a direct apply could re-park (fingerprint
     // changed) and overwrite it. Keep this prompt held with an explanation; cancelling
     // it surfaces the waiting park.
-    const slotBefore = useAppStore.getState().pendingUntrustedApplication;
-    if (isValidPending(slotBefore) && trustIdentity(slotBefore) !== trustIdentity(pending)) {
+    const slotBefore = snapshotPending(useAppStore.getState().pendingUntrustedApplication);
+    if (slotBefore && trustIdentity(slotBefore) !== trustIdentity(pending)) {
       setFailed(true);
       onError(trustIdentity(pending), 'Another wallpaper is waiting to be trusted first. Cancel this prompt to deal with it, then try this one again.');
       return;
     }
     setConfirming(true);
     setFailed(false);
-    // The store clears the pending slot as soon as confirming starts; reporting the
-    // pending apply up lets the wrapper keep this prompt mounted until it settles.
-    onConfirmingChange(pending);
-    // Trust-record failures come back through the store (it restores its slot); an
-    // apply-phase failure after trust succeeded leaves the slot empty, so a retry
-    // replays the apply directly instead of asking the store to confirm a gone slot.
-    const slot = useAppStore.getState().pendingUntrustedApplication;
-    const attempt = isValidPending(slot) && trustIdentity(slot) === trustIdentity(pending)
-      ? confirmTrust(pending.wallpaperId)
-      : applyMonitorSource(pending.monitorId, pending.source);
-    void attempt
-      .then(() => { toast.success(`Now showing ${name}`); onConfirmingChange(null); })
-      .catch((err) => {
+    // The whole attempt runs inside try/catch/finally: a non-function or
+    // synchronously throwing store call (foreign state) must land in the
+    // same failure path and ALWAYS clear the busy flag below — never strand
+    // the prompt on "Running…" with disabled buttons.
+    void (async () => {
+      try {
+        // The store clears the pending slot as soon as confirming starts;
+        // reporting the pending apply up lets the wrapper keep this prompt
+        // mounted until it settles.
+        onConfirmingChange(pending);
+        // Trust-record failures come back through the store (it restores
+        // its slot); an apply-phase failure after trust succeeded leaves
+        // the slot empty, so a retry replays the apply directly instead of
+        // asking the store to confirm a gone slot.
+        const slot = snapshotPending(useAppStore.getState().pendingUntrustedApplication);
+        if (slot && trustIdentity(slot) === trustIdentity(pending)) {
+          if (typeof confirmTrust !== 'function') throw new Error('Trust confirmation is unavailable');
+          await confirmTrust(pending.wallpaperId);
+        } else {
+          if (typeof applyMonitorSource !== 'function') throw new Error('Apply is unavailable');
+          await applyMonitorSource(pending.monitorId, pending.source);
+        }
+        toast.success(`Now showing ${name}`);
+        onConfirmingChange(null);
+      } catch (err) {
         // A direct replay that re-parks (the store refused and parked again, e.g.
         // the fingerprint is no longer trusted) throws CancelledError: never show
         // that verbatim inline. Drop the held copy so the store slot's fresh
@@ -370,8 +475,8 @@ const UntrustedApplicationPromptContent: React.FC<{
         // dead-end every retry against the stale fingerprint, so clear the held
         // copy and let the refreshed slot prompt (new identity, see
         // trustIdentity) take over with a fresh review of the new bytes.
-        const slotNow = useAppStore.getState().pendingUntrustedApplication;
-        if (isValidPending(slotNow) && trustIdentity(slotNow) !== trustIdentity(pending)
+        const slotNow = snapshotPending(useAppStore.getState().pendingUntrustedApplication);
+        if (slotNow && trustIdentity(slotNow) !== trustIdentity(pending)
           && trustCoreIdentity(slotNow) === trustCoreIdentity(pending)) {
           onHeldClear();
           return;
@@ -383,8 +488,7 @@ const UntrustedApplicationPromptContent: React.FC<{
         setFailed(true);
         onError(trustIdentity(pending), err instanceof Error ? err.message : String(err));
         toast.error(err, `Could not run ${name}`);
-      })
-      .finally(() => {
+      } finally {
         setConfirming(false);
         // Re-enabling the buttons drops focus to <body> if the pressed button held it:
         // land on the first enabled button in the dialog instead.
@@ -393,7 +497,8 @@ const UntrustedApplicationPromptContent: React.FC<{
             dialogRef.current?.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus();
           }
         });
-      });
+      }
+    })();
   };
   return (
     <div className="modal-backdrop" onClick={handleDismiss}>
@@ -418,7 +523,7 @@ const UntrustedApplicationPromptContent: React.FC<{
 
 export const UntrustedApplicationPrompt: React.FC = () => {
   const pendingRaw = useAppStore((s) => s.pendingUntrustedApplication);
-  const pending = isValidPending(pendingRaw) ? pendingRaw : null;
+  const pending = snapshotPending(pendingRaw);
   const confirmOpen = useFeedback((s) => !!s.confirm);
   // Kept while a confirm is in flight (the store clears its slot immediately), and the
   // inline error outlives the prompt's unmount/remount across that gap.
@@ -427,7 +532,7 @@ export const UntrustedApplicationPrompt: React.FC = () => {
   // The wrapper-held item wins over a newly parked slot: while a confirm/retry is in
   // flight (or held after a failure for retry), a new park must not retarget this prompt.
   // The new park waits in the store slot and surfaces once the held item settles/cancels.
-  const displayed = (isValidPending(confirmingPending) ? confirmingPending : null) ?? pending;
+  const displayed = snapshotPending(confirmingPending) ?? pending;
   const displayedIdentity = displayed ? trustIdentity(displayed) : null;
   // A stale inline error belongs to a settled prompt only: clear it when the prompt
   // goes away (cancel/success) or a different park takes over, not just at run start.
@@ -516,7 +621,12 @@ export const StatusBanner: React.FC = () => {
   const toastsRaw = useFeedback((s) => s.toasts);
   const toasts = useMemo(() => safeToasts(toastsRaw), [toastsRaw]);
   const latest = toasts[toasts.length - 1];
-  const dismiss = useFeedback((s) => s.dismiss);
+  const dismissRaw = useFeedback((s) => s.dismiss);
+  // Safe-call wrapper: a foreign/non-function dismiss (or one that throws)
+  // must never escape into timer/click handlers.
+  const dismiss = useCallback((id: number) => {
+    try { if (typeof dismissRaw === 'function') dismissRaw(id); } catch { /* dismiss guarded */ }
+  }, [dismissRaw]);
   // Undoing is keyed by toast id: a single boolean reset on shownId change (or a
   // stale catch from the previous toast) must not clear the new toast's state.
   const [undoingId, setUndoingId] = useState<number | null>(null);
@@ -558,18 +668,20 @@ export const StatusBanner: React.FC = () => {
     window.addEventListener('mousemove', track, { passive: true });
     return () => window.removeEventListener('mousemove', track);
   }, []);
-  // Each plain toast is shown here at most once: only an id newer than every id already
-  // shown may become the banner, and a superseded plain predecessor must not resurrect
-  // with a fresh timer when its successor is dismissed. A retained Undo toast is the
-  // exception: its action is still available in the store, so when the successors above
-  // it are gone the newest retained Undo resurfaces — even if a superseded plain toast
-  // (invisible here, so nothing dismisses it) still sits above it in the store list.
-  const maxShownRef = useRef(latest?.id ?? 0);
+  // Each plain toast is shown here at most once, tracked by a shown-id SET
+  // (not a high-water mark): an id already shown may not become the banner
+  // again, and a superseded plain predecessor must not resurrect with a
+  // fresh timer when its successor is dismissed. A retained Undo toast is
+  // the exception: its action is still available in the store, so when the
+  // successors above it are gone the newest retained Undo resurfaces — even
+  // if a superseded plain toast (invisible here, so nothing dismisses it)
+  // still sits above it in the store list.
+  const shownIdsRef = useRef<Set<number>>(new Set(latest ? [latest.id] : []));
   const [shownId, setShownId] = useState<number | null>(latest?.id ?? null);
   useEffect(() => {
     if (!latest) { setShownId(null); return; }
-    if (latest.id > maxShownRef.current) {
-      maxShownRef.current = latest.id;
+    if (!shownIdsRef.current.has(latest.id)) {
+      shownIdsRef.current.add(latest.id);
       setShownId(latest.id);
     } else if (shownId === null || !toasts.some((t) => t.id === shownId)) {
       const undo = [...toasts].reverse().find((t) => t.undo);
@@ -651,7 +763,7 @@ export const StatusBanner: React.FC = () => {
                 // Await first; dismiss only on success so a failed undo stays retryable.
                 // Keyed by this toast's id: a stale catch (shown changed meanwhile)
                 // must not clear the new toast's undoing state.
-                if (!shown.undo || undoing) return;
+                if (typeof shown.undo !== 'function' || undoing) return;
                 const myId = shown.id;
                 const hadFocus = document.activeElement === bannerUndoRef.current;
                 setUndoingId(myId);

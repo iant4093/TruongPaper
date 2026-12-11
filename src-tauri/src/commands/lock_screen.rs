@@ -172,7 +172,7 @@ mod sync {
         if let Ok(mut files) = tokio::fs::read_dir(folder).await {
             while let Ok(Some(file)) = files.next_entry().await {
                 let path = file.path();
-                if path != output && is_generated_still(&path) {
+                if !same_canonical_path(&path, &output) && is_generated_still(&path) {
                     let _ = tokio::fs::remove_file(path).await;
                 }
             }
@@ -362,6 +362,49 @@ fn opened_handle_path(_file: &fs::File) -> anyhow::Result<PathBuf> {
     ))
 }
 
+/// Normalizes macOS firmlink spellings for path *comparison* only:
+/// `F_GETPATH` can return the firmlink form (`/System/Volumes/Data/Users/…`)
+/// where a canonicalized path carries the real form (`/Users/…`), and the
+/// Cryptexes firmlinks spell `/System/Library/…` under
+/// `/Library/Apple/System/Cryptexes/OS/…` (or `/System/Cryptexes/OS/…`).
+/// Stripping the known firmlink prefixes from both sides of a comparison
+/// makes the spellings meet; on other platforms (and paths under no known
+/// firmlink) this is the identity.
+fn normalize_firmlink_spelling(path: &Path) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        const FIRMLINK_PREFIXES: [&str; 3] = [
+            "/System/Volumes/Data",
+            "/Library/Apple/System/Cryptexes/OS",
+            "/System/Cryptexes/OS",
+        ];
+        for prefix in FIRMLINK_PREFIXES {
+            if let Ok(rest) = path.strip_prefix(prefix) {
+                if rest.as_os_str().is_empty() {
+                    return PathBuf::from("/");
+                }
+                return Path::new("/").join(rest);
+            }
+        }
+        path.to_path_buf()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        path.to_path_buf()
+    }
+}
+
+/// Whether two paths denote the same file, compared canonically when both
+/// resolve (the lexical folder spelling and the canonical output path can
+/// differ by symlink/firmlink/`\\?\` spelling for the very same file).
+/// Falls back to exact equality when either side cannot be canonicalized.
+fn same_canonical_path(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(canon_a), Ok(canon_b)) => canon_a == canon_b,
+        _ => a == b,
+    }
+}
+
 fn prepare_still(source: &Path, root: &Path, output: &mut fs::File) -> anyhow::Result<()> {
     // Open once, without following symlinks, and decode from that handle's
     // bytes: the path-based decoder would reopen by name and could be raced
@@ -380,7 +423,13 @@ fn prepare_still(source: &Path, root: &Path, output: &mut fs::File) -> anyhow::R
     // opened handle's final path, checked below) resolves outside it.
     let canon_root = root;
     let canon = source.canonicalize()?;
-    if canon == *canon_root || !canon.starts_with(canon_root) {
+    // Firmlink-normalized forms for both comparisons below (see
+    // `normalize_firmlink_spelling`): the canonical source/root may carry
+    // the real spelling while an `F_GETPATH` result carries the firmlink
+    // one (or vice versa).
+    let canon_cmp = normalize_firmlink_spelling(&canon);
+    let root_cmp = normalize_firmlink_spelling(canon_root);
+    if canon_cmp == root_cmp || !canon_cmp.starts_with(&root_cmp) {
         return Err(anyhow::anyhow!("still source is outside its confined root"));
     }
     let mut file = crate::photo_preview::open_no_follow_sync(&canon)?;
@@ -396,7 +445,8 @@ fn prepare_still(source: &Path, root: &Path, output: &mut fs::File) -> anyhow::R
     // (so a swap between canonicalize and open is caught) and strictly
     // within the canonical confined root.
     let final_path = opened_handle_path(&file)?;
-    if final_path != canon || final_path == canon_root || !final_path.starts_with(canon_root) {
+    let final_cmp = normalize_firmlink_spelling(&final_path);
+    if final_cmp != canon_cmp || final_cmp == root_cmp || !final_cmp.starts_with(&root_cmp) {
         return Err(anyhow::anyhow!(
             "opened still source is outside its confined root"
         ));
@@ -494,7 +544,7 @@ pub async fn wallpaper_set_lock_screen(
         if let Ok(mut files) = tokio::fs::read_dir(&folder).await {
             while let Ok(Some(file)) = files.next_entry().await {
                 let path = file.path();
-                if path != output && is_generated_still(&path) {
+                if !same_canonical_path(&path, &output) && is_generated_still(&path) {
                     let _ = tokio::fs::remove_file(path).await;
                 }
             }
@@ -883,8 +933,21 @@ async fn apply_still(_: AppHandle, output: PathBuf) -> Result<(), String> {
             Err(err) if err.code() == windows::Win32::Foundation::RPC_E_CHANGED_MODE => false,
             Err(err) => return Err(err),
         };
-        // StorageFile rejects forward slashes.
-        let output = PathBuf::from(output.to_string_lossy().replace('/', "\\"));
+        // StorageFile rejects forward slashes — and the verbatim `\\?\`
+        // prefix canonical paths carry (`\\?\C:\…`): strip it back to the
+        // plain DOS form (`C:\…`, `\\server\share\…` for UNC) before the
+        // `StorageFile` call, which rejects the verbatim spelling.
+        let output = {
+            let plain = output.to_string_lossy().replace('/', "\\");
+            let stripped = if let Some(rest) = plain.strip_prefix(r"\\?\UNC\") {
+                format!(r"\\{rest}")
+            } else if let Some(rest) = plain.strip_prefix(r"\\?\") {
+                rest.to_string()
+            } else {
+                plain
+            };
+            PathBuf::from(stripped)
+        };
         let result = (|| {
             let image =
                 StorageFile::GetFileFromPathAsync(&HSTRING::from(output.as_os_str()))?.join()?;

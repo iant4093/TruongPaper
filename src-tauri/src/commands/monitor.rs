@@ -1061,25 +1061,110 @@ fn bytes_have_loadable_magic(bytes: &[u8]) -> bool {
 /// be loaded by the executable either.
 fn file_has_loadable_magic(path: &Path) -> bool {
     use std::io::Read as _;
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() || meta.len() == 0 {
-        return false;
-    }
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return false;
-    };
-    let mut buf = [0u8; 64];
-    let mut filled = 0usize;
-    while filled < buf.len() {
-        match file.read(&mut buf[filled..]) {
-            Ok(0) => break,
-            Ok(n) => filled += n,
-            Err(_) => return false,
+    // Never a plain `File::open` on this path: a FIFO/device swapped in
+    // between the metadata stat and the open would block forever on a
+    // synchronous open. Unix opens `O_NOFOLLOW | O_NONBLOCK` (the caller
+    // passes a canonical target for symlinks, so the no-follow final
+    // component is safe) and refuses anything that is not a regular file
+    // from the opened handle; Windows probes with a `FILE_FLAG_OVERLAPPED`
+    // open only, verifies regular-file attributes on that handle, then
+    // sync-reopens for the read.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        #[cfg(target_os = "macos")]
+        const MAGIC_OPEN_FLAGS: i32 = 0x0100 | 0x0004 | 0x0100_0000; // NOFOLLOW|NONBLOCK|CLOEXEC
+        #[cfg(target_os = "linux")]
+        const MAGIC_OPEN_FLAGS: i32 = 0x2_0000 | 0x0800 | 0x8_0000;
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        const MAGIC_OPEN_FLAGS: i32 = 0;
+        let Ok(mut file) = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(MAGIC_OPEN_FLAGS)
+            .open(path)
+        else {
+            return false;
+        };
+        let Ok(meta) = file.metadata() else {
+            return false;
+        };
+        if !meta.is_file() || meta.len() == 0 {
+            return false;
         }
+        let mut buf = [0u8; 64];
+        let mut filled = 0usize;
+        while filled < buf.len() {
+            match file.read(&mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(_) => return false,
+            }
+        }
+        return bytes_have_loadable_magic(&buf[..filled]);
     }
-    bytes_have_loadable_magic(&buf[..filled])
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() == 0 {
+            return false;
+        }
+        // Overlapped probe open only (never a blocking sync open on
+        // unverified attributes): a pipe/device swapped onto the path
+        // opens non-blocking here, then fails the regular-file check.
+        let Ok(probe) = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OVERLAPPED)
+            .open(path)
+        else {
+            return false;
+        };
+        if !probe.metadata().is_ok_and(|m| m.is_file()) {
+            return false;
+        }
+        drop(probe);
+        let Ok(mut file) = std::fs::File::open(path) else {
+            return false;
+        };
+        if !file.metadata().is_ok_and(|m| m.is_file()) {
+            return false;
+        }
+        let mut buf = [0u8; 64];
+        let mut filled = 0usize;
+        while filled < buf.len() {
+            match file.read(&mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(_) => return false,
+            }
+        }
+        return bytes_have_loadable_magic(&buf[..filled]);
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let Ok(meta) = std::fs::metadata(path) else {
+            return false;
+        };
+        if !meta.is_file() || meta.len() == 0 {
+            return false;
+        }
+        let Ok(mut file) = std::fs::File::open(path) else {
+            return false;
+        };
+        let mut buf = [0u8; 64];
+        let mut filled = 0usize;
+        while filled < buf.len() {
+            match file.read(&mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(_) => return false,
+            }
+        }
+        bytes_have_loadable_magic(&buf[..filled])
+    }
 }
 
 /// Windows: whether the file at `path` carries any named alternate data
@@ -1088,7 +1173,7 @@ fn file_has_loadable_magic(path: &Path) -> bool {
 /// listing and to the main file's hash, so presence of a named stream
 /// fails the fingerprint closed at the call sites below.
 #[cfg(windows)]
-fn windows_has_named_alternate_stream(path: &Path) -> bool {
+fn windows_has_named_alternate_stream(path: &Path) -> Result<bool, String> {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt as _;
 
@@ -1124,7 +1209,13 @@ fn windows_has_named_alternate_stream(path: &Path) -> bool {
     // is closed before returning.
     let handle = unsafe { FindFirstStreamW(wide.as_ptr(), 0, &mut data, 0) };
     if handle.is_null() || handle as isize == -1 {
-        return false;
+        // Fail closed: an enumeration error must never read as "no named
+        // streams" (the call sites turn this into a fingerprint refusal).
+        return Err(format!(
+            "could not enumerate alternate data streams of {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        ));
     }
     let mut found = false;
     loop {
@@ -1141,12 +1232,24 @@ fn windows_has_named_alternate_stream(path: &Path) -> bool {
         // SAFETY: `handle` is the live stream-enumeration handle and
         // `data` a valid out-buffer for the next record.
         if unsafe { FindNextStreamW(handle, &mut data) } == 0 {
-            break;
+            let err = std::io::Error::last_os_error();
+            // `ERROR_HANDLE_EOF` (1717) is the documented end-of-streams
+            // result; anything else is a failed enumeration, fail closed.
+            if err.raw_os_error() == Some(1717) {
+                break;
+            }
+            // SAFETY: `handle` came from `FindFirstStreamW` above and is
+            // closed once on this path.
+            unsafe { FindClose(handle) };
+            return Err(format!(
+                "could not enumerate alternate data streams of {}: {err}",
+                path.display()
+            ));
         }
     }
     // SAFETY: `handle` came from `FindFirstStreamW` above and is closed once.
     unsafe { FindClose(handle) };
-    found
+    Ok(found)
 }
 
 /// Whether a skipped subtree (a dot-directory, or a directory past the walk
@@ -1213,8 +1316,26 @@ fn skipped_dir_contains_loadable(dir: &Path, probe_total: &mut usize) -> Result<
                 return Ok(true);
             }
             #[cfg(windows)]
-            if kind.is_file() && windows_has_named_alternate_stream(&entry.path()) {
-                return Ok(true);
+            {
+                // All companions, symlinks included: a symlink's ADS live
+                // on its resolved target, so probe that path (regular
+                // files only — a resolved directory has no file streams
+                // to smuggle and is handled by the dir walk above).
+                let ads_path =
+                    if kind.is_symlink() {
+                        entry.path().canonicalize().ok().filter(|resolved| {
+                            std::fs::metadata(resolved).is_ok_and(|m| m.is_file())
+                        })
+                    } else if kind.is_file() {
+                        Some(entry.path())
+                    } else {
+                        None
+                    };
+                if let Some(ads_path) = ads_path {
+                    if windows_has_named_alternate_stream(&ads_path)? {
+                        return Ok(true);
+                    }
+                }
             }
             // Magic-byte classification (regular files by their own
             // bytes; a symlink by its canonical target's bytes).
@@ -1371,10 +1492,29 @@ fn companion_candidates(
                 continue;
             }
             #[cfg(windows)]
-            if kind.is_file() && windows_has_named_alternate_stream(&entry.path()) {
-                return Err(format!(
-                    "Companion {rel} carries a named alternate data stream; refusing to fingerprint it"
-                ));
+            {
+                // All companions, symlinks included: a symlink's ADS live
+                // on its resolved target, so probe that path (regular
+                // files only). Checking only `kind.is_file()` would let
+                // a symlinked companion (e.g. an exe alias) smuggle a
+                // named stream past the fingerprint.
+                let ads_path =
+                    if kind.is_symlink() {
+                        entry.path().canonicalize().ok().filter(|resolved| {
+                            std::fs::metadata(resolved).is_ok_and(|m| m.is_file())
+                        })
+                    } else if kind.is_file() {
+                        Some(entry.path())
+                    } else {
+                        None
+                    };
+                if let Some(ads_path) = ads_path {
+                    if windows_has_named_alternate_stream(&ads_path)? {
+                        return Err(format!(
+                            "Companion {rel} carries a named alternate data stream; refusing to fingerprint it"
+                        ));
+                    }
+                }
             }
             // Executable-bit binaries (Mach-O helpers on Unix) count as sibling
             // executables alongside .exe files; both are launchable by the main
@@ -1510,6 +1650,33 @@ fn companion_listing_key(candidates: &[CompanionCandidate]) -> String {
     hasher.finalize_hex()
 }
 
+/// Reader charging the aggregate hash budget by *actual* bytes read: each
+/// successful read adds to the shared total and the read that pushes it
+/// past [`MAX_TOTAL_HASH_BYTES`] fails, aborting the hash mid-file instead
+/// of charging an identity-stat length (a file that grows between the
+/// stat and the read would otherwise slip past the aggregate cap).
+struct AggregateCountingReader<'a> {
+    inner: &'a mut std::fs::File,
+    total: &'a mut u64,
+}
+
+impl std::io::Read for AggregateCountingReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.inner.read(buf)?;
+        *self.total = self.total.saturating_add(read as u64);
+        if *self.total > MAX_TOTAL_HASH_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "Executable and companion libraries exceed {} MiB in total; refusing to fingerprint them",
+                    MAX_TOTAL_HASH_BYTES / (1024 * 1024)
+                ),
+            ));
+        }
+        Ok(read)
+    }
+}
+
 /// `(relative path, sha256)` for each companion candidate, sorted by relative
 /// path. Each file is re-verified *by name* at hash time: the candidate's
 /// walked path must still canonicalize to exactly the canonical target
@@ -1520,8 +1687,8 @@ fn companion_listing_key(candidates: &[CompanionCandidate]) -> String {
 /// from a no-follow handle on that canonical target with the same
 /// per-file size cap and identity recheck as the executable, plus the
 /// aggregate volume cap across exe + companions (`already_hashed` is the
-/// exe's length); any change or resolution mismatch fails the whole
-/// fingerprint closed.
+/// exe's length) charged by actual bytes read; any change or resolution
+/// mismatch fails the whole fingerprint closed.
 fn companion_library_fingerprints(
     _canon: &Path,
     candidates: &[CompanionCandidate],
@@ -1529,6 +1696,12 @@ fn companion_library_fingerprints(
 ) -> Result<Vec<(String, String)>, String> {
     let mut out = Vec::with_capacity(candidates.len());
     let mut total_hashed = already_hashed;
+    if total_hashed > MAX_TOTAL_HASH_BYTES {
+        return Err(format!(
+            "Executable and companion libraries exceed {} MiB in total; refusing to fingerprint them",
+            MAX_TOTAL_HASH_BYTES / (1024 * 1024)
+        ));
+    }
     for candidate in candidates {
         let path = &candidate.path;
         if path.canonicalize().map_err(|e| e.to_string())? != candidate.hash_path {
@@ -1545,14 +1718,12 @@ fn companion_library_fingerprints(
                 MAX_APPLICATION_HASH_BYTES / (1024 * 1024)
             ));
         }
-        total_hashed = total_hashed.saturating_add(identity.len);
-        if total_hashed > MAX_TOTAL_HASH_BYTES {
-            return Err(format!(
-                "Executable and companion libraries exceed {} MiB in total; refusing to fingerprint them",
-                MAX_TOTAL_HASH_BYTES / (1024 * 1024)
-            ));
-        }
-        let hash = sha256_reader(&mut file)?;
+        // Charged by actual bytes read (see `AggregateCountingReader`),
+        // aborting mid-hash once the aggregate cap is passed.
+        let hash = sha256_reader(AggregateCountingReader {
+            inner: &mut file,
+            total: &mut total_hashed,
+        })?;
         if file_identity_for_handle(&file)? != identity
             || file_identity_for_path(&candidate.hash_path)? != identity
             || path.canonicalize().map_err(|e| e.to_string())? != candidate.hash_path
@@ -1925,9 +2096,12 @@ fn windows_final_path(file: &std::fs::File) -> Option<String> {
     windows_final_path_raw(file).map(|raw| normalize_windows_path(&raw))
 }
 
-/// Cap on entries enumerated for one `directory`-typed property folder:
-/// past this the listing is discarded (`None`) instead of materializing an
-/// unbounded name list (and JS snapshot) for a pathological folder.
+/// Cap on entries enumerated for one apply across *all* `directory`-typed
+/// property folders (cumulative, threaded through
+/// [`list_directory_file_names`] via the shared budget): past this the
+/// listing is discarded (`None`) instead of materializing an unbounded
+/// name list (and JS snapshot) for a pathological folder — a per-folder
+/// cap alone would let many properties each enumerate up to the cap.
 const MAX_DIRECTORY_PROPERTY_FILES: usize = 16_384;
 
 /// File names inside the directory `handle` was opened on, enumerated *through the
@@ -1939,7 +2113,12 @@ const MAX_DIRECTORY_PROPERTY_FILES: usize = 16_384;
 /// swap-and-restore during enumeration could slip past both verifies).
 /// `None` when the directory cannot be enumerated as the verified one.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn list_directory_file_names(handle: &std::fs::File, canon_dir: &Path) -> Option<Vec<String>> {
+fn list_directory_file_names(
+    handle: &std::fs::File,
+    canon_dir: &Path,
+    expected_dir_identity: Option<(u64, u64)>,
+    entry_budget: &mut usize,
+) -> Option<Vec<String>> {
     use std::ffi::{c_char, c_void, CStr};
     use std::os::unix::ffi::OsStringExt;
     use std::os::unix::fs::MetadataExt as _;
@@ -1957,7 +2136,11 @@ fn list_directory_file_names(handle: &std::fs::File, canon_dir: &Path) -> Option
     };
     let handle_identity =
         |file: &std::fs::File| file.metadata().ok().map(|meta| (meta.dev(), meta.ino()));
-    let expected = dir_identity(canon_dir)?;
+    // Expected identity captured from `canon_dir` *before* the caller
+    // opened the handle (never re-stat the path here: a component swapped
+    // between capture and open would move a fresh stat along with the
+    // handle and pass, whereas the pre-open identity fails closed).
+    let expected = expected_dir_identity?;
     if handle_identity(handle) != Some(expected) {
         return None;
     }
@@ -2028,7 +2211,6 @@ fn list_directory_file_names(handle: &std::fs::File, canon_dir: &Path) -> Option
             return None;
         }
         let mut names = Vec::new();
-        let mut total_entries = 0usize;
         loop {
             // POSIX: `readdir` returns NULL at EOF *and* on error, with errno
             // set only on error. Clear errno before each call: EOF (errno
@@ -2049,8 +2231,8 @@ fn list_directory_file_names(handle: &std::fs::File, canon_dir: &Path) -> Option
             if name_bytes == b"." || name_bytes == b".." {
                 continue;
             }
-            total_entries += 1;
-            if total_entries > MAX_DIRECTORY_PROPERTY_FILES {
+            *entry_budget += 1;
+            if *entry_budget > MAX_DIRECTORY_PROPERTY_FILES {
                 closedir(dir);
                 return None;
             }
@@ -2103,7 +2285,10 @@ fn list_directory_file_names(handle: &std::fs::File, canon_dir: &Path) -> Option
 /// (`STATUS_NO_MORE_FILES` with no entries on the first call). Directories
 /// and reparse points are excluded, matching the other listings.
 #[cfg(windows)]
-fn enumerate_windows_dir_file_names_nt(handle: &std::fs::File) -> Option<Vec<String>> {
+fn enumerate_windows_dir_file_names_nt(
+    handle: &std::fs::File,
+    entry_budget: &mut usize,
+) -> Option<Vec<String>> {
     use std::ffi::c_void;
     use std::os::windows::io::AsRawHandle;
 
@@ -2154,7 +2339,6 @@ fn enumerate_windows_dir_file_names_nt(handle: &std::fs::File) -> Option<Vec<Str
     const STATUS_NO_MORE_FILES: i32 = 0x8000_0006u32 as i32;
 
     let mut names = Vec::new();
-    let mut total_entries = 0usize;
     // Word-allocated so the buffer base is 8-aligned for the entry casts
     // below (a `Vec<u8>` carries no such guarantee).
     let mut buffer = vec![0u64; 64 * 1024 / 8];
@@ -2208,8 +2392,8 @@ fn enumerate_windows_dir_file_names_nt(handle: &std::fs::File) -> Option<Vec<Str
                 if name_end > info {
                     return None;
                 }
-                total_entries += 1;
-                if total_entries > MAX_DIRECTORY_PROPERTY_FILES {
+                *entry_budget += 1;
+                if *entry_budget > MAX_DIRECTORY_PROPERTY_FILES {
                     return None;
                 }
                 if entry.file_attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
@@ -2253,7 +2437,12 @@ fn enumerate_windows_dir_file_names_nt(handle: &std::fs::File) -> Option<Vec<Str
 }
 
 #[cfg(windows)]
-fn list_directory_file_names(handle: &std::fs::File, canon_dir: &Path) -> Option<Vec<String>> {
+fn list_directory_file_names(
+    handle: &std::fs::File,
+    canon_dir: &Path,
+    _expected_dir_identity: Option<(u64, u64)>,
+    entry_budget: &mut usize,
+) -> Option<Vec<String>> {
     // No std fd-based listing on Windows, and a plain `read_dir(canon_dir)`
     // between final-path verifies would re-resolve the path while a swap
     // could redirect it: enumerate through the held handle only, via
@@ -2271,7 +2460,7 @@ fn list_directory_file_names(handle: &std::fs::File, canon_dir: &Path) -> Option
         return None;
     }
     let handle_index = windows_file_index(handle).ok()?;
-    let names = enumerate_windows_dir_file_names_nt(handle)?;
+    let names = enumerate_windows_dir_file_names_nt(handle, entry_budget)?;
     if windows_final_path(handle).as_deref() != Some(expected.as_str()) {
         return None;
     }
@@ -2285,13 +2474,17 @@ fn list_directory_file_names(handle: &std::fs::File, canon_dir: &Path) -> Option
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-fn list_directory_file_names(_handle: &std::fs::File, canon_dir: &Path) -> Option<Vec<String>> {
+fn list_directory_file_names(
+    _handle: &std::fs::File,
+    canon_dir: &Path,
+    _expected_dir_identity: Option<(u64, u64)>,
+    entry_budget: &mut usize,
+) -> Option<Vec<String>> {
     let entries = std::fs::read_dir(canon_dir).ok()?;
     let mut names = Vec::new();
-    let mut total_entries = 0usize;
     for entry in entries.flatten() {
-        total_entries += 1;
-        if total_entries > MAX_DIRECTORY_PROPERTY_FILES {
+        *entry_budget += 1;
+        if *entry_budget > MAX_DIRECTORY_PROPERTY_FILES {
             return None;
         }
         if entry.file_type().is_ok_and(|t| t.is_file()) {
@@ -2314,6 +2507,10 @@ fn directory_files_js(
         .pointer("/general/properties")
         .and_then(Value::as_object)?;
     let mut map = Map::new();
+    // Cumulative entry budget across every property in this apply: many
+    // directory properties each just under the per-folder cap must not
+    // add up to unbounded enumeration (and JS snapshot) work.
+    let mut entry_budget = 0usize;
     for (key, prop) in general_props {
         if prop.get("type").and_then(Value::as_str) != Some("directory") {
             continue;
@@ -2344,6 +2541,20 @@ fn directory_files_js(
         if canon_dir == canon_parent || !canon_dir.starts_with(&canon_parent) {
             continue;
         }
+        // Unix: capture the directory identity from the canonical path
+        // *before* opening the handle, so the listing can bind the handle
+        // to the directory checked here (see `list_directory_file_names`).
+        #[cfg(unix)]
+        let expected_dir_identity = std::fs::metadata(&canon_dir).ok().map(|meta| {
+            use std::os::unix::fs::MetadataExt as _;
+            (meta.dev(), meta.ino())
+        });
+        #[cfg(not(unix))]
+        let expected_dir_identity: Option<(u64, u64)> = None;
+        #[cfg(unix)]
+        if expected_dir_identity.is_none() {
+            continue;
+        }
         let Ok(handle) = open_directory_no_follow(&canon_dir) else {
             continue;
         };
@@ -2354,7 +2565,12 @@ fn directory_files_js(
         // again: a component swapped in after the re-canonicalize check would be
         // enumerated instead), then re-canonicalize and compare while still holding
         // it before trusting the listing.
-        let Some(names) = list_directory_file_names(&handle, &canon_dir) else {
+        let Some(names) = list_directory_file_names(
+            &handle,
+            &canon_dir,
+            expected_dir_identity,
+            &mut entry_budget,
+        ) else {
             continue;
         };
         if canon_dir.canonicalize().ok() != Some(canon_dir.clone()) {
@@ -3680,8 +3896,16 @@ mod tests {
         // Production passes a canonicalized dir (the no-follow walk refuses symlink
         // components such as macOS's `/var` -> `/private/var`).
         let root = root.canonicalize().unwrap();
+        // Production captures the identity before opening the handle.
+        let expected = {
+            use std::os::unix::fs::MetadataExt as _;
+            let meta = std::fs::metadata(&root).unwrap();
+            Some((meta.dev(), meta.ino()))
+        };
         let handle = open_directory_no_follow(&root).unwrap();
-        let mut names = list_directory_file_names(&handle, &root).unwrap();
+        let mut entry_budget = 0usize;
+        let mut names =
+            list_directory_file_names(&handle, &root, expected, &mut entry_budget).unwrap();
         names.sort();
         // Regular files only: no subdirectories, no `.`/`..`, no symlinks.
         assert_eq!(names, vec!["a.txt".to_string()]);

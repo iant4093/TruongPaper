@@ -38,16 +38,23 @@ function usePlaybackInfo() {
 }
 
 /** One refreshLive attempt that reports whether its snapshot actually
- *  LANDED: refreshLive resolves even when its snapshot was dropped as
- *  superseded (seq moved), in which case the store refs are untouched.
- *  A landed snapshot replaces the monitors/photoStatus refs, so a ref
- *  change is the landed check available without exposing the store's
- *  internal landed seq. A rejection is inconclusive (false), never landed. */
-const refreshLiveLanded = async (): Promise<boolean> => {
+ *  LANDED for the TARGET monitor: refreshLive resolves even when its
+ *  snapshot was dropped as superseded (seq moved), in which case the store
+ *  is untouched. The check compares the target monitor's own tuple
+ *  before/after (not any monitors/photoStatus ref change — a snapshot
+ *  landing for OTHER displays proves nothing about this one). A target
+ *  monitor that is GONE after the refresh is conclusive (a disconnect):
+ *  callers treat landed+missing as suppress-the-toast. A rejection is
+ *  inconclusive (false), never landed. */
+const refreshLiveLanded = async (monitorId: string): Promise<boolean> => {
   const before = useAppStore.getState();
+  const beforeMonitor = before.monitors.find((m) => m.monitorId === monitorId);
+  const beforeTuple = beforeMonitor ? JSON.stringify(beforeMonitor) : null;
   try { await before.refreshLive(); } catch { return false; }
   const after = useAppStore.getState();
-  return after.monitors !== before.monitors || after.photoStatus !== before.photoStatus;
+  const afterMonitor = after.monitors.find((m) => m.monitorId === monitorId);
+  if (!afterMonitor) return true; // disconnect: conclusive gone
+  return JSON.stringify(afterMonitor) !== beforeTuple;
 };
 
 const LoadErrors: React.FC<{
@@ -112,7 +119,7 @@ export const PlaybackBar: React.FC = () => {
         // A LANDED snapshot with the monitor gone is a disconnect: suppress.
         let landed = false;
         for (let attempt = 0; attempt < 3; attempt += 1) {
-          landed = await refreshLiveLanded();
+          landed = await refreshLiveLanded(monitorId);
           if (removalSeqRef.current !== removalSeq) return;
           const now = useAppStore.getState();
           if (now.wallpaperErrors[monitorId] === undefined) return;
@@ -175,7 +182,7 @@ export const PlaybackBar: React.FC = () => {
         // snapshot missing the monitor is a disconnect (suppress the toast).
         // Attempts exhausted without landing falls through to the error.
         for (let refreshAttempt = 0; refreshAttempt < 3; refreshAttempt += 1) {
-          const landed = await refreshLiveLanded();
+          const landed = await refreshLiveLanded(snap.monitorId!);
           if (attempt !== nextAttemptRef.current) return;
           const fresh = useAppStore.getState();
           const freshMonitor = fresh.monitors.find((m) => m.monitorId === snap.monitorId);
@@ -232,7 +239,7 @@ export const PlaybackBar: React.FC = () => {
         let freshMonitor = useAppStore.getState().monitors.find((m) => m.monitorId === monitorId);
         for (let attempt = 0; attempt < 3 && freshMonitor?.activeSource.kind !== 'none'; attempt += 1) {
           if (!freshMonitor) break;
-          refreshOk = await refreshLiveLanded();
+          refreshOk = await refreshLiveLanded(monitorId);
           freshMonitor = useAppStore.getState().monitors.find((m) => m.monitorId === monitorId);
           if (refreshOk) break;
         }
@@ -249,7 +256,7 @@ export const PlaybackBar: React.FC = () => {
         // missing monitor = disconnect suppress, still-present source =
         // real failure) or attempts run out on dropped refreshes.
         for (let attempt = 0; attempt < 3; attempt += 1) {
-          const landed = await refreshLiveLanded();
+          const landed = await refreshLiveLanded(monitorId);
           const freshMonitor = useAppStore.getState().monitors.find((m) => m.monitorId === monitorId);
           if (freshMonitor?.activeSource.kind === 'none') return;
           if (landed && !freshMonitor) return;

@@ -135,6 +135,91 @@ describe('Safe Tokenized Condition Evaluator (evaluatePropertyCondition)', () =>
       )
     ).toBe(false);
   });
+
+  it('split-result indexing follows JS semantics, with false twins pinned (swapped indices are FALSE)', () => {
+    const vals = { preset_name: 'cyberpunk', tags: 'a,b,c', single: 'one' };
+    // True legs: [0] is the first part, [1] the second, .length counts parts.
+    expect(evaluatePropertyCondition("preset_name.value.split('b')[0] == 'cy'", vals)).toBe(true);
+    expect(evaluatePropertyCondition("preset_name.value.split('b')[1] == 'erpunk'", vals)).toBe(true);
+    expect(evaluatePropertyCondition("tags.value.split(',')[2] == 'c'", vals)).toBe(true);
+    expect(evaluatePropertyCondition("tags.value.split(',').length == 3", vals)).toBe(true);
+    expect(evaluatePropertyCondition("single.value.split(',').length == 1", vals)).toBe(true);
+    // FALSE twins: the swapped indices must NOT match (an index-ignoring
+    // or always-first-part implementation would wrongly pass these).
+    expect(evaluatePropertyCondition("preset_name.value.split('b')[0] == 'erpunk'", vals)).toBe(false);
+    expect(evaluatePropertyCondition("preset_name.value.split('b')[1] == 'cy'", vals)).toBe(false);
+    expect(evaluatePropertyCondition("preset_name.value.split('b')[1] == 'cy'", vals)).toBe(false);
+    expect(evaluatePropertyCondition("tags.value.split(',')[0] == 'c'", vals)).toBe(false);
+    expect(evaluatePropertyCondition("tags.value.split(',').length == 2", vals)).toBe(false);
+    // Out-of-range index is undefined: never equal to a present part.
+    expect(evaluatePropertyCondition("tags.value.split(',')[9] == 'a'", vals)).toBe(false);
+    expect(evaluatePropertyCondition("tags.value.split(',')[9]", vals)).toBe(false);
+  });
+
+  it('array (split-result) equality/relational use ToPrimitive: join for strings, numeric for bool/number, reference for array==array', () => {
+    const vals = { pair: '1,2', one: '1', zero: '0', word: 'a,b', num: '2' };
+    // array == array is REFERENCE equality: two distinct split results
+    // with identical text are NOT equal (a String()-compare would equate).
+    expect(evaluatePropertyCondition("pair.value.split(',') == pair.value.split(',')", vals)).toBe(false);
+    expect(evaluatePropertyCondition("pair.value.split(',') != pair.value.split(',')", vals)).toBe(true);
+    // array vs string: the join(',') text.
+    expect(evaluatePropertyCondition("word.value.split(',') == 'a,b'", vals)).toBe(true);
+    expect(evaluatePropertyCondition("word.value.split(',') == 'a'", vals)).toBe(false);
+    // array vs bool/number: NUMERIC conversion of the join.
+    expect(evaluatePropertyCondition("one.value.split(',') == true", vals)).toBe(true);
+    expect(evaluatePropertyCondition("zero.value.split(',') == false", vals)).toBe(true);
+    expect(evaluatePropertyCondition("pair.value.split(',') == true", vals)).toBe(false); // Number('1,2') is NaN
+    expect(evaluatePropertyCondition("num.value.split(',') == 2", vals)).toBe(true);
+    expect(evaluatePropertyCondition("pair.value.split(',') == 12", vals)).toBe(false); // not a digit-concat
+    // Relational: array vs string is lexicographic on the join; array vs
+    // number is numeric on Number(join).
+    expect(evaluatePropertyCondition("word.value.split(',') > 'a'", vals)).toBe(true);
+    expect(evaluatePropertyCondition("one.value.split(',') > 0", vals)).toBe(true);
+    expect(evaluatePropertyCondition("pair.value.split(',') > 0", vals)).toBe(false); // NaN > 0
+  });
+
+  it('legacy-octal fractions/exponents are a deferred lexerror: LIVE path fails open, dead (short-circuited) branch does not', () => {
+    // JS: `010.5`, `010e2`, `010.` are SyntaxErrors (legacy-octal int part
+    // with fraction/exponent). On a LIVE path the evaluator fails OPEN
+    // (true, no throw) rather than reading them as decimals 10.5/1000.
+    for (const cond of ['weather_mode.value == 010.5', 'weather_mode.value == 010e2', 'weather_mode.value == 010.']) {
+      expect(() => evaluatePropertyCondition(cond, values), cond).not.toThrow();
+      expect(evaluatePropertyCondition(cond, values), cond).toBe(true);
+    }
+    // Fail-open is NOT a decimal reading: with weather_mode == 2 the
+    // decimal reading (2 == 10.5) would be FALSE — the trues above are
+    // the fail-open, which is what distinguishes them.
+    // A lazily SKIPPED dead branch never reaches the lexerror: && with a
+    // false LHS, and || with a true LHS, keep their plain JS results.
+    expect(evaluatePropertyCondition('disable_particles.value && weather_mode.value == 010.5', values)).toBe(false);
+    expect(evaluatePropertyCondition('enable_rain.value || weather_mode.value == 010.5', values)).toBe(true);
+    // Non-octal leading-zero decimals stay VALID decimals (not lexerrors):
+    // 019.5 == 19.5, 08e2 == 800 — true only for the matching values, so
+    // these evaluations demonstrably ran instead of failing open.
+    expect(evaluatePropertyCondition('rain_intensity.value == 019.5', { rain_intensity: 19.5 })).toBe(true);
+    expect(evaluatePropertyCondition('rain_intensity.value == 019.5', { rain_intensity: 2 })).toBe(false);
+    expect(evaluatePropertyCondition('rain_intensity.value == 08e2', { rain_intensity: 800 })).toBe(true);
+    // Plain legacy octal (no fraction/exponent) is a NUMBER: 010 === 8.
+    expect(evaluatePropertyCondition('weather_mode.value == 010', { weather_mode: 8 })).toBe(true);
+    expect(evaluatePropertyCondition('weather_mode.value == 010', { weather_mode: 10 })).toBe(false);
+  });
+
+  it('numeric-named properties resolve via .value (a bare number is still a literal)', () => {
+    const vals = { '42': 'hello', '7': true };
+    // `42.value` is the property NAMED "42", not the number 42 followed by
+    // a member access: equality against its string value proves resolution.
+    expect(evaluatePropertyCondition("42.value == 'hello'", vals)).toBe(true);
+    expect(evaluatePropertyCondition('42.value == 42', vals)).toBe(false);
+    expect(evaluatePropertyCondition('7.value', vals)).toBe(true);
+    expect(evaluatePropertyCondition('7.value == true', vals)).toBe(true);
+    // A MISSING numeric-named property is undefined (falsy), never the
+    // literal's truthiness: `99.value` alone is false.
+    expect(evaluatePropertyCondition('99.value', vals)).toBe(false);
+    expect(evaluatePropertyCondition("99.value == 'hello'", vals)).toBe(false);
+    // Without the .value suffix the same digits remain a number literal.
+    expect(evaluatePropertyCondition('42 == 42', vals)).toBe(true);
+    expect(evaluatePropertyCondition('42.value == 42', {})).toBe(false);
+  });
 });
 
 describe('project.json Localization Lookup (resolveLocalizedText)', () => {

@@ -416,30 +416,53 @@ export const MonitorsView: React.FC = () => {
       const parkedIds = new Set<string>();
       let firstError: unknown = null;
       const exactParkedIds = new Set<string>();
+      // The parked prompt must be for THIS clone's source, with a wallpaper
+      // match: a non-workshop clone can never be the parked source (only
+      // workshop Application applies park), so it requires the workshop
+      // wallpaper match and never counts an unrelated prompt as its park.
+      const sourceMatchesSlot = (slot: unknown): boolean => {
+        if (!slot || typeof slot !== 'object') return false;
+        if (activeSource.kind !== 'workshop') return false;
+        const candidate = slot as { source?: unknown; wallpaperId?: unknown };
+        try {
+          if (candidate.source && sourceKey(candidate.source as WallpaperSource) === sourceKey(activeSource)) return true;
+        } catch { /* fall through to the wallpaper-id match */ }
+        return candidate.wallpaperId === activeSource.wallpaperId;
+      };
+      // The store's queued-park list, when exposed in state (typed cast; the
+      // queue is currently module-local to the store, so this is normally
+      // absent and the inference below applies). Null = not exposed.
+      const queuedParkList = (): unknown[] | null => {
+        try {
+          const raw = (useAppStore.getState() as unknown as { queuedUntrustedApplications?: unknown }).queuedUntrustedApplications;
+          return Array.isArray(raw) ? raw : null;
+        } catch { return null; }
+      };
+      const hasQueuedEntry = (monitorId: string): boolean => {
+        const raw = queuedParkList();
+        if (!raw) return false;
+        return raw.some((entry) => {
+          try {
+            const pending = (entry as { pending?: unknown } | null)?.pending ?? entry;
+            return !!pending && typeof pending === 'object' && (pending as { monitorId?: unknown }).monitorId === monitorId && sourceMatchesSlot(pending);
+          } catch { return false; }
+        });
+      };
       const isParkedFor = (monitorId: string): boolean => {
         const slot = useAppStore.getState().pendingUntrustedApplication;
         if (!slot || typeof slot !== 'object') return false;
-        // The parked prompt must be for THIS clone's source: for a workshop
-        // clone that is the wallpaper match (via the slot's source key);
-        // for a non-workshop clone a parked slot (only workshop application
-        // applies park) can never match, so an unrelated prompt for the
-        // same monitor no longer masquerades as this clone's park.
-        let sourceMatches = false;
-        try {
-          sourceMatches = !!slot.source && sourceKey(slot.source) === sourceKey(activeSource);
-        } catch { sourceMatches = false; }
-        if (!sourceMatches) {
-          sourceMatches = activeSource.kind === 'workshop' && slot.wallpaperId === activeSource.wallpaperId;
-        }
-        if (!sourceMatches) return false;
+        if (!sourceMatchesSlot(slot)) return false;
         if (slot.monitorId === monitorId) return true;
-        // Queued behind the occupant: the store's queued list is not
-        // exposed in state, but a clone applies the SAME source to every
-        // display, so a prompt parked for this source on an earlier clone
-        // target (itself parked in this loop) means this monitor's apply
-        // queued behind it rather than failing. An occupant from outside
-        // this clone does not qualify.
-        return parkedIds.has(slot.monitorId);
+        // Queued behind the occupant: read the store's queued list when it
+        // is exposed. When it is not, infer only when the occupant matches
+        // this source AND this clone sequence is still the latest — a
+        // superseded clone must not claim another attempt's queued park.
+        // A clone applies the SAME source to every display, so a prompt
+        // parked for this source on an earlier clone target (itself parked
+        // in this loop) means this monitor's apply queued behind it rather
+        // than failing. An occupant from outside this clone does not qualify.
+        if (queuedParkList() !== null) return hasQueuedEntry(monitorId);
+        return seq === showsSeq.current && parkedIds.has(slot.monitorId);
       };
       // The real per-display backend errors, kept for the final tally: a
       // display still failing at re-verification must report its original
@@ -480,7 +503,10 @@ export const MonitorsView: React.FC = () => {
       // DURING a late pass are applied too and the all-success toast only
       // fires once the attempted set is stable (honest denominator instead
       // of counting an unattempted display as failed).
-      for (let pass = 0; pass < 5; pass += 1) {
+      // Loop until a pass sees no new arrivals (bounded higher, so a burst
+      // of hot-plugs during late passes still gets its final stability pass
+      // instead of stopping mid-arrival at an arbitrary small cap).
+      for (let pass = 0; pass < 25; pass += 1) {
         const lateIds = useAppStore.getState().monitors.map((m) => m.monitorId).filter((id) => !targets.includes(id));
         if (lateIds.length === 0) break;
         targets.push(...lateIds);
@@ -513,12 +539,17 @@ export const MonitorsView: React.FC = () => {
             parkedIds.delete(monitorId);
             exactParkedIds.delete(monitorId);
           } else if (parkedIds.has(monitorId) && (isParkedFor(monitorId)
+            || hasQueuedEntry(monitorId)
             // Just-confirmed replay in flight: confirming clears the slot
             // (applySeq consumed) while the replay is still unsettled, so
             // an exact-parked display with no slot occupant and no landing
             // yet is mid-replay, not failed — it stays parked until the
-            // replay lands (or a successor prompt takes the slot).
-            || (exactParkedIds.has(monitorId) && !useAppStore.getState().pendingUntrustedApplication))) {
+            // replay lands (or a successor prompt takes the slot). When the
+            // store's queued list IS exposed, that excuse holds only while
+            // a queued entry for this display still exists; an empty slot
+            // with no queued entry means the exact park has cleared.
+            || (exactParkedIds.has(monitorId) && !useAppStore.getState().pendingUntrustedApplication
+              && (queuedParkList() === null || hasQueuedEntry(monitorId))))) {
             // Still parked: its trust prompt is showing (or replaying) for it.
           } else {
             // Prompt settled/dismissed during the loop (or never parked):

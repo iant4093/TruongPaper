@@ -153,23 +153,48 @@ export const AllWallpapersView: React.FC<{
   // switch must judge the CURRENT filter, not the click-time one.
   const filterRef = useRef(filter);
   filterRef.current = filter;
-  // Shared away tracking for the favorite settle below (mirrors the cards'
-  // own star away flags): a pointer/wheel/focus move outside any card
-  // during the write cancels the parent's search recovery.
-  const favoriteAwayRef = useRef(false);
+  // Per-wallpaper away tracking for favorite settles below (mirrors the
+  // cards' own star away flags): a pointer/wheel/keyboard-scroll/focus move
+  // outside THAT wallpaper's card during its write cancels its parent search
+  // recovery — keyed by wallpaper id, so one wallpaper's flight/away record
+  // never pairs with another's settle. The card element is captured at
+  // initiation (null when initiation had no card focus: then any card counts
+  // as inside). Away entries are reset at the next initiation for that id.
+  const favoriteAwayRef = useRef<Map<string, boolean>>(new Map());
+  const favoriteInFlightRef = useRef<Set<string>>(new Set());
+  const favoriteCardElRef = useRef<Map<string, Element | null>>(new Map());
   useEffect(() => {
-    const insideCard = (target: EventTarget | null) =>
-      target instanceof Element && !!target.closest?.('.wallpaper-card');
-    const onAway = (event: Event) => { if (!insideCard(event.target)) favoriteAwayRef.current = true; };
+    const insideCardFor = (id: string, target: EventTarget | null): boolean => {
+      if (!(target instanceof Element)) return false;
+      const cardEl = favoriteCardElRef.current.get(id);
+      if (cardEl) return cardEl.contains(target);
+      return !!target.closest?.('.wallpaper-card');
+    };
+    const onAway = (event: Event) => {
+      for (const id of favoriteInFlightRef.current) {
+        if (!insideCardFor(id, event.target)) favoriteAwayRef.current.set(id, true);
+      }
+    };
+    const onScrollKey = (event: Event) => {
+      const key = (event as KeyboardEvent).key;
+      if (key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== 'ArrowUp' && key !== 'ArrowDown'
+        && key !== 'PageDown' && key !== 'PageUp' && key !== 'Home' && key !== 'End' && key !== ' ' && key !== 'Spacebar') return;
+      if (document.activeElement !== document.body && event.target !== document.body) return;
+      onAway(event);
+    };
     const onFocusIn = (event: FocusEvent) => {
-      favoriteAwayRef.current = !insideCard(event.target);
+      for (const id of favoriteInFlightRef.current) {
+        favoriteAwayRef.current.set(id, !insideCardFor(id, event.target));
+      }
     };
     document.addEventListener('pointerdown', onAway, true);
     document.addEventListener('wheel', onAway, true);
+    document.addEventListener('keydown', onScrollKey, true);
     document.addEventListener('focusin', onFocusIn, true);
     return () => {
       document.removeEventListener('pointerdown', onAway, true);
       document.removeEventListener('wheel', onAway, true);
+      document.removeEventListener('keydown', onScrollKey, true);
       document.removeEventListener('focusin', onFocusIn, true);
     };
   }, []);
@@ -230,16 +255,28 @@ export const AllWallpapersView: React.FC<{
     const awayIfOutside = (event: Event) => {
       if (!insideDownloadCard(event.target)) downloadAwayRef.current = true;
     };
+    // Keyboard scroll away (focus lost to <body>) ends the download cards'
+    // recovery rights too, like pointer/wheel-away above.
+    const onScrollKey = (event: Event) => {
+      const key = (event as KeyboardEvent).key;
+      if (key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== 'ArrowUp' && key !== 'ArrowDown'
+        && key !== 'PageDown' && key !== 'PageUp' && key !== 'Home' && key !== 'End' && key !== ' ' && key !== 'Spacebar') return;
+      if (document.activeElement !== document.body && event.target !== document.body) return;
+      clearIfOutside(event);
+      awayIfOutside(event);
+    };
     document.addEventListener('pointerdown', clearIfOutside, true);
     document.addEventListener('pointerdown', awayIfOutside, true);
     document.addEventListener('wheel', clearIfOutside, true);
     document.addEventListener('wheel', awayIfOutside, true);
+    document.addEventListener('keydown', onScrollKey, true);
     document.addEventListener('focusin', clearIfOutside, true);
     return () => {
       document.removeEventListener('pointerdown', clearIfOutside, true);
       document.removeEventListener('pointerdown', awayIfOutside, true);
       document.removeEventListener('wheel', clearIfOutside, true);
       document.removeEventListener('wheel', awayIfOutside, true);
+      document.removeEventListener('keydown', onScrollKey, true);
       document.removeEventListener('focusin', clearIfOutside, true);
     };
   }, []);
@@ -343,11 +380,28 @@ export const AllWallpapersView: React.FC<{
   }, [selectPhotoSource, selectPlaylist, selectWallpaper]);
   const details = useCallback((id: string) => { select(id); onOpenDetails(); }, [select, onOpenDetails]);
   const favorite = useCallback((id: string, next: boolean) => {
-    // New write cycle: a stale away record from before it must not block
-    // this settle's recovery (away moves DURING the flight set it again).
-    favoriteAwayRef.current = false;
+    // Had-focus initiation guard (mirrors the download recovery): only a
+    // settle whose initiation actually had focus inside a card may reclaim
+    // lost focus — a programmatic/unfocused initiation must not steal it.
+    const activeAtStart = document.activeElement;
+    const cardEl = activeAtStart instanceof Element ? activeAtStart.closest('.wallpaper-card') : null;
+    const hadFocusAtInitiation = !!cardEl;
+    // New write cycle for THIS wallpaper: a stale away record from before it
+    // must not block this settle's recovery (away moves DURING the flight
+    // set it again, keyed by id in the tracker above).
+    favoriteAwayRef.current.delete(id);
+    favoriteInFlightRef.current.add(id);
+    favoriteCardElRef.current.set(id, cardEl);
+    const settleCleanup = () => {
+      favoriteInFlightRef.current.delete(id);
+      favoriteCardElRef.current.delete(id);
+      // The away entry intentionally survives until the next initiation for
+      // this id resets it: the deferred rAF recovery below reads it after
+      // this cleanup has run.
+    };
     return setWallpaperFavorite(id, next).then(
       () => {
+        settleCleanup();
         toast.success(next ? 'Added to favorites' : 'Removed from favorites');
         // Un-starring under the Favorites filter unmounts the focused card: move
         // focus to the search box instead of dropping it on <body> — but only
@@ -355,21 +409,25 @@ export const AllWallpapersView: React.FC<{
         // the user has since put it (same body-only guard as the failure path),
         // and only when the CURRENT filter (at settle time) is Favorites.
         // Deferred one frame so the CARD's pending clears first and its star
-        // refocus wins when the card survives; away-aware (shared tracking
-        // above) so a click/scroll away during the flight is respected.
-        if (!next && filterRef.current === 'favorites') {
+        // refocus wins when the card survives; away-aware (per-wallpaper
+        // tracking above) so a click/scroll away during the flight is respected.
+        if (hadFocusAtInitiation && !next && filterRef.current === 'favorites') {
           requestAnimationFrame(() => {
-            if (document.activeElement === document.body && !favoriteAwayRef.current) searchRef.current?.focus();
+            if (document.activeElement === document.body && !favoriteAwayRef.current.get(id)) searchRef.current?.focus();
           });
         }
       },
       (err) => {
+        settleCleanup();
         toast.error(err, 'Could not update favorites');
         // If the failed update cost the card its focus, land on search, not
-        // <body> — deferred for the same card-first/away reasons as above.
-        requestAnimationFrame(() => {
-          if (document.activeElement === document.body && !favoriteAwayRef.current) searchRef.current?.focus();
-        });
+        // <body> — deferred for the same card-first/away reasons as above,
+        // and only when focus was in a card at initiation.
+        if (hadFocusAtInitiation) {
+          requestAnimationFrame(() => {
+            if (document.activeElement === document.body && !favoriteAwayRef.current.get(id)) searchRef.current?.focus();
+          });
+        }
       },
     );
   }, [setWallpaperFavorite]);
@@ -390,6 +448,8 @@ export const AllWallpapersView: React.FC<{
   // offline notice DURING the retry flight cancels its search recovery
   // (focus on <body> after a click-away must not be stolen back at settle).
   const offlineRetryInFlightRef = useRef(false);
+  const offlineRetryFlightRef = useRef(0);
+  const [offlineRetrying, setOfflineRetrying] = useState(false);
   const offlineRetryAwayRef = useRef(false);
   useEffect(() => {
     const insideNotice = (target: EventTarget | null) =>
@@ -534,14 +594,22 @@ export const AllWallpapersView: React.FC<{
       {photoStatus?.offline && (
         <div role="status" className="offline-notice">
           <span>{OFFLINE_NOTICE}</span>
-          <button type="button" className="button" onClick={(event) => {
+          <button type="button" className="button" disabled={offlineRetrying} onClick={(event) => {
+              // Busy guard: one retry flight at a time (disabled + in-flight
+              // ref), and only the flight that owns the guard clears it — a
+              // superseded flight's finally must not clear a newer flight's.
+              if (offlineRetryInFlightRef.current) return;
+              const flight = ++offlineRetryFlightRef.current;
               const hadFocus = document.activeElement === event.currentTarget;
               offlineRetryInFlightRef.current = true;
+              setOfflineRetrying(true);
               offlineRetryAwayRef.current = false;
               void retryPhotoNow()
                 .catch((e) => toast.error(e, 'Could not reconnect'))
                 .finally(() => {
+                  if (offlineRetryFlightRef.current !== flight) return;
                   offlineRetryInFlightRef.current = false;
+                  setOfflineRetrying(false);
                   // Success takes the offline notice (and this focused button) down:
                   // don't leave focus stranded on <body> — unless the user
                   // deliberately moved away during the flight (away tracking).

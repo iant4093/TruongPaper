@@ -204,11 +204,30 @@ export const App: React.FC = () => {
   // The control that opened the drawer gets focus back when it closes.
   const openerRef = useRef<HTMLElement | null>(null);
   const closeButtonRef = useRef<HTMLButtonElement>(null);
+  const viewContentRef = useRef<HTMLDivElement>(null);
+  const inspectorSlotRef = useRef<HTMLDivElement>(null);
+  // Shared opener-restore for closeDetails and the drawer-hide effect: only a
+  // connected, enabled, visible opener counts, and the focus must VERIFY as
+  // landed (activeElement is the opener) — a hidden opener's focus() can
+  // no-op silently, and checkVisibility may be absent in embedded webviews,
+  // in which case only a definitive false blocks the try. Returns whether
+  // focus actually landed on the opener; callers fall back to the heading.
+  const restoreOpenerFocus = useCallback((): boolean => {
+    const opener = openerRef.current;
+    const openerDisabled = !!opener && 'disabled' in opener && !!(opener as HTMLButtonElement).disabled;
+    const openerVisible = !!opener && (typeof opener.checkVisibility !== 'function'
+      || opener.checkVisibility({ checkOpacity: false, checkVisibilityCSS: true }));
+    if (!opener?.isConnected || openerDisabled || !openerVisible) return false;
+    opener.focus();
+    return document.activeElement === opener;
+  }, []);
+  const focusViewHeading = useCallback(() => {
+    viewContentRef.current?.querySelector<HTMLElement>('h2[tabindex="-1"], [tabindex="-1"]')?.focus();
+  }, []);
   const closeDetails = useCallback(() => {
     setDetailsOpen(false);
-    const opener = openerRef.current;
-    if (opener?.isConnected) opener.focus();
-  }, []);
+    if (!restoreOpenerFocus()) focusViewHeading();
+  }, [restoreOpenerFocus, focusViewHeading]);
   const openDetails = useCallback(() => setDetailsOpen(true), []);
   // The top-right button always shows the wallpaper on screen for the chosen display.
   const showingCurrent = useAppStore((s) => {
@@ -269,8 +288,6 @@ export const App: React.FC = () => {
   const canInspect = photoSourceSelected || wallpaperSelected || playlistSelected;
   const showInspector = detailsOpen && canInspect;
   const wasInspectorOpen = useRef(false);
-  const viewContentRef = useRef<HTMLDivElement>(null);
-  const inspectorSlotRef = useRef<HTMLDivElement>(null);
   const pendingNavFocusRef = useRef(false);
   useEffect(() => {
     const wasOpen = wasInspectorOpen.current;
@@ -285,19 +302,13 @@ export const App: React.FC = () => {
       const active = document.activeElement;
       const inInspector = active instanceof Node && !!inspectorSlotRef.current?.contains(active);
       if (active === document.body || inInspector) {
-        const opener = openerRef.current;
-        const openerDisabled = !!opener && 'disabled' in opener && !!(opener as HTMLButtonElement).disabled;
-        // A connected but hidden opener (unmounted view's leftover, dormant
-        // content): focusing it is a no-op that strands focus on <body>, so
-        // fall through to the heading. checkVisibility is absent in some
-        // embedded webviews/jsdom — only a definitive false blocks the try.
-        const openerVisible = !!opener && (typeof opener.checkVisibility !== 'function'
-          || opener.checkVisibility({ checkOpacity: false, checkVisibilityCSS: true }));
-        if (opener?.isConnected && !openerDisabled && openerVisible) opener.focus();
-        else viewContentRef.current?.querySelector<HTMLElement>('h2[tabindex="-1"], [tabindex="-1"]')?.focus();
+        // Shared verified restore (see restoreOpenerFocus): a focus() that
+        // no-ops on the hidden opener (or had no opener at all) falls back
+        // to the view heading instead of stranding focus on <body>.
+        if (!restoreOpenerFocus()) focusViewHeading();
       }
     }
-  }, [showInspector]);
+  }, [showInspector, restoreOpenerFocus, focusViewHeading]);
   // A drawer navigation (e.g. "All playlists…") switches views: the outgoing
   // opener is in the old view and may unmount, so focus lands on the
   // destination heading instead (waiting out a lazily loaded chunk).

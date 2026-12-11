@@ -81,6 +81,7 @@ fn orthographic_and_perspective_projection_selection() {
             eye,
             center,
             up,
+            ..
         } => {
             assert_eq!((fov_degrees, nearz, farz), (50.0, 0.01, 10000.0));
             assert!((aspect - 16.0 / 9.0).abs() < 1e-6);
@@ -1081,4 +1082,85 @@ fn downstream_cycle_roots_only_the_entry_member() {
         .collect();
     assert_eq!(cycle_warnings.len(), 1, "{cycle_warnings:?}");
     assert!(cycle_warnings[0].contains("DownA"), "{cycle_warnings:?}");
+}
+
+#[test]
+fn round16_bound_camera_and_layer_props_and_visible_animation() {
+    let t = TempDir::new("sg-round16-bounds");
+    write_image_assets(&t);
+    // User-bound general fov/nearz and clearEnabled resolve live.
+    let g = load(
+        &t,
+        r#"{ "general": { "fov": { "user": "myfov", "value": 60 },
+                          "nearz": { "user": "mynear", "value": 0.5 },
+                          "clearenabled": { "user": "doclear", "value": true } },
+              "objects": [] }"#,
+        Some(r#"{ "myfov": 33, "mynear": 0.25, "doclear": false }"#),
+    );
+    match g.camera.projection {
+        SceneProjection::Perspective {
+            fov_degrees, nearz, ..
+        } => {
+            assert_eq!(fov_degrees, 33.0);
+            assert_eq!(nearz, 0.25);
+        }
+        other => panic!("expected perspective, got {other:?}"),
+    }
+    assert!(!g.clear_enabled);
+    // User-bound parallaxDepth / colorBlendMode resolve on the layer.
+    let g = load(
+        &t,
+        r#"{ "general": { "orthogonalprojection": { "width": 1920, "height": 1080 } },
+              "objects": [ { "name": "L", "image": "models/img.json",
+                             "parallaxDepth": { "user": "depth", "value": "0 0" },
+                             "colorBlendMode": { "user": "blend", "value": 0 } } ] }"#,
+        Some(r#"{ "depth": "1 2", "blend": 2 }"#),
+    );
+    let li = g.find_layer("L").unwrap();
+    assert_eq!(g.layers[li].parallax_depth, Vec2::new(1.0, 2.0));
+    assert_eq!(g.layers[li].color_blend_mode, 2);
+    // Visible keyframes collect and drive the layer (and its child
+    // through effective visibility), promoting the payload-free parent.
+    let mut g = load(
+        &t,
+        r#"{ "general": { "orthogonalprojection": { "width": 1920, "height": 1080 } },
+              "objects": [
+                { "id": 1, "name": "P", "visible": { "value": true, "animation": {
+                    "c0": [ { "frame": 0, "value": 1 }, { "frame": 10, "value": 0 } ],
+                    "options": { "fps": 10, "length": 10, "mode": "single" } } } },
+                { "id": 2, "name": "C", "parent": 1, "image": "models/img.json" }
+              ] }"#,
+        None,
+    );
+    assert!(g.has_animations());
+    let p = g.find_layer("P").expect("visible-animated parent promotes");
+    let c = g.find_layer("C").unwrap();
+    assert!(g.effective_visible(c));
+    g.step_animations(1.0);
+    assert!(!g.layers[p].visible);
+    assert!(!g.effective_visible(c));
+}
+
+#[test]
+fn round16_mirrored_camera_uses_inverse_world_view() {
+    let t = TempDir::new("sg-round16-mirror");
+    let g = load(
+        &t,
+        r#"{ "general": {}, "objects": [
+            { "id": 1, "name": "Mirror", "scale": "-1 1 1", "origin": "0 0 0" },
+            { "id": 2, "name": "Cam", "camera": "default", "parent": 1,
+              "origin": "10 0 0", "fov": 50 }
+        ] }"#,
+        None,
+    );
+    match g.camera.projection {
+        SceneProjection::Perspective { view_matrix, .. } => {
+            let vm = view_matrix.expect("mirrored camera carries a view matrix");
+            assert!(vm.is_finite());
+            assert!(vm.determinant() < 0.0, "view must mirror: {vm:?}");
+            assert!(g.camera.projection.matrix().is_finite());
+            assert!(g.view_matrix(Vec2::ZERO).determinant() < 0.0);
+        }
+        other => panic!("expected perspective, got {other:?}"),
+    }
 }

@@ -10,7 +10,7 @@ import { confirmAction, toast } from '../store/feedback';
 import { WALLPAPER_TYPE_LABEL, formatBytes, photoPreviewSrc, plural, wallpaperPreviewSrc } from '../lib/format';
 import { PhotoSourceSettings, PlaylistDetails } from './SourceDetails';
 import { ensureApplicationTrusted } from './applicationTrust';
-import { anyModalOpenInDom, beginWallpaperFavorite, endWallpaperFavorite, useAnyModalOpen, useWallpaperFavoritePending } from './WallpaperCard';
+import { anyModalOpenInDom, beginWallpaperFavorite, beginWallpaperRemoving, endWallpaperFavorite, endWallpaperRemoving, useAnyModalOpen, useWallpaperFavoritePending } from './WallpaperCard';
 import type { WallpaperSource } from '../types/ipc';
 import type { StudioTab } from '../App';
 
@@ -209,11 +209,22 @@ export const DetailsDrawer: React.FC<{
   const removingRenderRef = useRef(false);
   removingRenderRef.current = removing;
   const removeOutcomeRef = useRef<'cancel' | 'failure' | 'success' | null>(null);
+  const removeModalSuppressedRef = useRef(false);
   const prevRemovingRef = useRef(false);
   useEffect(() => {
     const wasRemoving = prevRemovingRef.current;
     prevRemovingRef.current = removing;
-    if (!wasRemoving || removing) return;
+    const settled = wasRemoving && !removing;
+    // Modal deferral (mirrors apply/favorite): a settle landing under an
+    // open modal is suppressed, not forfeited — outcome and had-focus
+    // survive until the modal closes and this effect re-runs.
+    if (modalOpenPresent || anyModalOpenInDom()) {
+      if (settled) removeModalSuppressedRef.current = true;
+      return;
+    }
+    const due = settled || removeModalSuppressedRef.current;
+    removeModalSuppressedRef.current = false;
+    if (!due) return;
     const outcome = removeOutcomeRef.current;
     removeOutcomeRef.current = null;
     if (document.activeElement !== document.body) { removeHadFocusRef.current = false; removeAwayRef.current = false; return; }
@@ -234,7 +245,7 @@ export const DetailsDrawer: React.FC<{
     const btn = removeBtnRef.current;
     if (btn && !btn.disabled) btn.focus();
     else (closeRef.current ?? document.querySelector<HTMLElement>('.view-content h2[tabindex="-1"]'))?.focus();
-  }, [removing, closeRef, selected?.wallpaperId]);
+  }, [removing, closeRef, selected?.wallpaperId, modalOpenPresent]);
 
   if (!photoSource && !selected && !playlist) return null;
   const title = photoSource ? 'Ian Truong Photography' : playlist ? playlist.name : selected!.title;
@@ -260,7 +271,11 @@ export const DetailsDrawer: React.FC<{
   };
   const remove = async () => {
     if (!selected || removingRef.current || favPendingRenderRef.current) return;
-    removeContextRef.current = { wallpaperId: selected.wallpaperId };
+    const capturedWallpaperId = selected.wallpaperId;
+    // Shared removing registry: this card's star (and any other surface's
+    // remove for the same wallpaper) must see the removal in flight.
+    if (!beginWallpaperRemoving(capturedWallpaperId)) return;
+    removeContextRef.current = { wallpaperId: capturedWallpaperId };
     removeAwayRef.current = false;
     removingRef.current = true;
     setRemoving(true);
@@ -274,9 +289,13 @@ export const DetailsDrawer: React.FC<{
       await deleteWallpaper(selected.wallpaperId);
       removeOutcomeRef.current = 'success';
       toast.success(`Removed ${selected.title}`);
-      onClose();
+      // Close only if the drawer still shows the captured wallpaper: a
+      // mid-flight selection switch must not close the new selection's drawer.
+      const now = useAppStore.getState();
+      if (now.selectedWallpaperId === capturedWallpaperId && !now.selectedPhotoSource && !now.selectedPlaylistId) onClose();
     } catch (err) { toast.error(err, 'Could not remove'); }
     finally {
+      endWallpaperRemoving(capturedWallpaperId);
       removingRef.current = false;
       setRemoving(false);
     }
@@ -301,7 +320,7 @@ export const DetailsDrawer: React.FC<{
             <span className="inspector-current"><Check size={14} /> Current on this display</span>
           ) : (
             <button type="button" ref={applyBtnRef} className="button button-primary" disabled={!monitor.id || applying}
-              onFocus={() => { applyHadFocusRef.current = true; favHadFocusRef.current = false; }}
+              onFocus={() => { applyHadFocusRef.current = true; favHadFocusRef.current = false; removeHadFocusRef.current = false; }}
               onBlur={(event) => {
                 if (applyingRenderRef.current) return;
                 if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) applyHadFocusRef.current = false;
@@ -312,7 +331,7 @@ export const DetailsDrawer: React.FC<{
           )}
           {selected && (
             <button type="button" ref={favoriteBtnRef} className="button" aria-pressed={!!selected.isFavorite} disabled={favPending || removing} aria-busy={favPending || undefined}
-              onFocus={() => { favHadFocusRef.current = true; favAwayRef.current = false; applyHadFocusRef.current = false; }}
+              onFocus={() => { favHadFocusRef.current = true; favAwayRef.current = false; applyHadFocusRef.current = false; removeHadFocusRef.current = false; }}
               onBlur={(event) => {
                 if (favPendingRenderRef.current) return;
                 if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) favHadFocusRef.current = false;
@@ -349,7 +368,7 @@ export const DetailsDrawer: React.FC<{
             onAdjustmentChange={(next) => setLocalWallpaperAdjustments(selected.wallpaperId, next)} />
           <div className="inspector-danger">
             <button type="button" ref={removeBtnRef} className="button button-danger-quiet" disabled={removing || favPending} aria-busy={removing}
-              onFocus={() => { removeHadFocusRef.current = true; }}
+              onFocus={() => { removeHadFocusRef.current = true; applyHadFocusRef.current = false; favHadFocusRef.current = false; }}
               onBlur={(event) => {
                 if (removingRenderRef.current) return;
                 if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) removeHadFocusRef.current = false;

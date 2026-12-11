@@ -275,6 +275,81 @@ describe('Library downloads', () => {
     expect(document.activeElement).toBe(allFilter);
   });
 
+  it('a cancel initiated from <body> (focus never in the card) does NOT steal focus on settle', async () => {
+    await openApp();
+    let releaseCancel!: () => void;
+    const cancelGate = new Promise<void>((resolve) => { releaseCancel = resolve; });
+    useAppStore.setState({
+      cancelWorkshopDownload: async () => { await cancelGate; return false; },
+      downloadsById: { '123': { workshopId: '123', title: 'Aurora Peaks', progressPercent: 5, state: 'downloading' } },
+    });
+    const card = (await screen.findByText('Aurora Peaks')).closest('article')!;
+    // Initiate with focus on <body> — never in the download card (the
+    // had-focus-at-initiation record is false, so settle recovery must
+    // not reclaim to Search; a recovery keyed only on "focus is on body
+    // at settle" would steal here).
+    const searchBox = screen.getByRole('textbox', { name: 'Search library' });
+    searchBox.focus();
+    searchBox.blur();
+    expect(document.activeElement).toBe(document.body);
+    const cancelBtn = within(card).getByRole('button', { name: 'Cancel download: Aurora Peaks' }) as HTMLButtonElement;
+    await act(async () => { fireEvent.click(cancelBtn); });
+    await vi.waitFor(() => expect(cancelBtn.disabled).toBe(true));
+    expect(document.activeElement).toBe(document.body);
+    await act(async () => { releaseCancel(); });
+    await vi.waitFor(() => {
+      const btn = within(card).getByRole('button', { name: 'Cancel download: Aurora Peaks' }) as HTMLButtonElement;
+      expect(btn.textContent).toBe('Cancel download');
+      expect(btn.disabled).toBe(false);
+    });
+    await act(async () => { await new Promise<void>((resolve) => { requestAnimationFrame(() => resolve()); }); });
+    expect(document.activeElement).toBe(document.body);
+    expect(document.activeElement).not.toBe(searchBox);
+  });
+
+  it('pointer-away to a NON-FOCUSABLE outside element mid-cancel-flight cancels settle recovery (focus stays on <body>)', async () => {
+    await openApp();
+    let releaseCancel!: () => void;
+    const cancelGate = new Promise<void>((resolve) => { releaseCancel = resolve; });
+    useAppStore.setState({
+      cancelWorkshopDownload: async () => { await cancelGate; return false; },
+      downloadsById: { '123': { workshopId: '123', title: 'Aurora Peaks', progressPercent: 5, state: 'downloading' } },
+    });
+    const card = (await screen.findByText('Aurora Peaks')).closest('article')!;
+    const cancelBtn = within(card).getByRole('button', { name: 'Cancel download: Aurora Peaks' }) as HTMLButtonElement;
+    cancelBtn.focus();
+    expect(document.activeElement).toBe(cancelBtn);
+    await act(async () => { fireEvent.click(cancelBtn); });
+    // The disable-drop to <body> (had-focus at initiation is true, so
+    // recovery WOULD reclaim to Search — the control leg at the top of
+    // this file proves it does)…
+    const searchBox = screen.getByRole('textbox', { name: 'Search library' });
+    searchBox.focus();
+    searchBox.blur();
+    expect(document.activeElement).toBe(document.body);
+    // …but a pointerdown on a NON-FOCUSABLE outside element during the
+    // flight registers an away with NO focusin to observe: recovery must
+    // still be cancelled (the away flag, not a focus change, carries it).
+    const outside = document.createElement('div');
+    outside.textContent = 'elsewhere';
+    document.body.appendChild(outside);
+    try {
+      await act(async () => { fireEvent.pointerDown(outside); });
+      expect(document.activeElement).toBe(document.body);
+      await act(async () => { releaseCancel(); });
+      await vi.waitFor(() => {
+        const btn = within(card).getByRole('button', { name: 'Cancel download: Aurora Peaks' }) as HTMLButtonElement;
+        expect(btn.textContent).toBe('Cancel download');
+        expect(btn.disabled).toBe(false);
+      });
+      await act(async () => { await new Promise<void>((resolve) => { requestAnimationFrame(() => resolve()); }); });
+      expect(document.activeElement).toBe(document.body);
+      expect(document.activeElement).not.toBe(searchBox);
+    } finally {
+      outside.remove();
+    }
+  });
+
   it('keeps the Cancelling… mark when the backend confirms the download was running (resolve true)', async () => {
     await openApp();
     let releaseCancel!: () => void;
@@ -388,6 +463,67 @@ describe('Library downloads', () => {
     expect(document.activeElement).toBe(allFilter);
   });
 
+  it('a Retry initiated from <body> (focus never in the card) does NOT steal focus on settle', async () => {
+    await openApp();
+    let releaseRetry!: () => void;
+    const retryGate = new Promise<void>((resolve) => { releaseRetry = resolve; });
+    useAppStore.setState({
+      downloadWorkshopItem: async () => { await retryGate; },
+      downloadsById: { '123': { workshopId: '123', title: 'Aurora Peaks', progressPercent: 30, state: 'error', error: 'No space left' } },
+    });
+    const card = (await screen.findByText('Aurora Peaks')).closest('article')!;
+    const searchBox = screen.getByRole('textbox', { name: 'Search library' });
+    searchBox.focus();
+    searchBox.blur();
+    expect(document.activeElement).toBe(document.body);
+    const retryBtn = within(card).getByRole('button', { name: /^Retry download:/ }) as HTMLButtonElement;
+    await act(async () => { fireEvent.click(retryBtn); });
+    await vi.waitFor(() => expect(within(card).getByRole('button', { name: /^Retry download:/ }).textContent).toBe('Retrying…'));
+    expect(document.activeElement).toBe(document.body);
+    await act(async () => { releaseRetry(); });
+    await vi.waitFor(() => expect(within(card).getByRole('button', { name: /^Retry download:/ }).textContent).toBe('Retry'));
+    await act(async () => { await new Promise<void>((resolve) => { requestAnimationFrame(() => resolve()); }); });
+    expect(document.activeElement).toBe(document.body);
+    expect(document.activeElement).not.toBe(searchBox);
+  });
+
+  it('wheel-away to a NON-FOCUSABLE outside element mid-retry-flight cancels settle recovery (focus stays on <body>)', async () => {
+    await openApp();
+    let releaseRetry!: () => void;
+    const retryGate = new Promise<void>((resolve) => { releaseRetry = resolve; });
+    useAppStore.setState({
+      downloadWorkshopItem: async () => { await retryGate; },
+      downloadsById: { '123': { workshopId: '123', title: 'Aurora Peaks', progressPercent: 30, state: 'error', error: 'No space left' } },
+    });
+    const card = (await screen.findByText('Aurora Peaks')).closest('article')!;
+    const retryBtn = within(card).getByRole('button', { name: /^Retry download:/ }) as HTMLButtonElement;
+    retryBtn.focus();
+    expect(document.activeElement).toBe(retryBtn);
+    await act(async () => { fireEvent.click(retryBtn); });
+    await vi.waitFor(() => expect(within(card).getByRole('button', { name: /^Retry download:/ }).textContent).toBe('Retrying…'));
+    // Disable-drop to <body> (recovery would otherwise reclaim — control
+    // leg proves it), then a WHEEL over a non-focusable outside element:
+    // no focus change at all, yet the away must cancel recovery.
+    const searchBox = screen.getByRole('textbox', { name: 'Search library' });
+    searchBox.focus();
+    searchBox.blur();
+    expect(document.activeElement).toBe(document.body);
+    const outside = document.createElement('div');
+    outside.textContent = 'elsewhere';
+    document.body.appendChild(outside);
+    try {
+      await act(async () => { fireEvent.wheel(outside); });
+      expect(document.activeElement).toBe(document.body);
+      await act(async () => { releaseRetry(); });
+      await vi.waitFor(() => expect(within(card).getByRole('button', { name: /^Retry download:/ }).textContent).toBe('Retry'));
+      await act(async () => { await new Promise<void>((resolve) => { requestAnimationFrame(() => resolve()); }); });
+      expect(document.activeElement).toBe(document.body);
+      expect(document.activeElement).not.toBe(searchBox);
+    } finally {
+      outside.remove();
+    }
+  });
+
   it('a REJECTED pre-progress Retry settle clears Retrying and recovers focus (not stuck retrying)', async () => {
     await openApp();
     let rejectRetry!: (error: Error) => void;
@@ -487,7 +623,9 @@ describe('DownloadCard', () => {
     // the card out from under the running retry.
     const dismiss = screen.getByRole('button', { name: /^Dismiss download:/ }) as HTMLButtonElement;
     expect(dismiss.disabled).toBe(true);
-    expect(dismiss.getAttribute('aria-busy')).toBe('true');
+    // Dismiss is inert while retrying but does not announce busy itself —
+    // the busy state belongs only on the Retry button running the operation.
+    expect(dismiss.getAttribute('aria-busy')).toBeNull();
   });
 
   it('calls onRetry and onDismiss from a failed card', () => {

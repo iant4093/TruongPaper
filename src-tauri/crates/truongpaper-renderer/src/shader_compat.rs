@@ -683,7 +683,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
         // pushes on entry; the stack pops when the brace depth falls back to
         // the entry depth at the end of the iteration.
         {
-            let header = re!(r"^\s*(?:(?:static|const|highp|mediump|lowp|flat|smooth)\s+)*(bool|float|int|uint|vec[234]|ivec[234]|uvec[234]|bvec[234]|float[234]|int[234]|uint[234]|mat[234]|void)\s+\w+\s*\(")
+            let header = re!(r"^\s*(?:(?:static|const|highp|mediump|lowp|flat|smooth|inline|extern)\s+)*(bool|float|int|uint|vec[234]|ivec[234]|uvec[234]|bvec[234]|float[234]|int[234]|uint[234]|mat[234]|void)\s+\w+\s*\(")
                 .captures(line);
             if let Some(h) = header {
                 let ty = h.get(1).map(|m| m.as_str()).unwrap_or("");
@@ -3763,7 +3763,12 @@ fn wrap_compound_rhs(rhs: &str, bools: &HashSet<String>, conv: &str) -> String {
                 let wrap_branch = |branch: &str, is_bool: bool| {
                     let branch = branch.trim();
                     if is_bool {
-                        format!("float({branch})")
+                        // Target family, not always float: an int/uint
+                        // target's other branch is int/uint-typed, and
+                        // GLSL ternary branches must unify — `float(a<b)`
+                        // beside `0`/`0u` never does, whatever outer
+                        // conversion wraps the whole ternary afterwards.
+                        format!("{conv}({branch})")
                     } else {
                         branch.to_string()
                     }
@@ -4026,6 +4031,22 @@ fn comparison_arithmetic(line: &str) -> String {
         }
         has_top_level_logical(t)
     };
+    // `((a < b))`: same whole-paren nesting for comparisons — the outer
+    // group's inner text `(a < b)` reads the comparison at depth 1, and
+    // the inner group alone fails the arithmetic-neighbour gate (its
+    // neighbour is the outer `)`), so without unwrapping neither layer
+    // converted. Call interiors never unwrap (not whole-paren text).
+    let has_comparison_unwrapped = |s: &str| -> bool {
+        let mut t = s.trim();
+        loop {
+            if t.starts_with('(') && matching_close_paren(t, 0).is_some_and(|c| c == t.len() - 1) {
+                t = t[1..t.len() - 1].trim();
+                continue;
+            }
+            break;
+        }
+        has_comparison(t)
+    };
     let is_arith = |c: char| matches!(c, '*' | '+' | '-' | '/' | '%');
     let bytes = line.as_bytes();
     let mut out = String::with_capacity(line.len() + 8);
@@ -4077,6 +4098,7 @@ fn comparison_arithmetic(line: &str) -> String {
                         ternary
                     };
                     if (has_comparison(inner)
+                        || has_comparison_unwrapped(inner)
                         || has_top_level_logical(inner)
                         || has_logical_unwrapped(inner))
                         && !inner_depth
@@ -5127,5 +5149,30 @@ mod tests {
         // depending on a grouped matrix continuator converts to a macro.
         let out = fixup_hlsl_source("mat4 a, b;\nconst float k = b[0][0];\n");
         assert!(out.contains("#define k (b[0][0])"), "{out}");
+    }
+
+    #[test]
+    fn round16_ternary_target_family_qualified_headers_and_paren_unwrap() {
+        // Mismatched ternary branches convert in the target family, so
+        // the branches unify (`uint(a < b)` beside `0u`, not `float(...)`).
+        let out = fixup_hlsl_source("void f() { uint x; x = c ? a < b : 0u; }");
+        assert!(out.contains("uint(a < b)"), "{out}");
+        assert!(!out.contains("float(a < b) : 0u"), "{out}");
+        let out = fixup_hlsl_source("void f() { int x; x = c ? a < b : 0; }");
+        assert!(out.contains("int(a < b)"), "{out}");
+        // `inline`/`extern` qualified headers track the return type.
+        let out = fixup_hlsl_source("inline bool f() { return !(a < b); }");
+        assert!(out.contains("return !(a < b);"), "{out}");
+        let out = fixup_hlsl_source("inline float f() { return !h; }");
+        assert!(out.contains("return float(!bool(h));"), "{out}");
+        let out = fixup_hlsl_source("extern bool f() { return !h; }");
+        assert!(out.contains("return !bool(h);"), "{out}");
+        // Doubly-parenthesised comparisons convert in arithmetic
+        // contexts the inner group alone cannot reach (call args,
+        // expression statements), like the logical analogue.
+        let out = fixup_hlsl_source("void f() { g(((a < b)) * 2.0); }");
+        assert!(out.contains("float((a < b)) * 2.0"), "{out}");
+        let out = fixup_hlsl_source("void f() { ((a < b)) * 2.0; }");
+        assert!(out.contains("float((a < b)) * 2.0"), "{out}");
     }
 }

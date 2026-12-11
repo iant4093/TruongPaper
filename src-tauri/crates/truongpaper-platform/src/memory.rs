@@ -131,6 +131,10 @@ unsafe fn working_set(h: windows::Win32::Foundation::HANDLE) -> anyhow::Result<u
 #[cfg(target_os = "windows")]
 struct ProcessSnapshotEntry {
     pid: u32,
+    // Retained for the snapshot API/debug output: the descendant walk is
+    // recomputed from the raw ToolHelp pairs, so no caller reads this back,
+    // but dropping it would lose the parent link the snapshot captured.
+    #[allow(dead_code)]
     parent_pid: u32,
     created_100ns: u64,
 }

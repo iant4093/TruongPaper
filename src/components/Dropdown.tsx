@@ -26,6 +26,9 @@ export function Dropdown<T extends string | number>({
   // coordinates and must not drag the active option to wherever the cursor
   // happens to sit.
   const lastPointerRef = useRef<{ x: number; y: number } | null>(null);
+  // Row the pointer last entered (by mouseenter or mousemove): mousemove
+  // activation is entry-only, so within-row moves never drag the highlight.
+  const lastHoveredRowRef = useRef<number | null>(null);
   const [open, setOpen] = useState(false);
   // Seed lastPointerRef with the last known pointer position instead of
   // clearing it on open: track mousemove continuously so a stationary
@@ -55,6 +58,7 @@ export function Dropdown<T extends string | number>({
       // Every close path (including forced closes from placement/reconcile
       // that never touch the type-ahead buffer) starts the next open clean.
       search.current = { prefix: '', time: 0 };
+      lastHoveredRowRef.current = null;
       setKeyboardDriven(false);
     }
   }, [open]);
@@ -277,6 +281,13 @@ export function Dropdown<T extends string | number>({
   // first; a confirm opened over the dropdown pushes after it and takes the
   // key instead, leaving this dropdown alone.
   const escapeLayerRef = useRef<symbol | null>(null);
+  // True from an Enter/Space-choose (or an Escape close) until that key
+  // press ends (keyup): closes the hole where the repeat guards key off the
+  // CURRENT open state, which the choose/close just flipped to closed — a
+  // held repeat (or the keyup activation) must not reopen/re-trigger.
+  const enterChooseHeldRef = useRef(false);
+  const spaceChooseHeldRef = useRef(false);
+  const escapeHeldRef = useRef(false);
   useEffect(() => {
     if (!open) return;
     const layer = pushEscapeLayer();
@@ -284,9 +295,19 @@ export function Dropdown<T extends string | number>({
     const onKey = (event: globalThis.KeyboardEvent) => {
       if (event.key !== 'Escape') return;
       if (!isTopEscapeLayer(layer)) return;
+      // Repeat swallow: a held Escape's repeats are prevented always while
+      // this layer is top, so they cannot fall through to close the layer
+      // UNDERNEATH once this one has closed.
+      if (event.repeat) {
+        event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation();
+        return;
+      }
       event.preventDefault();
       event.stopPropagation();
       event.stopImmediatePropagation();
+      escapeHeldRef.current = true;
       search.current = { prefix: '', time: 0 };
       setKeyboardDriven(false);
       setOpen(false);
@@ -321,11 +342,6 @@ export function Dropdown<T extends string | number>({
     prevOptionsRef.current = options;
     prevActiveRef.current = active;
   }, [options, active]);
-  // True from an Enter-choose until that Enter press ends (keyup): closes
-  // the hole where the repeat guard below keys off the CURRENT open state,
-  // which the choose just flipped to closed.
-  const enterChooseHeldRef = useRef(false);
-
   const onKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
     const { key } = event;
     const last = options.length - 1;
@@ -335,10 +351,16 @@ export function Dropdown<T extends string | number>({
     // click activation, which would reopen it).
     const wasOpen = open;
     if (wasOpen && event.repeat && (key === 'Enter' || key === ' ')) { event.preventDefault(); return; }
-    // BEFORE any open-state branch: an Enter repeat of the very press that
-    // just chose (menu now closed) is still that press — always suppress
-    // it, so the button's native repeat click cannot reopen the menu.
+    // BEFORE any open-state branch: an Enter/Space repeat of the very press
+    // that just chose (menu now closed) is still that press — always
+    // suppress it, so the button's native repeat/keyup activation cannot
+    // reopen the menu. Space mirrors Enter via its held flag.
     if (event.repeat && key === 'Enter' && enterChooseHeldRef.current) { event.preventDefault(); return; }
+    if (event.repeat && key === ' ' && spaceChooseHeldRef.current) { event.preventDefault(); return; }
+    // Escape repeat swallow: repeats of the press that just closed this
+    // menu are always prevented here, never falling through to the layer
+    // underneath.
+    if (event.repeat && key === 'Escape' && escapeHeldRef.current) { event.preventDefault(); event.stopPropagation(); return; }
     if (key === 'Escape' && open) {
       // Gated on the shared escape stack like the document handler: a newer
       // layer (modal/confirm over this dropdown) owns Escape, and this
@@ -346,6 +368,7 @@ export function Dropdown<T extends string | number>({
       if (escapeLayerRef.current && !isTopEscapeLayer(escapeLayerRef.current)) return;
       event.preventDefault();
       event.stopPropagation();
+      escapeHeldRef.current = true;
       search.current = { prefix: '', time: 0 };
       setKeyboardDriven(false);
       setOpen(false);
@@ -363,10 +386,11 @@ export function Dropdown<T extends string | number>({
         : open ? Math.min(last, Math.max(0, active + step)) : start);
       setOpen(true);
     } else if (open && (key === 'Enter' || key === ' ')) {
-      // Holding Enter must not re-choose on auto-repeat.
-      if (key === 'Enter' && event.repeat) { event.preventDefault(); return; }
+      // Holding Enter/Space must not re-choose on auto-repeat.
+      if (event.repeat) { event.preventDefault(); return; }
       event.preventDefault();
       if (key === 'Enter') enterChooseHeldRef.current = true;
+      if (key === ' ') spaceChooseHeldRef.current = true;
       choose(active);
     } else if (key.length === 1 && key !== ' ' && !event.metaKey && !event.ctrlKey && !event.altKey) {
       const now = Date.now();
@@ -427,7 +451,16 @@ export function Dropdown<T extends string | number>({
           setOpen(!open);
         }}
         onKeyDown={onKeyDown}
-        onKeyUp={(event) => { if (event.key === 'Enter') enterChooseHeldRef.current = false; }}
+        onKeyUp={(event) => {
+          if (event.key === 'Enter') enterChooseHeldRef.current = false;
+          else if (event.key === ' ') {
+            // Keyup activation guard: the Space press that chose/closed via
+            // keydown must not fire the button's native keyup click (which
+            // would reopen the menu) — prevent it while held, then clear.
+            if (spaceChooseHeldRef.current) { event.preventDefault(); spaceChooseHeldRef.current = false; }
+          }
+          else if (event.key === 'Escape') escapeHeldRef.current = false;
+        }}
       >
         <span>{options[selected]?.[1] ?? placeholder}</span>
         <ChevronDown size={14} aria-hidden="true" />
@@ -435,10 +468,30 @@ export function Dropdown<T extends string | number>({
       {open && createPortal(
         <ul ref={menu} id={id} role="listbox" aria-label={label} className="dropdown-menu" style={position}
           data-keyboard-active={keyboardDriven || undefined}
-          onMouseMove={(event) => { lastPointerRef.current = { x: event.clientX, y: event.clientY }; }}>
+          onMouseMove={(event) => {
+            const pos = { x: event.clientX, y: event.clientY };
+            const last = lastPointerRef.current;
+            const moved = !last || last.x !== pos.x || last.y !== pos.y;
+            lastPointerRef.current = pos;
+            // Entering a row by real pointer movement: the row under the
+            // pointer becomes active and stops being keyboard-driven — but
+            // ONLY on entry (a different row than last entered). Within-row
+            // moves only update the tracker: they must not drag the
+            // keyboard-driven highlight to the stationary row. A stationary
+            // pointer (menu scrolled under it) never counts as entering.
+            const row = (event.target as HTMLElement).closest?.('[data-dropdown-index]') as HTMLElement | null;
+            if (!row) return;
+            const idx = Number(row.dataset.dropdownIndex);
+            if (!Number.isFinite(idx)) return;
+            const entered = lastHoveredRowRef.current !== idx;
+            lastHoveredRowRef.current = idx;
+            if (!moved || disabled || !entered) return;
+            setKeyboardDriven(false); setActive(idx);
+          }}>
           {options.map(([key, text], index) => (
             <li
               key={key}
+              data-dropdown-index={index}
               id={`${id}-${index}`}
               role="option"
               aria-selected={key === value}
@@ -448,6 +501,7 @@ export function Dropdown<T extends string | number>({
                 const pos = { x: event.clientX, y: event.clientY };
                 const last = lastPointerRef.current;
                 lastPointerRef.current = pos;
+                lastHoveredRowRef.current = index;
                 // Same coordinates as the last real pointer position: this
                 // item moved under the cursor (keyboard scroll), not the
                 // pointer onto it — keep the keyboard's active option.

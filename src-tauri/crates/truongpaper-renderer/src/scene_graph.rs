@@ -95,6 +95,10 @@ pub enum SceneProjection {
         eye: Vec3,
         center: Vec3,
         up: Vec3,
+        /// Inverse-world view matrix for a mirrored camera ancestor
+        /// chain (`det < 0`), where eye/center/up cannot represent the
+        /// reflection; `None` uses the look-at basis above.
+        view_matrix: Option<Mat4>,
     },
 }
 
@@ -598,6 +602,7 @@ impl SceneProjection {
                 eye,
                 center,
                 up,
+                view_matrix,
             } => {
                 let (fov_degrees, aspect, nearz, farz, eye, center, up) = sane_perspective_params(
                     fov_degrees,
@@ -609,9 +614,13 @@ impl SceneProjection {
                     up,
                     None,
                 );
+                let view = match view_matrix {
+                    Some(vm) if vm.is_finite() => vm,
+                    _ => look_at_rh_sane(eye, center, up),
+                };
                 mat4_mul_sane(
                     Mat4::perspective_rh(fov_degrees.to_radians(), aspect, nearz, farz),
-                    look_at_rh_sane(eye, center, up),
+                    view,
                 )
             }
         }
@@ -998,6 +1007,12 @@ pub struct SceneGraph {
     /// Objects carrying a keyframe animation, so a payload-free one is promoted to a
     /// group layer and its animation reaches its children.
     animated_objects: HashSet<usize>,
+    /// Raw bound forms of `parallaxDepth` / `colorBlendMode` per object
+    /// index (the schema strips bindings to their `value` defaults):
+    /// resolved live against user properties in
+    /// `resolve_layer_values`, like every other bound layer field.
+    raw_object_bounds:
+        HashMap<usize, (Option<UserBoundValue<String>>, Option<UserBoundValue<i32>>)>,
 }
 
 impl std::fmt::Debug for SceneGraph {
@@ -1043,13 +1058,32 @@ fn finite_inverse(m: &Mat4) -> Mat4 {
     }
 }
 
-fn raw_number(v: &Value, key: &str) -> Option<f32> {
-    match v.get(key)? {
-        Value::Number(n) | Value::BigNumber(n, _) => Some(*n as f32).filter(|n| n.is_finite()),
-        Value::String(s) => s.trim().parse().ok().filter(|n: &f32| n.is_finite()),
-        Value::Object(_) => raw_number(v.get(key)?, "value"),
-        _ => None,
+/// Numeric general/camera field (`fov`/`nearz`/`farz`) resolved against
+/// the live user properties: a bound value (`{"user": …, "value": …}`)
+/// takes the property's current value (re-resolved on every
+/// `resolve_general`, so property changes move the projection), falling
+/// back to the binding's `value` default — the old object arm unwrapped
+/// `value` only, freezing bound fovs at their editor defaults.
+fn raw_number(v: &Value, key: &str, props: &UserPropertyMap) -> Option<f32> {
+    let mut current: serde_json::Value =
+        serde_json::from_str(&v.get(key)?.to_json_string()).ok()?;
+    for _ in 0..32 {
+        let resolved = resolve_json_binding(&current, props);
+        match resolved {
+            serde_json::Value::Number(n) => {
+                return n.as_f64().map(|x| x as f32).filter(|x| x.is_finite());
+            }
+            serde_json::Value::String(s) => {
+                return s.trim().parse::<f32>().ok().filter(|n: &f32| n.is_finite());
+            }
+            serde_json::Value::Object(obj) => match obj.get("value").cloned() {
+                Some(inner) if inner != current => current = inner,
+                _ => return None,
+            },
+            _ => return None,
+        }
     }
+    None
 }
 
 fn value_to_bool(v: &Value) -> Option<bool> {
@@ -1065,6 +1099,51 @@ fn value_to_f32(v: &Value) -> Option<f32> {
         Value::Number(n) | Value::BigNumber(n, _) => Some(*n as f32).filter(|n| n.is_finite()),
         Value::String(s) => s.trim().parse::<f32>().ok().filter(|n| n.is_finite()),
         _ => None,
+    }
+}
+
+fn value_to_string(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+fn value_to_i32(v: &Value) -> Option<i32> {
+    match v {
+        Value::Number(n) | Value::BigNumber(n, _) => n.is_finite().then_some(*n as i32),
+        Value::String(s) => s.trim().parse::<i32>().ok(),
+        _ => None,
+    }
+}
+
+/// Live `parallaxDepth`: a raw bound form (when the scene object carried
+/// one) resolves against user properties; otherwise the schema value.
+fn resolve_parallax_depth(
+    obj: &SceneObject,
+    bound: Option<&UserBoundValue<String>>,
+    props: &UserPropertyMap,
+) -> Vec2 {
+    match bound {
+        Some(bound) => parse_vec2_or(&resolve_bound_value(bound, props), Vec2::ZERO),
+        None => obj
+            .parallax_depth
+            .as_deref()
+            .map(|d| parse_vec2_or(d, Vec2::ZERO))
+            .unwrap_or(Vec2::ZERO),
+    }
+}
+
+/// Live `colorBlendMode`: a raw bound form resolves against user
+/// properties; otherwise the schema value (0 = normal).
+fn resolve_color_blend_mode(
+    obj: &SceneObject,
+    bound: Option<&UserBoundValue<i32>>,
+    props: &UserPropertyMap,
+) -> i32 {
+    match bound {
+        Some(bound) => resolve_bound_value(bound, props),
+        None => obj.color_blend_mode.unwrap_or(0),
     }
 }
 
@@ -1438,11 +1517,38 @@ impl SceneGraph {
                     .enumerate()
                     .filter(|(_, o)| {
                         ScriptProperty::ALL.iter().any(|p| {
-                            !matches!(p, ScriptProperty::Text | ScriptProperty::Visible)
+                            // `visible` keyframes apply through
+                            // `apply_property_value` like scripts do;
+                            // excluding them kept a payload-free object
+                            // with only a visible track from promoting to
+                            // a group layer (its track then never ran).
+                            !matches!(p, ScriptProperty::Text)
                                 && o.get(p.as_str()).and_then(|v| v.get("animation")).is_some()
                         })
                     })
                     .map(|(i, _)| i)
+                    .collect()
+            })
+            .unwrap_or_default();
+        // Raw bound `parallaxDepth`/`colorBlendMode` forms per object
+        // (schema values strip the binding to its default): kept so both
+        // fields resolve live against user properties.
+        let raw_object_bounds: HashMap<
+            usize,
+            (Option<UserBoundValue<String>>, Option<UserBoundValue<i32>>),
+        > = raw
+            .as_ref()
+            .and_then(|r| r.get("objects"))
+            .and_then(Value::as_array)
+            .map(|objects| {
+                objects
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, o)| {
+                        let parallax = raw_bound::<String>(o.get("parallaxDepth"), value_to_string);
+                        let blend = raw_bound::<i32>(o.get("colorBlendMode"), value_to_i32);
+                        (parallax.is_some() || blend.is_some()).then_some((i, (parallax, blend)))
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -1469,6 +1575,7 @@ impl SceneGraph {
             effect_overrides: HashMap::new(),
             camera_objects: raw.as_ref().map(collect_camera_objects).unwrap_or_default(),
             animated_objects,
+            raw_object_bounds,
         };
         let perspective = raw.is_some()
             && graph
@@ -1567,20 +1674,21 @@ impl SceneGraph {
                 &cam_attachments,
                 &self.camera_node_states(),
             );
-            let nearz = raw_number(raw, "nearz")
+            let nearz = raw_number(raw, "nearz", props)
                 .filter(|v| *v > 0.0)
                 .unwrap_or(DEFAULT_PERSPECTIVE_NEARZ);
             SceneProjection::Perspective {
                 fov_degrees: asset
                     .and_then(|a| a.fov_degrees)
                     .filter(|v| *v > 0.0 && *v < 180.0)
-                    .or_else(|| raw_number(raw, "fov").filter(|v| *v > 0.0 && *v < 180.0))
+                    .or_else(|| raw_number(raw, "fov", props).filter(|v| *v > 0.0 && *v < 180.0))
                     .unwrap_or(DEFAULT_PERSPECTIVE_FOV_DEGREES),
                 aspect: self.scene_size.x / self.scene_size.y.max(1.0),
                 nearz,
-                farz: raw_number(raw, "farz")
+                farz: raw_number(raw, "farz", props)
                     .filter(|v| *v > nearz)
                     .unwrap_or_else(|| farz_fallback(nearz)),
+                view_matrix: asset.and_then(|a| a.view_matrix),
                 eye: finite_or_vec3(
                     asset.map_or_else(
                         || parse_vec3_or(&cam.eye, Vec3::new(0.0, 0.0, 1.0)),
@@ -1635,7 +1743,16 @@ impl SceneGraph {
             parse_vec3_or(&resolve_bound_value(&general.clearcolor, props), Vec3::ZERO),
             Vec3::ZERO,
         );
-        self.clear_enabled = general.clearenabled.unwrap_or(true);
+        // `clearEnabled` may be user-bound in the raw general object
+        // (the schema strips it to its default): resolve live like the
+        // camera shake/parallax bindings above.
+        self.clear_enabled = match raw_bound::<bool>(
+            raw.get("clearenabled").or_else(|| raw.get("clearEnabled")),
+            value_to_bool,
+        ) {
+            Some(bound) => resolve_bound_bool(&bound, props),
+            None => general.clearenabled.unwrap_or(true),
+        };
     }
 
     /// Re-resolves the camera (and the rest of `general`) from the
@@ -1825,12 +1942,14 @@ impl SceneGraph {
                     transform,
                     world_matrix: Mat4::IDENTITY,
                     parent_object: parents[i],
-                    parallax_depth: obj
-                        .parallax_depth
-                        .as_deref()
-                        .map(|d| parse_vec2_or(d, Vec2::ZERO))
-                        .unwrap_or(Vec2::ZERO),
-                    color_blend_mode: obj.color_blend_mode.unwrap_or(0),
+                    parallax_depth: {
+                        let bound = self.raw_object_bounds.get(&i).and_then(|(p, _)| p.as_ref());
+                        resolve_parallax_depth(obj, bound, &self.user_props)
+                    },
+                    color_blend_mode: {
+                        let bound = self.raw_object_bounds.get(&i).and_then(|(_, c)| c.as_ref());
+                        resolve_color_blend_mode(obj, bound, &self.user_props)
+                    },
                     effects: obj.effects.clone(),
                     fallback_size,
                     dup_key: None,
@@ -2132,8 +2251,24 @@ impl SceneGraph {
     /// Re-resolves visible/alpha/brightness/color (and kind-specific bound values) for a layer.
     fn resolve_layer_values(&mut self, li: usize) {
         let props = &self.user_props;
+        // Bound parallax/blend modes resolve before the mutable layer
+        // borrow (they read the object + raw bounds, both immutable).
+        let object_index = self.layers[li].object_index;
+        let (parallax_depth, color_blend_mode) = {
+            let obj = &self.scene.objects[object_index];
+            let (pb, cb) = match self.raw_object_bounds.get(&object_index) {
+                Some((p, c)) => (p.as_ref(), c.as_ref()),
+                None => (None, None),
+            };
+            (
+                resolve_parallax_depth(obj, pb, props),
+                resolve_color_blend_mode(obj, cb, props),
+            )
+        };
         let layer = &mut self.layers[li];
         let obj = &self.scene.objects[layer.object_index];
+        layer.parallax_depth = parallax_depth;
+        layer.color_blend_mode = color_blend_mode;
         layer.visible = resolve_bound_bool(&obj.visible, props);
         layer.alpha = finite_or(resolve_bound_value(&obj.alpha, props), 1.0);
         layer.brightness = finite_or(resolve_bound_value(&obj.brightness, props), 1.0);
@@ -2169,7 +2304,10 @@ impl SceneGraph {
                 continue;
             };
             for prop in ScriptProperty::ALL {
-                if matches!(prop, ScriptProperty::Text | ScriptProperty::Visible) {
+                // `visible` keyframes are collected too (applied as
+                // 0/1 by `apply_property_value`); only `text` has no
+                // numeric timeline form.
+                if matches!(prop, ScriptProperty::Text) {
                     continue;
                 }
                 if let Some(tl) = obj
@@ -2552,8 +2690,28 @@ impl SceneGraph {
                 eye,
                 center,
                 up,
+                view_matrix,
             } => {
                 let off = Vec3::new(eye_offset.x, eye_offset.y, 0.0);
+                // Mirrored camera: the stored inverse world matrix is the
+                // view; the parallax eye offset shifts the world eye, so
+                // it composes on the world side (`vm * T(-off)`).
+                if let Some(vm) = view_matrix.filter(|m| m.is_finite()) {
+                    let (fov_degrees, aspect, nearz, farz, ..) = sane_perspective_params(
+                        fov_degrees,
+                        aspect,
+                        nearz,
+                        farz,
+                        eye,
+                        center,
+                        up,
+                        None,
+                    );
+                    return mat4_mul_sane(
+                        Mat4::perspective_rh(fov_degrees.to_radians(), aspect, nearz, farz),
+                        mat4_mul_sane(vm, Mat4::from_translation(-off)),
+                    );
+                }
                 // Eye/center + offset in f64 (clamped), *then* sanitised: adding
                 // in f32 first overflowed a huge eye to infinity before the
                 // sanitiser ever saw it. The shifted eye goes back through
@@ -2614,8 +2772,12 @@ impl SceneGraph {
                 eye,
                 center,
                 up,
+                view_matrix,
             } => {
                 let off = Vec3::new(eye_offset.x, eye_offset.y, 0.0);
+                if let Some(vm) = view_matrix.filter(|m| m.is_finite()) {
+                    return mat4_mul_sane(vm, Mat4::from_translation(-off));
+                }
                 let (eye64, delta64) = shifted_eye_center_f64(eye, center, off);
                 let forward_dir = normalized_delta_f64(delta64);
                 let shifted_eye = Vec3::new(eye64[0] as f32, eye64[1] as f32, eye64[2] as f32);

@@ -409,6 +409,10 @@ pub struct WallpaperHost {
     wake_cv: Condvar,
     /// Span mode source monitor while the renderer spans (`None` otherwise); see [`span_route`].
     span_source: Mutex<Option<String>>,
+    /// Bumped whenever [`Self::set_span_source`] actually changes the source, whether or not a
+    /// stash entry restored: the primary's drawn entry can change with no stash involved (span
+    /// toggling on/off), and accent attribution must re-drive on exactly that change.
+    span_epoch: AtomicU64,
     /// Source fields of a span source monitor overwritten by a routed [`Self::set_source`],
     /// keyed by `(span source, target monitor)` so concurrent applies for different targets
     /// landing on the same span source keep separate stash entries; a landing drains only
@@ -570,10 +574,16 @@ impl WallpaperHost {
             );
             drop(monitors);
             drop(stash_guard);
+            self.span_epoch.fetch_add(1, Ordering::AcqRel);
             if restored {
                 self.bump();
             }
         }
+    }
+
+    /// Counter bumped on every actual span-source change (see the field).
+    pub fn span_epoch(&self) -> u64 {
+        self.span_epoch.load(Ordering::Acquire)
     }
 
     /// Drains every stashed routed write in `stash`, restoring each span source that
@@ -864,6 +874,7 @@ impl WallpaperHost {
         stash: &mut HashMap<(String, String), ClobberedSpanSource>,
         affected: &[String],
         current_generations: &HashMap<String, u64>,
+        new_global_fit: (u32, u32, u32, crate::models::IpcFitMode),
     ) {
         if affected.is_empty() {
             return;
@@ -1012,6 +1023,23 @@ impl WallpaperHost {
                     // entry would undo the photo-defaults change it just refreshed.
                     previous.adjustments.fit_mode = fit_mode;
                 }
+            }
+        }
+        // Entries *targeting* an affected monitor: their `written` is materialized
+        // onto that monitor when the entry is discarded/restored (see
+        // `materialize_written`), with no generation/kind guard on that path, so a
+        // stale fit there would undo this defaults change on materialization. Refresh
+        // `written` to the new global fit for every such entry regardless of its
+        // source's current kind or generation (the chain walk above only covers
+        // qualified same-source entries). `previous` snapshots belong to the source
+        // and keep their fit.
+        let (from_fit, to_fit, transition, fit_mode) = new_global_fit;
+        for (key, entry) in stash.iter_mut() {
+            if affected.contains(&key.1) {
+                entry.written.uniforms.from_fit_mode = from_fit;
+                entry.written.uniforms.to_fit_mode = to_fit;
+                entry.written.uniforms.transition_mode = transition;
+                entry.written.adjustments.fit_mode = fit_mode;
             }
         }
     }
@@ -2125,6 +2153,12 @@ impl WallpaperHost {
             &mut stash,
             &affected_ids,
             &current_generations,
+            (
+                fit.to_renderer() as u32,
+                fit.to_renderer() as u32,
+                transition.to_renderer() as u32,
+                fit,
+            ),
         );
         drop(monitors);
         drop(stash);
@@ -2238,6 +2272,12 @@ impl WallpaperHost {
                 })
             });
             let mut refresh_standing = false;
+            // This entry's `written` before the change: a successor entry (the next
+            // routed write on this source, built on this entry) carries it as its
+            // `previous`, and must pick up the new transition there too or its
+            // restore would reinstall the stale one.
+            let own_written_before = stash.get(&key).map(|entry| entry.written.clone());
+            let own_key = key.clone();
             match stash.entry(key) {
                 std::collections::hash_map::Entry::Vacant(entry) => {
                     entry.insert(ClobberedSpanSource {
@@ -2282,6 +2322,22 @@ impl WallpaperHost {
                         // not the stale one from its routed write.
                         entry.get_mut().written.transition_secs = secs;
                         refresh_standing = true;
+                    }
+                }
+            }
+            if let Some(before) = &own_written_before {
+                for (other_key, other) in stash.iter_mut() {
+                    if other_key == &own_key || other_key.0 != routed {
+                        continue;
+                    }
+                    let is_successor = other
+                        .previous
+                        .as_ref()
+                        .is_some_and(|previous| previous.matches_snapshot(before));
+                    if is_successor {
+                        if let Some(previous) = &mut other.previous {
+                            previous.transition_secs = secs;
+                        }
                     }
                 }
             }

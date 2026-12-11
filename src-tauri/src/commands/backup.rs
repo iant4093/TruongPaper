@@ -802,7 +802,7 @@ pub fn apply_backup(
             invalid_album_slugs += 1;
             continue;
         };
-        if !seen_album_slugs.insert(slug.clone()) {
+        if seen_album_slugs.contains(&slug) {
             continue;
         }
         if stored_albums >= MAX_IMPORT_ALBUMS {
@@ -831,6 +831,10 @@ pub fn apply_backup(
             failed_album_upserts += 1;
             continue;
         }
+        // Mark seen only after a successful upsert: a failed first entry
+        // must not shadow a later duplicate entry for the same slug that
+        // would succeed.
+        seen_album_slugs.insert(slug.clone());
         // Propagated: inside the atomic import this rolls the whole import back rather
         // than silently keeping the album's previous enabled state.
         truongpaper_core::set_album_enabled(conn, &slug, album.is_enabled).map_err(s)?;
@@ -971,11 +975,38 @@ fn restore_photo_favorites(conn: &Connection, favorite_ids: &[String]) -> Result
             if id.is_empty() || id.len() > 256 || !seen_pending.insert(id.to_string()) {
                 continue;
             }
+            // Blacklisted pendings are dropped on load too (written back
+            // via the dirty check below): a blacklisted photo must not
+            // become a favorite through the pending mechanism either.
+            let blacklisted: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM photos_blacklist WHERE photo_id = ?1)",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .map_err(s)?;
+            if blacklisted {
+                continue;
+            }
             pending.push(id.to_string());
         }
         let mut pending_dirty = pending != loaded_pending;
         let mut dropped = 0usize;
         for photo_id in favorite_ids {
+            // A blacklisted photo is never restored as a favorite: skip
+            // both the cache-row flag and the pending-favorites list
+            // (parity with `photo_set_favorite`, which refuses to
+            // favorite a blacklisted photo).
+            let blacklisted: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM photos_blacklist WHERE photo_id = ?1)",
+                    params![photo_id],
+                    |r| r.get(0),
+                )
+                .map_err(s)?;
+            if blacklisted {
+                continue;
+            }
             let updated = conn
                 .execute(
                     "UPDATE photos_cache SET is_favorite = 1 WHERE id = ?1",

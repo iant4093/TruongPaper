@@ -88,7 +88,7 @@ pub fn start(app: &AppHandle) {
 
 #[cfg(target_os = "macos")]
 mod platform {
-    use super::{emit, DISPLAY_ASLEEP, SESSION_LOCKED};
+    use super::{emit, CONSOLE_DISCONNECTED, DISPLAY_ASLEEP, SESSION_LOCKED};
     use std::ffi::{c_char, c_void};
     use std::sync::atomic::Ordering;
 
@@ -111,40 +111,70 @@ mod platform {
         fn CFRelease(value: *const c_void);
     }
 
-    /// Seeds the locked/display flags from the current session state (see [`super::start`]).
+    /// Seeds the locked/display/console flags from the current session state
+    /// (see [`super::start`]). All states are computed first, then stored
+    /// pause-first, so a reseed never transiently clears every flag (a poll
+    /// seeing the all-clear would unpause mid-reseed): `true` stores land
+    /// before any `false` store that could complete the all-clear.
     pub fn seed_initial_state() {
         // SAFETY: plain CoreGraphics/CoreFoundation queries. The dictionary and key are owned
         // (+1, Copy/create rules) and released here; the value is borrowed (Get rule).
         unsafe {
-            // Write the actual current value in both directions: a post-
-            // registration reseed must also clear a stale true (display woke
-            // between the first seed and observer registration), not only set.
-            DISPLAY_ASLEEP.store(CGDisplayIsAsleep(CGMainDisplayID()) != 0, Ordering::Relaxed);
-            // Absent key/dictionary reads as *not locked* and is stored as
-            // such: leaving a stale `true` in place when the value vanishes
-            // (or cannot be read) would keep rendering suspended after an
-            // unlock that removed the key.
+            let display_asleep = CGDisplayIsAsleep(CGMainDisplayID()) != 0;
+            // Absent key/dictionary reads as *not locked* / *on console* and
+            // is stored as such: leaving a stale `true` in place when the
+            // value vanishes (or cannot be read) would keep rendering
+            // suspended after an unlock/switch-back that removed the key.
+            // Write the actual current value in both directions: a
+            // post-registration reseed must also clear a stale true, not
+            // only set.
             let mut locked = false;
+            let mut on_console = true;
             let dict = CGSessionCopyCurrentDictionary();
             if !dict.is_null() {
-                // kCFStringEncodingUTF8
-                let key = CFStringCreateWithCString(
-                    std::ptr::null(),
-                    b"CGSSessionScreenIsLocked\0".as_ptr() as *const c_char,
-                    0x0800_0100,
-                );
-                if !key.is_null() {
-                    let value = CFDictionaryGetValue(dict, key);
-                    if !value.is_null() {
-                        locked = CFBooleanGetValue(value) != 0;
+                for (key_bytes, target) in [
+                    (b"CGSSessionScreenIsLocked\0".as_slice(), &mut locked),
+                    // kCGSSessionOnConsoleKey: this session is the one on the
+                    // physical console (fast-user-switching leaves it unset
+                    // while another session owns the console).
+                    (b"CGSSessionOnConsole\0".as_slice(), &mut on_console),
+                ] {
+                    // kCFStringEncodingUTF8
+                    let key = CFStringCreateWithCString(
+                        std::ptr::null(),
+                        key_bytes.as_ptr() as *const c_char,
+                        0x0800_0100,
+                    );
+                    if !key.is_null() {
+                        let value = CFDictionaryGetValue(dict, key);
+                        if !value.is_null() {
+                            *target = CFBooleanGetValue(value) != 0;
+                        }
+                        CFRelease(key);
                     }
-                    CFRelease(key);
                 }
                 CFRelease(dict);
             }
-            // Both directions, like the display flag above: a reseed after
-            // an unlock must clear a stale locked=true.
-            SESSION_LOCKED.store(locked, Ordering::Relaxed);
+            let console_disconnected = !on_console;
+            // Pause-first application (see the doc comment above).
+            if display_asleep {
+                DISPLAY_ASLEEP.store(true, Ordering::Relaxed);
+            }
+            if locked {
+                SESSION_LOCKED.store(true, Ordering::Relaxed);
+            }
+            if console_disconnected {
+                CONSOLE_DISCONNECTED.store(true, Ordering::Relaxed);
+            }
+            if !display_asleep {
+                DISPLAY_ASLEEP.store(false, Ordering::Relaxed);
+            }
+            if !locked {
+                SESSION_LOCKED.store(false, Ordering::Relaxed);
+            }
+            if !console_disconnected {
+                CONSOLE_DISCONNECTED.store(false, Ordering::Relaxed);
+            }
         }
     }
     use block2::RcBlock;
@@ -200,6 +230,25 @@ mod platform {
                 msg_send![class!(NSDistributedNotificationCenter), defaultCenter];
             observe(distributed, "com.apple.screenIsLocked", "pause", "lock");
             observe(distributed, "com.apple.screenIsUnlocked", "resume", "lock");
+            // Fast-user-switching session-switch notifications, where the
+            // system posts them: resigning active hides this session's
+            // desktop (tracked as console disconnect, so an unlock cannot
+            // clear it), becoming active again returns it. The seeded
+            // `CGSSessionOnConsole` state above covers launches that start
+            // switched away; a platform posting neither name simply never
+            // fires these.
+            observe(
+                distributed,
+                "com.apple.sessionDidResignActive",
+                "pause",
+                "console_disconnect",
+            );
+            observe(
+                distributed,
+                "com.apple.sessionDidBecomeActive",
+                "resume",
+                "console_disconnect",
+            );
         }
         // Post-registration reseed: a display-sleep or lock transition landing
         // between the seed in `super::start` and the observer registration
@@ -240,7 +289,13 @@ mod platform {
                 emit("pause", "console_disconnect")
             }
             WM_WTSSESSION_CHANGE if wparam.0 as u32 == WTS_CONSOLE_CONNECT => {
-                emit("resume", "console_disconnect")
+                emit("resume", "console_disconnect");
+                // Re-query all session state: the Glass-session fallback in
+                // `query_remote_active` may have latched the remote flag while
+                // this session was switched away (our session was not the
+                // console session then), and only this re-query clears it now
+                // that this session is the console session again.
+                seed_all_states();
             }
             // A Remote Desktop client connecting hides the console desktop the same way;
             // disconnecting returns the session to the console. Own reason, as above.
@@ -248,7 +303,15 @@ mod platform {
                 emit("pause", "remote_disconnect")
             }
             WM_WTSSESSION_CHANGE if wparam.0 as u32 == WTS_REMOTE_DISCONNECT => {
-                emit("resume", "remote_disconnect")
+                // Re-query instead of resuming unconditionally: another remote
+                // client may still hold the session (still remote → stay
+                // suspended), and the console may still be disconnected
+                // (fast-user-switching while remote). `seed_all_states`
+                // applies the fresh snapshot pause-first, so no transient
+                // all-clear/wake bump occurs; the emitted event then reflects
+                // the re-queried remote flag.
+                let remote = seed_all_states();
+                emit(if remote { "pause" } else { "resume" }, "remote_disconnect");
             }
             WM_POWERBROADCAST if wparam.0 as u32 == PBT_APMSUSPEND => emit("pause", "sleep"),
             WM_POWERBROADCAST if wparam.0 as u32 == PBT_APMRESUMEAUTOMATIC => {
@@ -273,31 +336,86 @@ mod platform {
         DefWindowProcW(hwnd, msg, wparam, lparam)
     }
 
-    /// Seeds the remote-session flag from the current system metric in *both* directions:
-    /// this session already running over Remote Desktop at startup hides the console
-    /// desktop, exactly as after a remote connect (see [`super::start`]), and a session
-    /// that is local again must clear it. Re-seeded on every registration retry below so a
-    /// connect/disconnect inside the retry window is still picked up.
-    fn seed_remote_state() {
-        // SAFETY: read-only system metric. Routed through `record` (not a bare flag
-        // store) so a change observed by a reseed during the registration retry counts
-        // as a real transition — including the wake bump when it un-suspends rendering.
-        let remote = unsafe { GetSystemMetrics(SM_REMOTESESSION) } != 0;
-        record(if remote { "pause" } else { "resume" }, "remote_disconnect");
+    extern "system" {
+        fn WTSGetActiveConsoleSessionId() -> u32;
     }
 
-    /// Seeds the console-disconnect flag from this session's WTS connect state (best
-    /// available at startup: fast-user-switching may already have disconnected the console
-    /// before we launch, and no event fires for a state that predates us).
+    /// Whether this session is running over Remote Desktop right now.
+    ///
+    /// `SM_REMOTESESSION` is the primary signal, but it is unreliable on some
+    /// configurations (it can read 0 for a genuinely remote session), so when
+    /// it reads local, fall back to the Glass/console-session test: this
+    /// process's session is not the session attached to the physical console
+    /// (`WTSGetActiveConsoleSessionId`, `u32::MAX` when there is none), so
+    /// this desktop is not the one being shown. (`WTSGetActiveConsoleSessionId`
+    /// is declared directly like the input-desktop calls below; the vendored
+    /// `windows` feature set does not surface it.)
+    fn query_remote_active() -> bool {
+        // SAFETY: read-only system metric / session-id queries.
+        unsafe {
+            if GetSystemMetrics(SM_REMOTESESSION) != 0 {
+                return true;
+            }
+            let mut session_id: u32 = 0;
+            if ProcessIdToSessionId(GetCurrentProcessId(), &mut session_id).is_ok() {
+                let console_session = WTSGetActiveConsoleSessionId();
+                if console_session != u32::MAX && session_id != console_session {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+
+    /// Computes every session flag from current OS queries, then applies the
+    /// snapshot pause-first through `record`: pauses land before resumes, so
+    /// a reseed never transiently clears every flag (which would un-suspend
+    /// rendering and bump the wake generation mid-reseed) — the wake bump
+    /// fires only when the final applied state is fully clear, and only on
+    /// the resume that completes it. Returns the remote flag, for callers
+    /// emitting the matching `system-power` event. Re-seeded on every
+    /// registration retry and on remote-disconnect/connect events below, so
+    /// transitions inside a retry window (or a still-remote session after a
+    /// disconnect) are picked up instead of waiting for the next event.
+    fn seed_all_states() -> bool {
+        let remote = query_remote_active();
+        let console_disconnected = query_console_disconnected(remote);
+        let locked = query_locked_state();
+        if remote {
+            record("pause", "remote_disconnect");
+        }
+        if console_disconnected == Some(true) {
+            record("pause", "console_disconnect");
+        }
+        if locked == Some(true) {
+            record("pause", "lock");
+        }
+        if !remote {
+            record("resume", "remote_disconnect");
+        }
+        if console_disconnected == Some(false) {
+            record("resume", "console_disconnect");
+        }
+        if locked == Some(false) {
+            record("resume", "lock");
+        }
+        remote
+    }
+
+    /// Queries the console-disconnect flag from this session's WTS connect
+    /// state (best available at startup: fast-user-switching may already have
+    /// disconnected the console before we launch, and no event fires for a
+    /// state that predates us). `None` leaves the flag untouched (query
+    /// failed, or the WTSActive-over-remote case below).
     ///
     /// Residual: a locked session still reports `WTSActive` here — the *locked* state is
-    /// seeded separately by [`seed_locked_state`].
-    fn seed_console_state() {
+    /// queried separately by [`query_locked_state`].
+    fn query_console_disconnected(remote: bool) -> Option<bool> {
         // SAFETY: plain WTS queries; the returned buffer is freed with `WTSFreeMemory`.
         unsafe {
             let mut session_id: u32 = 0;
             if ProcessIdToSessionId(GetCurrentProcessId(), &mut session_id).is_err() {
-                return;
+                return None;
             }
             let mut buffer = PWSTR::null();
             let mut bytes: u32 = 0;
@@ -308,31 +426,36 @@ mod platform {
                 &mut buffer,
                 &mut bytes,
             )
-            .is_ok()
+            .is_err()
             {
-                // The buffer holds one `WTS_CONNECTSTATE_CLASS` (i32); 4 = WTSDisconnected.
-                if bytes >= 4 && !buffer.is_null() {
-                    let state = *(buffer.0 as *const i32);
-                    // Via `record`, like the remote reseed: a state change caught here
-                    // (inside the registration retry) is a real transition.
-                    if state == 4 {
-                        record("pause", "console_disconnect");
-                    } else if state == 0 && unsafe { GetSystemMetrics(SM_REMOTESESSION) } != 0 {
-                        // WTSActive (0) over a Remote Desktop session describes the
-                        // *remote* session being active, not the console session
-                        // being connected: the console may still be disconnected
-                        // (fast-user-switching / remote takeover). Seeding a
-                        // resume here would clear a recorded console-disconnect
-                        // flag, and the later remote-disconnect resume would then
-                        // un-suspend rendering on a desktop nobody is watching.
-                        // Leave the console flag untouched (the remote flag,
-                        // seeded by `seed_remote_state`, carries this state).
-                    } else {
-                        record("resume", "console_disconnect");
-                    }
+                return None;
+            }
+            // The buffer holds one `WTS_CONNECTSTATE_CLASS` (i32); 4 = WTSDisconnected.
+            let result = if bytes >= 4 && !buffer.is_null() {
+                let state = *(buffer.0 as *const i32);
+                if state == 4 {
+                    Some(true)
+                } else if state == 0 && remote {
+                    // WTSActive (0) over a Remote Desktop session describes the
+                    // *remote* session being active, not the console session
+                    // being connected: the console may still be disconnected
+                    // (fast-user-switching / remote takeover). Seeding a
+                    // resume here would clear a recorded console-disconnect
+                    // flag, and the later remote-disconnect resume would then
+                    // un-suspend rendering on a desktop nobody is watching.
+                    // Leave the console flag untouched (the remote flag,
+                    // queried by `query_remote_active`, carries this state).
+                    None
+                } else {
+                    Some(false)
                 }
+            } else {
+                None
+            };
+            if !buffer.is_null() {
                 WTSFreeMemory(buffer.0 as *mut c_void);
             }
+            result
         }
     }
 
@@ -355,19 +478,19 @@ mod platform {
         fn CloseDesktop(h_desktop: *mut c_void) -> i32;
     }
 
-    /// Seeds the locked flag from `WTSSessionInfoEx` SessionFlags (the
+    /// Queries the locked flag from `WTSSessionInfoEx` SessionFlags (the
     /// direct signal: `WTS_SESSIONSTATE_LOCK` = 0 locked,
     /// `WTS_SESSIONSTATE_UNLOCK` = 1 unlocked), no desktop-open needed.
-    /// Returns `true` when a flag was read and recorded; any failure leaves
-    /// the caller to fall back to the input-desktop name check below.
-    fn seed_locked_via_session_info() -> bool {
+    /// Returns `Some(locked)` when a flag was read; any failure leaves the
+    /// caller to fall back to the input-desktop name check below.
+    fn query_locked_via_session_info() -> Option<bool> {
         use windows::Win32::System::RemoteDesktop::{WTSSessionInfoEx, WTSINFOEXW};
         // SAFETY: plain WTS query; the returned buffer is freed with
         // `WTSFreeMemory`. Level must be 1 for `WTSInfoExLevel1` to be valid.
         unsafe {
             let mut session_id: u32 = 0;
             if ProcessIdToSessionId(GetCurrentProcessId(), &mut session_id).is_err() {
-                return false;
+                return None;
             }
             let mut buffer = PWSTR::null();
             let mut bytes: u32 = 0;
@@ -380,7 +503,7 @@ mod platform {
             )
             .is_err()
             {
-                return false;
+                return None;
             }
             let decided =
                 if bytes as usize >= std::mem::size_of::<WTSINFOEXW>() && !buffer.is_null() {
@@ -389,21 +512,15 @@ mod platform {
                         // SAFETY: Level 1 read into the buffer by the query above;
                         // `WTSInfoExLevel1` is the union's only member.
                         match info.Data.WTSInfoExLevel1.SessionFlags {
-                            0 => {
-                                record("pause", "lock");
-                                true
-                            }
-                            1 => {
-                                record("resume", "lock");
-                                true
-                            }
-                            _ => false,
+                            0 => Some(true),
+                            1 => Some(false),
+                            _ => None,
                         }
                     } else {
-                        false
+                        None
                     }
                 } else {
-                    false
+                    None
                 };
             if !buffer.is_null() {
                 WTSFreeMemory(buffer.0 as *mut c_void);
@@ -412,13 +529,13 @@ mod platform {
         }
     }
 
-    /// Seeds the locked flag from this session's input desktop name. Any failure (no
-    /// desktop, unexpected name) leaves the flag untouched: the running watcher still
-    /// receives the next lock/unlock transition as a WTS event. Routed through `record`
-    /// like the other reseeds.
-    fn seed_locked_state() {
-        if seed_locked_via_session_info() {
-            return;
+    /// Queries the locked flag from this session's input desktop name. Any
+    /// failure (no desktop, unexpected name) returns `None`, leaving the
+    /// flag untouched: the running watcher still receives the next
+    /// lock/unlock transition as a WTS event.
+    fn query_locked_state() -> Option<bool> {
+        if let Some(locked) = query_locked_via_session_info() {
+            return Some(locked);
         }
         const UOI_NAME: i32 = 2;
         const DESKTOP_READOBJECTS: u32 = 0x0001;
@@ -464,13 +581,14 @@ mod platform {
                     .trim()
                     .to_ascii_lowercase();
                 if name == "winlogon" {
-                    record("pause", "lock");
+                    return Some(true);
                 } else if name == "default" {
-                    record("resume", "lock");
+                    return Some(false);
                 }
-                return;
+                return None;
             }
             tracing::debug!("power watcher: could not open the input desktop to seed lock state");
+            None
         }
     }
 
@@ -481,9 +599,7 @@ mod platform {
         // `RegisterPowerSettingNotification` only reports *changes*), so a launch
         // while the display is already off leaves `DISPLAY_ASLEEP` false until the
         // next display transition. macOS seeds it via `CGDisplayIsAsleep`.
-        seed_remote_state();
-        seed_console_state();
-        seed_locked_state();
+        seed_all_states();
     }
 
     pub fn start() {
@@ -552,9 +668,7 @@ mod platform {
                         // retries below): a connect/disconnect/lock transition
                         // landing while creation keeps failing must still be
                         // picked up instead of waiting for the next registration.
-                        seed_remote_state();
-                        seed_console_state();
-                        seed_locked_state();
+                        seed_all_states();
                         std::thread::sleep(delay);
                         delay = (delay * 2).min(std::time::Duration::from_secs(8));
                     }
@@ -606,9 +720,7 @@ mod platform {
                             }
                         };
                     }
-                    seed_remote_state();
-                    seed_console_state();
-                    seed_locked_state();
+                    seed_all_states();
                     if waited >= std::time::Duration::from_secs(60)
                         && waited < std::time::Duration::from_secs(60) + delay
                     {
@@ -654,9 +766,7 @@ mod platform {
                                 // above: transitions landing during this retry
                                 // window must not wait for the next registration
                                 // success to be picked up.
-                                seed_remote_state();
-                                seed_console_state();
-                                seed_locked_state();
+                                seed_all_states();
                                 let deadline = std::time::Instant::now() + delay;
                                 let mut msg = MSG::default();
                                 while std::time::Instant::now() < deadline {
@@ -670,9 +780,7 @@ mod platform {
                         }
                     }
                 }
-                seed_remote_state();
-                seed_console_state();
-                seed_locked_state();
+                seed_all_states();
                 let mut msg = MSG::default();
                 // GetMessageW returns -1 on error (BOOL as_bool() reads -1 as
                 // true, which would dispatch garbage forever): loop only on

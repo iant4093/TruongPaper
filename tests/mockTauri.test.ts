@@ -95,6 +95,12 @@ describe('createMockBackend (browser preview)', () => {
       ['monitor_apply_wallpaper', { monitorId: 'DISPLAY-1', source: { kind: 'photo_api' } }],
       ['playback_next', { monitorId: 'DISPLAY-1' }],
       ['steam_download_workshop_item', { urlOrId: '3000000001' }],
+      // The complete ensureNotUpdaterShutdown set also covers both Steam
+      // sign-in entry points: with VALID credentials a shut-down backend
+      // must still refuse (validation precedes the gate, so the gate error
+      // — not a validation error — is what must surface).
+      ['steam_login_qr', {}],
+      ['steam_login_credentials', { username: 'ian', password: 'secret' }],
       ['playlist_delete', { playlistId: 'demo-playlist-1' }],
     ];
     for (const [cmd, args] of gated) {
@@ -127,8 +133,13 @@ describe('createMockBackend (browser preview)', () => {
       const backend = createMockBackend((e, p) => events.push([e, p]), (fn) => { queued.push(fn); });
       const status = () => backend.handle('photo_get_status') as {
         downloadsToday: number; cachedBytes: number; rateLimitRemaining: number; isRefilling: boolean;
-        unusedQueue: Array<{ id: string }>;
+        unusedQueue: Array<{ id: string }>; currentPhotoByMonitor: Record<string, { id: string } | null>;
       };
+      // An EMPTY Photo{None} display (a 'none' source, no current photo):
+      // a flushed refill leg must not draw onto it after shutdown either —
+      // drawOnEmptyPhotoDisplays is exactly the path that could fill it.
+      backend.handle('monitor_apply_wallpaper', { monitorId: 'DISPLAY-2', source: { kind: 'none' } });
+      expect(status().currentPhotoByMonitor['DISPLAY-2'], cmd).toBeNull();
       backend.handle(cmd);
       // Scheduled, not landed (and its schedule-time status emit already fired).
       expect(queued, cmd).toHaveLength(1);
@@ -146,6 +157,8 @@ describe('createMockBackend (browser preview)', () => {
       expect(afterFlush.unusedQueue.map((p) => p.id), cmd).toEqual(beforeFlush.unusedQueue.map((p) => p.id));
       expect(afterFlush.isRefilling, cmd).toBe(false);
       expect(events.length, cmd).toBe(eventsBeforeFlush);
+      // The empty display stayed empty through the flush (no draw).
+      expect(afterFlush.currentPhotoByMonitor['DISPLAY-2'], cmd).toBeNull();
     }
   });
 
@@ -160,6 +173,10 @@ describe('createMockBackend (browser preview)', () => {
       downloadsToday: number; cachedBytes: number; rateLimitRemaining: number; isRefilling: boolean;
       unusedQueue: Array<{ id: string }>; currentPhotoByMonitor: Record<string, { id: string } | null>;
     };
+    // An empty Photo{None} display first: the flushed background refill
+    // must not draw onto it after shutdown (no draw on empty displays).
+    backend.handle('monitor_apply_wallpaper', { monitorId: 'DISPLAY-2', source: { kind: 'none' } });
+    expect(status().currentPhotoByMonitor['DISPLAY-2']).toBeNull();
     // One rotation drops the filtered (featured) queue to <=2 and schedules
     // the background refill — scheduled, not landed (still refilling).
     backend.handle('photo_rotate_next', { monitorId: 'DISPLAY-1' });
@@ -178,6 +195,7 @@ describe('createMockBackend (browser preview)', () => {
     expect(afterFlush.unusedQueue.map((p) => p.id)).toEqual(beforeFlush.unusedQueue.map((p) => p.id));
     expect(Object.fromEntries(Object.entries(afterFlush.currentPhotoByMonitor).map(([k, p]) => [k, p?.id ?? null])))
       .toEqual(Object.fromEntries(Object.entries(beforeFlush.currentPhotoByMonitor).map(([k, p]) => [k, p?.id ?? null])));
+    expect(afterFlush.currentPhotoByMonitor['DISPLAY-2']).toBeNull();
     expect(afterFlush.isRefilling).toBe(false);
     expect(events.length).toBe(eventsBeforeFlush);
   });
@@ -265,6 +283,12 @@ describe('createMockBackend (browser preview)', () => {
     // whole update is tolerated and stored sanitized (trimmed/capped).
     expect(() => backend.handle('settings_update', { settings: { nextHotkey: 'CmdOrCtrl+Alt+P' } })).not.toThrow();
     expect((backend.handle('settings_get') as { nextHotkey: string }).nextHotkey).toBe('CmdOrCtrl+Alt+P');
+    // Even pause == next (the exact stored shortcut) is tolerated in the
+    // window: duplicate detection lives in registration, which is skipped.
+    expect(() => backend.handle('settings_update', { settings: { pauseHotkey: 'CmdOrCtrl+Alt+P' } })).not.toThrow();
+    expect((backend.handle('settings_get') as { nextHotkey: string; pauseHotkey: string })).toMatchObject({
+      nextHotkey: 'CmdOrCtrl+Alt+P', pauseHotkey: 'CmdOrCtrl+Alt+P',
+    });
     expect(() => backend.handle('settings_update', { settings: { pauseHotkey: 'bogus shortcut!!' } })).not.toThrow();
     expect((backend.handle('settings_get') as { pauseHotkey: string }).pauseHotkey).toBe('bogus shortcut!!');
     // The >64-code-point length rejection is UNCONDITIONAL (it precedes the
@@ -275,12 +299,23 @@ describe('createMockBackend (browser preview)', () => {
     expect(backend.handle('settings_get')).toMatchObject({ nextHotkey: beforeLong.nextHotkey, pauseHotkey: beforeLong.pauseHotkey });
     expect(() => backend.handle('settings_update', { settings: { pauseHotkey: '\u{1F600}'.repeat(65) } })).toThrow(/too long/);
     expect(backend.handle('settings_get')).toMatchObject({ nextHotkey: beforeLong.nextHotkey, pauseHotkey: beforeLong.pauseHotkey });
+    // The 64 cap counts the RAW string: a hotkey that trims to well under
+    // 64 but is >64 raw (padding included) still rejects, storing nothing.
+    const beforeRawLong = (backend.handle('settings_get') as { nextHotkey: string; pauseHotkey: string });
+    expect(' '.repeat(60) + 'CmdOrCtrl+Alt+P').toHaveLength(75); // trimmed: 15
+    expect(() => backend.handle('settings_update', { settings: { nextHotkey: `${' '.repeat(60)}CmdOrCtrl+Alt+P` } })).toThrow(/too long/);
+    expect(backend.handle('settings_get')).toMatchObject({ nextHotkey: beforeRawLong.nextHotkey, pauseHotkey: beforeRawLong.pauseHotkey });
     // A PADDED hotkey that is in-bounds once trimmed stores TRIMMED in the
     // window (sanitized), even though registration/parse is skipped.
     expect(() => backend.handle('settings_update', { settings: { nextHotkey: '  CmdOrCtrl+Alt+P  ' } })).not.toThrow();
     expect((backend.handle('settings_get') as { nextHotkey: string }).nextHotkey).toBe('CmdOrCtrl+Alt+P');
     expect(() => backend.handle('settings_update', { settings: { pauseHotkey: '\tCmdOrCtrl+Alt+Down ' } })).not.toThrow();
     expect((backend.handle('settings_get') as { pauseHotkey: string }).pauseHotkey).toBe('CmdOrCtrl+Alt+Down');
+    // Heavily padded but RAW-in-bounds (55 chars ≤ 64) stores the trimmed
+    // form too — the trim, not the padding, is what lands.
+    expect(`${' '.repeat(40)}CmdOrCtrl+Alt+P`).toHaveLength(55);
+    expect(() => backend.handle('settings_update', { settings: { nextHotkey: `${' '.repeat(40)}CmdOrCtrl+Alt+P` } })).not.toThrow();
+    expect((backend.handle('settings_get') as { nextHotkey: string }).nextHotkey).toBe('CmdOrCtrl+Alt+P');
   });
 
   it('steam_guest_availability: a syntactically VALID but unreachable id reports unknown, never a definitive verdict', () => {
@@ -558,6 +593,29 @@ describe('createMockBackend (browser preview)', () => {
       },
     });
     expect(get().photoCaptionByMonitor).toEqual({ 'DISPLAY-1': { time: true, album: false, exif: false } });
+    // Exactly 256 code points is RETAINED (the cap is >256, not >=256);
+    // counting is by code point, so 256 astral chars (512 UTF-16 units)
+    // are retained verbatim while 257 code points are dropped — and, not
+    // being pre-filtered, bogus parts under a 257-code-point astral key
+    // still REJECT atomically.
+    const key256 = 'x'.repeat(256);
+    const astral256 = '\u{1F600}'.repeat(256);
+    expect([...astral256].length).toBe(256);
+    expect(astral256.length).toBe(512);
+    update({ photoCaptionByMonitor: { [key256]: { album: true }, [astral256]: { exif: true } } });
+    expect(get().photoCaptionByMonitor).toEqual({
+      [key256]: { time: false, album: true, exif: false },
+      [astral256]: { time: false, album: false, exif: true },
+    });
+    const beforeAstral257 = structuredClone(get());
+    expect(() => update({
+      photoCaptionByMonitor: { [astral256]: { time: true }, ['\u{1F600}'.repeat(257)]: { time: 'bogus' } as never },
+    })).toThrow(/Invalid settings/);
+    expect(structuredClone(get())).toEqual(beforeAstral257);
+    update({
+      photoCaptionByMonitor: { [astral256]: { time: true }, ['\u{1F600}'.repeat(257)]: { album: true } },
+    });
+    expect(get().photoCaptionByMonitor).toEqual({ [astral256]: { time: true, album: false, exif: false } });
     // NEL (U+0085) is Rust whitespace: a NEL-only key is whitespace-only,
     // pre-filtered BEFORE parts validation (dropped, bogus parts tolerated)
     // — the reverse of JS trim. U+FEFF is NOT Rust whitespace and not a
@@ -595,6 +653,11 @@ describe('createMockBackend (browser preview)', () => {
       ['yes'],
       [true, 'no'],
       [true, false, true, true],
+      // Seq-form holes/undefined elements: JSON would serialize them as
+      // null, which rejects — a hole must not read as a defaulted part.
+      [true, undefined],
+      [true, , true],
+      new Array(2),
     ] as never[]) {
       expect(() => update({
         photoCaptionByMonitor: { 'DISPLAY-1': { time: true }, 'DISPLAY-2': badParts },
@@ -681,7 +744,7 @@ describe('createMockBackend (browser preview)', () => {
     // canonicalize to it (alias + case + key-name variants).
     update({ nextHotkey: 'Ctrl+Alt+Right' });
     expect(get().nextHotkey).toBe('Ctrl+Alt+Right');
-    for (const dup of ['Control+Alt+Right', 'CTRL+ALT+RIGHT', 'alt+control+right', 'Control + Alt + Right']) {
+    for (const dup of ['Control+Alt+Right', 'CTRL+ALT+RIGHT', 'alt+control+right', 'Control + Alt + Right', 'Ctrl+Alt+ArrowRight', 'Control+Alt+ArrowRight', 'ctrl+alt+arrowright']) {
       expect(() => update({ pauseHotkey: dup }), dup).toThrow(/same shortcut/);
       expect(get().pauseHotkey, dup).toBe(beforePause);
       expect(get().nextHotkey, dup).toBe('Ctrl+Alt+Right');
@@ -915,7 +978,8 @@ describe('createMockBackend (browser preview)', () => {
     // when that step runs it tops {landscape, portrait} EACH to the
     // unused target of 5 — a shared-pool refill would stop at 5 total.
     const queued: Array<() => void> = [];
-    const backend = createMockBackend(() => {}, (fn) => { queued.push(fn); });
+    const events: Array<[string, unknown]> = [];
+    const backend = createMockBackend((e, p) => events.push([e, p]), (fn) => { queued.push(fn); });
     const status = () => backend.handle('photo_get_status') as {
       cachedBytes: number; downloadsToday: number; rateLimitRemaining: number; unusedQueue: Array<{ width: number | null; height: number | null }>; isRefilling: boolean;
     };
@@ -935,6 +999,10 @@ describe('createMockBackend (browser preview)', () => {
     expect(perOrientation(status().unusedQueue)).toEqual(beforePerOrientation);
     expect(status().isRefilling).toBe(true);
     expect(queued).toHaveLength(1);
+    // Capture the flush's own emissions: the normal (non-shutdown) flush
+    // must emit exactly the post-refill photo-queue://updated (the
+    // schedule-time emit happened before this point).
+    const eventsBeforeFlush = events.length;
     for (const step of queued.splice(0)) step();
     const after = status();
     expect(perOrientation(after.unusedQueue)).toEqual({ landscape: 5, portrait: 5 });
@@ -944,6 +1012,9 @@ describe('createMockBackend (browser preview)', () => {
     expect(after.unusedQueue).toHaveLength(before.unusedQueue.length + expectedDownloads);
     expect(after.isRefilling).toBe(false);
     expect(queued).toHaveLength(0);
+    const flushEvents = events.slice(eventsBeforeFlush);
+    expect(flushEvents.map(([e]) => e)).toEqual(['photo-queue://updated']);
+    expect(flushEvents[0][1]).toMatchObject({ downloadsToday: after.downloadsToday, rateLimitRemaining: after.rateLimitRemaining, isRefilling: false });
   });
 
   it('scheduled photo_retry_now tops EACH present orientation to 5 when it runs (not before)', () => {
@@ -952,7 +1023,8 @@ describe('createMockBackend (browser preview)', () => {
     // tops {landscape, portrait} EACH to 5 — a shared-pool or inline retry
     // would stop at 5 total / land before the flush.
     const queued: Array<() => void> = [];
-    const backend = createMockBackend(() => {}, (fn) => { queued.push(fn); });
+    const events: Array<[string, unknown]> = [];
+    const backend = createMockBackend((e, p) => events.push([e, p]), (fn) => { queued.push(fn); });
     const status = () => backend.handle('photo_get_status') as {
       cachedBytes: number; downloadsToday: number; rateLimitRemaining: number; unusedQueue: Array<{ width: number | null; height: number | null }>; isRefilling: boolean;
     };
@@ -971,6 +1043,7 @@ describe('createMockBackend (browser preview)', () => {
     expect(perOrientation(status().unusedQueue)).toEqual(beforePerOrientation);
     expect(status().isRefilling).toBe(true);
     expect(queued).toHaveLength(1);
+    const eventsBeforeFlush = events.length;
     for (const step of queued.splice(0)) step();
     const after = status();
     expect(perOrientation(after.unusedQueue)).toEqual({ landscape: 5, portrait: 5 });
@@ -979,6 +1052,11 @@ describe('createMockBackend (browser preview)', () => {
     expect(after.cachedBytes).toBeGreaterThan(before.cachedBytes);
     expect(after.isRefilling).toBe(false);
     expect(queued).toHaveLength(0);
+    // Normal flush emits exactly the post-refill status event, like its
+    // trigger_refill twin (schedule-time emit excluded by the slice).
+    const flushEvents = events.slice(eventsBeforeFlush);
+    expect(flushEvents.map(([e]) => e)).toEqual(['photo-queue://updated']);
+    expect(flushEvents[0][1]).toMatchObject({ downloadsToday: after.downloadsToday, rateLimitRemaining: after.rateLimitRemaining, isRefilling: false });
   });
 
   it('scheduled photo_trigger_refill with orientation skipping OFF is a SINGLE unoriented pass when it runs (not before)', () => {

@@ -262,6 +262,10 @@ export const PhotosApiView: React.FC = () => {
   // 'ready' only after photo_list_albums succeeds: an empty list from a failed soft load
   // must not be presented as "no saved albums".
   const [albumsLoadState, setAlbumsLoadState] = useState<'unknown' | 'ready' | 'failed'>('unknown');
+  // Render-mirrored load state for async mutation settles (their closures
+  // would otherwise judge by the render that started the mutation).
+  const albumsLoadStateRef = useRef(albumsLoadState);
+  albumsLoadStateRef.current = albumsLoadState;
   const [albumsRetry, setAlbumsRetry] = useState(0);
   // Sequenced against add/toggle/remove below: a load that started before a mutation
   // must not publish over it (the mutation bumps this sequence, discarding the load).
@@ -368,6 +372,22 @@ export const PhotosApiView: React.FC = () => {
     }
   };
 
+  // Album-mutation success settle: only mark the load 'ready' when it was
+  // neither discarded by this mutation's seq bump nor already failed — a
+  // success over a discarded/failed load would present a possibly-incomplete
+  // list as confirmed. Instead, reload a fresh snapshot (the load effect
+  // merges it over the store, store entries winning) so ready is earned by
+  // an actual landed snapshot rather than asserted over a discarded one.
+  const settleAlbumsAfterMutation = (loadDiscarded: boolean) => {
+    albumsLoadInFlightRef.current = false;
+    if (loadDiscarded || albumsLoadStateRef.current === 'failed') {
+      setAlbumsLoadState('failed');
+      setAlbumsRetry((n) => n + 1);
+    } else {
+      setAlbumsLoadState('ready');
+    }
+  };
+
   // Debounce cache-limit slider commits so we don't spam the backend while dragging.
   useEffect(() => {
     if (cacheDraft === null) return;
@@ -435,6 +455,12 @@ export const PhotosApiView: React.FC = () => {
       toast.info('Photos are downloading right now — try clearing the cache again in a moment.');
       return;
     }
+    // A photo action may have started while the confirm was open: recheck
+    // the synchronous pending mirror at action time too.
+    if (pendingActionsRef.current > 0) {
+      toast.info('Another photo change is in progress — try clearing the cache again in a moment.');
+      return;
+    }
     await runPhotoAction(clearPhotoCache, 'Cache cleared');
   };
   const removeSavedAlbum = async (slug: string, name: string) => {
@@ -459,7 +485,7 @@ export const PhotosApiView: React.FC = () => {
     // produced is authoritative, so mark ready instead of leaving "Loading…" —
     // and on failure mark the discarded load failed, so the Retry path shows
     // rather than a forever-loading hint.
-    if (ok) { albumsLoadInFlightRef.current = false; setAlbumsLoadState('ready'); }
+    if (ok) settleAlbumsAfterMutation(loadDiscarded);
     else if (loadDiscarded) { albumsLoadInFlightRef.current = false; setAlbumsLoadState('failed'); }
   };
 
@@ -483,9 +509,8 @@ export const PhotosApiView: React.FC = () => {
     try {
       const saved = await addAlbum(parsed.albumSlug);
       tombstonedAlbumsRef.current.delete(saved.albumSlug);
-      albumsLoadInFlightRef.current = false;
       setAlbumMsg(null);
-      setAlbumsLoadState('ready');
+      settleAlbumsAfterMutation(loadDiscarded);
       toast.success(`Saved “${saved.displayName}”`);
       // Clear only the text that was submitted; text typed during the flight stays.
       setAlbumInput((current) => (current === submittedInput ? '' : current));
@@ -627,7 +652,8 @@ export const PhotosApiView: React.FC = () => {
         )}
         <div className="settings-field" style={{ marginTop: 12 }}>
           <span>Change photo every</span>
-          <Dropdown<number> label="Change photo every" value={rotationSeconds}
+          <Dropdown<number> label="Change photo every" value={settings === null ? -1 : rotationSeconds}
+            placeholder={settings === null ? 'Loading settings…' : undefined} disabled={settings === null}
             options={rotationOptions}
             onChange={(rotationIntervalSeconds) => void runPhotoAction(() => updateSettings({ rotationIntervalSeconds }), 'Saved')} />
           <span className="view-subtitle">At least every 5 minutes. Playlists keep their own timer.</span>
@@ -635,7 +661,8 @@ export const PhotosApiView: React.FC = () => {
         <PhotoTransitionControls />
         <div className="settings-field" style={{ marginTop: 12 }}>
           <span>Photo fit</span>
-          <Dropdown<FitMode> label="Photo fit" value={fitMode}
+          <Dropdown<FitMode> label="Photo fit" value={settings === null ? ('__loading_settings__' as FitMode) : fitMode}
+            placeholder={settings === null ? 'Loading settings…' : undefined} disabled={settings === null}
             options={(Object.keys(FIT_MODE_LABEL) as FitMode[]).map((k) => [k, FIT_MODE_LABEL[k]] as const)}
             onChange={(defaultFitMode) => void runPhotoAction(() => updateSettings({ defaultFitMode }), 'Saved')} />
           <span className="view-subtitle">{FIT_MODE_HINT[fitMode]}</span>
@@ -644,6 +671,7 @@ export const PhotosApiView: React.FC = () => {
           <ToggleRow
             label="Match display orientation"
             checked={settings?.skipMismatchedOrientation ?? true}
+            disabled={settings === null}
             onChange={(next) => void runPhotoAction(() => updateSettings({ skipMismatchedOrientation: next }))}
           />
         </div>
@@ -698,8 +726,7 @@ export const PhotosApiView: React.FC = () => {
                       try {
                         const saved = await addAlbum(album.slug, album.title);
                         tombstonedAlbumsRef.current.delete(saved.albumSlug);
-                        albumsLoadInFlightRef.current = false;
-                        setAlbumsLoadState('ready');
+                        settleAlbumsAfterMutation(loadDiscarded);
                       } catch (err) {
                         if (loadDiscarded) { albumsLoadInFlightRef.current = false; setAlbumsLoadState('failed'); }
                         throw err;
@@ -747,7 +774,7 @@ export const PhotosApiView: React.FC = () => {
                   const loadDiscarded = albumsLoadInFlightRef.current;
                   albumsSeq.current += 1;
                   void runPhotoAction(() => toggleAlbum(album.albumSlug, e.target.checked)).then((ok) => {
-                    if (ok) { albumsLoadInFlightRef.current = false; setAlbumsLoadState('ready'); }
+                    if (ok) settleAlbumsAfterMutation(loadDiscarded);
                     else if (loadDiscarded) { albumsLoadInFlightRef.current = false; setAlbumsLoadState('failed'); }
                   });
                 }} />
@@ -806,7 +833,7 @@ export const PhotosApiView: React.FC = () => {
                 <button
                   type="button"
                   className="button button-primary"
-                  disabled={photoActionPending || !activeMonitorId}
+                  disabled={photoActionPending || !activeMonitorId || !onPhotos}
                   onClick={() => void runPhotoAction(() => rotateNextPhoto(activeMonitorId))}
                 >
                   <SkipForward size={12} /> Show next
@@ -883,7 +910,8 @@ export const PhotosApiView: React.FC = () => {
 
         <div className="settings-field" style={{ marginTop: 14 }}>
           <span>New photos</span>
-          <Dropdown<number> label="New photos" value={downloadsPerDay}
+          <Dropdown<number> label="New photos" value={settings === null ? -1 : downloadsPerDay}
+            placeholder={settings === null ? 'Loading settings…' : undefined} disabled={settings === null}
             options={downloadsOptions}
             onChange={(photoDownloadsPerDay) => void runPhotoAction(() => updateSettings({ photoDownloadsPerDay }), 'Saved')} />
           <span className="view-subtitle">
@@ -901,6 +929,7 @@ export const PhotosApiView: React.FC = () => {
             label="Repeat photos after all are shown"
             description="New downloads can include photos you have seen."
             checked={settings?.exhaustionAutoReset ?? true}
+            disabled={settings === null}
             onChange={(next) => void runPhotoAction(() => updateSettings({ exhaustionAutoReset: next }))}
           />
         </div>
@@ -910,7 +939,7 @@ export const PhotosApiView: React.FC = () => {
         </div>
 
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          <button type="button" className="button button-primary" disabled={photoStatus?.isRefilling} onClick={() => void runPhotoAction(async () => {
+          <button type="button" className="button button-primary" disabled={photoStatus?.isRefilling || photoActionPending} onClick={() => void runPhotoAction(async () => {
             const before = useAppStore.getState().photoStatus?.downloadsToday ?? 0;
             await triggerPhotoRefill();
             const after = useAppStore.getState().photoStatus;
@@ -921,10 +950,10 @@ export const PhotosApiView: React.FC = () => {
           })}>
             <RefreshCw size={14} /> {photoStatus?.isRefilling ? 'Downloading…' : 'Get new photos'}
           </button>
-          <button type="button" className="button" disabled={photoStatus?.isRefilling} onClick={() => void clearCache()}>
+          <button type="button" className="button" disabled={photoStatus?.isRefilling || photoActionPending} onClick={() => void clearCache()}>
             <Trash2 size={14} /> Clear cache
           </button>
-          <button type="button" className="button" disabled={photoStatus?.isRefilling} onClick={() => void runPhotoAction(() => resetPhotoHistory(), 'History cleared — photos you have seen can show again. Hidden photos stay hidden.')}>
+          <button type="button" className="button" disabled={photoStatus?.isRefilling || photoActionPending} onClick={() => void runPhotoAction(() => resetPhotoHistory(), 'History cleared — photos you have seen can show again. Hidden photos stay hidden.')}>
             <History size={14} /> Clear watch history
           </button>
         </div>

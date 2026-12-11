@@ -833,9 +833,16 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 }
                 "input" | "keygen" | "textarea" | "select" => {
                     // In-select starters: input/textarea/keygen pop through
-                    // the open select, and a fresh select replaces it; the
-                    // token is then reprocessed with no stale select open.
-                    foreign_html_close_in_segment(open, depths, depth, "select");
+                    // the open select, then the token itself is inserted.
+                    // A second `select` start tag pops the open select and
+                    // is NOT re-inserted (the in-body select clause inserts
+                    // only in its otherwise branch, when no select is in
+                    // scope) — signalled by returning false, like the
+                    // second-`form` ignore above.
+                    let popped = foreign_html_close_in_segment(open, depths, depth, "select");
+                    if eff == "select" && popped {
+                        return false;
+                    }
                 }
                 "button" => {
                     foreign_html_close_in_segment(open, depths, depth, "p");
@@ -1150,7 +1157,18 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         // (never latches, never inserted). Foreign-content tokens that
         // are processed as foreign elements do not touch it.
         let mut frameset_ok = true;
+        // Whether the body element has been inserted (implicitly or by an
+        // explicit `<body>` token): the frameset-ok flag resets to "ok"
+        // when the body element is inserted IMPLICITLY (the first
+        // in-body token that is not head content / a frameset), so a
+        // not-ok set by a head-mode token (e.g. `template`) does not carry
+        // past implicit body creation.
+        let mut body_inserted = false;
         let mut in_cdata = false;
+        // Consecutive `]` run length (capped at 2) inside a CDATA section:
+        // the section-end state machine (`]]>` closes only after at least
+        // two consecutive brackets), not a substring search.
+        let mut cdata_brackets = 0usize;
         let mut in_tag = false;
         let mut tag_closing = false;
         let mut tag_name = String::new();
@@ -1278,12 +1296,24 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             if in_cdata {
                 // Foreign-content CDATA (`<![CDATA[ … ]]>` in SVG/MathML): the
                 // contents are character data, so a spelled-out script tag or
-                // marker inside is never markup.
-                if window.starts_with(b"]]>") {
-                    in_cdata = false;
-                    i += 3;
-                } else {
-                    i += 1;
+                // marker inside is never markup. Section-end state machine:
+                // a run of at least two `]` followed by `>` closes (`]]]>`
+                // closes at the `>` with the extra bracket as data; a single
+                // `]` or a `]` run followed by data does not).
+                match lower_bytes[i] {
+                    b']' => {
+                        cdata_brackets = (cdata_brackets + 1).min(2);
+                        i += 1;
+                    }
+                    b'>' if cdata_brackets >= 2 => {
+                        in_cdata = false;
+                        cdata_brackets = 0;
+                        i += 1;
+                    }
+                    _ => {
+                        cdata_brackets = 0;
+                        i += 1;
+                    }
                 }
                 continue;
             }
@@ -1442,6 +1472,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                             .is_some_and(|s| s.starts_with(b"<![CDATA["))
                     {
                         in_cdata = true;
+                        cdata_brackets = 0;
                         i += 9;
                         continue;
                     }
@@ -1741,11 +1772,23 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                                 }
                                             }
                                         }
-                                    } else if tname == "template"
-                                        && template_depth > 1
-                                        && foreign_stack.is_empty()
-                                    {
-                                        template_depth -= 1;
+                                    } else if tname == "template" && template_depth > 1 {
+                                        // Nested `</template>` decrements the
+                                        // depth even with foreign content open
+                                        // inside the inner template — unless a
+                                        // FOREIGN `template` element above the
+                                        // outer base matches first, closing only
+                                        // itself (mirror of the depth-1 walk).
+                                        let base =
+                                            template_foreign_base.min(foreign_elem_stack.len());
+                                        if let Some(pos) = foreign_elem_stack[base..]
+                                            .iter()
+                                            .rposition(|(n, _, _)| n == "template")
+                                        {
+                                            foreign_elem_stack.truncate(base + pos);
+                                        } else {
+                                            template_depth -= 1;
+                                        }
                                     } else if !foreign_stack.is_empty() {
                                         // End-tag rules (mirrors the main
                                         // scanner): `</br>`/`</p>` are
@@ -1840,18 +1883,23 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                         // walking the open-element stack top-down, a FOREIGN
                         // element named `template` opened inside this
                         // template matches first and closes only itself (the
-                        // HTML template stays open — text-consume here);
+                        // HTML template stays open — pop it and stay in the
+                        // template);
                         // otherwise the walk reaches the HTML template
                         // element and the token goes to the in-template
                         // rules: fall through to the generic raw-end
                         // handling below, closing the template AND every
                         // foreign element opened inside it.
-                        let blocked = foreign_elem_stack
-                            [template_foreign_base.min(foreign_elem_stack.len())..]
+                        let base = template_foreign_base.min(foreign_elem_stack.len());
+                        if let Some(pos) = foreign_elem_stack[base..]
                             .iter()
-                            .any(|(n, _, _)| n == "template");
-                        if blocked {
-                            i += 1;
+                            .rposition(|(n, _, _)| n == "template")
+                        {
+                            // Pop the matched FOREIGN template element (and
+                            // anything above it): the HTML template stays
+                            // open, and the end tag is consumed as a tag.
+                            foreign_elem_stack.truncate(base + pos);
+                            i = skip_tag_tail(i + raw_end.len());
                             continue;
                         }
                         foreign_elem_stack.truncate(template_foreign_base);
@@ -2060,10 +2108,12 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                 }
                             }
                         }
-                    } else if (tag_name == "svg" || tag_name == "math")
-                        && !self_closing
-                        && !in_select_now
-                    {
+                    } else if (tag_name == "svg" || tag_name == "math") && !self_closing {
+                        // A foreign svg/math start tag stays foreign even
+                        // in-select: processed as HTML content (current
+                        // node is the HTML select), the in-body svg/math
+                        // rules insert a genuine foreign element — the
+                        // in-select ignore list does not apply to it.
                         // Per-element entries: EVERY svg/math start tag
                         // pushes (also nested inside foreign content), so
                         // an inner `</svg>` pops only the inner element
@@ -2107,9 +2157,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                         // point): the HTML solidus-ignored rule below
                         // does not apply to foreign-root elements, so it
                         // must never fall through into the HTML-inserted
-                        // bookkeeping and stay open there. An svg/math
-                        // start tag in in-select mode is likewise ignored
-                        // outright (no foreign root is pushed).
+                        // bookkeeping and stay open there.
                     } else if was_foreign {
                         // Conditional font breakout: `<font>` breaks out
                         // only with a color/face/size attribute present.
@@ -2238,11 +2286,43 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                 .any(|(n, _)| matches!(n.as_str(), "color" | "face" | "size"))
                             || BREAKOUT_TAGS.contains(&tag_name.as_str()));
                     let processed_as_html = !tag_closing && (current_is_html || breakout_now);
+                    // Implicit body insertion resets frameset-ok to "ok":
+                    // the first in-body token that is not head content (and
+                    // not the frameset token itself, which consults the
+                    // flag first) inserts the body element implicitly and
+                    // restores "ok" before its own setter (if any) runs.
+                    // An explicit `<body>` token marks insertion WITHOUT
+                    // the reset (its setter below sets "not ok").
+                    if processed_as_html && !body_inserted {
+                        let head_content_tag = matches!(
+                            tag_name.as_str(),
+                            "html"
+                                | "head"
+                                | "base"
+                                | "basefont"
+                                | "bgsound"
+                                | "link"
+                                | "meta"
+                                | "title"
+                                | "noscript"
+                                | "noframes"
+                                | "script"
+                                | "style"
+                                | "template"
+                        );
+                        if tag_name == "body" {
+                            body_inserted = true;
+                        } else if tag_name != "frameset" && !head_content_tag {
+                            frameset_ok = true;
+                            body_inserted = true;
+                        }
+                    }
                     if processed_as_html && frameset_ok && tag_name == "frameset" {
                         // Bounded frameset-context latch (see the variable
                         // declaration): script tags from here on are ignored
                         // tokens, in frameset and in after-frameset alike.
                         frameset_context = true;
+                        body_inserted = true;
                     }
                     // Frameset-ok setters are ENUMERATED by the in-body
                     // rules (plus template's in-head rule): only these
@@ -2288,8 +2368,16 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                             | "iframe"
                             | "select"
                     ) || input_sets_frameset_ok;
+                    // A foreign `</br>` end-tag breakout (plain foreign
+                    // current node) is reprocessed as a `br` start tag in
+                    // body and sets the flag even when the breakout pops
+                    // every foreign element (after which the recomputed
+                    // current node is no longer HTML).
                     if (processed_as_html && frameset_ok_setter)
-                        || (tag_closing && tag_name == "br" && current_is_html)
+                        || (tag_closing
+                            && tag_name == "br"
+                            && (current_is_html
+                                || (was_foreign && !below_html && !at_integration_point)))
                     {
                         frameset_ok = false;
                     }
@@ -2348,6 +2436,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                     .is_some_and(|s| s.starts_with(b"<![CDATA["))
             {
                 in_cdata = true;
+                cdata_brackets = 0;
                 i += 9;
                 continue;
             }
@@ -2375,6 +2464,13 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 if closing {
                     j += 1;
                 }
+                // `</>` is dropped outright (tokenizer end-tag-open state
+                // on `>`: the whole sequence is ignored): it is not a text
+                // character and must not touch frameset-ok.
+                if closing && lower_bytes.get(j) == Some(&b'>') {
+                    i = j + 1;
+                    continue;
+                }
                 // `</` + non-letter (other than `>`) is a bogus comment to
                 // the first `>` (tokenizer end-tag-open state): a `<script`
                 // spelled inside it is comment text, not markup.
@@ -2396,7 +2492,11 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                     // A `<` that opens no tag is a (non-whitespace) text
                     // character: in-body (and foreign-content) character
                     // rules set frameset-ok "not ok" for it wherever this
-                    // data-state text occurs.
+                    // data-state text occurs (after the implicit-body
+                    // reset when it is the first such token).
+                    // Implicit-body reset, immediately superseded by this
+                    // character token's own not-ok setting.
+                    body_inserted = true;
                     frameset_ok = false;
                     i += 1;
                     continue;
@@ -2417,10 +2517,33 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 i = j;
                 continue;
             }
+            // Character references decode to character tokens before the
+            // insertion-mode character rules: a reference decoding to
+            // ASCII whitespace (`&#32;`, `&Tab;`, …) is whitespace TEXT
+            // and does not touch frameset-ok; any other decoded
+            // character sets it "not ok" (the reference is consumed as
+            // one token, so a decoded `<` never reopens markup).
+            if lower_bytes[i] == b'&' {
+                if let Some((ch, next)) = decode_char_ref_at(html.as_bytes(), i) {
+                    if matches!(ch, ' ' | '\t' | '\n' | '\x0C' | '\r') {
+                        i = next;
+                        continue;
+                    }
+                    // Implicit-body reset, immediately superseded by this
+                    // character token's own not-ok setting.
+                    body_inserted = true;
+                    frameset_ok = false;
+                    i = next;
+                    continue;
+                }
+            }
             // Body/foreign text rule: ASCII-whitespace characters do not
             // touch frameset-ok; any other character token sets it "not
             // ok" (in-body and foreign-content rules alike).
             if !matches!(lower_bytes[i], b' ' | b'\t' | b'\n' | 0x0C | b'\r') {
+                // Implicit-body reset, immediately superseded by this
+                // character token's own not-ok setting.
+                body_inserted = true;
                 frameset_ok = false;
             }
             i += 1;
@@ -3006,6 +3129,11 @@ mod tests {
             // Double-escaped script data inside a template: the inner
             // `</script>` only drops back to single-escaped.
             "<template><script><!--<script></script><script id=\"valve-ssr-data\">{}</script>--></script></template>",
+            // In-select (foreign): an `svg` start tag inside an HTML
+            // select stays foreign (inserted as a genuine SVG element by
+            // the in-body svg rules), so the script token inside it is a
+            // foreign element's content, never an HTML marker carrier.
+            "<svg><foreignObject><select><svg><script id=\"valve-ssr-data\">{}</script></svg></select></foreignObject></svg>",
             // `</svg>` is ignored while an HTML element inserted AT an
             // integration point (`div` inside `foreignObject` here) is the
             // current node: the marker script below it is still inside
@@ -3048,12 +3176,20 @@ mod tests {
             // encoding) is a genuine SVG element, so `desc` below it is an
             // HTML integration point and the script is HTML.
             format!("<math><annotation-xml><svg><desc>{real}</desc></svg></annotation-xml></math>"),
-            // In-select (foreign): an `svg` start tag inside an HTML
-            // select is ignored, so the script token stays in-select HTML.
-            format!("<svg><foreignObject><select><svg>{real}</svg></select></foreignObject></svg>"),
             // `</template>` inside foreign content walks to the HTML
             // template element and closes it (and the svg inside it).
             format!("<template><svg></template>{real}"),
+            // Depth-1 `</template>` pops the matched FOREIGN template
+            // element only; the outer `</template>` then closes the HTML
+            // template and the real marker counts.
+            format!("<template><svg><template></template></svg></template>{real}"),
+            // Nested `</template>` at depth > 1 decrements even with
+            // foreign content open inside the inner template.
+            format!("<template><template><svg></template></svg></template>{real}"),
+            // Foreign `</br>` breakout sets frameset-ok "not ok" even
+            // though it pops every foreign element, so the frameset
+            // token is ignored and the marker inside it still counts.
+            format!("<svg></br><frameset>{real}</frameset>"),
         ] {
             let page = parse_browse_page(&positive)
                 .unwrap_or_else(|e| panic!("positive case {positive:?} rejected: {e}"));
@@ -3076,6 +3212,31 @@ mod tests {
             parse_browse_page(&div_framed).is_err(),
             "frameset after a non-setter tag must latch frameset context"
         );
+        // Implicit body insertion resets frameset-ok to "ok": `template`
+        // (head content) sets it "not ok", but the following `div`
+        // inserts the body implicitly (and does not itself set the
+        // flag), so the frameset token latches again.
+        let implicit_body = format!("<template></template><div></div><frameset>{real}</frameset>");
+        assert!(
+            parse_browse_page(&implicit_body).is_err(),
+            "implicit body creation must reset frameset-ok before the frameset token"
+        );
+        // `</>` is dropped outright (not text): it must not set
+        // frameset-ok "not ok", so the frameset token still latches.
+        let dropped_end = format!("</><frameset>{real}</frameset>");
+        assert!(
+            parse_browse_page(&dropped_end).is_err(),
+            "</> must be dropped without touching frameset-ok"
+        );
+        // Whitespace character references are whitespace text: they do
+        // not set frameset-ok "not ok", so the frameset token latches.
+        for ws_ref in ["&#32;", "&#x9;", "&Tab;"] {
+            let ws_framed = format!("{ws_ref}<frameset>{real}</frameset>");
+            assert!(
+                parse_browse_page(&ws_framed).is_err(),
+                "whitespace char-ref {ws_ref} must not clear frameset-ok"
+            );
+        }
         // Mismatched-quote decoy: the forward scanner merges the decoy tag
         // and the real opener into one tag (the decoy's quoted id value
         // only closes at the real tag's opening quote), so the real marker

@@ -286,37 +286,63 @@ fn apply_selected_monitor(monitor_id: Option<String>, seq: Option<u64>) -> bool 
 /// Parses an `ui://selected-monitor` payload.
 #[allow(dead_code)] // exercised by tests; production goes through `apply_selected_payload`
 fn parse_selected_payload(payload: &str) -> Option<String> {
-    parse_selected_payload_with_seq(payload).0
+    parse_selected_payload_with_seq(payload).and_then(|(monitor_id, _seq)| monitor_id)
+}
+
+/// Strict `seq` token parse, mirroring the frontend listener
+/// (`Number.isSafeInteger` + non-negative): only a finite JSON number with
+/// an integral value in `0..=i64::MAX` is a token. Anything else present
+/// (non-number, float fraction, negative, or above the sane bound) is
+/// invalid — a huge token here would otherwise be recorded and block
+/// every legitimate `Date.now()`-based frontend token forever.
+fn strict_selected_seq(value: &serde_json::Value) -> Option<u64> {
+    let number = value.as_number()?;
+    if let Some(u) = number.as_u64() {
+        return (u <= i64::MAX as u64).then_some(u);
+    }
+    let f = number.as_f64()?;
+    if f.is_finite() && f.fract() == 0.0 && f >= 0.0 && f <= i64::MAX as f64 {
+        Some(f as u64)
+    } else {
+        None
+    }
 }
 
 /// Parses an `ui://selected-monitor` payload into `(monitorId, seq)`.
-fn parse_selected_payload_with_seq(payload: &str) -> (Option<String>, Option<u64>) {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(payload) else {
-        return (None, None);
-    };
+/// `None` is an invalid payload to ignore entirely: unparseable, or a
+/// `seq` that is present but not a strict token (see
+/// [`strict_selected_seq`]) — a present-but-invalid seq must never
+/// degrade to the token-less path, which would apply unconditionally.
+/// An *absent* `seq` stays token-less (legacy emitters).
+fn parse_selected_payload_with_seq(payload: &str) -> Option<(Option<String>, Option<u64>)> {
+    let value = serde_json::from_str::<serde_json::Value>(payload).ok()?;
     let monitor_id = value
         .get("monitorId")
         .and_then(|v| v.as_str())
         .map(str::to_string);
-    let seq = value.get("seq").and_then(|v| v.as_u64()).or_else(|| {
-        value
-            .get("seq")
-            .and_then(|v| v.as_i64())
-            .map(|v| v.max(0) as u64)
-    });
-    (monitor_id, seq)
+    let seq = match value.get("seq") {
+        None => None,
+        Some(v) => Some(strict_selected_seq(v)?),
+    };
+    Some((monitor_id, seq))
 }
 
 /// Parses and applies one `ui://selected-monitor` payload (see
 /// [`apply_selected_monitor`] for the seq-token rule). Returns whether a
 /// selection was applied (and so should be persisted by the listener).
-/// Invalid payloads — unparseable, or a missing/empty/blank `monitorId` —
-/// are ignored entirely: no clear of the current selection, no `seq`
-/// record (a garbage token must not block a later legitimate equal-seq
-/// event), and no persist.
+/// Invalid payloads — unparseable, a present-but-invalid `seq`, or a
+/// missing/empty/blank/whitespace-padded `monitorId` — are ignored
+/// entirely: no clear of the current selection, no `seq` record (a
+/// garbage token must not block a later legitimate equal-seq event), and
+/// no persist. A padded id names no real monitor, so it is garbage too,
+/// not a selection to store verbatim.
 fn apply_selected_payload(payload: &str) -> bool {
-    let (monitor_id, seq) = parse_selected_payload_with_seq(payload);
-    let Some(monitor_id) = monitor_id.filter(|id| !id.trim().is_empty()) else {
+    let Some((monitor_id, seq)) = parse_selected_payload_with_seq(payload) else {
+        return false;
+    };
+    let Some(monitor_id) =
+        monitor_id.filter(|id| !id.trim().is_empty() && id.trim() == id.as_str())
+    else {
         return false;
     };
     apply_selected_monitor(Some(monitor_id), seq)
@@ -1424,6 +1450,17 @@ mod tests {
             r#"{"monitorId":"  ","seq":101}"#,
             r#"{"monitorId":123,"seq":102}"#,
             r#"{"monitorId":null,"seq":103}"#,
+            // Whitespace-padded ids name no monitor: ignored entirely.
+            r#"{"monitorId":" M-PADDED ","seq":104}"#,
+            r#"{"monitorId":" M-PADDED","seq":105}"#,
+            // Present-but-invalid seq tokens are rejected like the
+            // frontend, never degraded to token-less: negative,
+            // fractional, non-number, null, and above the sane bound.
+            r#"{"monitorId":"M-X","seq":-1}"#,
+            r#"{"monitorId":"M-X","seq":1.5}"#,
+            r#"{"monitorId":"M-X","seq":"106"}"#,
+            r#"{"monitorId":"M-X","seq":null}"#,
+            r#"{"monitorId":"M-X","seq":18446744073709551615}"#,
         ] {
             assert!(!apply_selected_payload(garbage), "{garbage} must not apply");
             assert_eq!(

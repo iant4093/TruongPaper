@@ -753,6 +753,26 @@ impl EffectChainPlan {
                 if plan.fbos.iter().any(|f| f.id == id) {
                     continue;
                 }
+                // Unknown formats fall back to rgba8888 in
+                // `fbo_texture_format` (with only a log line there):
+                // record the guess in the plan's warnings like every
+                // other skipped/guessed piece of content.
+                let fmt_norm = fbo.format.trim().to_ascii_lowercase();
+                if !matches!(
+                    fmt_norm.as_str(),
+                    "" | "rgba8888"
+                        | "rgba_backbuffer"
+                        | "rgba16161616f"
+                        | "r16f"
+                        | "rg1616f"
+                        | "r8"
+                        | "rg88"
+                ) {
+                    plan.warn(format!(
+                        "unknown fbo format '{}', using rgba8888",
+                        fbo.format.trim()
+                    ));
+                }
                 plan.fbos.push(FboDesc {
                     id,
                     width: w,
@@ -1106,7 +1126,16 @@ impl EffectChainPlan {
             .kind
             .material()
             .and_then(|m| m.passes.first())
-            .map(|p| BlendMode::parse(&p.blending))
+            .map(|p| match BlendMode::try_parse(&p.blending) {
+                Some(b) => b,
+                None => {
+                    plan.warn(format!(
+                        "unknown material blending '{}', using normal",
+                        p.blending.trim()
+                    ));
+                    BlendMode::Normal
+                }
+            })
             .unwrap_or_default();
         plan.steps.push(EffectStep::Composite {
             source: current,

@@ -174,15 +174,56 @@ fn marker_key_suffix<'a>(key: &'a str, marker: &str) -> Option<(&'a str, &'a str
     Some(key.split_at(at + needle.len()))
 }
 
+/// Lexically normalizes a dir spelling: separators unified to `\` (via the
+/// verbatim strip), repeated separators collapsed, and `.`/`..` components
+/// resolved against the preceding components without touching the
+/// filesystem (no symlink resolution). Absolute paths drop `..` at their
+/// root; relative paths keep leading `..` components. A drive prefix
+/// (`C:`) and a UNC prefix (`\\server\share`) are preserved, and `..` never
+/// pops the drive or the UNC server/share pair.
+fn lexical_normalize_dir(value: &str) -> String {
+    let unified = strip_verbatim_prefix(value);
+    let trimmed = unified.trim_end_matches(['\\', '/']);
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let (prefix, rest, min_depth): (String, &str, usize) =
+        if let Some(after) = trimmed.strip_prefix(r"\\") {
+            // UNC: `\\server\share\...` — the first two components are the root.
+            (r"\\".to_string(), after, 2)
+        } else if trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':' {
+            let (drive, after) = trimmed.split_at(2);
+            (format!("{drive}\\"), after, 0)
+        } else if trimmed.starts_with('\\') {
+            ("\\".to_string(), trimmed, 0)
+        } else {
+            (String::new(), trimmed, 0)
+        };
+    let absolute = !prefix.is_empty();
+    let mut components: Vec<&str> = Vec::new();
+    for part in rest.split('\\') {
+        match part {
+            "" | "." => continue,
+            ".." => {
+                let last_is_normal = components.last().is_some_and(|last| *last != "..");
+                if components.len() > min_depth && last_is_normal {
+                    components.pop();
+                } else if !absolute {
+                    components.push("..");
+                }
+                // At (or above) an absolute root: drop the `..`.
+            }
+            normal => components.push(normal),
+        }
+    }
+    format!("{prefix}{}", components.join("\\"))
+}
+
 /// Whether two embedded dir suffixes denote the same folder under any
-/// spelling (verbatim prefix, separator style, trailing separator, case).
+/// spelling (verbatim prefix, separator style, repeated separators,
+/// `.`/`..` components, trailing separator, case).
 fn same_dir_suffix(a: &str, b: &str) -> bool {
-    let norm = |s: &str| {
-        strip_verbatim_prefix(s)
-            .trim_end_matches(['\\', '/'])
-            .to_string()
-    };
-    eq_ignore_case_unicode(&norm(a), &norm(b))
+    eq_ignore_case_unicode(&lexical_normalize_dir(a), &lexical_normalize_dir(b))
 }
 
 /// The final value when `candidate` (the value being renamed, or an
@@ -273,38 +314,170 @@ fn path_gone_or_dangling_symlink(path: &Path) -> bool {
     }
 }
 
+#[allow(dead_code)]
 fn files_identical(a: &Path, b: &Path) -> bool {
+    identical_identity(a, b).is_some()
+}
+
+/// Identity of a verified regular file, captured from its opened handle:
+/// `(dev, ino)` on Unix; `(volume, file index, len, modified)` on Windows
+/// (file-index fields where the volume exposes them); `(len, modified)`
+/// elsewhere.
+#[cfg(unix)]
+type VerifiedFileIdentity = (u64, u64);
+#[cfg(windows)]
+type VerifiedFileIdentity = (Option<u32>, Option<u64>, u64, Option<std::time::SystemTime>);
+#[cfg(not(any(unix, windows)))]
+type VerifiedFileIdentity = (u64, Option<std::time::SystemTime>);
+
+fn verified_identity(metadata: &std::fs::Metadata) -> VerifiedFileIdentity {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (metadata.dev(), metadata.ino())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        (
+            metadata.volume_serial_number(),
+            metadata.file_index(),
+            metadata.len(),
+            metadata.modified().ok(),
+        )
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        (metadata.len(), metadata.modified().ok())
+    }
+}
+
+/// Removes `path` only while it is still the file `expected` describes.
+///
+/// Unix (macOS/Linux): unlink through the opened parent directory handle
+/// (`unlinkat` on its dirfd) after re-opening the name through that dirfd
+/// no-follow and matching its identity — a parent-path swap cannot redirect
+/// the unlink, and a name swap since verification fails the identity check
+/// instead of deleting the wrong file. Other platforms have no
+/// unlink-by-handle: identity is re-verified immediately before
+/// `remove_file`, leaving a residual race (a swap in the same parent dir
+/// between the verify and the path-based removal) that Windows cannot
+/// close with its path-based delete.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn remove_verified_file(path: &Path, expected: VerifiedFileIdentity) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    extern "C" {
+        fn openat(
+            dirfd: std::ffi::c_int,
+            pathname: *const std::ffi::c_char,
+            flags: std::ffi::c_int,
+            ...
+        ) -> std::ffi::c_int;
+        fn unlinkat(
+            dirfd: std::ffi::c_int,
+            pathname: *const std::ffi::c_char,
+            flags: std::ffi::c_int,
+        ) -> std::ffi::c_int;
+    }
+    #[cfg(target_os = "macos")]
+    const O_NOFOLLOW: std::ffi::c_int = 0x0100;
+    #[cfg(target_os = "macos")]
+    const O_CLOEXEC: std::ffi::c_int = 0x0100_0000;
+    #[cfg(target_os = "macos")]
+    const O_DIRECTORY: std::ffi::c_int = 0x0010_0000;
+    #[cfg(target_os = "linux")]
+    const O_NOFOLLOW: std::ffi::c_int = 0x2_0000;
+    #[cfg(target_os = "linux")]
+    const O_CLOEXEC: std::ffi::c_int = 0x8_0000;
+    #[cfg(target_os = "linux")]
+    const O_DIRECTORY: std::ffi::c_int = 0x1_0000;
+    const O_RDONLY: std::ffi::c_int = 0;
+
+    let parent = path
+        .parent()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no parent"))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no file name"))?;
+    let name_c = std::ffi::CString::new(name.as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in name"))?;
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        .open(parent)?;
+    let dirfd = dir.as_raw_fd();
+    // SAFETY: plain openat/unlinkat on a NUL-terminated name relative to the
+    // opened parent dirfd; the opened fd is wrapped in a File immediately.
+    unsafe {
+        let fd = openat(dirfd, name_c.as_ptr(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let opened = std::fs::File::from_raw_fd(fd);
+        let current = opened.metadata()?;
+        if !current.is_file() || verified_identity(&current) != expected {
+            return Err(std::io::Error::other(
+                "file identity changed before verified removal",
+            ));
+        }
+        drop(opened);
+        if unlinkat(dirfd, name_c.as_ptr(), 0) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn remove_verified_file(path: &Path, expected: VerifiedFileIdentity) -> std::io::Result<()> {
+    // Verify identity immediately before the path-based removal (see the
+    // residual note on the Unix variant).
+    let opened = open_no_follow(path)?;
+    let current = opened.metadata()?;
+    if !current.is_file() || verified_identity(&current) != expected {
+        return Err(std::io::Error::other(
+            "file identity changed before verified removal",
+        ));
+    }
+    drop(opened);
+    std::fs::remove_file(path)
+}
+
+fn identical_identity(a: &Path, b: &Path) -> Option<VerifiedFileIdentity> {
     use std::io::Read;
     // `symlink_metadata`, never following links: a symlinked input is not
     // the regular file it points at, and comparing through a swap-in link
     // could bless (and delete) the wrong copy.
     let (Ok(ma), Ok(mb)) = (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) else {
-        return false;
+        return None;
     };
     if ma.file_type().is_symlink() || mb.file_type().is_symlink() {
-        return false;
+        return None;
     }
     if !ma.is_file() || !mb.is_file() || ma.len() != mb.len() {
-        return false;
+        return None;
     }
     // Open (no-follow where available), then fstat the *opened handles* and
     // require their identities to still match the path stats above: comparing
     // bytes read through a path reopen would let a swap between the check and
     // the open bless (and delete) a different file. No path is reopened.
     let (Ok(mut fa), Ok(mut fb)) = (open_no_follow(a), open_no_follow(b)) else {
-        return false;
+        return None;
     };
     let (Ok(ha), Ok(hb)) = (fa.metadata(), fb.metadata()) else {
-        return false;
+        return None;
     };
     if !ha.is_file() || !hb.is_file() || ha.len() != ma.len() || hb.len() != mb.len() {
-        return false;
+        return None;
     }
     // The opened handles themselves must not be links: on Windows a reparse
     // point opened with FILE_FLAG_OPEN_REPARSE_POINT reports as a symlink
     // here, so a swapped-in link never compares identical to a regular file.
     if ha.file_type().is_symlink() || hb.file_type().is_symlink() {
-        return false;
+        return None;
     }
     #[cfg(unix)]
     {
@@ -312,26 +485,29 @@ fn files_identical(a: &Path, b: &Path) -> bool {
         if (ma.dev(), ma.ino()) != (ha.dev(), ha.ino())
             || (mb.dev(), mb.ino()) != (hb.dev(), hb.ino())
         {
-            return false;
+            return None;
         }
     }
     #[cfg(not(unix))]
     {
         if ha.modified().ok() != ma.modified().ok() || hb.modified().ok() != mb.modified().ok() {
-            return false;
+            return None;
         }
     }
+    // Identity of `a` from the verified opened handle, for the caller's
+    // verified removal (no path reopen between check and unlink).
+    let identity = verified_identity(&ha);
     let mut bufa = [0u8; 64 * 1024];
     let mut bufb = [0u8; 64 * 1024];
     loop {
         let (Ok(na), Ok(nb)) = (fa.read(&mut bufa), fb.read(&mut bufb)) else {
-            return false;
+            return None;
         };
         if na != nb || bufa[..na] != bufb[..nb] {
-            return false;
+            return None;
         }
         if na == 0 {
-            return true;
+            return Some(identity);
         }
     }
 }
@@ -723,8 +899,8 @@ fn move_contents(old_dir: &Path, new_dir: &Path, db_name: &str) -> std::io::Resu
                 // propagated (rollback + error) so the caller retries the move
                 // instead of silently claiming success over a duplicate that
                 // stays behind in the old folder forever.
-                if files_identical(&from, &to) {
-                    match std::fs::remove_file(&from) {
+                if let Some(identity) = identical_identity(&from, &to) {
+                    match remove_verified_file(&from, identity) {
                         Ok(()) => {}
                         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                         Err(err) => {
@@ -929,16 +1105,33 @@ pub fn rewrite_moved_paths(
                 let Some((_, suffix)) = marker_key_suffix(&key, marker) else {
                     continue;
                 };
-                let new_suffix = path_with_new_prefix(suffix, &old, &new);
-                if new_suffix == suffix {
-                    continue;
+                let mut new_suffix = path_with_new_prefix(suffix, &old, &new);
+                let mut under_moved_root = new_suffix != suffix;
+                if !under_moved_root {
+                    // Already under the new root (or an unrelated dir):
+                    // canonicalize the prefix spelling when it is under the
+                    // new root, so a verbatim/case variant of the new root
+                    // becomes the readers' plain spelling.
+                    new_suffix = path_with_new_prefix(suffix, &new, &new);
+                    under_moved_root = new_suffix != suffix;
+                }
+                if under_moved_root {
+                    // Readers build the dir from a plain join: resolve any
+                    // `.`/`..`/repeated-separator spellings lexically too.
+                    new_suffix = lexical_normalize_dir(&new_suffix);
                 }
                 // Canonical head: readers look up markers by the canonical
                 // `{marker}:` prefix (`completed_delete_generation_key`,
                 // `live_row_override_key`, `pending_delete_owner_key`), so
                 // preserving a non-canonical head verbatim would strand the
-                // renamed value where no reader finds it.
+                // renamed value where no reader finds it. This applies even
+                // when the suffix already points at the new root: rename to
+                // the canonical key (merging below) instead of leaving the
+                // stranded spelling in place.
                 let new_key = format!("{marker}:{new_suffix}");
+                if new_key == key {
+                    continue;
+                }
                 // Merge lookup by suffix-match (any existing key spelling:
                 // any head, any dir spelling), not an exact-key probe — an
                 // exact miss would insert a duplicate canonical key beside
@@ -965,6 +1158,15 @@ pub fn rewrite_moved_paths(
                 existing_rows.dedup();
                 // Both spellings exist: merge instead of dropping the
                 // old-spelling value outright (see `merged_marker_value`).
+                // The canonical-head row (`new_key`, the spelling readers
+                // actually look up) merges last so its value wins for owner
+                // tokens (`merged_marker_value` prefers the existing value);
+                // the order is irrelevant for the truthiness/max merges.
+                existing_rows.sort_by(|a, b| {
+                    let a_canonical = a.0 == new_key;
+                    let b_canonical = b.0 == new_key;
+                    b_canonical.cmp(&a_canonical).then_with(|| a.cmp(b))
+                });
                 let mut final_value = value_json.clone();
                 for (_, existing_json) in &existing_rows {
                     final_value = merged_marker_value(marker, &final_value, existing_json);

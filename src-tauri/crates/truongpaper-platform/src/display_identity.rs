@@ -274,6 +274,29 @@ fn conn_fallback_hash_seed(adapter_low: u32, adapter_high: i32, primary: &str) -
     format!("{adapter_low:x}:{adapter_high:x}:{primary}")
 }
 
+/// Hash seed for the no-`UID`/unparsable primary (see
+/// [`no_uid_primary_discriminator`]): when the device path yielded a stable
+/// adapter segment, the primary already carries it and the session-scoped
+/// adapter LUID must NOT also be seeded (it rotates on reboot/driver
+/// restart and would rename the panel). Only when no stable adapter
+/// segment could be parsed (empty/short device-path tail) does the primary
+/// lack any cross-adapter distinction — per-adapter target ids collide
+/// there — so fall back to the LUID seed, the same degraded fallback
+/// [`conn_fallback_hash_seed`] documents for the no-device-path branch.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn luid_seeded_primary(
+    primary: &str,
+    has_stable_adapter: bool,
+    adapter_low: u32,
+    adapter_high: i32,
+) -> String {
+    if has_stable_adapter {
+        primary.to_string()
+    } else {
+        conn_fallback_hash_seed(adapter_low, adapter_high, primary)
+    }
+}
+
 /// Stable id for one panel: `base` plus a hash of its own suffix input (see
 /// [`uid_with_adapter_suffix`]), applied consistently to every panel (identical or
 /// not, first enumerated or not) whenever a suffix exists. A panel's id therefore
@@ -341,15 +364,29 @@ fn suffix_duplicate_stable_ids(entries: &mut [DisplayIdentity], discriminators: 
     if counts.values().all(|&n| n <= 1) {
         return;
     }
-    let mut clone_ordinals: std::collections::HashMap<String, usize> =
+    // Ordinals are assigned in stable discriminator order, not enumeration
+    // order: `discriminators[i]` is the device-path-derived stable key for
+    // `entries[i]` (target id + adapter/`UID` path segments), so sorting
+    // each still-colliding group by it (then friendly/GDI name, then index
+    // for fully identical keys) maps the same path to the same ordinal when
+    // enumeration reorders the clone group, instead of swapping ordinals.
+    let mut groups: std::collections::HashMap<String, Vec<usize>> =
         std::collections::HashMap::new();
-    for e in entries.iter_mut() {
+    for (i, e) in entries.iter().enumerate() {
         if counts.get(e.stable_id.as_str()).copied().unwrap_or(0) > 1 {
-            let base = e.stable_id.clone();
-            let ordinal = clone_ordinals.entry(base.clone()).or_default();
-            *ordinal += 1;
-            let ordinal = *ordinal;
-            e.stable_id = format!("{base}#{ordinal}");
+            groups.entry(e.stable_id.clone()).or_default().push(i);
+        }
+    }
+    for (base, mut indices) in groups {
+        indices.sort_by(|&a, &b| {
+            discriminators[a]
+                .cmp(&discriminators[b])
+                .then_with(|| entries[a].friendly_name.cmp(&entries[b].friendly_name))
+                .then_with(|| entries[a].gdi_name.cmp(&entries[b].gdi_name))
+                .then_with(|| a.cmp(&b))
+        });
+        for (rank, idx) in indices.into_iter().enumerate() {
+            entries[idx].stable_id = format!("{}#{}", base, rank + 1);
         }
     }
 }
@@ -639,14 +676,35 @@ mod windows_impl {
             let tail = super::uid_with_adapter_suffix(&device_path);
             let stable_id = match (parsed_base.as_deref(), tail.as_deref()) {
                 (Some(base), Some(t)) => super::panel_stable_id(base, Some(t)),
-                (Some(base), None) => format!(
-                    "{base}-{}",
-                    super::tail_hash(&primary_discriminator(path, Some(&device_path)))
-                ),
-                (None, _) => format!(
-                    "DISPLAY#CONN-{}",
-                    super::tail_hash(&primary_discriminator(path, Some(&device_path)))
-                ),
+                // No-`UID` and unparsable-path primaries include the adapter
+                // LUID seed when the path gave no stable adapter segment
+                // (see `luid_seeded_primary`): the primary otherwise carries
+                // only the per-adapter target id (plus stable tail), so two
+                // panels on different adapters collided here.
+                (Some(base), None) => {
+                    let adapter = path.targetInfo.adapterId;
+                    let has_stable_adapter = super::adapter_device_path_segment(&device_path)
+                        .is_some_and(|s| !s.is_empty());
+                    let seeded = super::luid_seeded_primary(
+                        &primary_discriminator(path, Some(&device_path)),
+                        has_stable_adapter,
+                        adapter.LowPart,
+                        adapter.HighPart,
+                    );
+                    format!("{base}-{}", super::tail_hash(&seeded))
+                }
+                (None, _) => {
+                    let adapter = path.targetInfo.adapterId;
+                    let has_stable_adapter = super::adapter_device_path_segment(&device_path)
+                        .is_some_and(|s| !s.is_empty());
+                    let seeded = super::luid_seeded_primary(
+                        &primary_discriminator(path, Some(&device_path)),
+                        has_stable_adapter,
+                        adapter.LowPart,
+                        adapter.HighPart,
+                    );
+                    format!("DISPLAY#CONN-{}", super::tail_hash(&seeded))
+                }
             };
             let friendly = friendly.trim().to_string();
             discriminators.push(discriminator);
@@ -943,6 +1001,50 @@ mod tests {
             tail_hash(&conn_fallback_hash_seed(0x1111, 0, "7:")),
             tail_hash(&conn_fallback_hash_seed(0x2222, 0, "7:"))
         );
+    }
+
+    #[test]
+    fn luid_seed_only_when_no_stable_adapter_segment() {
+        // Stable adapter segment present: primary is used unchanged (the
+        // session-scoped LUID must not rename the panel across reboots).
+        assert_eq!(luid_seeded_primary("7:5&AAAA", true, 0x1111, 0), "7:5&AAAA");
+        assert_eq!(luid_seeded_primary("7:5&AAAA", true, 0x2222, 9), "7:5&AAAA");
+        // No stable adapter segment: per-adapter target ids collide, so the
+        // LUID seed separates adapters (stable for the same adapter).
+        assert_ne!(
+            luid_seeded_primary("7:", false, 0x1111, 0),
+            luid_seeded_primary("7:", false, 0x2222, 0)
+        );
+        assert_eq!(
+            luid_seeded_primary("7:", false, 0x1111, 0),
+            luid_seeded_primary("7:", false, 0x1111, 0)
+        );
+    }
+
+    #[test]
+    fn clone_ordinals_follow_discriminator_order_not_enumeration_order() {
+        // These two discriminators collide under `tail_hash` (FNV-1a), so
+        // passes 1-2 leave the clone ids identical and pass 3 must separate
+        // them. The ordinal must follow the discriminator (device-path
+        // derived) order, not the enumeration position: reversing the
+        // enumeration swaps the positions but not the per-disc ordinals.
+        let entry = DisplayIdentity {
+            gdi_name: r"\\.\DISPLAY1".to_string(),
+            stable_id: "DISPLAY#DEL41B8".to_string(),
+            friendly_name: None,
+        };
+        let disc_a = "512:5&AAAA:UID122789".to_string();
+        let disc_b = "512:5&AAAA:UID339192".to_string();
+        assert_eq!(tail_hash(&disc_a), tail_hash(&disc_b));
+        let mut forward = vec![entry.clone(), entry.clone()];
+        suffix_duplicate_stable_ids(&mut forward, &[disc_a.clone(), disc_b.clone()]);
+        let mut reversed = vec![entry.clone(), entry.clone()];
+        suffix_duplicate_stable_ids(&mut reversed, &[disc_b, disc_a]);
+        // disc_a < disc_b lexicographically, so disc_a gets #1 in both orders.
+        assert!(forward[0].stable_id.ends_with("#1"), "{forward:?}");
+        assert!(forward[1].stable_id.ends_with("#2"), "{forward:?}");
+        assert_eq!(reversed[0].stable_id, forward[1].stable_id);
+        assert_eq!(reversed[1].stable_id, forward[0].stable_id);
     }
 
     #[test]

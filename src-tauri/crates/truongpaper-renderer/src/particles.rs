@@ -452,6 +452,12 @@ pub struct ParticleSystemInstance {
     /// the parent around the step, cleared right after): its own child steps
     /// are then prewarm work too.
     pub(crate) prewarm_driven: bool,
+    /// The spec generation the spec-derived state (`worldspace`,
+    /// `control_points`, child `groups`, instantaneous bursts) was last
+    /// reconciled against. Holding the `Arc` itself (not just its
+    /// address) keeps the allocation alive, so a swapped-in spec can
+    /// never reuse the address and alias the generation.
+    pub(crate) spec_generation: std::sync::Arc<ParticleFile>,
 }
 
 impl ParticleSystemInstance {
@@ -498,8 +504,18 @@ impl ParticleSystemInstance {
             }
             let dt = (prewarm / steps as f32).max(0.05);
             self.prewarming = true;
-            for _ in 0..steps {
+            // Remainder step: `steps` equal `dt` chunks overshoot the
+            // warm-up whenever `prewarm / steps < 0.05` (the 0.05 floor
+            // rounds the total up by up to a full step) and drift under
+            // it by f32 rounding otherwise. Run `steps - 1` full chunks
+            // plus one final remainder step so the simulated warm-up
+            // covers exactly `prewarm`.
+            for _ in 0..steps.saturating_sub(1) {
                 self.step(dt, Vec3::ZERO);
+            }
+            let remainder = prewarm as f64 - dt as f64 * steps.saturating_sub(1) as f64;
+            if remainder > 0.0 {
+                self.step(remainder as f32, Vec3::ZERO);
             }
             self.prewarming = false;
         }
@@ -546,7 +562,12 @@ impl ParticleSystemInstance {
             prewarming: false,
             prewarm_driven: false,
             emit_accumulators: vec![0.0; spec.emitter.len()],
-            particles: Vec::with_capacity(max_count),
+            // Preallocation bounded by the tree instance budget: a
+            // 10k-particle reservation per instance, times the 2048
+            // instances the tree budget allows, retained ~2^31 slots of
+            // dead capacity. The vec still grows to `max_count` as
+            // particles actually spawn.
+            particles: Vec::with_capacity(max_count.min(crate::particle_tree::MAX_TREE_INSTANCES)),
             control_points,
             rng_state: 0x853C_49E6_748F_EA9B,
             elapsed_time: 0.0,
@@ -558,6 +579,7 @@ impl ParticleSystemInstance {
                 .map(|e| e.instantaneous as usize)
                 .collect(),
             overrides: ParticleOverrides::default(),
+            spec_generation: spec.clone(),
             spec,
         };
         let mut inst = inst;
@@ -646,6 +668,42 @@ impl ParticleSystemInstance {
         }
     }
 
+    /// Reconciles spec-derived state after `spec` was swapped (the
+    /// field is public, so a reload can assign a new `Arc` directly):
+    /// worldspace flag, control points and child groups are built from
+    /// the spec at construction and otherwise went stale across a swap
+    /// (only the emitter vectors were resized in `step_self`). Child
+    /// groups diff by child file (live instances of unchanged files
+    /// survive); instantaneous bursts restart from the new spec.
+    pub(crate) fn reconcile_spec(&mut self) {
+        if std::sync::Arc::ptr_eq(&self.spec, &self.spec_generation) {
+            return;
+        }
+        let spec = self.spec.clone();
+        self.spec_generation = spec.clone();
+        self.worldspace = spec.flags & 1 != 0;
+        let mut control_points = [Vec3::ZERO; 8];
+        for cp in &spec.controlpoint {
+            if cp.id < 8 {
+                control_points[cp.id] = parse_vec3_str(&cp.offset, Vec3::ZERO);
+            }
+        }
+        self.control_points = control_points;
+        self.groups =
+            crate::particle_tree::ChildGroup::reconcile(std::mem::take(&mut self.groups), &spec);
+        self.instantaneous_remaining = spec
+            .emitter
+            .iter()
+            .map(|e| e.instantaneous as usize)
+            .collect();
+        self.spawned_instantaneous = spec.emitter.iter().any(|e| e.instantaneous > 0)
+            && spec
+                .emitter
+                .iter()
+                .zip(self.instantaneous_remaining.iter())
+                .all(|(e, r)| e.instantaneous == 0 || *r == 0);
+    }
+
     /// Steps this system, then its child systems.
     pub fn step(&mut self, dt: f32, cursor_layer_pos: Vec3) {
         // A NaN dt slips past `dt <= 0` and would poison the clock, the emit
@@ -662,6 +720,7 @@ impl ParticleSystemInstance {
             self.elapsed_time_f64 = 0.0;
             self.elapsed_time = 0.0;
         }
+        self.reconcile_spec();
         self.step_self(dt, cursor_layer_pos);
         self.step_children(dt, cursor_layer_pos);
     }
@@ -803,16 +862,15 @@ impl ParticleSystemInstance {
                 }
             }
         }
-        // Aggregate legacy flag: set once every emitter that had a burst has spent it.
-        if spec.emitter.iter().any(|e| e.instantaneous > 0)
+        // Aggregate legacy flag: recomputed (not only set) every step,
+        // so a spec swap that adds/re-arms a burst clears a previously
+        // spent flag instead of leaving it set over unspent bursts.
+        self.spawned_instantaneous = spec.emitter.iter().any(|e| e.instantaneous > 0)
             && spec
                 .emitter
                 .iter()
                 .zip(self.instantaneous_remaining.iter())
-                .all(|(e, r)| e.instantaneous == 0 || *r == 0)
-        {
-            self.spawned_instantaneous = true;
-        }
+                .all(|(e, r)| e.instantaneous == 0 || *r == 0);
         if crosses_emit_until {
             self.emitting = false;
         }
@@ -883,9 +941,56 @@ impl ParticleSystemInstance {
             // to the f32 range instead of falling back to the 100 default
             // through the f32 casts in `parse_vec3_json`.
             let dmax = parse_vec3_json_saturating(Some(&emitter.distancemax), Vec3::splat(100.0));
-            let rx = self.rand_range_f64(-(dmax.x as f64), dmax.x as f64);
-            let ry = self.rand_range_f64(-(dmax.y as f64), dmax.y as f64);
-            let rz = self.rand_range_f64(-(dmax.z as f64), dmax.z as f64);
+            let dmin = parse_vec3_json_saturating(Some(&emitter.distancemin), Vec3::ZERO);
+            let (mut rx, mut ry, mut rz) = (
+                self.rand_range_f64(-(dmax.x as f64), dmax.x as f64),
+                self.rand_range_f64(-(dmax.y as f64), dmax.y as f64),
+                self.rand_range_f64(-(dmax.z as f64), dmax.z as f64),
+            );
+            // `distancemin` exclusion: the inner box must stay empty
+            // (the sphere path's radial minimum, in box form). Rejection
+            // sampling with a bounded attempt count; a sample still
+            // inside after the attempts is pushed out to the inner
+            // boundary along its thinnest axis instead of looping (the
+            // degenerate `min >= max` case keeps the outer sample).
+            let (mx, my, mz) = (
+                (dmin.x as f64).abs(),
+                (dmin.y as f64).abs(),
+                (dmin.z as f64).abs(),
+            );
+            let inside = |x: f32, y: f32, z: f32| {
+                (x as f64).abs() < mx && (y as f64).abs() < my && (z as f64).abs() < mz
+            };
+            if inside(rx, ry, rz) {
+                for _ in 0..16 {
+                    rx = self.rand_range_f64(-(dmax.x as f64), dmax.x as f64);
+                    ry = self.rand_range_f64(-(dmax.y as f64), dmax.y as f64);
+                    rz = self.rand_range_f64(-(dmax.z as f64), dmax.z as f64);
+                    if !inside(rx, ry, rz) {
+                        break;
+                    }
+                }
+                if inside(rx, ry, rz)
+                    && mx < (dmax.x as f64).abs()
+                    && my < (dmax.y as f64).abs()
+                    && mz < (dmax.z as f64).abs()
+                {
+                    // Push the component closest to its inner face (as a
+                    // fraction of the inner half-extent) out to that face.
+                    let (fx, fy, fz) = (
+                        (rx as f64).abs() / mx.max(f64::MIN_POSITIVE),
+                        (ry as f64).abs() / my.max(f64::MIN_POSITIVE),
+                        (rz as f64).abs() / mz.max(f64::MIN_POSITIVE),
+                    );
+                    if fx <= fy && fx <= fz {
+                        rx = if rx < 0.0 { -mx as f32 } else { mx as f32 };
+                    } else if fy <= fz {
+                        ry = if ry < 0.0 { -my as f32 } else { my as f32 };
+                    } else {
+                        rz = if rz < 0.0 { -mz as f32 } else { mz as f32 };
+                    }
+                }
+            }
             Vec3::new(
                 clamp_f64_to_f32(origin64[0] + rx as f64 * dirs.x as f64),
                 clamp_f64_to_f32(origin64[1] + ry as f64 * dirs.y as f64),
@@ -2090,5 +2195,60 @@ mod round13_tests {
         sys.step(0.016, Vec3::ZERO);
         assert_eq!(sys.emit_accumulators.len(), 1);
         assert!(sys.emit_accumulators[0].is_finite());
+    }
+
+    #[test]
+    fn round16_boxrandom_distancemin_exclusion_and_prewarm_remainder() {
+        let mut sys = system(
+            r#"{"maxcount":200,"emitter":[{"name":"boxrandom","rate":0,"instantaneous":200,"distancemin":"50 50 50","distancemax":"100 100 100"}]}"#,
+        );
+        sys.step(0.016, Vec3::ZERO);
+        assert_eq!(sys.particles.len(), 200);
+        assert!(
+            sys.particles.iter().all(|p| {
+                !(p.position.x.abs() < 50.0
+                    && p.position.y.abs() < 50.0
+                    && p.position.z.abs() < 50.0)
+            }),
+            "inner box must stay empty"
+        );
+        // Remainder step: 0.09s warm-up at the 0.05 floor simulates
+        // exactly 0.09 (one full chunk + a 0.04 remainder), not 0.10.
+        let sys = ParticleSystemInstance::new(
+            ParticleFile::from_json_str(
+                r#"{"maxcount":10,"starttime":0.09,"emitter":[{"name":"boxrandom","rate":1000}]}"#,
+            )
+            .unwrap(),
+        );
+        assert!(
+            (sys.elapsed_time_f64 - 0.09).abs() < 1e-4,
+            "elapsed {}",
+            sys.elapsed_time_f64
+        );
+    }
+
+    #[test]
+    fn round16_spec_swap_reconciles_derived_state() {
+        let mut sys = system(
+            r#"{"maxcount":10,"emitter":[{"name":"boxrandom","rate":0,"instantaneous":1}]}"#,
+        );
+        sys.step(0.016, Vec3::ZERO);
+        assert!(sys.spawned_instantaneous);
+        assert!(!sys.worldspace);
+        sys.spec = std::sync::Arc::new(
+            ParticleFile::from_json_str(
+                r#"{"maxcount":10,"flags":1,"controlpoint":[{"id":0,"offset":"7 8 9"}],
+                    "emitter":[{"name":"boxrandom","rate":0,"instantaneous":5}],
+                    "children":[{"name":"c/x.json","type":"static"}]}"#,
+            )
+            .unwrap(),
+        );
+        sys.step(0.016, Vec3::ZERO);
+        assert!(sys.worldspace, "flags bit 0 reconciled from swapped spec");
+        assert_eq!(sys.control_points[0], Vec3::new(7.0, 8.0, 9.0));
+        assert_eq!(sys.groups.len(), 1, "children reconciled from swapped spec");
+        assert_eq!(sys.particles.len(), 6, "swapped-in burst fired");
+        assert!(sys.spawned_instantaneous);
+        assert_eq!(sys.instantaneous_remaining, vec![0]);
     }
 }

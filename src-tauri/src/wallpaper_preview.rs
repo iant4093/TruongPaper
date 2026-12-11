@@ -576,6 +576,11 @@ fn is_jpeg(bytes: &[u8]) -> bool {
                     if width == 0 || height == 0 {
                         return false;
                     }
+                    // Cache previews are our 512px-edge encodes: a frame
+                    // larger than that is not a preview we wrote.
+                    if u32::from(width) > PREVIEW_EDGE || u32::from(height) > PREVIEW_EDGE {
+                        return false;
+                    }
                     // The segment length is exactly 8 + 3*components
                     // (length field + precision/height/width/count +
                     // 3 bytes per component), and the count is non-zero:

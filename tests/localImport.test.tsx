@@ -194,13 +194,21 @@ it('disables every instance while an import is pending, then re-enables them', a
   await vi.waitFor(() => expect(triggers().every((b) => b.disabled)).toBe(true));
   expect(triggers()[0].textContent).toContain('Importing…');
   expect(triggers()[1].textContent).toContain('Importing…');
-  // Simulate the real-browser focus drop: disabling the FOCUSED trigger
-  // drops focus to <body> in a browser, but jsdom keeps activeElement on
-  // the disabled button — blur it ourselves before the import settles so
-  // the restore below is proven against an actually-lost focus, not a
-  // button jsdom never dropped.
-  document.body.tabIndex = -1; // a focusable <body> for jsdom's focus()
-  await act(async () => { document.body.focus(); });
+  // Simulate the real-browser focus drop MID-FLIGHT: disabling the
+  // FOCUSED trigger drops focus to <body> in a real browser, but jsdom
+  // keeps activeElement on the now-disabled button. Blur the disabled,
+  // still-focused trigger here (the browser's own drop, replayed) so the
+  // restore below is proven against an actually-lost focus — the trigger
+  // must be BOTH disabled and focused at blur time, exactly the
+  // real-browser starting state.
+  expect(triggers()[0].disabled).toBe(true);
+  expect(document.activeElement).toBe(triggers()[0]);
+  // jsdom's blur() on a disabled element is a no-op (a real browser drops
+  // focus to <body> when the focused element becomes disabled), so blur
+  // the trigger AND focus the body — together they replay the browser
+  // drop; either alone is not the mid-flight state being simulated.
+  document.body.tabIndex = -1;
+  await act(async () => { triggers()[0].blur(); document.body.focus(); });
   expect(document.activeElement).toBe(document.body);
   await act(async () => { releaseImport(item); });
   await vi.waitFor(() => expect(triggers().every((b) => !b.disabled)).toBe(true));

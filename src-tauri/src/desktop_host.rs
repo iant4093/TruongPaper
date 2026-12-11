@@ -3280,7 +3280,6 @@ impl SceneState {
         // paused/owner/volume into this state *before* the flush (render loop
         // does so ahead of the property events), so the plans are computed and
         // started with fresh state, paused first.
-        self.sound_dirty = false;
         let mut replanned = false;
         if self.sound_owner {
             if let (Some(sounds), Some(volume)) = (&mut self.sounds, self.sound_volume) {
@@ -3298,8 +3297,12 @@ impl SceneState {
         // script write moves visibility/volume again. Recorded ONLY when
         // the replan actually ran: a non-owner flush builds no plans, and
         // recording the signature then would silence the gate while the
-        // kept plans replay stale on the next ownership gain.
+        // kept plans replay stale on the next ownership gain. `sound_dirty`
+        // clears on that same condition only — a non-owner flush consumed
+        // nothing, and clearing it would drop the pending replan while the
+        // kept plans stay stale until some unrelated change re-dirties it.
         if replanned {
+            self.sound_dirty = false;
             self.sound_vis_snapshot = self.runtime.sound_layer_signature();
         }
         false
@@ -3396,11 +3399,14 @@ impl SceneState {
                 keep_volume = true;
             }
         } else if let Some(sounds) = &mut self.sounds {
-            // Ownership loss silences playback but keeps the player and
-            // its plans: construction can fail or stall, and a resume
-            // (the same scene regaining ownership next pass) should
-            // replay what was playing instead of rebuilding from scratch.
-            sounds.stop_all();
+            // Ownership loss suspends playback but keeps the player, its
+            // plans, each layer's current candidate and the finished-Single
+            // records: construction can fail or stall, and a resume (the
+            // same scene regaining ownership next pass) should replay what
+            // was playing instead of rebuilding from scratch. `stop_all`
+            // would clear the layers and finished records, restarting every
+            // layer (finished Singles included) on the next gain.
+            sounds.suspend_all_preserving();
         }
         if !owner {
             // Ownership loss clears the construction-failure latch: the next
@@ -3538,6 +3544,18 @@ fn pick_surface_format(caps: &wgpu::SurfaceCapabilities) -> Option<wgpu::Texture
         .or_else(|| caps.formats.first().copied())
 }
 
+/// Cross-monitor empty-diagnostics suppression inputs for one
+/// [`MonitorRenderer::take_diagnostics`] call, computed once per render pass
+/// before the mutable monitor pass: per-wallpaper running-copy counts, whether
+/// any copy of each wallpaper has non-empty diagnostics (current or last
+/// sent), and whether this monitor is the last copy of its wallpaper in
+/// iteration order (the copy that emits the empty clear when all are empty).
+struct DiagnosticsSuppression<'a> {
+    counts: &'a HashMap<String, usize>,
+    any_nonempty_sent: &'a HashMap<String, bool>,
+    is_last_copy: bool,
+}
+
 impl MonitorRenderer {
     fn new(
         adapter: &wgpu::Adapter,
@@ -3649,7 +3667,11 @@ impl MonitorRenderer {
     }
 
     /// Scene diagnostics to emit now: once after load and once after the first seconds of frames,
-    /// each only when non-empty and changed. The UI keys diagnostics by
+    /// each only when non-empty and changed (plus the empty clears below).
+    /// Cross-monitor empty suppression is per [`DiagnosticsSuppression`]:
+    /// an empty payload is suppressed only while another copy runs the same
+    /// wallpaper with non-empty diagnostics; when every copy is empty the
+    /// last copy emits the empty clear. The UI keys diagnostics by
     /// wallpaper alone, so an *empty* emission (a clear, or a stage-0 load
     /// with no messages) for a wallpaper another monitor still runs would
     /// wipe that monitor's live list from the UI with no re-emit coming
@@ -3670,20 +3692,32 @@ impl MonitorRenderer {
     /// pending; with no scene installed it emits alone.
     fn take_diagnostics(
         &mut self,
-        running_elsewhere: &HashMap<String, usize>,
+        suppression: &DiagnosticsSuppression<'_>,
     ) -> Vec<WallpaperDiagnosticsPayload> {
+        // Empty suppression applies only while another copy has *non-empty*
+        // diagnostics sent/showing: if every copy is empty, the last copy's
+        // empty payload (below) is the clear the UI needs, and suppressing
+        // it on every copy stranded the previous list forever.
+        let suppress_empty_elsewhere = |id: &str| {
+            suppression
+                .any_nonempty_sent
+                .get(id)
+                .copied()
+                .unwrap_or(false)
+        };
         // Peek first, consume only when actually emitting: taking it up front
         // lost the clear when suppression applied, so no later pass ever
         // emitted it.
         let clear_id = self.diag_clear.clone().filter(|wallpaper_id| {
             !wallpaper_id.as_ref().is_some_and(|id| {
                 let own_runs = matches!(&self.content, Content::Scene(scene) if scene.wallpaper_id.as_ref() == Some(id));
-                let elsewhere = running_elsewhere
+                let elsewhere = suppression
+                    .counts
                     .get(id)
                     .copied()
                     .unwrap_or(0)
                     .saturating_sub(if own_runs { 1 } else { 0 });
-                own_runs || elsewhere > 0
+                own_runs || (elsewhere > 0 && suppress_empty_elsewhere(id))
             })
         });
         // A suppressed clear (this monitor's own replacement scene carries
@@ -3714,14 +3748,18 @@ impl MonitorRenderer {
                         // with no re-emit coming. Stage/last_sent still
                         // advance so later diffs stay correct.
                         scene.diag.last_sent = current.clone();
-                        let elsewhere = scene.wallpaper_id.as_ref().map_or(0, |id| {
-                            running_elsewhere
-                                .get(id)
-                                .copied()
-                                .unwrap_or(0)
-                                .saturating_sub(1)
-                        });
-                        if current.is_empty() && elsewhere > 0 {
+                        let suppress_empty_payload =
+                            scene.wallpaper_id.as_ref().is_some_and(|id| {
+                                let elsewhere = suppression
+                                    .counts
+                                    .get(id)
+                                    .copied()
+                                    .unwrap_or(0)
+                                    .saturating_sub(1);
+                                elsewhere > 0
+                                    && (suppress_empty_elsewhere(id) || !suppression.is_last_copy)
+                            });
+                        if current.is_empty() && suppress_empty_payload {
                             None
                         } else {
                             Some(WallpaperDiagnosticsPayload {
@@ -3743,16 +3781,20 @@ impl MonitorRenderer {
                         // stage 0 (the UI keys by wallpaper alone, so an
                         // empty replace would wipe another monitor's live
                         // list); `last_sent` still advances.
-                        let elsewhere = scene.wallpaper_id.as_ref().map_or(0, |id| {
-                            running_elsewhere
-                                .get(id)
-                                .copied()
-                                .unwrap_or(0)
-                                .saturating_sub(1)
-                        });
+                        let suppress_empty_payload =
+                            scene.wallpaper_id.as_ref().is_some_and(|id| {
+                                let elsewhere = suppression
+                                    .counts
+                                    .get(id)
+                                    .copied()
+                                    .unwrap_or(0)
+                                    .saturating_sub(1);
+                                elsewhere > 0
+                                    && (suppress_empty_elsewhere(id) || !suppression.is_last_copy)
+                            });
                         diagnostics_to_emit(&current, &scene.diag.last_sent).and_then(|messages| {
                             scene.diag.last_sent = messages.clone();
-                            if messages.is_empty() && elsewhere > 0 {
+                            if messages.is_empty() && suppress_empty_payload {
                                 None
                             } else {
                                 Some(WallpaperDiagnosticsPayload {
@@ -3778,16 +3820,20 @@ impl MonitorRenderer {
                         settle_reached = true;
                         // Empty payloads suppressed cross-monitor like stage
                         // 0/stage 1 (see above); `last_sent` still advances.
-                        let elsewhere = scene.wallpaper_id.as_ref().map_or(0, |id| {
-                            running_elsewhere
-                                .get(id)
-                                .copied()
-                                .unwrap_or(0)
-                                .saturating_sub(1)
-                        });
+                        let suppress_empty_payload =
+                            scene.wallpaper_id.as_ref().is_some_and(|id| {
+                                let elsewhere = suppression
+                                    .counts
+                                    .get(id)
+                                    .copied()
+                                    .unwrap_or(0)
+                                    .saturating_sub(1);
+                                elsewhere > 0
+                                    && (suppress_empty_elsewhere(id) || !suppression.is_last_copy)
+                            });
                         diagnostics_to_emit(&current, &scene.diag.last_sent).and_then(|messages| {
                             scene.diag.last_sent = messages.clone();
-                            if messages.is_empty() && elsewhere > 0 {
+                            if messages.is_empty() && suppress_empty_payload {
                                 None
                             } else {
                                 Some(WallpaperDiagnosticsPayload {
@@ -5549,11 +5595,15 @@ fn run_renderer(
         let mut animating = false;
         // Span mode: every display shows the source of the span source monitor.
         let span_on = span_mode && geoms.len() > 1;
+        let span_epoch_before = host.span_epoch();
         host.set_span_source(
             span_on
                 .then(|| span_source_monitor(&geoms).map(str::to_string))
                 .flatten(),
         );
+        if host.span_epoch() != span_epoch_before {
+            crate::accent::span_source_changed(app);
+        }
         if span_on {
             for (id, rt) in &snapshot {
                 if span_unsupported(&rt.active) && span_notified.insert((id.clone(), rt.generation))
@@ -5767,7 +5817,34 @@ fn run_renderer(
                 *counts.entry(id).or_insert(0) += 1;
                 counts
             });
-        for (m, sound_owner) in monitors.iter_mut().zip(owners) {
+        // Any-nonempty-sent map for the same suppression: a copy counts as
+        // non-empty when its current diagnostics or its last-sent list is
+        // non-empty. Also marks, per monitor index, the last copy of each
+        // wallpaper in iteration order (the one that emits the empty clear
+        // when every copy is empty).
+        let mut any_nonempty_sent: HashMap<String, bool> = HashMap::new();
+        let mut is_last_copy: Vec<bool> = vec![false; monitors.len()];
+        {
+            let mut seen: HashSet<String> = HashSet::new();
+            for (index, m) in monitors.iter().enumerate().rev() {
+                let Content::Scene(scene) = &m.content else {
+                    continue;
+                };
+                let Some(id) = &scene.wallpaper_id else {
+                    continue;
+                };
+                if seen.insert(id.clone()) {
+                    is_last_copy[index] = true;
+                }
+                let nonempty = !scene.diagnostics().is_empty() || !scene.diag.last_sent.is_empty();
+                *any_nonempty_sent.entry(id.clone()).or_insert(false) |= nonempty;
+            }
+        }
+        for ((m, sound_owner), is_last) in monitors
+            .iter_mut()
+            .zip(owners)
+            .zip(is_last_copy.into_iter())
+        {
             let rt = rt_of(&m.monitor_id);
             let hide = shows_system_wallpaper(rt);
             if hide != m.hidden {
@@ -5786,7 +5863,11 @@ fn run_renderer(
                 if let Some(err) = m.pending_error.take() {
                     emit_json(app, EVENT_WALLPAPER_ERROR, err);
                 }
-                for diagnostics in m.take_diagnostics(&running_wallpapers) {
+                for diagnostics in m.take_diagnostics(&DiagnosticsSuppression {
+                    counts: &running_wallpapers,
+                    any_nonempty_sent: &any_nonempty_sent,
+                    is_last_copy: is_last,
+                }) {
                     emit_json(app, EVENT_WALLPAPER_DIAGNOSTICS, diagnostics);
                 }
                 continue;
@@ -5860,7 +5941,11 @@ fn run_renderer(
             if let Some(err) = m.pending_error.take() {
                 emit_json(app, EVENT_WALLPAPER_ERROR, err);
             }
-            for diagnostics in m.take_diagnostics(&running_wallpapers) {
+            for diagnostics in m.take_diagnostics(&DiagnosticsSuppression {
+                counts: &running_wallpapers,
+                any_nonempty_sent: &any_nonempty_sent,
+                is_last_copy: is_last,
+            }) {
                 emit_json(app, EVENT_WALLPAPER_DIAGNOSTICS, diagnostics);
             }
         }

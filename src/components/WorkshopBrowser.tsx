@@ -268,7 +268,17 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
     const next = event.relatedTarget as Node | null;
     const pager = event.currentTarget.closest('.workshop-pagination');
     if (next instanceof Node && pager?.contains(next)) return;
-    if (flushedJumpPage !== null && flushedJumpPage !== displayedPage) changePage(flushedJumpPage);
+    // Pager disabled by loading: skip the blur-commit (the steppers flush
+    // the draft themselves on click; a commit mid-load would race the
+    // in-flight fetch). The steppers' own click flush already happened.
+    if (loading) return;
+    if (flushedJumpPage === null) {
+      // Empty/invalid draft: reset it to the current page on pager exit
+      // instead of leaving the stale text for the next pager visit.
+      setJumpDraft(String(displayedPage));
+      return;
+    }
+    if (flushedJumpPage !== displayedPage) changePage(flushedJumpPage);
   };
 
   return <div ref={top} className="workshop-discover"
@@ -372,6 +382,10 @@ export const PageJump: React.FC<{ page: number; totalPages: number; disabled?: b
         size={Math.max(2, String(totalPages).length)}
         onChange={(e) => setDraft(e.target.value.replace(/[^0-9]/g, '').slice(0, 5))}
         onBlur={(e) => {
+          // Disabled (loading/error): skip the commit entirely — this blur
+          // is our own disable dropping focus, and committing would navigate
+          // under an in-flight load. The steppers flush the draft on click.
+          if (disabled) return;
           // Tab path: focus moving to the pager's Prev/Next buttons must not
           // blur-commit — the commit's loading state would disable the very
           // button being focused, dropping focus to <body>. Step buttons

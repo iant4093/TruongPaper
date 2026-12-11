@@ -959,7 +959,17 @@ mod imp {
                                 s.apply_deferred_suspended_locked();
                             }
                         }
-                        return;
+                        if s.suspended.load(Ordering::Acquire) {
+                            // Still suspended (or the deferred apply could
+                            // not take the lock): `reattach_pending` above
+                            // retries on resume; abandoning the search now
+                            // would lose a window that has not appeared yet.
+                            return;
+                        }
+                        // Resumed by the deferred apply: do not abandon the
+                        // search — continue polling for the window instead
+                        // of returning on the suspended flag we entered with.
+                        continue;
                     }
                     if find_window_of(&s.pids()).is_some() {
                         s.attach();
@@ -1041,10 +1051,27 @@ mod imp {
         /// otherwise return without ever consuming the deferred request).
         fn consume_deferred_suspended_async(&self) {
             on_helper_thread(&self.shared, |s| {
+                let mut should_attach = false;
                 if let Some(_guard) = s.attach_lock.try_lock() {
                     if !s.stopped.load(Ordering::Acquire) {
                         s.apply_deferred_suspended_locked();
+                        // A reattach requested while suspended (recorded in
+                        // `reattach_pending` by `reattach`/`keep_in_place`)
+                        // is discharged here: once the deferred resume is
+                        // complete, spawn the attach it was waiting for
+                        // instead of leaving the flag set for a sync that
+                        // may never come (mirrors the `set_suspended`
+                        // completion hook).
+                        let requested_now = s.requested_suspended.load(Ordering::Acquire);
+                        should_attach = !requested_now
+                            && s.suspended_state_complete(false)
+                            && s.reattach_pending.load(Ordering::Acquire);
                     }
+                }
+                // The attach lock is released by here, so `attach` can
+                // retake it on this helper thread without deadlocking.
+                if should_attach && !s.stopped.load(Ordering::Acquire) {
+                    s.attach();
                 }
             });
         }
@@ -1062,6 +1089,11 @@ mod imp {
                 // Suspended: no window work, but a deferred resume (or an
                 // incomplete suspend) must still be consumed here — this
                 // fast-path exit must not shortcut past the deferred apply.
+                // Record the pending reattach first (as `reattach` does
+                // while suspended), so the resume — consumed here, or by a
+                // later `set_suspended(false)` — spawns the attach that
+                // re-verifies placement instead of assuming it still holds.
+                s.reattach_pending.store(true, Ordering::Release);
                 if s.deferred_suspend_pending() {
                     self.consume_deferred_suspended_async();
                 }
@@ -1119,6 +1151,11 @@ mod imp {
                 if s.suspended.load(Ordering::Acquire) {
                     // Held lock + suspended flag: a deferred resume/incomplete
                     // suspend is exactly what this pass can consume now.
+                    // This pass abandons its window work either way, so
+                    // record a pending reattach first: if the deferred
+                    // apply resumes, the next resume/attach hook retries
+                    // the placement this pass never verified.
+                    s.reattach_pending.store(true, Ordering::Release);
                     s.apply_deferred_suspended_locked();
                     return;
                 }
@@ -1189,6 +1226,10 @@ mod imp {
                     // lookup is consumed now, still under the lock, instead
                     // of returning past it.
                     let Some(desktop) = desktop else {
+                        // Repair abandoned this pass: mark reattach pending
+                        // so the retry is not lost if a deferred resume is
+                        // consumed before the next `keep_in_place` sync.
+                        s.reattach_pending.store(true, Ordering::Release);
                         s.apply_deferred_suspended_locked();
                         return;
                     };
@@ -1214,9 +1255,16 @@ mod imp {
                             return;
                         }
                     }
-                    unsafe {
+                    let repaired = unsafe {
                         crate::win_desktop::keep_over_monitor(hwnd, Some(&desktop), current_rect)
                     };
+                    if !repaired {
+                        // Drift repair failed (or was not needed by the
+                        // time it ran): mark reattach pending so a
+                        // deferred resume consumed below still retries
+                        // the placement instead of dropping this pass.
+                        s.reattach_pending.store(true, Ordering::Release);
+                    }
                     // This pass holds `attach_lock` across the repair, so a
                     // suspend/resume requested meanwhile was deferred into
                     // `requested_suspended`: consume it now, still under the

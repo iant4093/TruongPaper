@@ -26,7 +26,13 @@ export const Thumb: React.FC<{
   const url = toAssetUrl(src);
   return <div className={contain ? 'thumbnail thumbnail-contain' : 'thumbnail'} style={{ height }}>
     {url && !failedUrls.has(url)
-      ? <img src={url} alt={alt} decoding="async" loading={lazy ? 'lazy' : 'eager'} draggable={false} onError={() => setFailedUrls((prev) => prev.has(url) ? prev : new Set(prev).add(url))} />
+      ? <img src={url} data-thumb-url={url} alt={alt} decoding="async" loading={lazy ? 'lazy' : 'eager'} draggable={false} onError={(event) => {
+          // Guard by the URL keyed on the element at dispatch: a stale-src
+          // error (the element already moved to a newer URL) must not mark
+          // the CURRENT url failed.
+          if (event.currentTarget.dataset.thumbUrl !== url) return;
+          setFailedUrls((prev) => prev.has(url) ? prev : new Set(prev).add(url));
+        }} />
       : alt
         ? <div className="thumbnail-placeholder" role="img" aria-label={alt}><ImageIcon size={22} strokeWidth={1.2} /></div>
         : <div className="thumbnail-placeholder" aria-hidden="true"><ImageIcon size={22} strokeWidth={1.2} /></div>}
@@ -192,6 +198,14 @@ export function SegmentedControl<T extends string>({ value, options, onChange, d
   }, []);
   return (
     <div ref={containerRef} className="segmented-control" role="group" aria-label={label}
+      onPointerDownCapture={(e) => {
+        // Mouse path: WKWebView buttons take no focus on mousedown, so the
+        // focus-capture record below never fires for a mouse pick — record
+        // the pressed segment here so a later disable/settle can still
+        // hand focus back to it.
+        const target = (e.target as HTMLElement).closest?.('[data-segment-value]') as HTMLElement | null;
+        if (target) pendingRefocusRef.current = target.dataset?.segmentValue ?? null;
+      }}
       onFocusCapture={(e) => {
         const target = e.target as HTMLElement;
         pendingRefocusRef.current = target.dataset?.segmentValue ?? null;

@@ -618,6 +618,23 @@ fn header_score_inner(
     require_anchor: bool,
     apply_peer_penalty: bool,
 ) -> Option<i32> {
+    header_score_inner_fold(bytes, pos, require_anchor, apply_peer_penalty, true)
+}
+
+/// `header_score_inner` with the empty-first name fold optionally off:
+/// with `fold_empty == false` the effective name is the raw first
+/// cstr (empty), not the second string the parser reads for
+/// empty-first candidates. The dist-2 successor comparison uses the
+/// raw form so a peer whose raw name is empty (a 2-byte UTF-8 name's
+/// shift residue, followed by the mode string) is not scored as if
+/// the mode were its name.
+fn header_score_inner_fold(
+    bytes: &[u8],
+    pos: usize,
+    require_anchor: bool,
+    apply_peer_penalty: bool,
+    fold_empty: bool,
+) -> Option<i32> {
     if !plausible_header(bytes, pos) {
         return None;
     }
@@ -630,12 +647,12 @@ fn header_score_inner(
     let unk = i32::from_le_bytes(unk_bytes);
     let name_start = pos.checked_add(8)?;
     let first_rel = bytes.get(name_start..)?.iter().position(|&b| b == 0)?;
-    let (eff, first_empty): (&[u8], bool) = if first_rel == 0 {
+    let (eff, first_empty): (&[u8], bool) = if first_rel == 0 && fold_empty {
         let second_start = name_start + 1;
         let second_rel = bytes.get(second_start..)?.iter().position(|&b| b == 0)?;
         (&bytes[second_start..second_start + second_rel], true)
     } else {
-        (&bytes[name_start..name_start + first_rel], false)
+        (&bytes[name_start..name_start + first_rel], first_rel == 0)
     };
     let printable_ascii = eff.iter().all(|&b| (0x20..=0x7e).contains(&b));
     let utf8_printable = !printable_ascii
@@ -747,14 +764,26 @@ fn header_score_inner(
                 .and_then(|b| b.try_into().ok())
                 .map(i32::from_le_bytes);
             let peer_raw = header_score_inner(bytes, peer, true, false);
+            // Dist-2 raw comparison on raw bytes, not the folded
+            // empty-first name (see `header_score_inner_fold`).
+            let peer_raw2 = if dist == 2 {
+                header_score_inner_fold(bytes, peer, true, false, false)
+            } else {
+                None
+            };
             // No absorption bonus: `unk == 0` (+40 branch), a printable
-            // last `unk` byte (-20 branch), or a small-control last byte
+            // last `unk` byte (-20 branch), a small-control last byte
             // 0x01..=0x1f (no bonus branch — a genuine field byte such as
-            // the low byte of a flags word in `unk[3]`). The predecessor
-            // phantom signature is exactly the remaining case
-            // (`unk != 0` with `unk[3] == 0`, the +15 branch), which stays
-            // non-exempt below.
+            // the low byte of a flags word in `unk[3]`), or a small-int
+            // `unk` (`unk != 0` with `unk[3] == 0` but the value itself
+            // < 256 — a genuine low flags byte, not the shifted-in
+            // interior of a predecessor phantom whose `unk` carries the
+            // true header's leading bytes). The predecessor phantom
+            // signature is exactly the remaining case (`unk != 0` with
+            // `unk[3] == 0` and a non-small value, the +15 branch), which
+            // stays non-exempt below.
             let no_absorb_bonus = unk == 0
+                || (unk != 0 && unk_bytes[1] == 0 && unk_bytes[2] == 0 && unk_bytes[3] == 0)
                 || (0x01..=0x1f).contains(&unk_bytes[3])
                 || (0x20..=0x7e).contains(&unk_bytes[3])
                 || unk_bytes[3] >= 0x7f;
@@ -762,6 +791,18 @@ fn header_score_inner(
             // parse): peer id is the candidate id shifted by two bytes and
             // the peer's last `unk` bytes swallowed the candidate name's
             // first two bytes — symmetric to the distance-1 exemption.
+            // Absorption-signature guard: the byte-equality and shifted-id
+            // conditions above are satisfied *by construction* by a
+            // t-1/t-2 predecessor phantom too (its name/unk bytes are the
+            // true header's trailing bytes read shifted), so they cannot
+            // distinguish verbatim-plus-shift from phantom-plus-verbatim.
+            // The interior `unk` bytes do: a predecessor phantom's
+            // `unk[1..]` are the true header's leading `unk` bytes shifted
+            // in (nonzero whenever the true `unk` has interior content),
+            // while a verbatim header exempted here has a genuine `unk`
+            // whose interior bytes are zero in the documented cases.
+            // Require that absorption signature to be absent.
+            let no_absorption_signature = unk_bytes[1] == 0 && unk_bytes[2] == 0;
             let successor_shift_exempt2 = dist == 2
                 && !first_empty
                 && id >= 65536
@@ -770,8 +811,9 @@ fn header_score_inner(
                     .first()
                     .is_some_and(|&b| bytes.get(peer + 6) == Some(&b))
                 && eff.get(1).is_some_and(|&b| bytes.get(peer + 7) == Some(&b))
-                && peer_raw.is_some_and(|r| r <= cand_raw)
-                && no_absorb_bonus;
+                && peer_raw2.is_some_and(|r| r <= cand_raw)
+                && no_absorb_bonus
+                && no_absorption_signature;
             let successor_shift_exempt = dist == 1
                 && !first_empty
                 && id >= 256
@@ -780,7 +822,8 @@ fn header_score_inner(
                     .first()
                     .is_some_and(|&b| bytes.get(peer + 7) == Some(&b))
                 && peer_raw.is_some_and(|r| r <= cand_raw)
-                && no_absorb_bonus;
+                && no_absorb_bonus
+                && no_absorption_signature;
             // Wild successor shift (any candidate shape): the +1 peer's id
             // is by construction this candidate's id shifted by one byte
             // with `unk[0]` in the top byte (`(id >> 8) | unk0 << 24`).
@@ -850,8 +893,20 @@ fn header_score_inner(
                 if let (Some(eff0), Some(pid)) = (eff.first().copied(), peer_id) {
                     if (0x20..=0x7e).contains(&eff0) {
                         let peer_unk3 = bytes.get(peer + 7).copied();
-                        let successor_swallow = peer_unk3
+                        // Non-tautological swallow check: `peer_unk3`
+                        // is byte `pos+8` by construction, and for a
+                        // non-empty-first candidate `eff0` is that same
+                        // byte — comparing them alone classified *every*
+                        // +1 neighbour as this candidate's successor
+                        // shift and deadened this fallback entirely.
+                        // Compare the peer id against the candidate's
+                        // own shifted id (`succ_id_1`, its `unk[0]` in
+                        // the top byte) instead: only a peer that is
+                        // this candidate's shift residue counts as a
+                        // swallow.
+                        let successor_swallow = (peer_unk3
                             .is_some_and(|b| (0x20..=0x7e).contains(&b) && b == eff0)
+                            && pid == succ_id_1)
                             || (first_empty && id >= 256 && pid == (id >> 8));
                         let peer_credible = (1..=10_000).contains(&pid)
                             && !successor_swallow
@@ -960,6 +1015,7 @@ fn exact_header(bytes: &[u8], pos: usize) -> bool {
         };
         let unk = i32::from_le_bytes(unk_bytes);
         let no_absorb_bonus = unk == 0
+            || (unk != 0 && unk_bytes[1] == 0 && unk_bytes[2] == 0 && unk_bytes[3] == 0)
             || (0x01..=0x1f).contains(&unk_bytes[3])
             || (0x20..=0x7e).contains(&unk_bytes[3])
             || unk_bytes[3] >= 0x7f;
@@ -1113,10 +1169,38 @@ fn find_next_header(bytes: &[u8], from: usize) -> Option<usize> {
     // Earliest exact candidate wins (candidates are in offset order): a
     // later candidate outscoring an exact header globally must not steal
     // the resync — score only breaks ties among the non-exact remainder.
-    for &p in &candidates {
-        if exact_header(bytes, p) {
-            return Some(p);
+    // Cluster exception: a phantom at `t-1`/`t-2` absorbing a leading
+    // space (its effective name starts with the absorbed 0x20 byte)
+    // can tie the verbatim header exact; within the ±2 shift cluster
+    // the later exact candidate whose name does not start with that
+    // absorbed space wins the tie-break (successor credibility is
+    // judged by the exactness both already passed, name printability
+    // by the leading byte).
+    let eff_first_byte = |p: usize| -> Option<u8> {
+        let name_start = p + 8;
+        if bytes.get(name_start) == Some(&0) {
+            bytes.get(name_start + 1).copied()
+        } else {
+            bytes.get(name_start).copied()
         }
+    };
+    let mut best_exact: Option<usize> = None;
+    for &p in &candidates {
+        if !exact_header(bytes, p) {
+            continue;
+        }
+        match best_exact {
+            None => best_exact = Some(p),
+            Some(b) if p <= b + 2 => {
+                if eff_first_byte(b) == Some(0x20) && eff_first_byte(p) != Some(0x20) {
+                    best_exact = Some(p);
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(p) = best_exact {
+        return Some(p);
     }
     let mut best: Option<(i32, usize)> = None;
     for p in candidates {
@@ -1907,6 +1991,38 @@ mod resync_tests {
         let bytes = header_fps(159, 2, 0.483);
         assert!(plausible_header(&bytes, 0));
         assert!(plausible_header(&header_fps(159, 2, 0.0), 0));
+    }
+
+    #[test]
+    fn round16_predecessor_phantoms_do_not_escape_via_successor_shift() {
+        // T-1 escape: the phantom at `at-1` absorbs the true header's
+        // printable `unk[3]` ('x') as its first name byte. Its shifted
+        // id, the tautological unk-byte equality and a small-control
+        // `unk[3]` (the true `unk[2]`) used to satisfy every
+        // successor-shift exemption condition; the interior-unk
+        // absorption guard (phantom `unk[1]` is true `unk[0]` = 5)
+        // blocks it.
+        let mut bytes = vec![0u8; 2];
+        let at = bytes.len();
+        bytes.extend(header_custom(7, [5, 0, 1, b'x'], b"wave"));
+        assert_eq!(find_next_header(&bytes, 0), Some(at));
+        assert!(exact_header(&bytes, at));
+        assert!(!exact_header(&bytes, at - 1));
+        // T-2 escape: phantom absorbs two trailing unk bytes ("qx"),
+        // its peer at +1 is the T-1 phantom and at +2 the verbatim
+        // header; both successor-shift exemptions used to alias.
+        let mut bytes = vec![0u8; 2];
+        let at = bytes.len();
+        bytes.extend(header_custom(1, [5, 1, b'q', b'x'], b"wave"));
+        assert_eq!(find_next_header(&bytes, 0), Some(at));
+        assert!(exact_header(&bytes, at));
+        assert!(!exact_header(&bytes, at - 1));
+        assert!(!exact_header(&bytes, at - 2));
+        // Small-int unk (5, `unk[3] == 0`) counts as no-absorption for a
+        // verbatim header: it stays exact against its shifted successor.
+        let bytes = header_custom(256, [5, 0, 0, 0], b"wave");
+        assert!(exact_header(&bytes, 0));
+        assert_eq!(find_next_header(&bytes, 0), Some(0));
     }
 }
 

@@ -10,7 +10,7 @@ import { Badge, Thumb } from './ui';
 import { useModalFocus } from '../lib/useModalFocus';
 import { toast } from '../store/feedback';
 import { ensureApplicationTrusted } from './applicationTrust';
-import { isDownloadRetrying, useRetryingDownloads } from './WallpaperCard';
+import { clearDownloadRetrying, getRetryingDownloadsSnapshot, isDownloadRetrying, markDownloadRetrying, subscribeRetryingDownloads, useRetryingDownloads } from './WallpaperCard';
 import { invoke } from '@tauri-apps/api/core';
 import type { GuestAvailability, WorkshopDownloadSource } from '../types/ipc';
 
@@ -209,6 +209,31 @@ try {
 } catch { /* store subscribe unavailable: per-instance clearing still applies below */ }
 
 /**
+ * Zombie clearing for EXTERNAL retries (a Library-card retry whose progress
+ * has not landed yet): the retrying-registry subscription is the only signal
+ * a pre-progress Library attempt emits. On a new attempt start the stale
+ * MODULE download error is dropped here, so the modal cannot resurrect the
+ * previous attempt's zombie error after a pre-progress external retry
+ * failure. The STORE progress entry is deliberately NOT cleared on start or
+ * settle: the retry invoke settles immediately while progress streams in
+ * afterwards, and the failed card must survive until new progress reports
+ * (see SteamWorkshopView's retry) — deleting its error+state here would
+ * drop the card mid-retry. Modal starts additionally clear their own store
+ * progress error in startDownload.
+ */
+try {
+  let prevRetryingIds: ReadonlySet<string> = new Set();
+  subscribeRetryingDownloads(() => {
+    const current = getRetryingDownloadsSnapshot();
+    for (const id of current) {
+      if (prevRetryingIds.has(id)) continue;
+      setDownloadErrorEntry(id, null);
+    }
+    prevRetryingIds = current;
+  });
+} catch { /* retrying registry unavailable: per-instance clearing applies */ }
+
+/**
  * Per-attempt tokens (apply / cancel / guest probe) in a module-level
  * registry keyed by workshopId + episode, so they survive this component
  * remounting (boundary key) mid-attempt: per-instance refs restart at 0 on
@@ -273,6 +298,10 @@ export const WorkshopPreviewModal: React.FC = () => {
   const applyingById = useApplyingById();
   const applying = preview ? applyingById.has(preview.workshopId) : false;
   const cancelHadFocusRef = useRef(false);
+  // Focus records for the starting→downloading transition: the Download
+  // button that started the flight, and the downloading-state Cancel button.
+  const downloadHadFocusRef = useRef(false);
+  const downloadCancelBtnRef = useRef<HTMLButtonElement>(null);
   const prevEpisodeIdRef = useRef<string | undefined>(preview?.workshopId);
   const previewIdRef = useRef<string | undefined>(preview?.workshopId);
   previewIdRef.current = preview?.workshopId;
@@ -291,6 +320,7 @@ export const WorkshopPreviewModal: React.FC = () => {
     prevEpisodeIdRef.current = pid;
     if (prevPid && prevPid !== pid) {
       const prevInFlight = startingSnapshot.has(prevPid)
+        || isDownloadRetrying(prevPid)
         || useAppStore.getState().downloadsById[prevPid]?.state === 'downloading';
       if (!prevInFlight) {
         setDownloadErrorEntry(prevPid, null);
@@ -301,7 +331,7 @@ export const WorkshopPreviewModal: React.FC = () => {
   useEffect(() => () => {
     invalidateAttempts();
     const pid = previewIdRef.current;
-    if (pid && !startingSnapshot.has(pid) && useAppStore.getState().downloadsById[pid]?.state !== 'downloading') {
+    if (pid && !startingSnapshot.has(pid) && !isDownloadRetrying(pid) && useAppStore.getState().downloadsById[pid]?.state !== 'downloading') {
       setDownloadErrorEntry(pid, null);
       setCancellingEntry(pid, false);
     }
@@ -444,7 +474,9 @@ export const WorkshopPreviewModal: React.FC = () => {
       // (close + reopen of the same item must not strand it); only the
       // toast/refocus stay episode-guarded.
       .then((found) => {
-        if (!found) setCancellingEntry(cancellingFor, false);
+        // Attempt-token guarded: a superseded cancel settling late must not
+        // clear a newer attempt's Cancelling mark (<= like start/apply).
+        if (!found && attemptsFor(cancellingFor).cancel <= attempt) setCancellingEntry(cancellingFor, false);
         if (!stillCurrent()) return;
         // Successor handoff consumes the cancel had-focus record: leaving
         // it set would let the downloading→finished effect steal focus
@@ -457,7 +489,7 @@ export const WorkshopPreviewModal: React.FC = () => {
         else refocusAfterModalSettle(hadFocus, stillCurrent);
       })
       .catch((e) => {
-        setCancellingEntry(cancellingFor, false);
+        if (attemptsFor(cancellingFor).cancel <= attempt) setCancellingEntry(cancellingFor, false);
         if (!stillCurrent()) return;
         cancelHadFocusRef.current = false;
         toast.error(e, 'Could not cancel the download'); refocusAfterModalSettle(hadFocus, stillCurrent);
@@ -466,10 +498,17 @@ export const WorkshopPreviewModal: React.FC = () => {
   const startDownload = async (source: WorkshopDownloadSource, sourceEl?: HTMLElement) => {
     if (!preview || startingSnapshot.has(preview.workshopId) || isDownloadRetrying(preview.workshopId)) return;
     const hadFocus = !!sourceEl && document.activeElement === sourceEl;
+    downloadHadFocusRef.current = hadFocus;
     const startedFor = preview.workshopId;
     const startToken = nextAttemptToken(startedFor, 'start');
-    const stillCurrent = () => useAppStore.getState().inspectedWorkshop?.workshopId === startedFor;
+    // Token-checked like apply/cancel: a superseded start must not open the
+    // auth modal (or speak) for a newer attempt/preview.
+    const stillCurrent = () => isCurrentAttempt(startedFor, 'start', startToken)
+      && useAppStore.getState().inspectedWorkshop?.workshopId === startedFor;
     setStartingEntry(startedFor, source);
+    // Also mark the shared retrying registry, so the Library/Workshop
+    // download cards show this start in flight and cannot fire a duplicate.
+    markDownloadRetrying(startedFor);
     setDownloadErrorEntry(startedFor, null);
     // Clear the stale store progress error too: a previous attempt's
     // progress.error would otherwise outrank this attempt's fresh
@@ -500,6 +539,7 @@ export const WorkshopPreviewModal: React.FC = () => {
       if (attemptsFor(startedFor).start <= startToken) {
         setStartingEntry(startedFor, null);
         setCancellingEntry(startedFor, false);
+        clearDownloadRetrying(startedFor);
       }
       if (stillCurrent()) {
         refocusAfterModalSettle(hadFocus, () => isCurrentAttempt(startedFor, 'start', startToken) && stillCurrent());
@@ -526,11 +566,11 @@ export const WorkshopPreviewModal: React.FC = () => {
       const dialog = dialogRef.current;
       if (!dialog?.isConnected || !useAppStore.getState().inspectedWorkshop) return;
       if (document.activeElement !== document.body) return;
-      // The stable successor is Close: it exists in every modal state,
-      // unlike the primary (Download/Apply swaps can unmount or retarget
-      // between schedule and fire).
-      const successor = dialog.querySelector<HTMLElement>('[aria-label="Close preview"]')
-        ?? dialog.querySelector<HTMLElement>('.button-primary:not(:disabled)')
+      // Prefer the re-enabled primary (Download/Apply just settled): it is
+      // the control the user was operating. Close is the stable fallback
+      // when the primary swapped away or is still disabled.
+      const successor = dialog.querySelector<HTMLElement>('.button-primary:not(:disabled)')
+        ?? dialog.querySelector<HTMLElement>('[aria-label="Close preview"]')
         ?? dialog.querySelector<HTMLElement>('.workshop-download-actions button:not(:disabled)');
       successor?.focus();
     });
@@ -543,6 +583,21 @@ export const WorkshopPreviewModal: React.FC = () => {
   useEffect(() => {
     const prev = prevProgressStateRef.current;
     prevProgressStateRef.current = progressState;
+    // Starting→downloading: the starting-state buttons (incl. its Cancel)
+    // unmount as the downloading Cancel swaps in, dropping focus to <body>
+    // when focus was on the starting Cancel or the Download button that
+    // started the flight. Hand it to the downloading Cancel instead.
+    if (prev !== 'downloading' && progressState === 'downloading') {
+      const hadStartingFocus = cancelHadFocusRef.current || downloadHadFocusRef.current;
+      downloadHadFocusRef.current = false;
+      if (hadStartingFocus && document.activeElement === document.body) {
+        requestAnimationFrame(() => {
+          if (document.activeElement === document.body) {
+            (downloadCancelBtnRef.current ?? dialogRef.current?.querySelector<HTMLElement>('.button:not(:disabled)'))?.focus();
+          }
+        });
+      }
+    }
     if (prev === 'downloading' && progressState !== 'downloading' && cancelHadFocusRef.current && document.activeElement === document.body) {
       cancelHadFocusRef.current = false;
       refocusAfterModalSettle(true);
@@ -618,11 +673,11 @@ export const WorkshopPreviewModal: React.FC = () => {
               {!installed && progress?.state !== 'downloading' && (
                 <div className="workshop-download-actions">
                   {workshopTypeFromTags(preview.tags) !== 'Application' && (
-                    <button className="button button-primary" disabled={!!startingForPreview || guestUnavailable} onClick={(event) => void startDownload('ggnetwork', event.currentTarget)}>
+                    <button className="button button-primary" disabled={!!startingForPreview || guestUnavailable || progress?.state === 'completed'} onClick={(event) => void startDownload('ggnetwork', event.currentTarget)}>
                       {displayedGuestStatus === 'unavailable' ? 'Not on GGNetwork' : startingForPreview === 'ggnetwork' || guestRefreshing ? 'Checking GGNetwork…' : 'Download via GGNetwork'}
                     </button>
                   )}
-                  <button className="button" disabled={!!startingForPreview} onClick={(event) => void startDownload('steam', event.currentTarget)}>
+                  <button className="button" disabled={!!startingForPreview || progress?.state === 'completed'} onClick={(event) => void startDownload('steam', event.currentTarget)}>
                     {startingForPreview === 'steam' ? 'Starting download…' : progress?.state === 'error' ? 'Retry with Steam' : 'Download with Steam'}
                   </button>
                   {startingForPreview && (
@@ -648,7 +703,7 @@ export const WorkshopPreviewModal: React.FC = () => {
                     {formatBytes(preview.fileSizeBytes)})
                   </div>
                   <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 6 }}>
-                    <button type="button" className="button" disabled={cancelling}
+                    <button type="button" ref={downloadCancelBtnRef} className="button" disabled={cancelling}
                       onFocus={() => { cancelHadFocusRef.current = true; }}
                       onBlur={(event) => { if (event.relatedTarget instanceof Node) cancelHadFocusRef.current = false; }}
                       onClick={(event) => requestCancel(event.currentTarget)}>{cancelling ? 'Cancelling…' : 'Cancel download'}</button>

@@ -351,8 +351,17 @@
               try {
                 const owner = this.ownerElement;
                 const attrName = String(this.name ?? '').toLowerCase();
-                if (owner instanceof HTMLMediaElement && (attrName === 'src' || attrName === 'srcobject')) {
-                  playingMedia.delete(owner);
+                // A `<source>` element's Attr resets its parent media
+                // element's resource, like the source IDL/attribute wraps.
+                let mediaOwner = null;
+                if (owner instanceof HTMLMediaElement) {
+                  mediaOwner = owner;
+                } else if (typeof HTMLSourceElement !== 'undefined' && owner instanceof HTMLSourceElement) {
+                  const parent = owner.parentNode;
+                  if (parent instanceof HTMLMediaElement) mediaOwner = parent;
+                }
+                if (mediaOwner && (attrName === 'src' || attrName === 'srcobject')) {
+                  playingMedia.delete(mediaOwner);
                 }
               } catch {}
             }
@@ -411,6 +420,22 @@
           return nativeSourceRemoveAttribute.call(this, name);
         };
       }
+      // Node-form attribute resets on the `<source>` element itself, like
+      // the string forms above.
+      if (typeof sourceProto.setAttributeNode === 'function') {
+        const nativeSourceSetAttributeNode = sourceProto.setAttributeNode;
+        sourceProto.setAttributeNode = function (attr) {
+          if (String(attr?.name ?? '').toLowerCase() === 'src') clearParentMedia(this);
+          return nativeSourceSetAttributeNode.call(this, attr);
+        };
+      }
+      if (typeof sourceProto.removeAttributeNode === 'function') {
+        const nativeSourceRemoveAttributeNode = sourceProto.removeAttributeNode;
+        sourceProto.removeAttributeNode = function (attr) {
+          if (String(attr?.name ?? '').toLowerCase() === 'src') clearParentMedia(this);
+          return nativeSourceRemoveAttributeNode.call(this, attr);
+        };
+      }
     }
   } catch {}
   media.play = function () {
@@ -434,13 +459,16 @@
     AudioNode.prototype.connect = function (destination, ...ports) {
       const context = this.context;
       trackContext(context);
-      // Offline rendering is part of the wallpaper's own sound processing.
-      if (typeof context.resume !== 'function' || 'startRendering' in context) {
-        return connect.apply(this, arguments);
-      }
       if (this.mediaElement instanceof HTMLMediaElement && !routedMedia.has(this.mediaElement)) {
         routedMedia.add(this.mediaElement);
         syncMedia(this.mediaElement);
+      }
+      // Offline rendering is part of the wallpaper's own sound processing.
+      // The routed mark above still applies: this element's output now goes
+      // through the page's graph (offline or live), so its own volume must
+      // stop being scaled by the master level here (the graph path owns it).
+      if (typeof context.resume !== 'function' || 'startRendering' in context) {
+        return connect.apply(this, arguments);
       }
       if (destination && destination === context.destination) {
         let master = masterNodes.get(context);
@@ -648,7 +676,24 @@
     try {
       const queued = shadowObserver?.takeRecords();
       if (queued && scanForShadowRootsFn) {
-        for (const record of queued) for (const node of record.addedNodes ?? []) scanForShadowRootsFn(node);
+        for (const record of queued) {
+          // Drained records run the observer callback's other per-record
+          // work too, or takes through this prune would lose it: a
+          // `<source>` add/remove under a media element resets that
+          // element's deferred play while paused.
+          if (paused && typeof HTMLSourceElement !== 'undefined'
+              && record.target instanceof HTMLMediaElement) {
+            for (const node of [...(record.addedNodes ?? []), ...(record.removedNodes ?? [])]) {
+              if (node instanceof HTMLSourceElement) playingMedia.delete(record.target);
+            }
+          }
+          for (const node of record.addedNodes ?? []) {
+            scanForShadowRootsFn(node);
+            // Subframe insertion sync (after the scan wires any shadow
+            // roots in the subtree, so shadow-tree iframes are found).
+            try { syncInsertedSubframes(node); } catch {}
+          }
+        }
       }
     } catch {}
   }
@@ -940,6 +985,27 @@
       }
     }
   } catch {}
+  // `updatePlaybackRate(rate)` changes an animation's rate without going
+  // through the `playbackRate` setter trap above: re-sync the magnitude to
+  // the host rate (sign preserved by `syncAnimationRate`) after it, while
+  // paused or a host rate is active. The reveal animation is exempt, like
+  // the setter trap.
+  try {
+    if (typeof Animation !== 'undefined' && Animation.prototype
+        && typeof Animation.prototype.updatePlaybackRate === 'function'
+        && !Animation.prototype.updatePlaybackRate.__truongpaperWrapped) {
+      const nativeUpdatePlaybackRate = Animation.prototype.updatePlaybackRate;
+      const wrappedUpdatePlaybackRate = function (...args) {
+        const result = nativeUpdatePlaybackRate.apply(this, args);
+        if (!syncingAnimationRate && (paused || rate !== 1) && this.id !== 'truongpaper-reveal') {
+          try { syncAnimationRate(this); } catch {}
+        }
+        return result;
+      };
+      wrappedUpdatePlaybackRate.__truongpaperWrapped = true;
+      Animation.prototype.updatePlaybackRate = wrappedUpdatePlaybackRate;
+    }
+  } catch {}
   // Media inside shadow trees escapes the document listeners above: `play` does not
   // reliably compose out of a shadow root, and retargeting hides the element anyway.
   // Wire the same handler into shadow roots directly — via an `attachShadow` wrap for
@@ -1063,8 +1129,10 @@
       const batchQueued = new Set();
       for (const record of records) {
         for (const node of record.addedNodes ?? []) {
-          syncInsertedSubframes(node);
+          // Scan first (wires shadow roots in the subtree), then subframe
+          // sync over the flat tree so shadow-tree iframes are found too.
           scanForShadowRoots(node, batchQueued);
+          syncInsertedSubframes(node);
         }
       }
     });
@@ -1073,7 +1141,9 @@
     scanForShadowRoots(document.documentElement);
     // Frames already present likewise get insertion sync (their load may
     // still be in flight; a completed one's state applies immediately).
-    try { document.querySelectorAll('iframe').forEach(syncInsertedSubframe); } catch {}
+    // `subframeWindows` (hoisted below) includes shadow-tree iframes from
+    // the roots the scan just wired, not only the light DOM.
+    try { subframeWindows().forEach(syncInsertedSubframe); } catch {}
   }
   document.addEventListener('animationstart', () => {
     if (rate !== 1) for (const a of collectAnimations()) { if (a.id !== 'truongpaper-reveal') syncAnimationRate(a); }
@@ -1330,8 +1400,28 @@
   }
   function syncInsertedSubframes(node) {
     try {
-      if (node && node.tagName === 'IFRAME') syncInsertedSubframe(node);
-      node?.querySelectorAll?.('iframe')?.forEach?.(syncInsertedSubframe);
+      // Flat-tree walk: a plain `querySelectorAll('iframe')` on the inserted
+      // node stays in its light DOM and misses iframes inside shadow trees
+      // in the subtree. Walk the subtree (open shadow roots directly,
+      // closed roots through the wired registry) and sync every iframe
+      // found; `syncedSubframes` dedupes repeat visits.
+      const seen = new Set();
+      const stack = [node];
+      while (stack.length) {
+        const cur = stack.pop();
+        if (!cur || (typeof cur !== 'object' && typeof cur !== 'function') || seen.has(cur)) continue;
+        seen.add(cur);
+        if (cur.tagName === 'IFRAME') syncInsertedSubframe(cur);
+        try { cur.querySelectorAll?.('iframe')?.forEach?.(syncInsertedSubframe); } catch {}
+        try {
+          const root = cur.shadowRoot || closedShadowRoots.get(cur);
+          if (root && !seen.has(root)) stack.push(root);
+        } catch {}
+        try {
+          const kids = cur.children ?? cur.querySelectorAll?.('*');
+          if (kids) for (const kid of kids) stack.push(kid);
+        } catch {}
+      }
     } catch {}
   }
   defineHostControl('__truongpaper_set_paused', (token, next) => {

@@ -114,6 +114,25 @@ describe('CaptionControls', () => {
     expect(onChange).toHaveBeenCalledWith({
       photoCaptionByMonitor: { A: { time: true, album: true, exif: true } },
     });
+    // Own-override RESET in single-display mode, exercised WITHOUT any
+    // picker/fallback mask: the reset patch must name THIS display (A) —
+    // a patch computed against the ALL_DISPLAYS fallback would leave A's
+    // override in place (followDefaultCaptionPatch on '' removes nothing),
+    // so the exact {} map proves the destination really is A.
+    fireEvent.click(screen.getByRole('button', { name: 'Use All displays setting' }));
+    expect(onChange).toHaveBeenCalledTimes(2);
+    expect(onChange).toHaveBeenLastCalledWith({ photoCaptionByMonitor: {} });
+  });
+
+  it('renders with settings=null (not loaded): every part off AND disabled, no crash', () => {
+    render(<CaptionControls settings={null} monitors={[two[0]]} onChange={vi.fn()} />);
+    for (const name of ['Time and date', 'Album name', /^Camera settings/]) {
+      const box = screen.getByRole('checkbox', { name }) as HTMLInputElement;
+      expect(box.checked, String(name)).toBe(false);
+      // Null settings pose as loaded-but-off for {} — the null leg must
+      // additionally be DISABLED so no edit can fire pre-load.
+      expect(box.disabled, String(name)).toBe(true);
+    }
   });
 
   it('starts with every part off when the settings carry no caption fields', () => {

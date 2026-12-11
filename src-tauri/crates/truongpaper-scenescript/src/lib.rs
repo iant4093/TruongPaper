@@ -391,7 +391,13 @@ globalThis.__WEColor = {
     // `Set`/`Array` objects — a script replacing e.g. `Object.defineProperty`
     // or `Map.prototype.set` afterwards cannot redirect host code. The
     // runtime lockdown additionally freezes those prototypes.
-    const __objDefineProperty = Object.defineProperty, __objGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor, __objGetOwnPropertyNames = Object.getOwnPropertyNames, __objKeys = Object.keys, __objValues = Object.values, __objCreate = Object.create, __objGetPrototypeOf = Object.getPrototypeOf, __objFreeze = Object.freeze, __objAssign = Object.assign;
+    const __objDefineProperty = Object.defineProperty, __objGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor, __objGetOwnPropertyNames = Object.getOwnPropertyNames, __objGetOwnPropertySymbols = Object.getOwnPropertySymbols, __objKeys = Object.keys, __objValues = Object.values, __objCreate = Object.create, __objGetPrototypeOf = Object.getPrototypeOf, __objFreeze = Object.freeze, __objAssign = Object.assign;
+    const __objectProto = Object.prototype;
+    // Captured String.prototype methods: the BigInt pre-checks measure and
+    // trim digit strings through these references, never through a method a
+    // script replaced on String.prototype after bootstrap.
+    const __strProtoTrim = String.prototype.trim, __strProtoStartsWith = String.prototype.startsWith, __strProtoSlice = String.prototype.slice, __strProtoValueOf = String.prototype.valueOf;
+    const __symToPrimitive = Symbol.toPrimitive;
     const __arrIsArray = Array.isArray;
     const __fnCall = Function.prototype.call, __fnApply = Function.prototype.apply;
     const __reflectApply = Reflect.apply;
@@ -629,18 +635,32 @@ globalThis.__WEColor = {
             }
             return __reflectApply(__reflectConstruct, undefined, [__origFinalizationRegistry, args, new.target || __FinalizationRegistryWrapper]);
         };
-        // Fresh prototype inheriting the original's (so register/unregister
-        // still resolve on instances, whose [[Prototype]] is this object
-        // via the newTarget) with `constructor` pointing at the WRAPPER:
-        // the original constructor must not leak through
-        // `FinalizationRegistry.prototype.constructor`. The original
-        // prototype is frozen here because lockdown only sees the wrapper
-        // (and its fresh prototype), never the original.
-        const __frProto = __objCreate(__origFinalizationRegistry.prototype);
+        // Fresh prototype whose parent is Object.prototype (NOT the
+        // original's prototype, so the original constructor stays
+        // unreachable through the chain) carrying copies of the original
+        // prototype's own descriptors (register/unregister still resolve
+        // on instances, whose [[Prototype]] is this object via the
+        // newTarget) with `constructor` pointing at the WRAPPER. The
+        // original prototype's `constructor` is also repointed at the
+        // wrapper (where configurable) before freezing it, so no path
+        // through the original leaks the unbounded constructor.
+        const __frProto = __objCreate(__objectProto);
+        for (const __frKey of [...__objGetOwnPropertyNames(__origFinalizationRegistry.prototype), ...__objGetOwnPropertySymbols(__origFinalizationRegistry.prototype)]) {
+            if (__frKey === 'constructor') continue;
+            const __frDesc = __objGetOwnPropertyDescriptor(__origFinalizationRegistry.prototype, __frKey);
+            if (__frDesc) {
+                try { __objDefineProperty(__frProto, __frKey, __frDesc); } catch {}
+            }
+        }
         __objDefineProperty(__frProto, 'constructor', {
             value: __FinalizationRegistryWrapper, writable: true, configurable: true, enumerable: false,
         });
         __FinalizationRegistryWrapper.prototype = __frProto;
+        try {
+            __objDefineProperty(__origFinalizationRegistry.prototype, 'constructor', {
+                value: __FinalizationRegistryWrapper, writable: true, configurable: true, enumerable: false,
+            });
+        } catch {}
         try { __objFreeze(__origFinalizationRegistry.prototype); } catch {}
         globalThis.FinalizationRegistry = __FinalizationRegistryWrapper;
     }
@@ -943,23 +963,73 @@ globalThis.__WEColor = {
                 writable: true, configurable: true, enumerable: false,
             });
         }
+        // Radix-aware digit pre-check on a PRIMITIVE string, measured with
+        // the captured String.prototype methods (a script-replaced
+        // `trim`/`startsWith` must not lie about the length): reject
+        // oversized digit strings before the native parse pays for them.
+        const __bigintCheckDigitString = (s) => {
+            let t = __callVia(__strProtoTrim, s, []);
+            if (__callVia(__strProtoStartsWith, t, ['+']) || __callVia(__strProtoStartsWith, t, ['-'])) t = __callVia(__strProtoSlice, t, [1]);
+            let digits = t;
+            let cap = 301030; // decimal digits in 1_000_000 bits
+            if (__callVia(__strProtoStartsWith, t, ['0x']) || __callVia(__strProtoStartsWith, t, ['0X'])) { digits = __callVia(__strProtoSlice, t, [2]); cap = 250000; }
+            else if (__callVia(__strProtoStartsWith, t, ['0b']) || __callVia(__strProtoStartsWith, t, ['0B'])) { digits = __callVia(__strProtoSlice, t, [2]); cap = 1000000; }
+            else if (__callVia(__strProtoStartsWith, t, ['0o']) || __callVia(__strProtoStartsWith, t, ['0O'])) { digits = __callVia(__strProtoSlice, t, [2]); cap = 333334; }
+            if (digits.length > cap) throw new RangeError('BigInt too large');
+        };
+        // Coerce an input to the primitive the native parse would use,
+        // measuring BEFORE the parse: String objects yield their primitive
+        // through the captured String.prototype.valueOf (descriptor-safe:
+        // an own `length` shadow cannot spoof it, since valueOf reads the
+        // internal string data); any other object/function goes through
+        // the number-hint ToPrimitive the native BigInt conversion uses
+        // (Symbol.toPrimitive('number'), else valueOf then toString) —
+        // its result string's length is digit-checked here, and the
+        // resulting primitive (never the original object) is what the
+        // native call parses, so a custom toString runs exactly once.
+        // Non-object inputs pass through untouched (the result post-check
+        // enforces the bit cap for bigint/number/boolean forms).
+        const __bigintPreMeasure = (v) => {
+            const tv = typeof v;
+            if (tv === 'string') { __bigintCheckDigitString(v); return v; }
+            if (v === null || (tv !== 'object' && tv !== 'function')) return v;
+            let prim;
+            try { prim = __callVia(__strProtoValueOf, v, []); }
+            catch { prim = undefined; }
+            if (typeof prim === 'string') {
+                // String object: `prim.length` is the descriptor-safe own
+                // length of the internal string data (a spoofed own
+                // `length` accessor/data shadow never gets read).
+                __bigintCheckDigitString(prim);
+                return prim;
+            }
+            const exotic = v[__symToPrimitive];
+            if (exotic !== undefined && exotic !== null) {
+                if (typeof exotic !== 'function') throw new TypeError('Cannot convert object to primitive value');
+                prim = __callVia(exotic, v, ['number']);
+                if (prim !== null && (typeof prim === 'object' || typeof prim === 'function')) throw new TypeError('Cannot convert object to primitive value');
+            } else {
+                let foundPrim = false;
+                for (const m of ['valueOf', 'toString']) {
+                    const fn = v[m];
+                    if (typeof fn !== 'function') continue;
+                    const r = __callVia(fn, v, []);
+                    if (r === null || (typeof r !== 'object' && typeof r !== 'function')) { prim = r; foundPrim = true; break; }
+                }
+                if (!foundPrim) {
+                    // No primitive produced (both methods returned objects
+                    // or were absent): let the native call raise the error
+                    // on the original value.
+                    return v;
+                }
+            }
+            if (typeof prim === 'string') __bigintCheckDigitString(prim);
+            return prim;
+        };
         const __BigIntWrapper = function (v) {
             if (new.target) throw new TypeError('BigInt is not a constructor');
-            if (typeof v === 'string') {
-                // Radix-aware digit pre-check: reject oversized digit
-                // strings before the native parse pays for them (the
-                // result post-check below enforces the same bit cap for
-                // every other input type).
-                let t = v.trim();
-                if (t.startsWith('+') || t.startsWith('-')) t = t.slice(1);
-                let digits = t;
-                let cap = 301030; // decimal digits in 1_000_000 bits
-                if (t.startsWith('0x') || t.startsWith('0X')) { digits = t.slice(2); cap = 250000; }
-                else if (t.startsWith('0b') || t.startsWith('0B')) { digits = t.slice(2); cap = 1000000; }
-                else if (t.startsWith('0o') || t.startsWith('0O')) { digits = t.slice(2); cap = 333334; }
-                if (digits.length > cap) throw new RangeError('BigInt too large');
-            }
-            const result = __reflectApply(__origBigInt, undefined, [v]);
+            const measured = __bigintPreMeasure(v);
+            const result = __reflectApply(__origBigInt, undefined, [measured]);
             if (__bigintHexLen(result) > __MAX_BIGINT_HEX_DIGITS) {
                 throw new RangeError('BigInt too large');
             }
@@ -976,23 +1046,46 @@ globalThis.__WEColor = {
         if (typeof __origBigInt.asUintN === 'function') {
             __BigIntWrapper.asUintN = function (bits, val) {
                 __checkBigIntMask(bits);
-                return __reflectApply(__origBigInt.asUintN, undefined, [bits, val]);
+                // Pre-measure `val` like the constructor: a huge digit
+                // string (primitive, String object, or custom-toString
+                // result) is rejected before the native parse pays for it,
+                // even though the mask would cap the result.
+                const measuredVal = __bigintPreMeasure(val);
+                return __reflectApply(__origBigInt.asUintN, undefined, [bits, measuredVal]);
             };
         }
         if (typeof __origBigInt.asIntN === 'function') {
             __BigIntWrapper.asIntN = function (bits, val) {
                 __checkBigIntMask(bits);
-                return __reflectApply(__origBigInt.asIntN, undefined, [bits, val]);
+                const measuredVal = __bigintPreMeasure(val);
+                return __reflectApply(__origBigInt.asIntN, undefined, [bits, measuredVal]);
             };
         }
-        // Fresh prototype with the wrapper as `constructor` (hide the
-        // original, like the FinalizationRegistry wrapper); freeze the
-        // original prototype (lockdown only sees the wrapper's).
-        const __bigintProto = __objCreate(__origBigInt.prototype);
+        // Fresh prototype whose parent is Object.prototype (NOT the
+        // original's, so the original constructor is unreachable through
+        // the chain), carrying copies of the original prototype's own
+        // descriptors (toString/valueOf/toLocaleString/@@toStringTag —
+        // `toString` here is the wrapped version installed above) with
+        // the wrapper as `constructor`. The original prototype's
+        // `constructor` is repointed at the wrapper (where configurable)
+        // before freezing, so `(1n).constructor` cannot leak it either.
+        const __bigintProto = __objCreate(__objectProto);
+        for (const __biKey of [...__objGetOwnPropertyNames(__origBigInt.prototype), ...__objGetOwnPropertySymbols(__origBigInt.prototype)]) {
+            if (__biKey === 'constructor') continue;
+            const __biDesc = __objGetOwnPropertyDescriptor(__origBigInt.prototype, __biKey);
+            if (__biDesc) {
+                try { __objDefineProperty(__bigintProto, __biKey, __biDesc); } catch {}
+            }
+        }
         __objDefineProperty(__bigintProto, 'constructor', {
             value: __BigIntWrapper, writable: true, configurable: true, enumerable: false,
         });
         __BigIntWrapper.prototype = __bigintProto;
+        try {
+            __objDefineProperty(__origBigInt.prototype, 'constructor', {
+                value: __BigIntWrapper, writable: true, configurable: true, enumerable: false,
+            });
+        } catch {}
         try { __objFreeze(__origBigInt.prototype); } catch {}
         globalThis.BigInt = __BigIntWrapper;
     }
@@ -1019,13 +1112,12 @@ globalThis.__WEColor = {
         // (neither — e.g. created inside an async function's internal
         // await-resume job, whose QuickJS job carries no creator hook)
         // are never fired on a `lastSlot` fallback guess: they keep
-        // `slot === undefined` and are DROPPED at their first due fire in
-        // `__fireTimers`, striking the creator-context slot recorded in
-        // `fallbackSlot` (the last-running slot at creation) instead of
-        // firing under a possibly-unrelated slot's name.
+        // `slot === undefined` and are DROPPED silently (unattributed) at
+        // their first due fire in `__fireTimers` — no slot is struck, and
+        // `lastSlot` is never used as a fallback guess for them.
         const creationSlot = curSlot !== undefined ? curSlot : drainStamp;
         const slot = creationSlot;
-        __mapSet(timers, id, { fn, delay, repeat, due: engineRuntimeNow() + delay, slot, fallbackSlot: lastSlot });
+        __mapSet(timers, id, { fn, delay, repeat, due: engineRuntimeNow() + delay, slot });
         return id;
     };
     // Like Wallpaper Engine, the returned handle is a function that cancels the timer.
@@ -1060,17 +1152,11 @@ globalThis.__WEColor = {
         for (const [id, t] of __reflectApply(__MapProtoEntries, timers, [])) {
             if (!__mapHas(timers, id) || t.due > now) continue;
             // Truly unstamped timers (no creator could be recorded at
-            // creation): drop them at their first due fire and strike
-            // the creation-context fallback slot instead of firing
-            // unattributed (a hang inside would be swallowed with no
-            // slot to blame) or leaking them unfired forever.
+            // creation): drop them silently (unattributed) at their first
+            // due fire — never fired under a guessed slot, never striking
+            // `lastSlot` or any fallback, and never leaked unfired.
             if (t.slot === undefined) {
                 __mapDelete(timers, id);
-                // Strike the CREATION-context slot only (recorded at
-                // creation); a slot that merely ran since then is not the
-                // creator and is never struck for this timer.
-                const strike = t.fallbackSlot;
-                if (strike !== undefined && !__arrIncludes(slow, strike)) slow.push(strike);
                 continue;
             }
             // The script that set it was disabled for hanging or being slow: its timers stop
@@ -1127,7 +1213,14 @@ globalThis.__WEColor = {
     globalThis.__callAll = function (tk, fname, arg, keys) {
         if (tk !== __tk) return [[], [], []];
         const outer = curSlot;
+        // Restore BOTH the current and the last-running slot on every exit
+        // (normal return and throwing exit alike): `setCurSlot(k)` per
+        // candidate updates `lastSlot`, so without this the last probed
+        // candidate would remain the last-running slot after the call and
+        // absorb blame for later unattributed host reads.
+        const prevLast = lastSlot;
         const slow = [], failed = [], ranClean = [];
+        try {
         // Iterate Rust's registered-slot snapshot, reading the closure-private
         // slot registry — never the (frozen) visible `__scripts` object, whose
         // entries a script could otherwise add ghosts to or delete/replace.
@@ -1141,7 +1234,7 @@ globalThis.__WEColor = {
             // over the Rust-driven disabled set (see the runtime IIFE's `__isDisabled`).
             const isDisabledFn = ownSlot(globalThis, '__isDisabled');
             const tombstoned = typeof isDisabledFn === 'function' && isDisabledFn(__tk, k) === true;
-            if (!slot || ownSlot(slot, 'disabled') === true || tombstoned) { curSlot = outer; continue; }
+            if (!slot || ownSlot(slot, 'disabled') === true || tombstoned) { curSlot = outer; lastSlot = prevLast; continue; }
             const started = __now();
             let handlerRan = false;
             let handlerThrew = false;
@@ -1159,14 +1252,19 @@ globalThis.__WEColor = {
                 __log('error', `[${k}] ${fname}: ${safeStr(e)}`);
             } finally {
                 // Wedge noting after handler execution (still attributed
-                // to this slot), then restore the caller's slot.
+                // to this slot), then restore the caller's slots.
                 if (handlerRan) noteHolders(k);
                 curSlot = outer;
+                lastSlot = prevLast;
             }
             if (__now() - started > (globalThis.__slowMs ?? 100)) slow.push(k);
             else if (handlerRan && !handlerThrew) ranClean.push(k);
         }
         return [slow, failed, ranClean];
+        } finally {
+            curSlot = outer;
+            lastSlot = prevLast;
+        }
     };
     globalThis.engine.isScreensaver = function () { return false; };
     globalThis.engine.isRunningInEditor = function () { return false; };
@@ -1350,6 +1448,10 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     const __numberProto = g.Number.prototype, __regexpProto = g.RegExp.prototype;
     const __promiseCtor = g.Promise, __promiseProto = g.Promise ? g.Promise.prototype : undefined;
     const __symbolIterator = g.Symbol.iterator, __symbolSpecies = g.Symbol.species;
+    // Private holder-probe key (see `holderHealthy`): a symbol a script
+    // cannot guess, so a trial define/delete on a holder never collides
+    // with or clobbers a script-planted property.
+    const __holderProbeSym = g.Symbol('__tpHolderProbe');
     const __arraySpeciesGet = __objGetOwnPropertyDescriptor(g.Array, __symbolSpecies)?.get;
     const __promiseSpeciesGet = __promiseCtor ? __objGetOwnPropertyDescriptor(__promiseCtor, __symbolSpecies)?.get : undefined;
     const __regexpCtor = g.RegExp;
@@ -1455,6 +1557,12 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     // `let`, not `const`: the primitive-field repair in `__step` may replace a wedged
     // holder object wholesale (see `setPrimitiveField`).
     let engineObj = g.engine, inputObj = g.input, audioBuffersObj = g.__audioBuffers;
+    // Slot current at the last audio-buffer write / detach detection (see
+    // the `audio buffers` setup step in `__step`): a detach is struck
+    // against the slot current when it is detected, recorded here BEFORE
+    // the transfer check runs — not the `__step`-entry snapshot, which a
+    // timer step in between may have superseded.
+    let lastAudioWriter = undefined;
     // Detached-buffer test for the audio write path: a typed array whose
     // ArrayBuffer was transferred away reports `buffer.detached` (and
     // length 0). Reading `.buffer`/`.detached` goes through the frozen
@@ -1524,7 +1632,18 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     };
     const holderHealthy = (h) => {
         try {
-            return !!h && (typeof h === 'object' || typeof h === 'function') && __objIsExtensible(h);
+            if (!h || (typeof h !== 'object' && typeof h !== 'function')) return false;
+            if (!__objIsExtensible(h)) return false;
+            // Trial define on the holder itself (with rollback): an
+            // extensible Proxy whose defineProperty trap throws (or whose
+            // delete trap refuses the rollback) is wedged even though
+            // isExtensible said otherwise — only a probe that actually
+            // writes counts as healthy. The probe key is a closure-private
+            // symbol, defined non-enumerable and deleted again, so a
+            // healthy holder is left exactly as it was found.
+            __objDefineProperty(h, __holderProbeSym, { value: 1, writable: true, configurable: true, enumerable: false });
+            if (!delete h[__holderProbeSym]) return false;
+            return true;
         } catch { return false; }
     };
     const noteUserPropsHolder = (slotKey) => {
@@ -1817,9 +1936,14 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             }
         }
         restoreLastSlot(prevLastCollect);
+        // Ownerless traps are returned UNATTRIBUTED (see the per-layer catch
+        // below): no strike lands on the last-running slot for a layer with
+        // no resolved owner; callers ignore the flag.
+        let unattributed = false;
         for (const k of __objKeys(getLayersObj())) {
             let attrOwner = undefined;
             let preOwner = undefined;
+            let ownerResolved = false;
             try {
             // Prefix-owner precomputation (string ops only) so a failure
             // before owner resolution still has a strike candidate.
@@ -1857,6 +1981,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
                 continue;
             }
             const owner = activeOwner;
+            ownerResolved = true;
             if (owner === undefined && !__setHas(hostLayerNames, k) && !__mapHas(snaps, k)) {
                 // Ghost layer: a script inserted this `__layers` entry itself (the
                 // host never registered or synced it and no registered slot owns
@@ -1864,10 +1989,12 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
                 try { delete getLayersObj()[k]; } catch {}
                 continue;
             }
-            // Ownerless host layers are still touched below: attribute the reads to the
-            // last-running slot (never leave a Proxy trap on a script-replaced host layer
-            // unattributed). The registry resolution above runs BEFORE any layer access.
-            attrOwner = owner !== undefined ? owner : g.__lastSlot;
+            // Ownerless host layers are still touched below, but UNATTRIBUTED:
+            // the reads run with no slot current and a trap strikes nobody
+            // (mirrors `__sync`'s ownerless handling) — the last-running slot
+            // may be unrelated to this layer and must not absorb the strike.
+            // The registry resolution above runs BEFORE any layer access.
+            attrOwner = owner;
             if (attrOwner !== undefined) g.__setCurSlot(__tk, attrOwner);
             // Name from the enumeration key (own string `name` override only): reading
             // `l.name` directly could invoke a script getter/toString after the slot loop.
@@ -1888,7 +2015,13 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             strs.push(name, text);
             } catch (err) {
                 __log('error', `[host] collect of layer ${k} failed: ${safeStr(err)}`);
-                noteStruck(attrOwner !== undefined ? attrOwner : preOwner);
+                // Strike the resolved owner; a failure before owner
+                // resolution strikes the prefix candidate; an OWNERLESS
+                // failure (owner resolved to none) is unattributed: skip
+                // the strike entirely and report the flag instead.
+                const strikeTarget = attrOwner !== undefined ? attrOwner : (ownerResolved ? undefined : preOwner);
+                if (strikeTarget !== undefined) noteStruck(strikeTarget);
+                else unattributed = true;
             } finally {
                 if (attrOwner !== undefined) g.__setCurSlot(__tk, undefined);
             }
@@ -1899,10 +2032,15 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             for (const w of pendingLayersWedgers) noteStruck(w);
             pendingLayersWedgers.length = 0;
         }
+        return unattributed;
     };
     g.__collectLayers = function (tk, keys) {
-        if (tk !== __tk) return [[], [], []];
-        const nums = [], strs = [], struck = []; collect(nums, strs, keys, struck); return [nums, strs, struck];
+        if (tk !== __tk) return [[], [], [], false];
+        const nums = [], strs = [], struck = [];
+        // Fourth element: unattributed-failure flag (ownerless traps struck
+        // nobody); the Rust caller ignores it.
+        const unattributed = collect(nums, strs, keys, struck) === true;
+        return [nums, strs, struck, unattributed];
     };
     // Host -> script: writes packed layer states into the existing layer objects. Fields are
     // replaced as own data properties (defineProperty), never by assignment, so a setter a
@@ -2137,10 +2275,17 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         // defineProperty), so a script-set accessor/null cannot wedge the frame.
         const inputOwner = g.__lastSlot;
         if (inputOwner !== undefined) g.__setCurSlot(__tk, inputOwner);
+        // Owner for an audio-detach failure: the slot current AT DETACH
+        // detection (recorded into `lastAudioWriter` by the audio step
+        // before its transfer check), which may differ from the
+        // `__step`-entry `inputOwner` snapshot when a timer step ran in
+        // between. Read at catch time, after the audio step recorded it.
+        let audioDetachOwner = undefined;
         const setupStep = (label, fn) => {
             try { fn(); } catch (err) {
                 __log('error', `[host] ${label} setup failed: ${safeStr(err)}`);
-                if (inputOwner !== undefined && !__arrIncludes(slow, inputOwner)) slow.push(inputOwner);
+                const strikeOwner = (label === 'audio buffers' && audioDetachOwner !== undefined) ? audioDetachOwner : inputOwner;
+                if (strikeOwner !== undefined && !__arrIncludes(slow, strikeOwner)) slow.push(strikeOwner);
             }
         };
         setupStep('engine timing', () => {
@@ -2180,6 +2325,12 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             // throw so setupStep strikes the attributed slot. References
             // captured before the detach stay detached — the detaching
             // script's own doing, struck here.
+            // Record the writer slot BEFORE transfer detection: it is the
+            // slot current at audio-write/detect time (a timer that just
+            // ran in the timers step above may be the detacher), and the
+            // setupStep strike for a detach uses it, not `inputOwner`.
+            lastAudioWriter = g.__curSlot !== undefined ? g.__curSlot : g.__lastSlot;
+            audioDetachOwner = lastAudioWriter;
             for (const res of RES) {
                 const buf = audioBuffersObj[res];
                 const wedged = !buf || !buf.left || !buf.right || !buf.average
@@ -2212,6 +2363,9 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
                     buf.left[i] = l; buf.right[i] = r; buf.average[i] = (l + r) * 0.5;
                 }
             }
+            // Successful audio write: remember the writer slot current at
+            // write time for the next detach detection.
+            lastAudioWriter = g.__curSlot !== undefined ? g.__curSlot : g.__lastSlot;
         });
         g.__setCurSlot(__tk, undefined);
         let t = __now();
@@ -2800,7 +2954,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         // merge (replacement-failure tracking), never the installer /
         // last-running snapshot alone. An unattributed merge failure
         // (no tracked wedger) strikes nobody here.
-        if (typeof wedger === 'string' && wedger !== '') res[1].push(wedger);
+        if (typeof wedger === 'string' && wedger !== '' && !__arrIncludes(res[1], wedger)) res[1].push(wedger);
         return res;
     };
     // Lock the host internals (`__*`) only. Public globals (`shared`, `console`,
@@ -6494,12 +6648,30 @@ export function update(v) { return v; }",
                   catch (err) { parts.push("re2-" + err.constructor.name); }
                   parts.push("fr:" + (FinalizationRegistry.prototype.constructor === FinalizationRegistry));
                   parts.push("fr-inst:" + (new FinalizationRegistry(() => {}) instanceof FinalizationRegistry));
+                  try { BigInt(new String("9".repeat(400000))); parts.push("strobj-ok"); }
+                  catch (err) { parts.push("strobj-" + err.constructor.name); }
+                  try { BigInt({ valueOf() { return "9".repeat(400000); } }); parts.push("cst-ok"); }
+                  catch (err) { parts.push("cst-" + err.constructor.name); }
+                  try { BigInt({ toString() { return "9".repeat(400000); } }); parts.push("cst2-ok"); }
+                  catch (err) { parts.push("cst2-" + err.constructor.name); }
+                  try { BigInt.asUintN(8, "9".repeat(400000)); parts.push("maskval-ok"); }
+                  catch (err) { parts.push("maskval-" + err.constructor.name); }
+                  parts.push("bi-parent:" + (Object.getPrototypeOf(BigInt.prototype) === Object.prototype));
+                  parts.push("bi-ctor:" + (BigInt.prototype.constructor === BigInt));
+                  parts.push("bi-prim-ctor:" + ((1n).constructor === BigInt));
+                  parts.push("fr-parent:" + (Object.getPrototypeOf(FinalizationRegistry.prototype) === Object.prototype));
+                  try {
+                    const reg = new FinalizationRegistry(() => {});
+                    const held = {};
+                    reg.register(held, {}, held);
+                    parts.push("fr-reg:" + reg.unregister(held));
+                  } catch (err) { parts.push("fr-reg-" + err.constructor.name); }
                   return parts.join(',');
                 }"#,
         );
         assert_eq!(
             out,
-            "ctor-RangeError,digits:30103,big-RangeError,mask-RangeError,mask-small:44,ctor-new-TypeError,re:aaa,re2:bbb,fr:true,fr-inst:true"
+            "ctor-RangeError,digits:30103,big-RangeError,mask-RangeError,mask-small:44,ctor-new-TypeError,re:aaa,re2:bbb,fr:true,fr-inst:true,strobj-RangeError,cst-RangeError,cst2-RangeError,maskval-RangeError,bi-parent:true,bi-ctor:true,bi-prim-ctor:true,fr-parent:true,fr-reg:true"
         );
     }
 

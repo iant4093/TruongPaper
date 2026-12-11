@@ -116,7 +116,7 @@ const safeArraySnapshot = (value: unknown): unknown[] => {
     for (const entry of value) {
       try { out.push(entry); } catch { break; }
     }
-  } catch { return []; }
+  } catch { return out; }
   return out;
 };
 
@@ -172,6 +172,25 @@ const safeToastWithId = (entry: unknown): { toast: Toast; id: number } | null =>
   } catch { return null; }
 };
 const safeToast = (entry: unknown): Toast | null => safeToastWithId(entry)?.toast ?? null;
+
+/** A visible confirm with a usable shape, id/title/message read ONCE: a foreign
+ *  entry seeded with a finite id but a non-string title/message (or throwing
+ *  getters) is not a real prompt — `publishAskConfirm` skips/evicts it as an
+ *  invalid visible and promotes the next question instead of queueing behind
+ *  a prompt that can never render or be answered meaningfully. */
+const safeConfirmShape = (entry: unknown): { entry: ConfirmRequest; id: number } | null => {
+  try {
+    if (!entry || typeof entry !== 'object') return null;
+    const candidate = entry as ConfirmRequest;
+    const id = candidate.id;
+    if (typeof id !== 'number' || !Number.isFinite(id)) return null;
+    const title = candidate.title;
+    if (typeof title !== 'string') return null;
+    const message = candidate.message;
+    if (message !== undefined && typeof message !== 'string') return null;
+    return { entry: candidate, id };
+  } catch { return null; }
+};
 
 /** Snapshots of a queue's entries: each entry's id read once, paired with its
  *  settlement token. The list itself is copied by guarded index (see
@@ -252,28 +271,64 @@ export const useFeedback = create<FeedbackState>((set, get) => {
    *  latest state, with a version check around the probe compute and a
    *  still-present verify after publishing, so a reentrant change during
    *  computation is recomputed rather than overwritten by a stale queue. */
-  const publishAskConfirm = (entry: ConfirmRequest, entryId: number): void => {
+  const publishAskConfirm = (entry: ConfirmRequest, entryId: number, token: object): void => {
+    // Duplicate/presence checks are TOKEN-IDENTITY based, never bare-id based:
+    // a foreign entry that happens to carry this ask's id must not block (or
+    // impersonate) this ask's publication. Identity is the entry object
+    // itself or the WeakMap token registration for that object.
+    const isOwnEntry = (candidate: unknown): boolean => {
+      try {
+        if (candidate === entry) return true;
+        return !!candidate && typeof candidate === 'object'
+          && tokenByConfirmEntry.get(candidate as object) === token;
+      } catch { return false; }
+    };
     for (let attempt = 0; attempt < 10; attempt += 1) {
+      // A subscriber may have answered this ask while a previous attempt's
+      // publish was notifying (settling its token): never republish a
+      // settled ask as a phantom prompt.
+      if (isConfirmTokenSettled(token)) return;
       const versionAtCompute = confirmStateVersion;
       const state = get();
       try { void safeEntryWithId<ConfirmRequest>(state.confirm); } catch { /* probe only */ }
       void queueSnapshotsOf(safeQueueOf(state));
       if (confirmStateVersion !== versionAtCompute) continue;
+      if (isConfirmTokenSettled(token)) return;
       safeSet(() => set((latest) => {
         const visibleSnap = (() => { try { return safeEntryWithId<ConfirmRequest>(latest.confirm); } catch { return null; } })();
-        const visibleToken = visibleSnap ? tokenForConfirmEntry(visibleSnap.entry, visibleSnap.id) : undefined;
-        const visible = visibleSnap && !isConfirmTokenSettled(visibleToken) ? visibleSnap.entry : null;
-        const liveSnaps = queueSnapshotsOf(safeQueueOf(latest)).filter((snap) => !isConfirmTokenSettled(snap.token));
-        if (visibleSnap?.id === entryId || liveSnaps.some((snap) => snap.id === entryId)) return {};
+        // Shape-validate the visible foreign confirm: an entry without a
+        // finite id + string title/message is invalid as a visible prompt —
+        // skip/evict it (the branches below replace it, promoting the next
+        // queued question or this entry) instead of queueing behind it.
+        const validVisibleSnap = (() => { try { return safeConfirmShape(latest.confirm); } catch { return null; } })();
+        const visibleToken = validVisibleSnap ? tokenForConfirmEntry(validVisibleSnap.entry, validVisibleSnap.id) : undefined;
+        const visible = validVisibleSnap && !isConfirmTokenSettled(visibleToken) ? validVisibleSnap.entry : null;
+        const rawLiveSnaps = queueSnapshotsOf(safeQueueOf(latest));
+        if ((visibleSnap && isOwnEntry(visibleSnap.entry))
+          || rawLiveSnaps.some((snap) => isOwnEntry(snap.entry))) return {};
+        // Drop foreign queued entries squatting on this ask's id (they must
+        // not block or impersonate it); settled entries drop as before.
+        const liveSnaps = rawLiveSnaps.filter((snap) => !isConfirmTokenSettled(snap.token)
+          && !(snap.id === entryId && !isOwnEntry(snap.entry)));
         const live = liveSnaps.map((snap) => snap.entry);
         if (visible) return { confirmQueue: [...live, entry] };
         if (live.length > 0) return { confirm: live[0], confirmQueue: [...live.slice(1), entry] };
         return { confirm: entry, confirmQueue: live };
       }));
+      if (isConfirmTokenSettled(token)) return;
       const after = get();
       const afterVisible = (() => { try { return safeEntryWithId<ConfirmRequest>(after.confirm); } catch { return null; } })();
-      if (afterVisible?.id === entryId) return;
-      if (queueSnapshotsOf(safeQueueOf(after)).some((snap) => snap.id === entryId)) return;
+      if (afterVisible && isOwnEntry(afterVisible.entry)) return;
+      if (queueSnapshotsOf(safeQueueOf(after)).some((snap) => isOwnEntry(snap.entry))) return;
+    }
+    // Retry exhaustion: never leave the ask's promise hanging. Settle it
+    // false (through the token, unless a subscriber already settled it) and
+    // clean up its token/resolver registrations.
+    if (!isConfirmTokenSettled(token)) {
+      settleConfirmByToken(token, false);
+      rawResolversByToken.delete(token);
+      if (tokenByConfirmId.get(entryId) === token) tokenByConfirmId.delete(entryId);
+      try { tokenByConfirmEntry.delete(entry); } catch { /* identity lookup only */ }
     }
   };
 
@@ -289,7 +344,12 @@ export const useFeedback = create<FeedbackState>((set, get) => {
     let entry: Toast;
     try {
       if (!toast || typeof toast !== 'object') return 0;
-      entry = { ...toast, tone: toast.tone ?? 'info', id };
+      // Single-read snapshot: the spread reads each input getter ONCE into a
+      // plain copy; the tone fallback then reads the COPY's data property —
+      // a per-read-varying `tone` getter can never pair one read's value
+      // with another read's decision.
+      const snapshot = { ...toast };
+      entry = { ...snapshot, tone: snapshot.tone ?? 'info', id };
     } catch { return 0; }
     // Guarded: a throwing subscriber must not reject the push (state was applied
     // before notification). Foreign null/throwing entries already in the list are
@@ -348,6 +408,17 @@ export const useFeedback = create<FeedbackState>((set, get) => {
     try {
       // A null/non-object request can never be published: resolve false.
       if (!request || typeof request !== 'object') { rawResolve(false); return; }
+      // Allocate an id no foreign visible/queued confirm currently occupies:
+      // a foreign entry seeded at the next id must not share (and thereby
+      // block/impersonate) this ask's id — skip past occupied ids.
+      try {
+        const occupiedIds = new Set<number>();
+        const currentState = get();
+        const visibleAtAlloc = (() => { try { return safeEntryWithId<ConfirmRequest>(currentState.confirm); } catch { return null; } })();
+        if (visibleAtAlloc) occupiedIds.add(visibleAtAlloc.id);
+        for (const snap of queueSnapshotsOf(safeQueueOf(currentState))) occupiedIds.add(snap.id);
+        while (occupiedIds.has(nextId)) nextId += 1;
+      } catch { /* allocation below still proceeds with the next free counter */ }
       id = nextId++;
       const entryId = id;
       // Settlement is keyed by this per-ask token object, not the bare id.
@@ -382,7 +453,7 @@ export const useFeedback = create<FeedbackState>((set, get) => {
       // reset) are dropped here too: promoting a settled head would show a phantom
       // prompt whose answer can never settle its promise again. The decision is
       // recomputed from the current state at publish time (`publishAskConfirm`).
-      publishAskConfirm(entry, entryId);
+      publishAskConfirm(entry, entryId, askToken);
     } catch {
       // Throwing getters on the request, a throwing `get()`, etc.: the executor
       // must never reject this promise — settle it false and clean the map up.
@@ -550,10 +621,16 @@ export class CancelledError extends Error {
 export const toast = {
   info: (message: string, undo?: Toast['undo']) => useFeedback.getState().push({ message, tone: 'info', undo }),
   success: (message: string, undo?: Toast['undo']) => useFeedback.getState().push({ message, tone: 'success', undo }),
-  error: (err: unknown, prefix?: string) =>
-    err instanceof CancelledError
+  error: (err: unknown, prefix?: string) => {
+    // `instanceof` itself can throw (revoked proxy err): guard it so the
+    // toast path never throws to its caller; a throwing check reads as
+    // "not cancelled" and the error is still toasted via `errorText`.
+    let cancelled = false;
+    try { cancelled = err instanceof CancelledError; } catch { cancelled = false; }
+    return cancelled
       ? undefined
-      : useFeedback.getState().push({ message: prefix ? `${prefix}: ${errorText(err)}` : errorText(err), tone: 'error' }),
+      : useFeedback.getState().push({ message: prefix ? `${prefix}: ${errorText(err)}` : errorText(err), tone: 'error' });
+  },
 };
 
 /** Ask before a destructive action. Resolves false when the user cancels. */

@@ -208,6 +208,10 @@ function conditionRelational(op: string, lhs: ConditionValue, rhs: ConditionValu
 }
 
 function conditionNumber(value: ConditionValue): number {
+  // Preserve a -0 sign: asBool(-0) is false (=== 0), which would collapse
+  // -0 to +0 and flip later divisions/unary signs (1/-0 is -Infinity).
+  if (typeof value === 'number' && Object.is(value, -0)) return -0;
+  if (typeof value === 'string' && Object.is(Number(value), -0)) return -0;
   const bool = asBool(value);
   if (bool !== null) return bool ? 1 : 0;
   return Number(value);
@@ -261,6 +265,11 @@ function conditionPropNames(condition: string | undefined): Set<string> {
 }
 
 type ConditionToken =
+  // A lexical error deferred as a token (instead of failing the whole
+  // condition at tokenize time): the parser fails open when it REACHES one
+  // on a live path, but lazy dead-branch skipping consumes it harmlessly —
+  // the on-demand equivalent for conditions tokenized up front.
+  | { kind: 'lexerror' }
   | { kind: 'op'; op: string }
   | { kind: 'arith'; op: string }
   | { kind: 'not' | 'and' | 'or' | 'lparen' | 'rparen' | 'question' | 'colon' | 'comma' | 'lbracket' | 'rbracket' }
@@ -363,17 +372,17 @@ function tokenizeCondition(condition: string): ConditionToken[] | null {
               const hex = relClose === -1 ? '' : windowText.slice(0, relClose);
               const cp = /^[0-9a-fA-F]+$/.test(hex) ? parseInt(hex, 16) : NaN;
               if (relClose !== -1 && Number.isFinite(cp) && cp <= 0x10ffff) { text += String.fromCodePoint(cp); j = j + 3 + relClose + 1; }
-              else return null;
+              else { tokens.push({ kind: 'lexerror' }); j += 2; }
             } else {
               const hex = condition.slice(j + 2, j + 6);
               if (/^[0-9a-fA-F]{4}$/.test(hex)) { text += String.fromCharCode(parseInt(hex, 16)); j += 6; }
-              else return null;
+              else { tokens.push({ kind: 'lexerror' }); j += 2; }
             }
           }
           else if (esc === 'x') {
             const hex = condition.slice(j + 2, j + 4);
             if (/^[0-9a-fA-F]{2}$/.test(hex)) { text += String.fromCharCode(parseInt(hex, 16)); j += 4; }
-            else return null;
+            else { tokens.push({ kind: 'lexerror' }); j += 2; }
           }
           else { text += esc; j += 2; }
         }
@@ -382,11 +391,11 @@ function tokenizeCondition(condition: string): ConditionToken[] | null {
           // literal is a syntax error in JS: fail open instead of
           // silently accepting the literal.
           const code = condition.charCodeAt(j);
-          if (code === 10 || code === 13 || code === 0x2028 || code === 0x2029) return null;
+          if (code === 10 || code === 13 || code === 0x2028 || code === 0x2029) tokens.push({ kind: 'lexerror' });
           text += condition[j]; j += 1;
         }
       }
-      if (j >= condition.length) return null;
+      if (j >= condition.length) tokens.push({ kind: 'lexerror' });
       tokens.push({ kind: 'value', value: text });
       i = j + 1;
       continue;
@@ -396,34 +405,46 @@ function tokenizeCondition(condition: string): ConditionToken[] | null {
     // exponent form must end at a non-identifier character to count as a number.
     const num = /^(?:0[xX][0-9a-fA-F](?:_?[0-9a-fA-F])*|0[bB][01](?:_?[01])*|0[oO][0-7](?:_?[0-7])*|(?:\d(?:_?\d)*(?:\.(?:\d(?:_?\d)*)?)?|\.\d(?:_?\d)*)(?:[eE][+-]?\d(?:_?\d)*)?)(?![A-Za-z0-9_])/.exec(condition.slice(i));
     if (num) {
-      // A numeric separator in a leading-zero integer part is a JS syntax
-      // error (`0_7`): fail open for the whole condition instead of reading
-      // it as an octal (hex/binary/octal-prefixed forms are exempt).
-      const intPart = num[0].split(/[.eE]/)[0];
-      if (intPart.length > 1 && intPart[0] === '0' && intPart.includes('_') && !/^0[xXbBoO]/.test(intPart)) return null;
-      const rawNumber = num[0].replace(/_/g, '');
-      // A legacy-octal integer part (leading zero, all octal digits) with a
-      // fraction, exponent, or trailing dot (`010.5`, `010e2`, `010.`) is a
-      // JS syntax error — fail open for the whole condition instead of
-      // reading it as a decimal. (Leading-zero parts containing 8/9 are
-      // NonOctal decimals and stay valid: `019.5`, `08e2`.)
-      const decIntPart = rawNumber.split(/[.eE]/)[0];
-      if (rawNumber.length > decIntPart.length && decIntPart.length > 1 && /^0[0-7]+$/.test(decIntPart)) return null;
-      // A purely numeric property name referenced as `123.value` tokenizes
-      // as a property reference, not the number 123 followed by a stray
-      // member (which used to fail the whole condition open).
-      const valueSuffix = /^\s*\.\s*value(?![A-Za-z0-9_])/.exec(condition.slice(i + num[0].length));
-      if (valueSuffix && /^\d+$/.test(num[0])) {
-        tokens.push({ kind: 'prop', name: num[0] });
-        i += num[0].length + valueSuffix[0].length;
+      let numText = num[0];
+      // A trailing dot is not consumed when followed by space+`value`:
+      // `1. value` is the spaced form of the `1.value` property reference
+      // below, not the number `1.` followed by a stray word.
+      if (numText.endsWith('.') && /^\d+$/.test(numText.slice(0, -1))
+        && /^\s*value(?![A-Za-z0-9_])/.test(condition.slice(i + numText.length))) {
+        numText = numText.slice(0, -1);
+      }
+      // Digit-led literal-shaped property names referenced as `<name>.value`
+      // (`123.value`, `1_0.value`, `0x10.value`, `1e2.value`) tokenize as
+      // property references, not a number followed by a stray member (which
+      // used to fail the whole condition open). Checked BEFORE the JS
+      // literal-validity rules below: as a WE property reference the name
+      // is mine to resolve, whatever JS would make of the bare literal.
+      const valueSuffix = /^\s*\.\s*value(?![A-Za-z0-9_])/.exec(condition.slice(i + numText.length));
+      if (valueSuffix && /^\d/.test(numText) && !numText.includes('.')) {
+        tokens.push({ kind: 'prop', name: numText });
+        i += numText.length + valueSuffix[0].length;
         continue;
       }
+      // A numeric separator in a leading-zero integer part is a JS syntax
+      // error (`0_7`): defer a lexerror (the parser fails open on a live
+      // path; a lazily skipped dead branch is unaffected) instead of
+      // reading it as an octal (hex/binary/octal-prefixed forms exempt).
+      const intPart = numText.split(/[.eE]/)[0];
+      if (intPart.length > 1 && intPart[0] === '0' && intPart.includes('_') && !/^0[xXbBoO]/.test(intPart)) tokens.push({ kind: 'lexerror' });
+      const rawNumber = numText.replace(/_/g, '');
+      // A legacy-octal integer part (leading zero, all octal digits) with a
+      // fraction, exponent, or trailing dot (`010.5`, `010e2`, `010.`) is a
+      // JS syntax error — defer a lexerror instead of reading it as a
+      // decimal. (Leading-zero parts containing 8/9 are NonOctal decimals
+      // and stay valid: `019.5`, `08e2`.)
+      const decIntPart = rawNumber.split(/[.eE]/)[0];
+      if (rawNumber.length > decIntPart.length && decIntPart.length > 1 && /^0[0-7]+$/.test(decIntPart)) tokens.push({ kind: 'lexerror' });
       // JS legacy-octal semantics: a plain leading-zero integer of octal
       // digits is octal (010 === 8); one containing 8/9 (08, 019) or with
       // a fraction/exponent is decimal.
       const numberValue = /^0[0-7]+$/.test(rawNumber) ? parseInt(rawNumber, 8) : Number(rawNumber);
       tokens.push({ kind: 'value', value: numberValue });
-      i += num[0].length;
+      i += numText.length;
       continue;
     }
     // Documented WE text members: `.value.length`, `.value.startsWith(..)`,
@@ -461,7 +482,10 @@ function tokenizeCondition(condition: string): ConditionToken[] | null {
       i += word[0].length;
       continue;
     }
-    return null;
+    // Unknown character: defer a lexerror token (consumed harmlessly by
+    // dead-branch skipping, fail-open on a live path) and resync past it.
+    tokens.push({ kind: 'lexerror' });
+    i += 1;
   }
   return tokens;
 }
@@ -1099,7 +1123,8 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
         setCapturingShortcutKey(null);
         return;
       }
-      if (event.key === 'Control' || event.key === 'Shift' || event.key === 'Alt' || event.key === 'Meta') return;
+      if (event.key === 'Control' || event.key === 'Shift' || event.key === 'Alt' || event.key === 'Meta'
+        || event.key === 'AltGraph' || event.key === 'CapsLock' || event.key === 'Process') return;
       // Dead-key compositions and unidentified keys are not a chosen
       // shortcut: ignore them and stay armed for the real key choice.
       if (event.key === 'Dead' || event.key === 'Unidentified') return;

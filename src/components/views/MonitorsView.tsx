@@ -230,6 +230,13 @@ export const MonitorsView: React.FC = () => {
   // sticks as "(Application — not trusted)" forever. This ref is the seed
   // fallback for that derivation and syncs to the slot on every commit.
   const observedPendingRef = useRef<typeof pendingUntrustedApplication>(null);
+  // Observation sequences for the two refs above (trust-check run numbers,
+  // monotonic): the committed park's seq is the run that committed it, the
+  // observed park's seq is the latest run that seeded it. A committed P1
+  // must not shadow a NEWER observed P2 from a superseded run — preferring
+  // P1 armed no recheck for P2 and its label stuck after trust landed.
+  const committedPendingSeqRef = useRef(0);
+  const observedPendingSeqRef = useRef(0);
   const forgetUntrusted = (wallpaperId: string) => {
     justTrustedRef.current.add(wallpaperId);
     setUntrustedApps((set) => { const next = new Set(set); next.delete(wallpaperId); return next; });
@@ -247,17 +254,26 @@ export const MonitorsView: React.FC = () => {
     // (below), so a superseded run leaves the clear for its successor to
     // re-derive and recheck when its verdict lands.
     const pendingAtStart = pendingUntrustedApplication;
-    // Seed the derivation from any park observed before: prevPendingRef
-    // (committed) wins, otherwise the observed-park seed — which a run
-    // records at start even when that run is later superseded uncommitted.
-    const prevPending = prevPendingRef.current ?? observedPendingRef.current;
+    // Seed the derivation from any park observed before, preferring the
+    // NEWEST observed park: if the observed seed differs from the committed
+    // park and was seen after it (higher observation seq — e.g. a P2 a
+    // superseded run recorded while the committed ref still holds P1), the
+    // observed one wins; otherwise the committed park (falling back to the
+    // observed seed when nothing was ever committed).
+    const prevPending = (observedPendingRef.current
+      && observedPendingSeqRef.current > committedPendingSeqRef.current
+      && observedPendingRef.current.wallpaperId !== prevPendingRef.current?.wallpaperId
+      ? observedPendingRef.current
+      : prevPendingRef.current) ?? observedPendingRef.current;
     const clearedPendingId = prevPending && pendingAtStart?.wallpaperId !== prevPending.wallpaperId
       ? prevPending.wallpaperId : null;
-    if (pendingAtStart) observedPendingRef.current = pendingAtStart;
+    if (pendingAtStart) { observedPendingRef.current = pendingAtStart; observedPendingSeqRef.current = seq; }
     const apps = wallpapers.filter((w) => w.type === 'application');
     if (apps.length === 0) {
       prevPendingRef.current = pendingAtStart;
       observedPendingRef.current = pendingAtStart;
+      committedPendingSeqRef.current = seq;
+      observedPendingSeqRef.current = seq;
       trustRecheckRef.current = null;
       setUntrustedApps(new Set());
       return;
@@ -266,6 +282,8 @@ export const MonitorsView: React.FC = () => {
       if (!alive || seq !== trustCheckSeq.current) return;
       prevPendingRef.current = pendingAtStart;
       observedPendingRef.current = pendingAtStart;
+      committedPendingSeqRef.current = seq;
+      observedPendingSeqRef.current = seq;
       const next = new Set(apps.filter((_, i) => {
         if (justTrustedRef.current.has(apps[i].wallpaperId)) return false;
         const r = results[i]; return !r || r.status !== 'fulfilled' || r.value === false;

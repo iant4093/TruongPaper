@@ -29,9 +29,12 @@ function page(opts: { nullRootAtLoad?: boolean; reducedMotion?: boolean; compute
       return true;
     },
   };
+  // Recorded createElement tags: a tag-ignoring fake let a wrong-tag cover
+  // (anything but the <style> the conceal CSS needs) pass silently.
+  const createdTags: string[] = [];
   const document: Record<string, unknown> = {
     documentElement: opts.nullRootAtLoad ? null : root,
-    createElement: () => cover,
+    createElement: (tag: string) => { createdTags.push(tag); return cover; },
   };
   // Captured observer instances + callbacks: the conceal-on-<html>-appears
   // retry is unreachable unless a test can fire the registration the stage
@@ -68,8 +71,24 @@ function page(opts: { nullRootAtLoad?: boolean; reducedMotion?: boolean; compute
   const signalReady = win.__truongpaper_signal_ready as (() => void) | undefined;
   const stepRaf = () => { const cb = rafQueue.shift(); if (cb) cb(0); };
   const fireTimers = () => { for (const timer of timers.splice(0)) timer.cb(); };
-  return { cover, root, win, document, matchMedia, getComputedStyle, dispatched, reveal, observers, rafQueue, timers, signalReady, stepRaf, fireTimers, readyHrefSets: () => hrefSets };
+  return { cover, root, win, document, matchMedia, getComputedStyle, dispatched, reveal, observers, rafQueue, timers, signalReady, stepRaf, fireTimers, createdTags, readyHrefSets: () => hrefSets };
 }
+
+it('round-26: normal load conceals IMMEDIATELY (cover appended before any reveal) as a <style> carrying the opacity CSS', () => {
+  const p = page();
+  // The cover must be a <style> element holding the conceal rule — a
+  // wrong tag or any other CSS text would leave the page visible (or
+  // unstyled) until reveal, and append-only-on-retry legs cannot see it.
+  expect(p.createdTags).toEqual(['style']);
+  expect(p.cover.textContent).toBe(':root { opacity: 0 !important; }');
+  // Root existed at load: conceal() appended it synchronously at eval —
+  // deleting the initial conceal() call must fail HERE, not merely move
+  // concealment to the observer-retry path (which never fires normally).
+  expect(p.root.append).toHaveBeenCalledTimes(1);
+  expect(p.root.append).toHaveBeenCalledWith(p.cover);
+  expect(p.cover.remove).not.toHaveBeenCalled();
+  expect(p.dispatched).toEqual([]);
+});
 
 it('stage reveal latches after a successful reveal (single dispatch, single fade)', () => {
   const p = page();
@@ -121,6 +140,22 @@ it('round-22: a null root at reveal time throws without latching; reveal succeed
   expect(p.dispatched).toEqual(['truongpaper:revealed']);
   p.reveal();
   expect(p.dispatched).toEqual(['truongpaper:revealed']);
+  // The latch is keyed to (document, root) identity, not a bare boolean:
+  // a NEW root element (documentElement replaced) must re-run the whole
+  // reveal — fade on the new root, cover removal, second dispatch. A
+  // boolean latch would swallow this re-reveal and leave the new root
+  // unfaded/undispatched while passing every same-root pin above.
+  const newRoot = { append: vi.fn(), animate: vi.fn(() => ({})) };
+  p.document.documentElement = newRoot;
+  p.reveal();
+  expect(newRoot.animate).toHaveBeenCalledTimes(1);
+  expect(p.root.animate).toHaveBeenCalledTimes(1); // old root not re-faded
+  expect(p.cover.remove).toHaveBeenCalledTimes(2);
+  expect(p.dispatched).toEqual(['truongpaper:revealed', 'truongpaper:revealed']);
+  // And the new root is now the latched one.
+  p.reveal();
+  expect(newRoot.animate).toHaveBeenCalledTimes(1);
+  expect(p.dispatched).toEqual(['truongpaper:revealed', 'truongpaper:revealed']);
 });
 
 it('round-25: conceal-on-<html>-appears retry: a null root at load registers an observer that conceals + disconnects when <html> arrives', () => {
@@ -129,6 +164,14 @@ it('round-25: conceal-on-<html>-appears retry: a null root at load registers an 
   expect(p.root.append).not.toHaveBeenCalled();
   expect(p.observers).toHaveLength(1);
   expect(p.observers[0].observe).toHaveBeenCalledWith(p.document, { childList: true });
+  // A callback firing while <html> STILL does not exist (some other node
+  // was inserted) must hit the early-return guard: no conceal, and above
+  // all NO disconnect — deleting that guard would disconnect on the
+  // premature callback and the real <html> arrival would never conceal.
+  p.observers[0].cb();
+  p.observers[0].cb();
+  expect(p.root.append).not.toHaveBeenCalled();
+  expect(p.observers[0].disconnect).not.toHaveBeenCalled();
   // The parser creates <html>: firing the captured callback conceals onto
   // the new root and stops observing (one-shot retry).
   p.document.documentElement = p.root;

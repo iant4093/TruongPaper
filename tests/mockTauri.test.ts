@@ -818,7 +818,10 @@ describe('createMockBackend (browser preview)', () => {
   it('settings_update sanitizer output: legacy battery "continue" canonicalizes and the photo scheme color parses like the backend', () => {
     const events: Array<[string, unknown]> = [];
     const backend = createMockBackend((e, p) => events.push([e, p]), () => {});
-    const get = () => backend.handle('settings_get') as { batteryPolicy: string; photoSchemeColor: string; transitionType: string };
+    const get = () => backend.handle('settings_get') as {
+      batteryPolicy: string; photoSchemeColor: string; transitionType: string;
+      qualityPreset: string; multiMonitorMode: string; defaultFitMode: string; transitionDurationSeconds: number;
+    };
     const update = (settings: Record<string, unknown>) => backend.handle('settings_update', { settings });
     // Legacy "continue" canonicalizes to continue_playing (not the pause
     // default an unknown value would get) — in the stored settings AND the
@@ -864,15 +867,48 @@ describe('createMockBackend (browser preview)', () => {
       expect(get().transitionType, input).toBe(expected);
       expect(events.filter(([e]) => e === 'settings://changed').at(-1)?.[1], input).toMatchObject({ transitionType: expected });
     }
+    // Enum fallbacks (sanitize_settings): an unknown qualityPreset resets
+    // to 'high' (valid values pass through), an unknown multiMonitorMode
+    // to 'independent', and a bogus defaultFitMode to 'fill' — deleting
+    // any one fallback would store the bogus spelling verbatim.
+    for (const [input, expected] of [['bogus', 'high'], ['', 'high'], ['low', 'low'], ['ultra', 'ultra']] as const) {
+      update({ qualityPreset: input });
+      expect(get().qualityPreset, input).toBe(expected);
+    }
+    for (const [input, expected] of [['bogus', 'independent'], ['', 'independent'], ['span', 'span'], ['clone', 'clone']] as const) {
+      update({ multiMonitorMode: input });
+      expect(get().multiMonitorMode, input).toBe(expected);
+    }
+    for (const [input, expected] of [['bogus', 'fill'], ['', 'fill'], ['fit_blur', 'fit_blur'], ['stretch', 'stretch']] as const) {
+      update({ defaultFitMode: input });
+      expect(get().defaultFitMode, input).toBe(expected);
+    }
+    // transitionDurationSeconds: f32-rounded, clamped to [0.3, 3.0], and a
+    // finite value at/over the f32 rounding boundary falls back to the
+    // 1.2 default (non-finite values never reach sanitize — the update
+    // validation rejects them; see the reject-no-emit leg in the fpsCap
+    // sanitizer test).
+    update({ transitionDurationSeconds: 1.5 });
+    expect(get().transitionDurationSeconds).toBe(Math.fround(1.5));
+    update({ transitionDurationSeconds: 99 });
+    expect(get().transitionDurationSeconds).toBe(3);
+    update({ transitionDurationSeconds: 0.01 });
+    expect(get().transitionDurationSeconds).toBe(Math.fround(0.3));
+    update({ transitionDurationSeconds: 1e39 });
+    expect(get().transitionDurationSeconds).toBe(Math.fround(1.2));
   });
 
   it('settings_update sanitizer: fpsCap falls back to 60, caption null reads as {}, and integer overflow rejects the whole update atomically', () => {
-    const backend = createMockBackend(() => {}, () => {});
+    const events: Array<[string, unknown]> = [];
+    const backend = createMockBackend((e, p) => events.push([e, p]), () => {});
     const get = () => backend.handle('settings_get') as {
       fpsCap: unknown; photoCaptionByMonitor: Record<string, unknown>;
       rotationIntervalSeconds: number; maxPhotoCacheBytes: number; photoDownloadsPerDay: number;
     };
     const update = (settings: Record<string, unknown>) => backend.handle('settings_update', { settings });
+    // settings://changed count: a REJECTED update must emit nothing (the
+    // emit fires only after a successful sanitize+store below).
+    const changedCount = () => events.filter(([e]) => e === 'settings://changed').length;
     // fpsCap is a serde_json::Value in the backend: EVERY JSON value
     // deserializes (never a type rejection), and sanitize maps anything but
     // 30/60/120/'display_native' to 60.
@@ -905,8 +941,12 @@ describe('createMockBackend (browser preview)', () => {
       { rotationIntervalSeconds: 1.5 },
       { photoDownloadsPerDay: -1 },
     ]) {
+      const changedBefore = changedCount();
       expect(() => update(patch), JSON.stringify(patch)).toThrow(/Invalid settings/);
       expect(get(), JSON.stringify(patch)).toEqual(beforeOverflow);
+      // A rejected update emits NO settings://changed (only the sanitize+
+      // store path at the end of settings_update may emit).
+      expect(changedCount(), JSON.stringify(patch)).toBe(changedBefore);
     }
     // Bundled valid+invalid patches reject ATOMICALLY: a VALID sibling field
     // in the same patch must not be stored when another field in the patch
@@ -917,8 +957,23 @@ describe('createMockBackend (browser preview)', () => {
       { maxPhotoCacheBytes: 123456789, rotationIntervalSeconds: 1.5 },
       { fpsCap: 30, maxPhotoCacheBytes: 2 ** 64 },
     ]) {
+      const changedBeforeBundled = changedCount();
       expect(() => update(patch), JSON.stringify(patch)).toThrow(/Invalid settings/);
       expect(get(), JSON.stringify(patch)).toEqual(beforeOverflow);
+      expect(changedCount(), JSON.stringify(patch)).toBe(changedBeforeBundled);
+    }
+    // Other reject shapes also emit nothing: a non-finite
+    // transitionDurationSeconds (validation rejects before sanitize —
+    // the 1.2 default is unreachable via settings_update) and a
+    // wrong-typed caption part under a real key.
+    {
+      const changedBeforeRejects = changedCount();
+      const beforeRejectShapes = structuredClone(get());
+      expect(() => update({ transitionDurationSeconds: Number.NaN })).toThrow(/Invalid settings/);
+      expect(() => update({ transitionDurationSeconds: Number.POSITIVE_INFINITY })).toThrow(/Invalid settings/);
+      expect(() => update({ photoCaptionByMonitor: { 'DISPLAY-1': { time: 'yes' } as never } })).toThrow(/Invalid settings/);
+      expect(changedCount()).toBe(changedBeforeRejects);
+      expect(structuredClone(get())).toEqual(beforeRejectShapes);
     }
     // Rejected CAPTION patches are atomic too, deep-compared: seed a
     // stored caption map, then bundle a VALID caption change (and a null
@@ -955,11 +1010,13 @@ describe('createMockBackend (browser preview)', () => {
       },
     });
     expect(get().photoCaptionByMonitor).toEqual({ 'DISPLAY-1': { time: false, album: true, exif: false } });
-    // Overlong (>256 code points) and control-character keys are NOT
-    // pre-filtered (only whitespace-only keys are): bogus parts under them
-    // REJECT atomically, exactly like a real key with bogus parts. Valid
-    // parts under them land nowhere — the sanitizer drops the keys.
-    const beforeOverlong = structuredClone(get());
+    // Overlong (>256 code points) and control-character keys ARE
+    // pre-filtered before parts validation (round-26 prod parity: the
+    // Rust deserializer reads each key first and skips invalid-key
+    // entries without parsing their values): bogus parts under them do
+    // NOT reject — the valid sibling lands and the invalid key is
+    // dropped. (Whitespace-only keys were always pre-filtered; a FEFF
+    // key below is a REAL key and still rejects.)
     for (const badKey of [
       'x'.repeat(257),
       'DISPLAY\u0001-1',
@@ -967,10 +1024,12 @@ describe('createMockBackend (browser preview)', () => {
       'DISPLAY\u009f-1',
       'DISPLAY\u0085-1',
     ]) {
-      expect(() => update({
+      update({
         photoCaptionByMonitor: { 'DISPLAY-1': { time: true }, [badKey]: { time: 'bogus' } as never },
-      }), JSON.stringify(badKey.slice(0, 20))).toThrow(/Invalid settings/);
-      expect(structuredClone(get()), JSON.stringify(badKey.slice(0, 20))).toEqual(beforeOverlong);
+      });
+      expect(get().photoCaptionByMonitor, JSON.stringify(badKey.slice(0, 20))).toEqual({
+        'DISPLAY-1': { time: true, album: false, exif: false },
+      });
     }
     update({
       photoCaptionByMonitor: {
@@ -982,9 +1041,9 @@ describe('createMockBackend (browser preview)', () => {
     expect(get().photoCaptionByMonitor).toEqual({ 'DISPLAY-1': { time: true, album: false, exif: false } });
     // Exactly 256 code points is RETAINED (the cap is >256, not >=256);
     // counting is by code point, so 256 astral chars (512 UTF-16 units)
-    // are retained verbatim while 257 code points are dropped — and, not
-    // being pre-filtered, bogus parts under a 257-code-point astral key
-    // still REJECT atomically.
+    // are retained verbatim while 257 code points are dropped — and bogus
+    // parts under a 257-code-point astral key are pre-filtered with the
+    // key (no reject; the valid sibling lands).
     const key256 = 'x'.repeat(256);
     const astral256 = '\u{1F600}'.repeat(256);
     expect([...astral256].length).toBe(256);
@@ -994,11 +1053,12 @@ describe('createMockBackend (browser preview)', () => {
       [key256]: { time: false, album: true, exif: false },
       [astral256]: { time: false, album: false, exif: true },
     });
-    const beforeAstral257 = structuredClone(get());
-    expect(() => update({
+    update({
       photoCaptionByMonitor: { [astral256]: { time: true }, ['\u{1F600}'.repeat(257)]: { time: 'bogus' } as never },
-    })).toThrow(/Invalid settings/);
-    expect(structuredClone(get())).toEqual(beforeAstral257);
+    });
+    expect(get().photoCaptionByMonitor).toEqual({
+      [astral256]: { time: true, album: false, exif: false },
+    });
     update({
       photoCaptionByMonitor: { [astral256]: { time: true }, ['\u{1F600}'.repeat(257)]: { album: true } },
     });
@@ -1059,8 +1119,47 @@ describe('createMockBackend (browser preview)', () => {
     expect(get().photoDownloadsPerDay).toBe(50);
     update({ rotationIntervalSeconds: 2 ** 53 });
     expect(get().rotationIntervalSeconds).toBe(24 * 3600);
+    // Rotation 0 is preserved verbatim ("Never (manual only)") — the
+    // lower clamp must NOT raise it to 300; every other positive value
+    // clamps UP to the 300s (5 min) floor.
+    update({ rotationIntervalSeconds: 0 });
+    expect(get().rotationIntervalSeconds).toBe(0);
+    update({ rotationIntervalSeconds: 60 });
+    expect(get().rotationIntervalSeconds).toBe(300);
+    update({ rotationIntervalSeconds: 299 });
+    expect(get().rotationIntervalSeconds).toBe(300);
+    update({ rotationIntervalSeconds: 300 });
+    expect(get().rotationIntervalSeconds).toBe(300);
     update({ maxPhotoCacheBytes: 2 ** 53 });
     expect(get().maxPhotoCacheBytes).toBe(10 * 1024 * 1024 * 1024);
+    // Caption cap: at most 64 entries survive (Rust
+    // MAX_PHOTO_CAPTION_MONITORS), keeping the lexicographically
+    // (code-point) FIRST keys — the backend store is a BTreeMap, so the
+    // cap keeps sorted-first keys, NOT the first-inserted ones. Insert in
+    // REVERSE order to prove the sort: MON-00..MON-63 stay, MON-64..69 go.
+    {
+      const reversed: Record<string, { time: boolean }> = {};
+      for (let i = 69; i >= 0; i -= 1) reversed[`MON-${String(i).padStart(2, '0')}`] = { time: true };
+      update({ photoCaptionByMonitor: reversed });
+      expect(Object.keys(get().photoCaptionByMonitor)).toEqual(
+        Array.from({ length: 64 }, (_, i) => `MON-${String(i).padStart(2, '0')}`),
+      );
+      expect(get().photoCaptionByMonitor['MON-00']).toEqual({ time: true, album: false, exif: false });
+      expect(get().photoCaptionByMonitor['MON-63']).toEqual({ time: true, album: false, exif: false });
+      expect(get().photoCaptionByMonitor['MON-64']).toBeUndefined();
+    }
+    // Whitespace-only keys are excluded BEFORE the cap counts: they sort
+    // before every real key (space/tab), so if they crowded the 64 slots
+    // the tail real keys would drop out. With exactly 64 real keys plus
+    // whitespace keys, all 64 real keys survive and no whitespace key does.
+    {
+      const crowded: Record<string, { time: boolean }> = { ' ': { time: true }, '\t': { time: true }, '\u0085': { time: true } };
+      for (let i = 0; i < 64; i += 1) crowded[`MON-${String(i).padStart(2, '0')}`] = { time: true };
+      update({ photoCaptionByMonitor: crowded });
+      expect(Object.keys(get().photoCaptionByMonitor).sort()).toEqual(
+        Array.from({ length: 64 }, (_, i) => `MON-${String(i).padStart(2, '0')}`),
+      );
+    }
     // A stored caption entry survives sanitization (missing parts default
     // false): a plain ASCII monitor id has no control characters and must
     // be retained — asserted LAST so the null/overflow pins above exercise
@@ -1912,13 +2011,19 @@ describe('createMockBackend (browser preview)', () => {
     expect(pendingOutcome).toBe('rejected:Steam sign-in was cancelled.');
     expect(backend.handle('steam_account')).toBeNull();
     // Downloads quiesced AND deregistered: a cancel lookup now misses, and
-    // flushing the queued steps emits nothing — above all no completed
-    // step and no library entry for the download.
+    // flushing the queued steps emits nothing further — above all no
+    // completed step and no library entry for the download. Logout first
+    // emits the download's terminal report (round-26 prod parity: exactly
+    // one 0% `cancelled` progress, the Rust outer handler's report for
+    // "Download cancelled.") before deregistering it.
     expect(backend.handle('steam_cancel_download', { urlOrId: '3000000004' })).toBe(false);
+    expect(progress.filter((p) => p.workshopId === '3000000004')).toEqual([
+      expect.objectContaining({ workshopId: '3000000004', progressPercent: 0, state: 'cancelled' }),
+    ]);
     const progressBeforeFlush = progress.length;
     flush();
     expect(progress.length).toBe(progressBeforeFlush);
-    expect(progress.some((p) => p.workshopId === '3000000004')).toBe(false);
+    expect(progress.some((p) => p.workshopId === '3000000004' && p.state === 'completed')).toBe(false);
     expect(backend.state().wallpapers.some((w) => w.workshopId === '3000000004')).toBe(false);
 
     // QR leg (separate backend): a pending QR login is likewise settled as
@@ -3218,6 +3323,30 @@ describe('createMockBackend (browser preview)', () => {
         .toThrow(/is not in the library/);
       expect(() => backend.handle('application_set_trusted', { wallpaperId, expectedFingerprint: hex }), JSON.stringify(wallpaperId))
         .toThrow(/is not in the library/);
+    }
+  });
+
+  it('non-string wallpaperId / expectedFingerprint reject application_* instead of String()-coercing into trust', () => {
+    // Serde parity: wallpaper_id/expected_fingerprint are required Rust
+    // Strings. A one-element array, a number, or an object whose toString()
+    // yields the real id/fingerprint must NOT be coerced into a lookup or
+    // a trust grant — every command rejects and records nothing.
+    const backend = createMockBackend();
+    const id = 'workshop:1100550912';
+    const hex = backend.handle('application_fingerprint', { wallpaperId: id }) as string;
+    const coercibleIds = [[id], { toString: () => id }, 1100550912, true] as never[];
+    for (const badId of coercibleIds) {
+      expect(() => backend.handle('application_is_trusted', { wallpaperId: badId }), String(badId)).toThrow(/Invalid wallpaper id/);
+      expect(() => backend.handle('application_fingerprint', { wallpaperId: badId }), String(badId)).toThrow(/Invalid wallpaper id/);
+      expect(() => backend.handle('application_set_trusted', { wallpaperId: badId, expectedFingerprint: hex }), String(badId)).toThrow(/Invalid wallpaper id/);
+      // No trust was recorded under the real id by any coerced attempt.
+      expect(backend.handle('application_is_trusted', { wallpaperId: id })).toBe(false);
+    }
+    const coercibleFingerprints = [[hex], { toString: () => hex }, 42, true] as never[];
+    for (const badFingerprint of coercibleFingerprints) {
+      expect(() => backend.handle('application_set_trusted', { wallpaperId: id, expectedFingerprint: badFingerprint }), String(badFingerprint))
+        .toThrow(/Missing expected executable fingerprint/);
+      expect(backend.handle('application_is_trusted', { wallpaperId: id })).toBe(false);
     }
   });
 

@@ -612,6 +612,15 @@ export function evaluatePropertyCondition(
       // instead of silently stringifying the array.
       if (Array.isArray(value)) return PARSE_FAILURE;
       const haystack = value === undefined || value === null ? '' : String(value);
+      // Charge the step budget for case conversion, length-scaled: these
+      // iterations never pass through a parse entry (the only other step
+      // charges), so repeated `.toUpperCase().toLowerCase()` over a long
+      // string re-copied it per repetition, per render, unbounded. Each
+      // charge approximates ~1KB of copying actually performed.
+      if (member === 'toLowerCase' || member === 'toUpperCase') {
+        steps += Math.max(1, Math.ceil(haystack.length / 1024));
+        if (steps > MAX_STEPS) return PARSE_FAILURE;
+      }
       value = member === 'startsWith' ? haystack.startsWith(jsArg(0), numArg(1))
         : member === 'endsWith' ? haystack.endsWith(jsArg(0), numArg(1))
           : member === 'indexOf' ? haystack.indexOf(jsArg(0), numArg(1))
@@ -1007,6 +1016,17 @@ export function resolveLocalizedText(
  *  `window.open` where the plugin IPC is unavailable (plain-browser dev).
  *  The anchor keeps its href/target for modified clicks and no-JS paths. */
 function openExternalLink(event: React.MouseEvent, href: string): void {
+  // Modified primary clicks (Cmd/Ctrl/Shift/Alt+click) keep their native
+  // meaning — let the default (target=_blank) happen instead of hijacking
+  // every click to a plain open. Middle-click arrives as `auxclick` (no
+  // click event fires): route button 1 through the shell opener too;
+  // other aux buttons (right-click menu) pass through.
+  if (event.type === 'auxclick') {
+    if (event.button !== 1) return;
+  } else {
+    if (event.button !== 0) return;
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+  }
   event.preventDefault();
   void Promise.resolve()
     .then(() => openExternal(href))
@@ -1222,8 +1242,12 @@ function renderMarkdownLite(text: string, depth = 0): React.ReactNode {
       if (text[pos] === '\\' && pos + 1 < text.length && '*~[]()\\'.includes(text[pos + 1])) { pos += 2; continue; }
       if (text[pos] === '*') {
         if (text[pos + 1] === '*') {
-          const isTriple = text[pos + 2] === '*' || (pos > from && text[pos - 1] === '*');
-          if (isTriple && italicOpen) { italicOpen = false; pos += 1; continue; }
+          // Triple-star only when a THIRD live star follows (mirroring
+          // markdownPlainText): the previous char being `*` also fires
+          // after an escaped `\*` the loop skipped over, misreading the
+          // live `**` after it as a triple continuation and losing the
+          // strong close (`**a *b\***`).
+          if (text[pos + 2] === '*' && italicOpen) { italicOpen = false; pos += 1; continue; }
           return pos;
         }
         italicOpen = !italicOpen;
@@ -1314,7 +1338,7 @@ function renderMarkdownLite(text: string, depth = 0): React.ReactNode {
           const href = markdownLinkHref(text.slice(labelEnd + 2, urlEnd));
           const inner = text.slice(i + 1, labelEnd);
           flush();
-          if (href) nodes.push(<a key={key++} href={href} target="_blank" rel="noreferrer" onClick={(e) => openExternalLink(e, href)}>{renderMarkdownLite(inner, depth + 1)}</a>);
+          if (href) nodes.push(<a key={key++} href={href} target="_blank" rel="noreferrer" onClick={(e) => openExternalLink(e, href)} onAuxClick={(e) => openExternalLink(e, href)}>{renderMarkdownLite(inner, depth + 1)}</a>);
           else nodes.push(<React.Fragment key={key++}>{renderMarkdownLite(inner, depth + 1)}</React.Fragment>);
           i = urlEnd + 1;
           continue;

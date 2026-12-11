@@ -14,7 +14,11 @@ pub const fn application_wallpapers_supported() -> bool {
 /// `true` when a Wallpaper Engine `project.json` `type` can be played on this OS.
 /// Only `application` is OS-restricted; every other type is cross-platform.
 pub fn is_wallpaper_type_supported_on_this_os(wallpaper_type: &str) -> bool {
-    if wallpaper_type.eq_ignore_ascii_case("application") {
+    // Trim like `from_project_type` (the canonical classifier): an
+    // untrimmed `" application "` must not slip past the OS restriction
+    // on non-Windows hosts while the runtime kind resolves it as an
+    // application.
+    if wallpaper_type.trim().eq_ignore_ascii_case("application") {
         application_wallpapers_supported()
     } else {
         true

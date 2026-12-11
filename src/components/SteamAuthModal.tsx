@@ -20,6 +20,9 @@ export const SteamAuthModal: React.FC = () => {
   // failure on the password tab) misattributes the failure. Switching
   // tabs is the user turning to a fresh method — the stale error goes.
   const switchTab = (next: 'qr' | 'password') => {
+    // Only an ACTUAL tab change turns to a fresh method: re-clicking the
+    // active tab must not clear (this tab's own) error.
+    if (next === tab) return;
     setTab(next);
     try { useAppStore.setState({ steamAuthError: null }); } catch { /* guarded */ }
   };

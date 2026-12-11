@@ -773,6 +773,15 @@ impl Engine {
             if resource_lost_pending
                 && resource_lost_retry_at.is_some_and(|until| Instant::now() >= until)
             {
+                // The engine being replaced ran at whatever rate was last
+                // applied; a fresh engine starts at the default 1.0 (see
+                // `recreate_after_resource_lost`). Reset `applied_rate`
+                // to that default at recreation start: a rate requested
+                // during the outage applied against the dead engine and
+                // failed, leaving the stale pre-loss rate reported by
+                // `rate()` — and a requested 1.0 then matched the stale
+                // comparison below, skipping the reapply entirely.
+                *shared.applied_rate.lock() = 1.0;
                 // SAFETY: engine recreation on its own thread.
                 match unsafe { self.recreate_after_resource_lost(path) } {
                     Ok(()) => {
@@ -789,7 +798,13 @@ impl Engine {
                         *shared.status.lock() = WinVideoStatus::Loading;
                         let _ = self.apply(Command::Muted(muted), &mut paused, shared);
                         let _ = self.apply(Command::Volume(volume), &mut paused, shared);
-                        if requested_rate != 1.0 {
+                        // Reapply only a rate the fresh engine is not
+                        // already at: `applied_rate` was reset to the
+                        // fresh-engine default (1.0) at recreation start,
+                        // so this comparison forces the reapply whenever
+                        // the requested rate differs from the default.
+                        let applied_rate = *shared.applied_rate.lock();
+                        if requested_rate != applied_rate {
                             let _ = self.apply(Command::Rate(requested_rate), &mut paused, shared);
                         }
                         if !paused {

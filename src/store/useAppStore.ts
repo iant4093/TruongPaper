@@ -864,6 +864,20 @@ export const useAppStore = create<AppState>((set, get) => {
   let playlistsSeq = 0;
   let albumsSeq = 0;
   let presetsSeq = 0;
+  /** Per-album mutation epoch for the migration reload fallback: each
+   *  add/toggle/remove landing through its action stamps the album slug
+   *  (raw + canonical spellings) with a fresh global seq, so the fallback
+   *  merge can tell which ids a user op mutated after its snapshot fetch
+   *  started and skip resurrecting/overwriting those entries. */
+  let albumMutationSeq = 0;
+  const albumMutationSeqBySlug = new Map<string, number>();
+  const noteAlbumMutation = (albumSlug: string): void => {
+    if (typeof albumSlug !== 'string' || !albumSlug) return;
+    albumMutationSeq += 1;
+    albumMutationSeqBySlug.set(albumSlug, albumMutationSeq);
+    const canonical = parseCanonicalAlbumSlug(albumSlug);
+    if (canonical && canonical !== albumSlug) albumMutationSeqBySlug.set(canonical, albumMutationSeq);
+  };
   /** Policy-event epoch: bumped per `policy://state-changed`, tracked per monitor so a
    *  snapshot landing can tell events newer than itself (kept) from older ones. */
   let policyEventSeq = 0;
@@ -1276,22 +1290,64 @@ export const useAppStore = create<AppState>((set, get) => {
         // albums and the user's op. Bounded retries, then merge the last
         // snapshot's albums over the current list as a fallback.
         let lastListedAlbums: SavedAlbum[] | null = null;
+        let lastListedMutationSeqBySlug: Map<string, number> | null = null;
+        let albumsAtLastListedFetch: SavedAlbum[] = [];
         for (let reloadAttempt = 0; reloadAttempt < 4; reloadAttempt += 1) {
           const startAlbumsSeq = albumsSeq;
+          // Snapshot the per-album mutation epoch + the local list at THIS
+          // fetch's start: the fallback merge below must not resurrect an
+          // album removed (or overwrite a toggle) by a user op that landed
+          // while this snapshot was in flight.
+          const mutationSeqBySlugAtFetchStart = new Map(albumMutationSeqBySlug);
+          const albumsAtFetchStart = get().savedAlbums;
           try {
             const listedAlbums = await invoke<SavedAlbum[]>('photo_list_albums');
             if (!Array.isArray(listedAlbums)) break;
             lastListedAlbums = listedAlbums;
+            lastListedMutationSeqBySlug = mutationSeqBySlugAtFetchStart;
+            albumsAtLastListedFetch = albumsAtFetchStart;
             if (albumsSeq === startAlbumsSeq) {
               setSavedAlbums(listedAlbums);
               lastListedAlbums = null;
+              lastListedMutationSeqBySlug = null;
               break;
             }
           } catch { break; }
         }
         if (lastListedAlbums) {
-          let mergedAlbums = get().savedAlbums;
-          for (const album of lastListedAlbums) mergedAlbums = upsertSavedAlbum(mergedAlbums, album);
+          const currentAlbums = get().savedAlbums;
+          const albumSlugKeys = (a: SavedAlbum | undefined): string[] => {
+            if (!a || typeof a.albumSlug !== 'string') return [];
+            const canonical = parseCanonicalAlbumSlug(a.albumSlug);
+            return canonical && canonical !== a.albumSlug ? [a.albumSlug, canonical] : [a.albumSlug];
+          };
+          let mergedAlbums = currentAlbums;
+          for (const album of lastListedAlbums) {
+            const keys = albumSlugKeys(album);
+            // Mutated since the snapshot fetch started, two ways: the
+            // per-album action epoch advanced for this slug, or the local
+            // entry differs from the fetch-start entry (removed, toggled,
+            // or newly added locally during the flight — a landing the
+            // epoch above cannot see if it bypassed the actions). Either
+            // means the local entry is fresher than this snapshot for this
+            // id: skip the upsert instead of resurrecting/overwriting it.
+            // A merely-migrated album is in neither set (no local landing
+            // in the migration loop), so it still upserts; a pre-existing
+            // album the migration toggled backend-side has identical
+            // fetch-start/current local entries, so it upserts too.
+            const mutatedByAction = keys.some(
+              (k) => (albumMutationSeqBySlug.get(k) ?? 0) > (lastListedMutationSeqBySlug?.get(k) ?? 0),
+            );
+            const findByKeys = (list: SavedAlbum[]): SavedAlbum | undefined =>
+              list.find((a) => albumSlugKeys(a).some((k) => keys.includes(k)));
+            const atFetchStart = findByKeys(albumsAtLastListedFetch);
+            const currentEntry = findByKeys(currentAlbums);
+            const mutatedByDiff = atFetchStart
+              ? !currentEntry || JSON.stringify(atFetchStart) !== JSON.stringify(currentEntry)
+              : !!currentEntry;
+            if (mutatedByAction || mutatedByDiff) continue;
+            mergedAlbums = upsertSavedAlbum(mergedAlbums, album);
+          }
           setSavedAlbums(mergedAlbums);
         }
       }
@@ -2528,12 +2584,14 @@ export const useAppStore = create<AppState>((set, get) => {
 
     addAlbum: async (urlOrSlug, displayName) => {
       const album = await invoke<SavedAlbum>('photo_add_album', { urlOrSlug, displayName });
+      noteAlbumMutation(album.albumSlug);
       setSavedAlbums(upsertSavedAlbum(get().savedAlbums, album));
       return album;
     },
 
     toggleAlbum: async (albumSlug, enabled) => {
       await invoke('photo_toggle_album', { albumSlug, enabled });
+      noteAlbumMutation(albumSlug);
       setSavedAlbums(
         get().savedAlbums.map((a) => (a.albumSlug === albumSlug ? { ...a, isEnabled: enabled } : a))
       );
@@ -2546,6 +2604,7 @@ export const useAppStore = create<AppState>((set, get) => {
 
     removeAlbum: async (albumSlug) => {
       await invoke('photo_remove_album', { albumSlug });
+      noteAlbumMutation(albumSlug);
       setSavedAlbums(get().savedAlbums.filter((a) => a.albumSlug !== albumSlug));
     },
 
@@ -2571,6 +2630,21 @@ export const useAppStore = create<AppState>((set, get) => {
 
     setCacheLimit: async (maxBytes) => {
       await invoke('photo_set_cache_limit', { maxBytes });
+      // Mirror into the local settings copy on success: this command emits
+      // no `settings://changed`, so without the mirror the local
+      // `maxPhotoCacheBytes` (and the confirmed rollback target) stay stale
+      // and a later settings rollback would republish the old limit over
+      // the backend's new one. Landing it like every other settings publish
+      // (epoch bump) so a `loadAll` snapshot read begun before the change
+      // cannot overwrite it with its stale value either.
+      if (confirmedSettings) {
+        confirmedSettings = { ...confirmedSettings, maxPhotoCacheBytes: maxBytes };
+      }
+      const currentSettings = get().settings;
+      if (currentSettings) {
+        settingsLandedSeq += 1;
+        set({ settings: { ...currentSettings, maxPhotoCacheBytes: maxBytes } });
+      }
       await refreshPhotoStatusBestEffort();
     },
 
@@ -3156,6 +3230,11 @@ export const useAppStore = create<AppState>((set, get) => {
       // apply is still parked in its trust checks.
       const seq = (applySeqByMonitor.get(monitorId) ?? 0) + 1;
       applySeqByMonitor.set(monitorId, seq);
+      // Whether this display was in the local list at entry: the pre-apply
+      // recheck below cancels only a display that DISAPPEARED during the
+      // awaits (unplug), not one that was never locally known (its backend
+      // result still surfaces, and the trust-park path queues it instead).
+      const monitorExistedAtApplyEntry = get().monitors.some((m) => m.monitorId === monitorId);
       if (source.kind === 'workshop') {
         let wallpaper = get().wallpapers.find((w) => w.wallpaperId === source.wallpaperId);
         // Distinguishes a FAILED list fetch from a confirmed local miss below.
@@ -3396,6 +3475,14 @@ export const useAppStore = create<AppState>((set, get) => {
       // Deleted during the awaits above: never invoke the backend apply for a
       // tombstoned wallpaper — silent cancellation (no spurious error toast).
       if (source.kind === 'workshop' && deletedWallpaperTombstones.has(source.wallpaperId)) {
+        throw new CancelledError();
+      }
+      // Unplugged during the awaits above: the confirm-trust replay already
+      // rechecked existence before calling in, but a display removed while
+      // THIS apply's library/trust awaits were in flight must cancel
+      // silently here too instead of surfacing the backend's
+      // missing-monitor error from `monitor_apply_wallpaper`.
+      if (monitorExistedAtApplyEntry && !get().monitors.some((m) => m.monitorId === monitorId)) {
         throw new CancelledError();
       }
       try {
@@ -3671,6 +3758,8 @@ export const useAppStore = create<AppState>((set, get) => {
           // confirmed seq itself (see the resolve decision below).
           const confirmedSeqBeforeRollbackRead = settingsWriteConfirmedSeq;
           const landedSeqBeforeRollbackRead = settingsLandedSeq;
+          const changedSeqBeforeRollbackRead = settingsChangedSeq;
+          const queuedChangedSeqBeforeRollbackRead = queuedSettingsChangedSeq;
           try {
             const settings = await invoke<AppSettings>('settings_get');
             // Seq-ordered like the success read: this rollback read may complete
@@ -3721,13 +3810,25 @@ export const useAppStore = create<AppState>((set, get) => {
             // a newer local write started (`seq !== settingsSeq`), a
             // confirmed seq already at/past this write (a newer write's
             // read, or a landed `settings://changed` attributed to this
-            // seq), or a fresher settings landing during the re-read
-            // (event/load) that overwrote this write's field afterwards.
+            // seq), a fresher settings landing during the re-read
+            // (event/load) that overwrote this write's field afterwards,
+            // or a queued external `settings://changed` arrival during
+            // this write's flight (another window overwrote the field
+            // after this write landed but before the rollback re-read:
+            // the arrival is queued, not landed, while this write is in
+            // flight, so neither the landed nor the confirmed seq moves —
+            // only the changed/queued arrival seqs advance, counted here
+            // against both this write's start baseline and the rollback
+            // read's start).
             rollbackShowsIntended = updateLanded
               && (rollbackValuesMatch
                 || seq !== settingsSeq
                 || confirmedSeqBeforeRollbackRead >= seq
-                || settingsLandedSeq !== landedSeqBeforeRollbackRead);
+                || settingsLandedSeq !== landedSeqBeforeRollbackRead
+                || queuedSettingsChangedSeq > queuedChangedSeqBeforeRollbackRead
+                || settingsChangedSeq !== changedSeqBeforeRollbackRead
+                || queuedSettingsChangedSeq > startChangedSeq
+                || settingsChangedSeq > startChangedSeq);
             // Recheck AFTER the re-read resolves: a newer write that started while
             // this rollback read was in flight owns the settings now, and publishing
             // this stale rollback would overwrite its (newer) optimistic value.

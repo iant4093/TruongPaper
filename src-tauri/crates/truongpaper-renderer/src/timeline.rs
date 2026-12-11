@@ -50,8 +50,12 @@ struct PlayState {
     /// Once play/pause/set_frame has been called, sampling is stateful-clock based
     /// instead of a pure function of the seconds argument.
     stateful: bool,
-    /// Effective seconds currently shown while paused (frozen).
-    frozen: f32,
+    /// Effective seconds currently shown while paused (frozen). `None`
+    /// until a sample (or a pause/set with a value) establishes one: a
+    /// finite `0.0` default made `pause()` before the first TimeOfDay
+    /// sample freeze at midnight instead of falling back to the sampled
+    /// wall-clock frame.
+    frozen: Option<f32>,
     /// Accumulated effective seconds while playing.
     offset: f32,
     /// Last `seconds` argument seen (NaN before the first sample).
@@ -275,7 +279,7 @@ impl Timeline {
             play_state: std::cell::Cell::new(PlayState {
                 playing: !start_paused,
                 stateful: false,
-                frozen: 0.0,
+                frozen: None,
                 offset: 0.0,
                 last: f32::NAN,
                 last_wall_frame: f32::NAN,
@@ -328,23 +332,30 @@ impl Timeline {
             // tiny fps overflowed the bound to infinity (or the quotient
             // to inf) before the clamp could apply.
             let (len64, fps64) = (len as f64, self.fps as f64);
-            s.frozen = if s.last_wall_frame.is_finite() {
+            s.frozen = Some(if s.last_wall_frame.is_finite() {
                 ((s.last_wall_frame as f64).clamp(0.0, len64) / fps64)
                     .clamp(0.0, len64 / fps64)
                     .clamp(0.0, f32::MAX as f64) as f32
-            } else if s.frozen.is_finite() {
+            } else if let Some(frozen) = s.frozen {
                 // No wall frame was ever shown (or `set_frame(non-finite)`
                 // invalidated it): freeze at the recorded frozen frame
                 // instead of jumping to the current system wall clock.
-                (s.frozen as f64)
+                (frozen as f64)
                     .clamp(0.0, len64 / fps64)
                     .clamp(0.0, f32::MAX as f64) as f32
             } else {
-                0.0
-            };
-            s.offset = s.frozen;
+                // Never sampled and never frozen at a value: fall back to
+                // the current system wall-clock frame (the finite `0.0`
+                // this used to hit froze the timeline at midnight).
+                let secs = system_time_of_day_seconds() as f64;
+                let frame64 = (secs / 86_400.0 * len64).clamp(0.0, len64);
+                (frame64 / fps64)
+                    .clamp(0.0, len64 / fps64)
+                    .clamp(0.0, f32::MAX as f64) as f32
+            });
+            s.offset = s.frozen.unwrap_or(0.0);
         } else {
-            s.frozen = s.offset;
+            s.frozen = Some(s.offset);
         }
         self.play_state.set(s);
     }
@@ -365,17 +376,17 @@ impl Timeline {
         s.last = f32::NAN;
         s.frozen = if self.fps.is_finite() && self.fps > 0.0 && frame.is_finite() {
             // No one-year cap: frame/fps in f64, saturated to the f32 range.
-            ((frame as f64).max(0.0) / self.fps as f64).clamp(0.0, f32::MAX as f64) as f32
+            Some(((frame as f64).max(0.0) / self.fps as f64).clamp(0.0, f32::MAX as f64) as f32)
         } else if frame.is_finite() {
-            0.0
-        } else if s.frozen.is_finite() {
+            Some(0.0)
+        } else if s.frozen.is_some() {
             // Non-finite frame: freeze at the currently shown/frozen frame
             // (consistent with `pause()`'s fallback), not a reset to 0.
             s.frozen
         } else {
-            0.0
+            None
         };
-        s.offset = s.frozen;
+        s.offset = s.frozen.unwrap_or(0.0);
         // Invalidate any stale wall-clock frame from an earlier TimeOfDay
         // sample: a `pause()` after `set_frame` + `play()` with no sample in
         // between must freeze at the set frame, not jump back to the frame
@@ -384,8 +395,8 @@ impl Timeline {
         // back into `last_wall_frame` so a later pause freezes there too.
         s.last_wall_frame = if frame.is_finite() {
             frame.max(0.0)
-        } else if self.fps.is_finite() && self.fps > 0.0 && s.frozen.is_finite() {
-            ((s.frozen as f64 * self.fps as f64)
+        } else if self.fps.is_finite() && self.fps > 0.0 && s.frozen.is_some() {
+            ((s.frozen.unwrap_or(0.0) as f64 * self.fps as f64)
                 .clamp(0.0, self.length.max(f32::EPSILON) as f64)
                 .clamp(0.0, f32::MAX as f64)) as f32
         } else {
@@ -405,7 +416,7 @@ impl Timeline {
                 s.last = seconds;
                 if s.playing {
                     s.offset = seconds.max(0.0);
-                    s.frozen = s.offset;
+                    s.frozen = Some(s.offset);
                 }
             }
             // A non-finite sample holds the frozen frame (the last finite
@@ -414,13 +425,13 @@ impl Timeline {
             let effective = if s.playing && seconds.is_finite() {
                 seconds
             } else {
-                s.frozen
+                s.frozen.unwrap_or(0.0)
             };
             self.play_state.set(s);
             return effective;
         }
         if !seconds.is_finite() {
-            return s.frozen;
+            return s.frozen.unwrap_or(0.0);
         }
         if s.last.is_finite() {
             if s.playing {
@@ -428,7 +439,7 @@ impl Timeline {
                 // delta must not overflow the f32 offset to infinity.
                 s.offset = (s.offset as f64 + (seconds - s.last).max(0.0) as f64)
                     .clamp(0.0, f32::MAX as f64) as f32;
-                s.frozen = s.offset;
+                s.frozen = Some(s.offset);
             }
         }
         // First sample after play/pause/set_frame with no prior sample
@@ -438,7 +449,7 @@ impl Timeline {
         // scene-elapsed time on the first frame after `play()`).
         s.last = seconds;
         self.play_state.set(s);
-        s.frozen
+        s.frozen.unwrap_or(0.0)
     }
 
     /// Like [`Self::frame_at`], with an explicit wall-clock seconds-of-day for
@@ -455,7 +466,7 @@ impl Timeline {
                         // frozen (seconds) × fps in f64, then clamped: the
                         // f32 product overflowed to infinity for a huge
                         // frozen/fps pair before the clamp bound applied.
-                        (s.frozen as f64 * self.fps as f64)
+                        (s.frozen.unwrap_or(0.0) as f64 * self.fps as f64)
                             .clamp(0.0, len as f64)
                             .clamp(0.0, f32::MAX as f64) as f32
                     } else {
@@ -481,7 +492,7 @@ impl Timeline {
                 let mut s = s;
                 s.last_wall_frame = frame;
                 if self.fps.is_finite() && self.fps > 0.0 {
-                    s.frozen = (frame64 / self.fps as f64).clamp(0.0, f32::MAX as f64) as f32;
+                    s.frozen = Some((frame64 / self.fps as f64).clamp(0.0, f32::MAX as f64) as f32);
                 }
                 self.play_state.set(s);
                 frame
@@ -491,7 +502,7 @@ impl Timeline {
                 if !effective.is_finite() {
                     // Hold the frozen frame rather than frame 0.
                     let frozen = self.play_state.get().frozen;
-                    effective = if frozen.is_finite() { frozen } else { 0.0 };
+                    effective = frozen.filter(|f| f.is_finite()).unwrap_or(0.0);
                 }
                 // f64 frame math: `effective * fps` in f32 overflowed to
                 // infinity for huge (finite) elapsed times, and
@@ -713,7 +724,18 @@ fn sample_channel(
     }
     let frame = frame as f64;
     let len = length as f64;
-    if frame <= first.frame as f64 {
+    // Exact duplicate frame: the LAST key at this frame wins (just past it
+    // interpolation already starts from the last duplicate, so returning
+    // the first duplicate here made the last key's value unreachable at
+    // its own frame).
+    if frame == first.frame as f64 {
+        if let Some(last_dup) = keys.iter().rev().find(|k| k.frame as f64 == frame) {
+            if !std::ptr::eq(last_dup, &keys[0]) {
+                return clamp_f32(effective_value(last_dup, base as f64, timeline_relative));
+            }
+        }
+    }
+    if frame < first.frame as f64 {
         if wrap_loop && first.frame > 0.0 && len > 0.0 {
             let mut a = *keys.last().unwrap();
             // Saturate the f64→f32 cast explicitly: a plain `as f32` of an
@@ -726,9 +748,20 @@ fn sample_channel(
         }
         return clamp_f32(effective_value(&first, base as f64, timeline_relative));
     }
-    for pair in keys.windows(2) {
+    for (idx, pair) in keys.windows(2).enumerate() {
         let (a, b) = (&pair[0], &pair[1]);
-        if frame <= b.frame as f64 {
+        if frame < b.frame as f64 {
+            return sample_segment(a, b, frame, base as f64, timeline_relative);
+        }
+        if frame == b.frame as f64 {
+            // Exact frame: when a later key duplicates this frame, keep
+            // walking — the last duplicate wins at its own frame (the
+            // zero-span segment into it, or the segment starting at it,
+            // yields its value). Otherwise this segment ends the walk.
+            let later_dup = keys.get(idx + 2).is_some_and(|k| k.frame as f64 == frame);
+            if later_dup {
+                continue;
+            }
             return sample_segment(a, b, frame, base as f64, timeline_relative);
         }
     }

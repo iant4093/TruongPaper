@@ -180,6 +180,26 @@ fn fresh_or_cached_monitors(
     (cached, stamp)
 }
 
+/// Re-evaluates a replayed occlusion decision against the *current* prefs
+/// (pure; unit tested): a decision recorded while fullscreen/maximized
+/// pausing was enabled must not keep a monitor paused after the user
+/// disables that pause kind during a snapshot outage — the pause it names
+/// no longer exists, so the monitor plays.
+fn replay_decision_under_prefs(
+    decision: MonitorPlaybackPolicy,
+    prefs: OcclusionPrefs,
+) -> MonitorPlaybackPolicy {
+    match decision {
+        MonitorPlaybackPolicy::PausedFullscreen if !prefs.pause_on_fullscreen => {
+            MonitorPlaybackPolicy::Playing
+        }
+        MonitorPlaybackPolicy::PausedMaximized if !prefs.pause_on_maximized => {
+            MonitorPlaybackPolicy::Playing
+        }
+        other => other,
+    }
+}
+
 fn prefs_from(settings: &AppSettings) -> (OcclusionPrefs, BatteryPolicy) {
     (
         OcclusionPrefs {
@@ -353,11 +373,21 @@ impl OcclusionProbe {
                 // defaulting to `Playing`, which spuriously unpaused a
                 // fullscreen/maximized-paused monitor for the gap. A monitor
                 // with no prior decision yet keeps the `Playing` default.
-                None => self
-                    .last_decisions
-                    .get(&m.monitor_id)
-                    .copied()
-                    .unwrap_or(MonitorPlaybackPolicy::Playing),
+                None => {
+                    // Replay the last real decision, re-evaluated against
+                    // the current prefs: disabling fullscreen/maximized
+                    // pausing during the outage must unpause now, not when
+                    // the snapshot returns (and the downgraded decision is
+                    // stored so later replays stay consistent).
+                    let replayed = self
+                        .last_decisions
+                        .get(&m.monitor_id)
+                        .copied()
+                        .unwrap_or(MonitorPlaybackPolicy::Playing);
+                    let decision = replay_decision_under_prefs(replayed, prefs);
+                    self.last_decisions.insert(m.monitor_id.clone(), decision);
+                    decision
+                }
             };
             out.push((m.monitor_id.clone(), decision));
         }
@@ -514,6 +544,44 @@ mod tests {
         assert_eq!(changes[0].state, "paused_display_sleep");
         // Unplugged monitor B is forgotten and re-reported when it comes back.
         assert_eq!(pm.get("B"), None);
+    }
+
+    #[test]
+    fn replayed_decision_is_reevaluated_against_current_prefs() {
+        let both_off = OcclusionPrefs {
+            pause_on_fullscreen: false,
+            pause_on_maximized: false,
+        };
+        let fullscreen_only = OcclusionPrefs {
+            pause_on_fullscreen: true,
+            pause_on_maximized: false,
+        };
+        // Disabling the pause kind during an outage unpauses the replay...
+        assert_eq!(
+            replay_decision_under_prefs(MonitorPlaybackPolicy::PausedFullscreen, both_off),
+            MonitorPlaybackPolicy::Playing
+        );
+        assert_eq!(
+            replay_decision_under_prefs(MonitorPlaybackPolicy::PausedMaximized, both_off),
+            MonitorPlaybackPolicy::Playing
+        );
+        // ...while still-enabled kinds and unrelated policies replay as-is.
+        assert_eq!(
+            replay_decision_under_prefs(MonitorPlaybackPolicy::PausedFullscreen, fullscreen_only),
+            MonitorPlaybackPolicy::PausedFullscreen
+        );
+        assert_eq!(
+            replay_decision_under_prefs(MonitorPlaybackPolicy::PausedMaximized, fullscreen_only),
+            MonitorPlaybackPolicy::Playing
+        );
+        assert_eq!(
+            replay_decision_under_prefs(MonitorPlaybackPolicy::PausedBattery, both_off),
+            MonitorPlaybackPolicy::PausedBattery
+        );
+        assert_eq!(
+            replay_decision_under_prefs(MonitorPlaybackPolicy::Playing, both_off),
+            MonitorPlaybackPolicy::Playing
+        );
     }
 
     #[test]

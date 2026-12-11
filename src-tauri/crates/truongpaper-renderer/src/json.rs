@@ -326,6 +326,88 @@ fn top_level_object_members(json: &str) -> Option<Vec<(&str, &str)>> {
     }
 }
 
+/// Replaces unpaired-surrogate `\uXXXX` escapes inside strings with the
+/// `\uFFFD` escape — exactly the substitution this parser itself makes
+/// (see `parse_string`), but applied to the raw text so a probe or
+/// assembled document built from it is also accepted by parsers that
+/// reject lone surrogates (the `serde_json` typed salvage probe): an
+/// unpaired surrogate in a member used to drop the whole member from
+/// the typed parse while the raw parse kept it (as U+FFFD), so typed
+/// defaults diverged. Valid surrogate pairs pass through untouched,
+/// and a high surrogate followed by a non-low escape is replaced alone
+/// (the following escape is then scanned on its own, mirroring
+/// `parse_string`).
+fn sanitize_unpaired_surrogates(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let hex4 = |at: usize| -> Option<u32> {
+        let s = text.get(at..at + 4)?;
+        s.bytes()
+            .all(|b| b.is_ascii_hexdigit())
+            .then(|| u32::from_str_radix(s, 16).ok())
+            .flatten()
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    let mut in_string = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !in_string {
+            let ch_len = text[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+            out.push_str(&text[i..i + ch_len]);
+            if b == b'"' {
+                in_string = true;
+            }
+            i += ch_len;
+            continue;
+        }
+        if b == b'\\' && bytes.get(i + 1) == Some(&b'u') {
+            if let Some(cp) = hex4(i + 2) {
+                let escape = &text[i..i + 6];
+                if (0xD800..0xDC00).contains(&cp) {
+                    // High surrogate: valid only paired with an
+                    // immediately following low-surrogate escape.
+                    let paired = bytes.get(i + 6) == Some(&b'\\')
+                        && bytes.get(i + 7) == Some(&b'u')
+                        && hex4(i + 8).is_some_and(|lo| (0xDC00..0xE000).contains(&lo));
+                    if paired {
+                        out.push_str(escape);
+                        out.push_str(&text[i + 6..i + 12]);
+                        i += 12;
+                    } else {
+                        out.push_str("\\uFFFD");
+                        i += 6;
+                    }
+                    continue;
+                }
+                if (0xDC00..0xE000).contains(&cp) {
+                    out.push_str("\\uFFFD");
+                    i += 6;
+                    continue;
+                }
+                out.push_str(escape);
+                i += 6;
+                continue;
+            }
+        }
+        // Copy the (possibly multibyte) char verbatim, honouring `\"`.
+        let ch_len = text[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+        let ch = &text[i..i + ch_len];
+        out.push_str(ch);
+        if b == b'"' {
+            in_string = false;
+        }
+        i += ch_len;
+        // Skip the escaped char after a backslash so `\"` / `\\u` cannot
+        // be misread as a string end or a `\u` escape start.
+        if b == b'\\' && i < bytes.len() {
+            let esc_len = text[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+            out.push_str(&text[i..i + esc_len]);
+            i += esc_len;
+        }
+    }
+    out
+}
+
 /// Assembles a document from the top-level members of `json` whose own
 /// value parses (in assembled shape), dropping the rest — the member-drop
 /// salvage of the typed scene parser. Duplicate keys account by decoded
@@ -349,15 +431,21 @@ fn salvage_top_level_members(json: &str) -> Option<Value> {
         if last_span.get(&decoded_key(key)) != Some(&idx) {
             continue;
         }
-        let wrapped = format!("[{{{key}:{raw}}}]");
+        // Sanitize unpaired surrogates pre-probe (and in the assembled
+        // text) so the probe and the kept spans agree with a strict
+        // parser's reading — the typed `serde_json` salvage probe drops
+        // a member carrying one, while this parser keeps it as U+FFFD.
+        let clean_key = sanitize_unpaired_surrogates(key);
+        let clean_raw = sanitize_unpaired_surrogates(raw);
+        let wrapped = format!("[{{{clean_key}:{clean_raw}}}]");
         if Value::parse(&wrapped).is_ok() {
             if !first {
                 kept.push(',');
             }
             first = false;
-            kept.push_str(key);
+            kept.push_str(&clean_key);
             kept.push(':');
-            kept.push_str(raw);
+            kept.push_str(&clean_raw);
         }
     }
     kept.push('}');
@@ -511,7 +599,9 @@ fn write_string(out: &mut String, s: &str) {
     out.push('"');
 }
 
-const MAX_DEPTH: usize = 128;
+/// Matches `serde_json`'s effective document nesting limit (127): at 128
+/// the typed parse dropped a deep member the raw parse kept.
+const MAX_DEPTH: usize = 127;
 
 struct Parser<'a> {
     bytes: &'a [u8],

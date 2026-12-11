@@ -225,8 +225,17 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
   }, []);
   const beginDownloadFlight = useCallback((workshopId: string) => {
     const activeAtStart = document.activeElement;
+    const derived = activeAtStart instanceof Element ? activeAtStart.closest('.download-card') : null;
+    // Prefer the card the pointerdown tracker already captured for this id:
+    // in WKWebView the initiating click never focuses, so the
+    // activeElement-derived card is null (or a stale other card) and
+    // overwriting with it would lose the pointerdown card (the null
+    // fallback then reads EVERY card as inside this flight). Mirrors
+    // AllWallpapersView's beginDownloadFlight. A stale detached capture
+    // still enables the live-resolution refresh in insideCardFor.
+    const existing = downloadCardElRef.current.get(workshopId) ?? null;
     downloadCardElRef.current.set(workshopId,
-      activeAtStart instanceof Element ? activeAtStart.closest('.download-card') : null);
+      existing?.isConnected ? existing : (derived ?? existing));
     downloadAwayByIdRef.current.delete(workshopId);
     downloadInFlightRef.current.add(workshopId);
   }, []);

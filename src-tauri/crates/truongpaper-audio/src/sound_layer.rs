@@ -162,8 +162,8 @@ enum ProbeKind {
 /// the probe scans byte-by-byte for a registered marker and instantiates
 /// that format reader at the marker, so a 256 KiB-1 MiB junk prefix before
 /// `fLaC`/`OggS`/an MPEG sync still decodes). MP3 candidates must be valid
-/// Layer III frame headers (a superset of the probe's 2-byte sync markers
-/// that also passes bitrate/sample-rate validation). RIFF counts only
+/// MPEG Layer I/II/III frame headers (a superset of the probe's 2-byte
+/// sync markers that also passes bitrate/sample-rate validation). RIFF counts only
 /// with its WAVE subtype at +8. `search_limit` bounds the window
 /// (callers pass the full probe limit, or an ID3 tag's offset when
 /// deciding whether a format marker precedes the tag).
@@ -593,12 +593,29 @@ fn flac_utf8_coded(bytes: &[u8], pos: usize) -> Option<(u64, usize)> {
     Some((value, extra + 1))
 }
 
+/// Parsed FLAC frame header fields the subframe walker needs.
+struct FlacFrameHeaderInfo {
+    samples: u64,
+    channels_enc: u32,
+    bits_enc: u32,
+    /// Header length in bytes, sync through the CRC-8 byte.
+    header_len: usize,
+}
+
 /// Samples in the FLAC frame whose header starts at `pos`, mirroring
 /// symphonia's `read_frame_header` field-by-field (sync, reserved bit,
 /// block-size/sample-rate/channel/bits encodings, coded sequence
 /// number bounds, coded block-size/sample-rate side bytes, CRC-8).
 /// Returns `None` for anything that is not a plausible frame header.
 fn flac_frame_header_samples(bytes: &[u8], pos: usize) -> Option<u64> {
+    flac_frame_header_info(bytes, pos).map(|info| info.samples)
+}
+
+/// Full version of [`flac_frame_header_samples`]: same validation,
+/// additionally returning the channel-assignment and bits-per-sample
+/// encodings plus the header length (streaminfo fallback bits are
+/// resolved by the caller).
+fn flac_frame_header_info(bytes: &[u8], pos: usize) -> Option<FlacFrameHeaderInfo> {
     if bytes.get(pos) != Some(&0xFF) || bytes.get(pos + 1).map(|b| b & 0xFC) != Some(0xF8) {
         return None;
     }
@@ -688,7 +705,501 @@ fn flac_frame_header_samples(bytes: &[u8], pos: usize) -> Option<u64> {
     if flac_crc8(&bytes[pos..cursor]) != expected_crc {
         return None;
     }
-    Some(block_samples)
+    Some(FlacFrameHeaderInfo {
+        samples: block_samples,
+        channels_enc: u32::from(channels_enc),
+        bits_enc: u32::from(bits_enc),
+        header_len: cursor + 1 - pos,
+    })
+}
+
+/// MSB-first bit reader over one FLAC packet (the frame format is
+/// MSB-first, unlike Vorbis). Mirrors symphonia's `ReadBitsLtr`
+/// consumption for the widths the subframe walker uses; reads past
+/// the packet return `None`.
+struct MsbBitReader<'a> {
+    data: &'a [u8],
+    bit_pos: usize,
+}
+
+impl MsbBitReader<'_> {
+    fn read_bits(&mut self, n: u32) -> Option<u32> {
+        let n = n as usize;
+        if n > 32 || self.bit_pos.checked_add(n)? > self.data.len().saturating_mul(8) {
+            return None;
+        }
+        let mut value = 0u32;
+        for i in 0..n {
+            let at = self.bit_pos + i;
+            let bit = (self.data[at / 8] >> (7 - (at % 8))) & 1;
+            value = (value << 1) | u32::from(bit);
+        }
+        self.bit_pos += n;
+        Some(value)
+    }
+
+    fn read_unary_zeros(&mut self) -> Option<u32> {
+        let mut count = 0u32;
+        loop {
+            match self.read_bits(1)? {
+                1 => return Some(count),
+                _ => count = count.checked_add(1)?,
+            }
+        }
+    }
+
+    fn skip_bits(&mut self, n: u64) -> Option<()> {
+        let n = usize::try_from(n).ok()?;
+        let end = self.bit_pos.checked_add(n)?;
+        if end > self.data.len().saturating_mul(8) {
+            return None;
+        }
+        self.bit_pos = end;
+        Some(())
+    }
+
+    fn byte_align(&mut self) {
+        self.bit_pos = self.bit_pos.saturating_add(7) / 8 * 8;
+    }
+}
+
+/// Outcome of walking one FLAC subframe: `Invalid` marks every shape
+/// symphonia rejects gracefully before reaching a panic site
+/// (reserved types, truncated reads, unsupported LPC shifts, ...),
+/// which stops the walk; `Dangerous` marks shapes that panic inside
+/// symphonia's decoder (predictor order above the block size,
+/// wasted-bits underflow of the sample width).
+enum FlacSubframeWalk {
+    Invalid,
+    Dangerous,
+}
+
+/// Skips one Rice/Rice2 residual partition set exactly as symphonia's
+/// `decode_residual` consumes it (without computing samples).
+/// `None` = a graceful-error shape (or EOF): stop the walk.
+fn flac_skip_residual(
+    br: &mut MsbBitReader<'_>,
+    prelude_samples: u32,
+    block_samples: u64,
+) -> Option<()> {
+    let method = br.read_bits(2)?;
+    let param_width: u32 = match method {
+        0x0 => 4,
+        0x1 => 5,
+        _ => return None,
+    };
+    let order = br.read_bits(4)? as usize;
+    let n_partitions = 1usize << order;
+    let block = block_samples as usize;
+    let n_partition_samples = block >> order;
+    // Mirrors symphonia's two graceful guards before it slices
+    // `buf[prelude..n_partition_samples]`.
+    if (prelude_samples as usize) > n_partition_samples {
+        return None;
+    }
+    if n_partitions * n_partition_samples != block {
+        return None;
+    }
+    for partition in 0..n_partitions {
+        let count = if partition == 0 {
+            n_partition_samples - prelude_samples as usize
+        } else {
+            n_partition_samples
+        };
+        let param = br.read_bits(param_width)?;
+        if param < (1u32 << param_width) - 1 {
+            for _ in 0..count {
+                br.read_unary_zeros()?;
+                br.skip_bits(u64::from(param))?;
+            }
+        } else {
+            let residual_bits = br.read_bits(5)?;
+            br.skip_bits((count as u64).saturating_mul(u64::from(residual_bits)))?;
+        }
+    }
+    Some(())
+}
+
+/// Mirrors symphonia's `read_subframe` bit consumption for one
+/// subframe, checking the two panic sites it lacks guards for:
+/// fixed/LPC warmup slices `buf[..order]` / `buf[0..order]` (panics
+/// when the predictor order exceeds the frame's block size) and
+/// `frame_bps - dropped_bps` (underflows when the wasted-bits count
+/// exceeds this subframe's sample width).
+fn flac_walk_one_subframe(
+    br: &mut MsbBitReader<'_>,
+    subframe_bps: u32,
+    block_samples: u64,
+) -> Result<(), FlacSubframeWalk> {
+    let invalid = || FlacSubframeWalk::Invalid;
+    // Subframe padding bit must be 0 (graceful error otherwise).
+    if br.read_bits(1).ok_or_else(invalid)? != 0 {
+        return Err(FlacSubframeWalk::Invalid);
+    }
+    let type_enc = br.read_bits(6).ok_or_else(invalid)?;
+    let dropped: u64 = if br.read_bits(1).ok_or_else(invalid)? == 1 {
+        u64::from(br.read_unary_zeros().ok_or_else(invalid)?) + 1
+    } else {
+        0
+    };
+    if dropped > u64::from(subframe_bps) {
+        return Err(FlacSubframeWalk::Dangerous);
+    }
+    let bps = subframe_bps - dropped as u32;
+    let samples = block_samples;
+    match type_enc {
+        0x00 => {
+            // Constant: one sample.
+            br.skip_bits(u64::from(bps)).ok_or_else(invalid)?;
+        }
+        0x01 => {
+            // Verbatim: every sample at full width.
+            br.skip_bits(samples.saturating_mul(u64::from(bps)))
+                .ok_or_else(invalid)?;
+        }
+        0x08..=0x0f => {
+            let order = u64::from(type_enc & 0x07);
+            if order > block_samples {
+                return Err(FlacSubframeWalk::Dangerous);
+            }
+            if order > 4 {
+                return Err(FlacSubframeWalk::Invalid);
+            }
+            br.skip_bits(order.saturating_mul(u64::from(bps)))
+                .ok_or_else(invalid)?;
+            flac_skip_residual(br, order as u32, block_samples).ok_or_else(invalid)?;
+        }
+        0x20..=0x3f => {
+            let order = u64::from((type_enc & 0x1f) + 1);
+            if order > block_samples {
+                return Err(FlacSubframeWalk::Dangerous);
+            }
+            br.skip_bits(order.saturating_mul(u64::from(bps)))
+                .ok_or_else(invalid)?;
+            let qlp_precision = br.read_bits(4).ok_or_else(invalid)? + 1;
+            if qlp_precision > 15 {
+                return Err(FlacSubframeWalk::Invalid);
+            }
+            let shift_bits = br.read_bits(5).ok_or_else(invalid)?;
+            let shift = if shift_bits & 0x10 != 0 {
+                shift_bits as i32 - 32
+            } else {
+                shift_bits as i32
+            };
+            if shift < 0 {
+                return Err(FlacSubframeWalk::Invalid);
+            }
+            br.skip_bits(order.saturating_mul(u64::from(qlp_precision)))
+                .ok_or_else(invalid)?;
+            flac_skip_residual(br, order as u32, block_samples).ok_or_else(invalid)?;
+        }
+        _ => return Err(FlacSubframeWalk::Invalid),
+    }
+    Ok(())
+}
+
+/// Bounded FLAC frame/subframe walk over one demuxer packet: finds
+/// each CRC-valid frame header in the packet, resolves the effective
+/// bits-per-sample (frame header wins, STREAMINFO otherwise), and
+/// walks every subframe's header + data bits exactly as symphonia's
+/// decoder consumes them. Reports dangerous when symphonia would
+/// panic decoding the packet: a side channel at 33 bits (STREAMINFO
+/// bps 32 + a stereo decorrelation assignment makes symphonia read
+/// 33-bit samples), a fixed/LPC predictor order above the block
+/// size, or a wasted-bits count above the subframe width. Shapes
+/// symphonia rejects gracefully stop the walk (the decode errors
+/// before any later subframe exists), and the walk is bounded by
+/// the packet's own bits (every step consumes input). Used in the
+/// packet loop BEFORE `decoder.decode`, since symphonia panics
+/// inside decode on these shapes.
+fn flac_packet_dangerous(packet: &[u8], streaminfo_bps: Option<u32>) -> bool {
+    let mut search_from = 0usize;
+    loop {
+        // Next plausible (CRC-valid) frame header at/after search_from.
+        let mut found: Option<(usize, FlacFrameHeaderInfo)> = None;
+        let mut pos = search_from;
+        while pos + 1 < packet.len() {
+            if packet[pos] == 0xFF && packet[pos + 1] & 0xFC == 0xF8 {
+                if let Some(info) = flac_frame_header_info(packet, pos) {
+                    found = Some((pos, info));
+                    break;
+                }
+            }
+            pos += 1;
+        }
+        let Some((pos, info)) = found else {
+            return false;
+        };
+        let frame_bps = match info.bits_enc {
+            0 => streaminfo_bps,
+            1 => Some(8),
+            2 => Some(12),
+            4 => Some(16),
+            5 => Some(20),
+            6 => Some(24),
+            _ => return false,
+        };
+        // Unknown bps: symphonia errors before reading subframes.
+        let Some(frame_bps) = frame_bps else {
+            return false;
+        };
+        let subframe_bps: Vec<u32> = match info.channels_enc {
+            0..=7 => vec![frame_bps; info.channels_enc as usize + 1],
+            // LeftSide / MidSide: side (second) channel gets +1 bit.
+            0x8 | 0xA => vec![frame_bps, frame_bps.saturating_add(1)],
+            // RightSide: side (first) channel gets +1 bit.
+            0x9 => vec![frame_bps.saturating_add(1), frame_bps],
+            _ => return false,
+        };
+        if subframe_bps.iter().any(|&bps| bps > 32) {
+            return true;
+        }
+        let mut br = MsbBitReader {
+            data: packet,
+            bit_pos: (pos + info.header_len).saturating_mul(8),
+        };
+        let mut graceful_stop = false;
+        for &bps in &subframe_bps {
+            match flac_walk_one_subframe(&mut br, bps, info.samples) {
+                Ok(()) => {}
+                Err(FlacSubframeWalk::Dangerous) => return true,
+                Err(FlacSubframeWalk::Invalid) => {
+                    graceful_stop = true;
+                    break;
+                }
+            }
+        }
+        if graceful_stop {
+            return false;
+        }
+        // Frame footer: byte-align, then the 2-byte CRC-16. The next
+        // frame (if the packet concatenates frames) starts after it.
+        br.byte_align();
+        let next = br.bit_pos / 8 + 2;
+        if next <= pos || next >= packet.len() {
+            return false;
+        }
+        search_from = next;
+    }
+}
+
+fn le32_at(bytes: &[u8], pos: usize) -> Option<u32> {
+    bytes
+        .get(pos..pos + 4)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+fn be32_at(bytes: &[u8], pos: usize) -> Option<u32> {
+    bytes
+        .get(pos..pos + 4)
+        .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+/// Whether a Vorbis comment body (starting at the vendor-length
+/// field) declares a length beyond the file's remaining bytes:
+/// symphonia reads each comment as `vec![0; comment_length]` from
+/// the untrusted u32 BEFORE any bounds check, so a multi-GiB
+/// declaration aborts the process on allocation at probe time.
+/// `file_remaining` is the bytes remaining in the whole file at
+/// `data[0]` (slack for chained streams/packet offsets: a length
+/// within the remaining file allocates boundedly and then fails
+/// gracefully on the scoped read). Truncated bodies stop the walk.
+fn vorbis_comment_lengths_dangerous(data: &[u8], file_remaining: usize) -> bool {
+    let Some(vendor_len) = le32_at(data, 0) else {
+        return false;
+    };
+    if (vendor_len as usize) > file_remaining.saturating_sub(4) {
+        return true;
+    }
+    let Some(mut pos) = 4usize.checked_add(vendor_len as usize) else {
+        return false;
+    };
+    let Some(n_comments) = le32_at(data, pos) else {
+        return false;
+    };
+    pos += 4;
+    for _ in 0..n_comments {
+        let Some(comment_len) = le32_at(data, pos) else {
+            return false;
+        };
+        if (comment_len as usize) > file_remaining.saturating_sub(pos + 4) {
+            return true;
+        }
+        let Some(next) = pos
+            .checked_add(4)
+            .and_then(|p| p.checked_add(comment_len as usize))
+        else {
+            return false;
+        };
+        pos = next;
+        if pos > data.len() {
+            return false;
+        }
+    }
+    false
+}
+
+/// Whether a FLAC PICTURE block body declares a length (mime type,
+/// description, or image data — the first two are read as
+/// `vec![0; len]` by symphonia) beyond the file's remaining bytes.
+/// Same remaining-file model as [`vorbis_comment_lengths_dangerous`].
+fn flac_picture_lengths_dangerous(data: &[u8], file_remaining: usize) -> bool {
+    // type(4 BE) is length-free.
+    let mut pos = 4usize;
+    for _ in 0..2 {
+        // mime length, then description length (both BE u32).
+        let Some(len) = be32_at(data, pos) else {
+            return false;
+        };
+        if (len as usize) > file_remaining.saturating_sub(pos + 4) {
+            return true;
+        }
+        let Some(next) = pos.checked_add(4).and_then(|p| p.checked_add(len as usize)) else {
+            return false;
+        };
+        pos = next;
+        if pos > data.len() {
+            return false;
+        }
+    }
+    // width/height/bpp/colours: 16 bytes, no lengths.
+    pos += 16;
+    let Some(data_len) = be32_at(data, pos) else {
+        return false;
+    };
+    (data_len as usize) > file_remaining.saturating_sub(pos + 4)
+}
+
+/// Walks FLAC metadata block headers in `data` (starting at the
+/// first block header) checking VORBIS_COMMENT (type 4) and
+/// PICTURE (type 6) inner lengths against the bytes remaining in
+/// the file at `data[0]`. Block-level lengths are 24-bit (bounded);
+/// the inner u32 lengths are the allocation hazard. The walk is
+/// bounded by `data` (each block advances at least the 4-byte
+/// header) and stops gracefully on truncation.
+fn flac_metadata_blocks_dangerous(data: &[u8], file_remaining: usize) -> bool {
+    let mut pos = 0usize;
+    loop {
+        let Some(header) = data.get(pos..pos + 4) else {
+            return false;
+        };
+        let last = header[0] & 0x80 != 0;
+        let block_type = header[0] & 0x7F;
+        let block_len =
+            ((header[1] as usize) << 16) | ((header[2] as usize) << 8) | header[3] as usize;
+        let data_start = pos + 4;
+        let remaining_at_block = file_remaining.saturating_sub(data_start);
+        let block_data_end = data_start.saturating_add(block_len).min(data.len());
+        let block_data = data.get(data_start..block_data_end).unwrap_or(&[]);
+        let dangerous = match block_type {
+            4 => vorbis_comment_lengths_dangerous(block_data, remaining_at_block),
+            6 => flac_picture_lengths_dangerous(block_data, remaining_at_block),
+            _ => false,
+        };
+        if dangerous {
+            return true;
+        }
+        pos = data_start.saturating_add(block_len);
+        if last || pos > data.len() {
+            return false;
+        }
+    }
+}
+
+/// Native FLAC metadata-length gate (`slice` starts at `fLaC`).
+fn flac_metadata_lengths_dangerous(slice: &[u8]) -> bool {
+    if slice.len() < 8 {
+        return false;
+    }
+    flac_metadata_blocks_dangerous(&slice[4..], slice.len() - 4)
+}
+
+/// Whether one reassembled Ogg packet carries a dangerous metadata
+/// length (Vorbis/Opus comment packet, or a native-mapped FLAC
+/// metadata packet). `file_remaining` bounds declarations by the
+/// bytes remaining in the file from the packet's page.
+fn ogg_packet_metadata_dangerous(packet: &[u8], file_remaining: usize) -> bool {
+    if packet.starts_with(b"\x03vorbis") {
+        vorbis_comment_lengths_dangerous(&packet[7..], file_remaining.saturating_sub(7))
+    } else if packet.starts_with(b"fLaC") {
+        flac_metadata_blocks_dangerous(&packet[4..], file_remaining.saturating_sub(4))
+    } else {
+        false
+    }
+}
+
+/// Ogg metadata-length gate: walks pages sequentially (chained
+/// streams included), reassembles packets, and checks each packet
+/// with [`ogg_packet_metadata_dangerous`]. Bounded by the input
+/// (pages advance strictly; reassembly copies each file byte once).
+fn ogg_metadata_lengths_dangerous(slice: &[u8]) -> bool {
+    let mut pos = 0usize;
+    let mut packet: Vec<u8> = Vec::new();
+    let mut packet_start = 0usize;
+    while pos + 27 <= slice.len() && &slice[pos..pos + 4] == b"OggS" {
+        let continued = slice[pos + 5] & 0x01 != 0;
+        let seg_count = slice[pos + 26] as usize;
+        let seg_start = pos + 27;
+        let body_start = seg_start + seg_count;
+        if body_start > slice.len() {
+            return false;
+        }
+        let page_len: usize = slice[seg_start..body_start]
+            .iter()
+            .map(|&n| n as usize)
+            .sum();
+        let Some(body_end) = body_start.checked_add(page_len) else {
+            return false;
+        };
+        if body_end > slice.len() {
+            return false;
+        }
+        if !continued {
+            packet.clear();
+            packet_start = pos;
+        }
+        let mut p = body_start;
+        for &seg in &slice[seg_start..body_start] {
+            let seg = seg as usize;
+            packet.extend_from_slice(&slice[p..p + seg]);
+            p += seg;
+            if seg < 255 {
+                let remaining = slice.len().saturating_sub(packet_start);
+                if ogg_packet_metadata_dangerous(&packet, remaining) {
+                    return true;
+                }
+                packet.clear();
+                packet_start = pos;
+            }
+        }
+        pos = body_end;
+    }
+    false
+}
+
+/// Pre-probe metadata-length gate for the FLAC/Vorbis metadata
+/// readers symphonia runs while probing (FLAC PICTURE/VORBIS_COMMENT
+/// blocks, Vorbis/Opus comment packets), which allocate
+/// `vec![0; len]` from untrusted u32 lengths before any bounds
+/// check. Recognition mirrors the probe (ID3-stripped start, then
+/// the container at offset 0 or within the search window).
+fn metadata_lengths_dangerous(bytes: &[u8]) -> bool {
+    let start = id3_stripped_start(bytes);
+    if start >= bytes.len() {
+        return false;
+    }
+    let slice = &bytes[start..];
+    if slice.starts_with(b"OggS") {
+        return ogg_metadata_lengths_dangerous(slice);
+    }
+    if slice.starts_with(b"fLaC") {
+        return flac_metadata_lengths_dangerous(slice);
+    }
+    match probe_window_marker(slice, PROBE_SEARCH_LIMIT) {
+        Some((offset, ProbeKind::Flac)) => flac_metadata_lengths_dangerous(&slice[offset..]),
+        Some((offset, ProbeKind::Ogg)) => ogg_metadata_lengths_dangerous(&slice[offset..]),
+        _ => false,
+    }
 }
 
 /// Sum of block sizes over every plausible FLAC frame header in the
@@ -958,14 +1469,18 @@ fn ogg_any_setup_packet_dangerous(bytes: &[u8], max_alloc: u64) -> bool {
 /// Whether a Vorbis setup header's codebooks would make symphonia
 /// panic or allocate unboundedly inside `codecs.make()` (and in the
 /// Ogg mapper's own setup skip during probing):
-/// - lookup type 1 with dimensions == 0 (entries >= 1): their float
-///   root + `pow` asserts panic;
+/// - dimensions == 0 for ANY lookup type: lookup-1's float root +
+///   `pow` asserts panic, and lookup-0/2 zero-dimension books hit
+///   `chunks_exact_mut(0)` / zero-step panics in the residue decoders;
 /// - lookup type 1 whose float root fails those asserts in checked
 ///   arithmetic;
 /// - total codebook allocations (the f32 VQ lookup tables at
-///   entries*dimensions*4 bytes, plus per-entry codeword/value vecs)
-///   over `max_alloc` (the decoded-sound budget) — e.g. 16.7M entries
-///   x 31 dimensions is ~2 GiB of f32 before any packet is decoded.
+///   entries*dimensions*4 bytes, plus per-entry codeword/value vecs,
+///   the transient multiplicands and builder inputs) over `max_alloc`
+///   (the decoded-sound budget) — e.g. 16.7M entries x 31 dimensions
+///   is ~2 GiB of f32 before any packet is decoded;
+/// - a residue setup whose classbook or used VQ book index is out of
+///   range (symphonia indexes the classbook unchecked on decode).
 ///
 /// The setup parse is bounded by the reassembled packet's own bits:
 /// codeword-length walks consume at least one bit per step (sparse)
@@ -1076,8 +1591,19 @@ fn vorbis_setup_packet_codebooks_dangerous(packet: &[u8], max_alloc: u64) -> boo
             return false;
         };
         match lookup_type & 0xF {
-            0 => {}
+            0 => {
+                // Dimensions 0 is rejected for EVERY lookup type:
+                // a zero-dimension codebook divides/chunks by its
+                // dimension in symphonia's residue decoders
+                // (`chunks_exact_mut(0)`, zero-step iterators).
+                if dimensions == 0 {
+                    return true;
+                }
+            }
             1 | 2 => {
+                if dimensions == 0 {
+                    return true;
+                }
                 if br.read_bits(32).is_none() || br.read_bits(32).is_none() {
                     return false;
                 }
@@ -1106,6 +1632,16 @@ fn vorbis_setup_packet_codebooks_dangerous(packet: &[u8], max_alloc: u64) -> boo
                         .saturating_mul(u64::from(dimensions))
                         .saturating_mul(4),
                 );
+                // Transient multiplicands Vec<u16> (2 B per lookup
+                // value; for lookup type 2 that is
+                // 2*entries*dimensions) coexists with the VQ table
+                // while it is unpacked, and the builder inputs
+                // (codewords + values Vec<u32>, 8 B/entry) coexist
+                // with it during the CodebookBuilder build: charge
+                // both transients on top of the retained estimate.
+                estimated = estimated
+                    .saturating_add(lookup_values.saturating_mul(2))
+                    .saturating_add(u64::from(entries).saturating_mul(8));
                 if estimated > max_alloc {
                     return true;
                 }
@@ -1117,6 +1653,164 @@ fn vorbis_setup_packet_codebooks_dangerous(packet: &[u8], max_alloc: u64) -> boo
                 }
             }
             _ => return false,
+        }
+    }
+    // Codebooks parsed within budget: continue into the time-domain
+    // transforms, floors and residues to bounds-check the residue
+    // codebook indices symphonia indexes unchecked at decode time.
+    vorbis_setup_tail_dangerous(&mut br, count)
+}
+
+/// Parses the setup sections after the codebooks (time-domain
+/// transforms, floors, residues) mirroring symphonia's setup walk
+/// bit-for-bit, and reports whether any RESIDUE codebook index is
+/// out of range: the residue `classbook` (indexed as
+/// `codebooks[classbook]` on the first audio packet) and every used
+/// VQ `books[]` entry. Symphonia bounds-checks VQ books at setup but
+/// never the classbook, so a classbook >= the codebook count is an
+/// out-of-bounds panic on first decode. Truncated packets and shapes
+/// symphonia rejects gracefully at setup (invalid floor/residue
+/// types) simply stop the walk (not dangerous): symphonia errors
+/// before any indexing in those cases.
+fn vorbis_setup_tail_dangerous(br: &mut LsbBitReader<'_>, codebook_count: u32) -> bool {
+    // Time-domain transforms: 6-bit count + 1, 16 bits each.
+    let Some(count) = br.read_bits(6).map(|v| v + 1) else {
+        return false;
+    };
+    for _ in 0..count {
+        if br.skip_bits(16).is_none() {
+            return false;
+        }
+    }
+    // Floors: 6-bit count + 1, then per-type fields.
+    let Some(count) = br.read_bits(6).map(|v| v + 1) else {
+        return false;
+    };
+    for _ in 0..count {
+        let Some(floor_type) = br.read_bits(16) else {
+            return false;
+        };
+        match floor_type {
+            0 => {
+                // order(8) rate(16) bark_map_size(16) amplitude_bits(6)
+                // amplitude_offset(8), number_of_books(4)+1, books(8 ea).
+                if br.skip_bits(8 + 16 + 16 + 6 + 8).is_none() {
+                    return false;
+                }
+                let Some(n_books) = br.read_bits(4).map(|v| v + 1) else {
+                    return false;
+                };
+                if br.skip_bits(u64::from(n_books) * 8).is_none() {
+                    return false;
+                }
+            }
+            1 => {
+                let Some(partitions) = br.read_bits(5) else {
+                    return false;
+                };
+                let mut class_dims = [0u32; 16];
+                let mut partition_classes = [0u32; 32];
+                if partitions > 0 {
+                    let mut max_class = 0u32;
+                    for slot in partition_classes.iter_mut().take(partitions as usize) {
+                        let Some(class) = br.read_bits(4) else {
+                            return false;
+                        };
+                        *slot = class;
+                        max_class = max_class.max(class);
+                    }
+                    for class_dims_slot in class_dims.iter_mut().take(max_class as usize + 1) {
+                        let Some(dims) = br.read_bits(3).map(|v| v + 1) else {
+                            return false;
+                        };
+                        *class_dims_slot = dims;
+                        let Some(subclass_bits) = br.read_bits(2) else {
+                            return false;
+                        };
+                        if subclass_bits != 0 && br.read_bits(8).is_none() {
+                            return false; // masterbook
+                        }
+                        if br.skip_bits(u64::from(1u32 << subclass_bits) * 8).is_none() {
+                            return false;
+                        }
+                    }
+                }
+                // multiplier(2), then rangebits(4) x-values follow.
+                if br.read_bits(2).is_none() {
+                    return false;
+                }
+                let Some(rangebits) = br.read_bits(4) else {
+                    return false;
+                };
+                for &class in &partition_classes[..partitions as usize] {
+                    if br
+                        .skip_bits(u64::from(class_dims[class as usize]) * u64::from(rangebits))
+                        .is_none()
+                    {
+                        return false;
+                    }
+                }
+            }
+            _ => return false,
+        }
+    }
+    // Residues: 6-bit count + 1.
+    let Some(count) = br.read_bits(6).map(|v| v + 1) else {
+        return false;
+    };
+    for _ in 0..count {
+        let Some(residue_type) = br.read_bits(16) else {
+            return false;
+        };
+        if residue_type > 2 {
+            return false;
+        }
+        // begin(24) end(24) partition_size(24), classifications(6)+1,
+        // classbook(8).
+        if br.skip_bits(24 + 24 + 24).is_none() {
+            return false;
+        }
+        let Some(classifications) = br.read_bits(6).map(|v| v + 1) else {
+            return false;
+        };
+        let Some(classbook) = br.read_bits(8) else {
+            return false;
+        };
+        if classbook >= codebook_count {
+            return true;
+        }
+        // Per-classification used-book masks: low(3), flag(1) +
+        // high(5) when set.
+        let mut masks = [0u32; 64];
+        for slot in masks.iter_mut().take(classifications as usize) {
+            let Some(low) = br.read_bits(3) else {
+                return false;
+            };
+            let Some(flag) = br.read_bits(1) else {
+                return false;
+            };
+            let high = if flag == 1 {
+                let Some(high) = br.read_bits(5) else {
+                    return false;
+                };
+                high
+            } else {
+                0
+            };
+            *slot = (high << 3) | low;
+        }
+        // One 8-bit VQ book index per used (classification, pass).
+        for &mask in &masks[..classifications as usize] {
+            for pass in 0..8 {
+                if mask & (1 << pass) != 0 {
+                    let Some(book) = br.read_bits(8) else {
+                        return false;
+                    };
+                    if book == 0 || book >= codebook_count {
+                        return true;
+                    }
+                }
+            }
         }
     }
     false
@@ -1217,6 +1911,12 @@ fn ogg_decoded_bound(bytes: &[u8]) -> Option<u64> {
     let mut pos = 0usize;
     let mut sample_rate: u64 = 0;
     let mut max_granule: u64 = 0;
+    // Packet-count floor inputs: every terminated packet decodes to
+    // at least the format's minimum block output regardless of its
+    // granule claims (see the floor charge below).
+    let mut packet_count: u64 = 0;
+    let mut channels: u64 = 0;
+    let mut is_opus = false;
     while pos + 27 <= bytes.len() {
         if &bytes[pos..pos + 4] != b"OggS" {
             break;
@@ -1230,13 +1930,23 @@ fn ogg_decoded_bound(bytes: &[u8]) -> Option<u64> {
         if body_start > bytes.len() {
             break;
         }
+        // Packet terminators (segment < 255) on this page.
+        packet_count = packet_count.saturating_add(
+            bytes[pos + 27..body_start]
+                .iter()
+                .filter(|&&seg| seg < 255)
+                .count() as u64,
+        );
         if sample_rate == 0 {
             let body = &bytes[body_start..];
             if body.starts_with(b"\x01vorbis") && body.len() >= 16 {
                 sample_rate = u64::from(le32(&body[12..16]));
+                channels = u64::from(body[11]);
             } else if body.starts_with(b"OpusHead") && body.len() >= 16 {
                 let sr = u64::from(le32(&body[12..16]));
                 sample_rate = if sr == 0 { 48_000 } else { sr };
+                channels = u64::from(body[9]);
+                is_opus = true;
             }
         }
         let page_len: usize = bytes[body_start - seg_count..body_start]
@@ -1261,11 +1971,33 @@ fn ogg_decoded_bound(bytes: &[u8]) -> Option<u64> {
             .saturating_add(sample_rate)
             .saturating_mul(DECODED_FRAME_BYTES)
     };
-    Some(ratio_bound.max(granule_bound))
+    // Packet-count floor: the 100x ratio charge is not conservative
+    // for crafted silent blocks (many tiny packets, forged low
+    // granules): each packet still decodes to at least the format's
+    // minimum block output — Vorbis short block 64 samples (32
+    // output frames), Opus 2.5 ms (120 frames at 48 kHz) — times the
+    // channel count at 4 B/sample. Header packets (ident/comment/
+    // setup) are counted too; there are only a handful per stream.
+    let min_block_frames: u64 = if is_opus { 120 } else { 32 };
+    let packet_floor = packet_count
+        .saturating_mul(min_block_frames)
+        .saturating_mul(channels.max(1))
+        .saturating_mul(4);
+    Some(ratio_bound.max(granule_bound).max(packet_floor))
 }
 
-/// Parses one MPEG Layer III frame header at `pos`: returns
+/// Parses one MPEG Layer I/II/III frame header at `pos`: returns
 /// `(frame_len_bytes, samples_per_frame)` or `None` when invalid.
+/// Symphonia's MPA demuxer accepts all three layers, so the bound
+/// and the probe-window MP3 search must recognize Layer I/II frame
+/// headers too — recognizing only Layer III sent Layer I/II streams
+/// to the `encoded * 8` fallback, which admits them past the
+/// pre-decode gate to decode (allocating up to the cap) before the
+/// per-packet charge rejects. Frame-length formulas per layer:
+/// Layer I: `(12*bitrate/samplerate + padding) * 4` bytes (4-byte
+/// slots), Layer II/III: `coef*bitrate/samplerate + padding` with
+/// coef 144 (MPEG1) or 72 (MPEG2/2.5). Samples per frame: Layer I
+/// 384 always; Layer II/III 1152 (MPEG1) or 576 (MPEG2/2.5).
 fn mp3_frame_header(bytes: &[u8], pos: usize) -> Option<(usize, u64)> {
     let h = bytes.get(pos..pos + 4)?;
     if h[0] != 0xFF || (h[1] & 0xE0) != 0xE0 {
@@ -1275,8 +2007,8 @@ fn mp3_frame_header(bytes: &[u8], pos: usize) -> Option<(usize, u64)> {
     if version == 1 {
         return None;
     }
-    let layer = (h[1] >> 1) & 0x03; // 3=Layer I, 2=Layer II, 1=Layer III
-    if layer != 1 {
+    let layer = (h[1] >> 1) & 0x03; // 3=Layer I, 2=Layer II, 1=Layer III, 0=reserved
+    if layer == 0 {
         return None;
     }
     let bitrate_idx = (h[2] >> 4) as usize;
@@ -1285,32 +2017,58 @@ fn mp3_frame_header(bytes: &[u8], pos: usize) -> Option<(usize, u64)> {
         return None;
     }
     let padding = ((h[2] >> 1) & 0x01) as usize;
-    let (bitrate_kbps, sample_rate, samples) = if version == 3 {
-        (
-            [
-                0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0,
-            ][bitrate_idx],
-            [44100, 48000, 32000, 0][sr_idx],
-            1152,
-        )
+    let bitrate_table: [usize; 16] = match (version == 3, layer) {
+        (true, 3) => [
+            0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448, 0,
+        ],
+        (true, 2) => [
+            0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 0,
+        ],
+        (true, _) => [
+            0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0,
+        ],
+        (false, 3) => [
+            0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256, 0,
+        ],
+        _ => [
+            0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0,
+        ],
+    };
+    let bitrate_kbps = bitrate_table[bitrate_idx];
+    let sample_rate = if version == 3 {
+        [44100, 48000, 32000, 0][sr_idx]
+    } else if version == 2 {
+        [22050, 24000, 16000, 0][sr_idx]
     } else {
-        (
-            [
-                0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0,
-            ][bitrate_idx],
-            if version == 2 {
-                [22050, 24000, 16000, 0][sr_idx]
+        [11025, 12000, 8000, 0][sr_idx]
+    };
+    let samples: u64 = match layer {
+        3 => 384,
+        2 => {
+            if version == 3 {
+                1152
             } else {
-                [11025, 12000, 8000, 0][sr_idx]
-            },
-            576,
-        )
+                576
+            }
+        }
+        _ => {
+            if version == 3 {
+                1152
+            } else {
+                576
+            }
+        }
     };
     if bitrate_kbps == 0 || sample_rate == 0 {
         return None;
     }
-    let coef = if version == 3 { 144 } else { 72 };
-    let frame_len = (coef * bitrate_kbps * 1000) / sample_rate + padding;
+    let frame_len = if layer == 3 {
+        // Layer I: 4-byte slots, padding adds a whole slot.
+        ((12 * bitrate_kbps * 1000) / sample_rate + padding) * 4
+    } else {
+        let coef = if version == 3 { 144 } else { 72 };
+        (coef * bitrate_kbps * 1000) / sample_rate + padding
+    };
     (frame_len >= 4).then_some((frame_len, samples))
 }
 
@@ -1720,6 +2478,13 @@ fn decode_sound_capped(
     if vorbis_setup_codebooks_dangerous(bytes, max_decoded_bytes) {
         return Err("vorbis codebook setup exceeds allocation budget".to_string());
     }
+    // Metadata-length gate: symphonia's FLAC picture/comment and
+    // Vorbis-comment readers allocate `vec![0; len]` from untrusted
+    // u32 lengths while probing — refuse declarations beyond the
+    // file's remaining bytes before the probe reaches them.
+    if metadata_lengths_dangerous(bytes) {
+        return Err("metadata length exceeds remaining stream".to_string());
+    }
     let probe = symphonia::default::get_probe();
     let codecs = symphonia::default::get_codecs();
     let mss = MediaSourceStream::new(Box::new(Cursor::new(bytes.clone())), Default::default());
@@ -1732,10 +2497,12 @@ fn decode_sound_capped(
         )
         .map_err(|e| e.to_string())?
         .format;
-    let (track_id, sample_rate, mut decoder) = {
+    let (track_id, sample_rate, mut decoder, is_flac, flac_streaminfo_bps) = {
         let track = format_reader
             .default_track()
             .ok_or_else(|| "no default track".to_string())?;
+        let is_flac = track.codec_params.codec == symphonia::core::codecs::CODEC_TYPE_FLAC;
+        let flac_streaminfo_bps = track.codec_params.bits_per_sample;
         let sample_rate = track
             .codec_params
             .sample_rate
@@ -1752,7 +2519,7 @@ fn decode_sound_capped(
         let decoder = codecs
             .make(&track.codec_params, &Default::default())
             .map_err(|e| e.to_string())?;
-        (track.id, sample_rate, decoder)
+        (track.id, sample_rate, decoder, is_flac, flac_streaminfo_bps)
     };
     let mut frames: Vec<Frame> = Vec::new();
     let mut decoded_bytes: u64 = 0;
@@ -1761,6 +2528,13 @@ fn decode_sound_capped(
             Ok(packet) => {
                 if packet.track_id() != track_id {
                     continue;
+                }
+                // FLAC subframe pre-validation: symphonia panics
+                // inside decode on predictor orders above the block
+                // size and on 33-bit side channels, so walk the
+                // packet's frame/subframe headers (bounded) first.
+                if is_flac && flac_packet_dangerous(packet.buf(), flac_streaminfo_bps) {
+                    return Err("flac frame subframe header exceeds decoder bounds".to_string());
                 }
                 let buffer = decoder.decode(&packet).map_err(|e| e.to_string())?;
                 let packet_bytes = (buffer.frames() as u64).saturating_mul(DECODED_FRAME_BYTES);

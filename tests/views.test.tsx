@@ -153,12 +153,34 @@ describe('Main studio window', () => {
     expect(details.getByRole('heading', { name: 'Ian Truong Photography' })).toBeTruthy();
     // The common photo settings are right in the drawer.
     expect(details.getByRole('combobox', { name: 'Change photo every' })).toBeTruthy();
+    // Drive the drawer's Change-photo-every combobox itself (merely
+    // locating it let a dead onChange pass): assert the picked interval
+    // lands both locally AND in the backend (settings_get), then restore.
+    const rotationBefore = useAppStore.getState().settings!.rotationIntervalSeconds;
+    const [nextRotation, nextRotationLabel] = rotationBefore === 3600 ? [900, '15 min'] as const : [3600, '1 hour'] as const;
+    try {
+      fireEvent.click(details.getByRole('combobox', { name: 'Change photo every' }));
+      await act(async () => { fireEvent.click(screen.getByRole('option', { name: nextRotationLabel })); });
+      await vi.waitFor(() => expect(useAppStore.getState().settings!.rotationIntervalSeconds).toBe(nextRotation));
+      await vi.waitFor(async () => {
+        const saved = await invoke<{ rotationIntervalSeconds: number }>('settings_get');
+        expect(saved.rotationIntervalSeconds).toBe(nextRotation);
+      });
+    } finally {
+      await act(async () => { await useAppStore.getState().updateSettings({ rotationIntervalSeconds: rotationBefore }); });
+    }
     const fit = details.getByRole('combobox', { name: 'Photo fit' });
     const [value, label] = fitBefore === 'fit_black' ? ['fill', 'Fill screen (crop)'] : ['fit_black', 'Fit, black bars'];
     fireEvent.click(fit);
     try {
       await act(async () => { fireEvent.click(screen.getByRole('option', { name: label })); });
       expect(useAppStore.getState().settings!.defaultFitMode).toBe(value);
+      // Backend leg (cf. the Photography-page fit pin below): the drawer
+      // patch must reach the backend, not merely flip local state.
+      await vi.waitFor(async () => {
+        const saved = await invoke<{ defaultFitMode: string }>('settings_get');
+        expect(saved.defaultFitMode).toBe(value);
+      });
       expect(useAppStore.getState().monitors.map((monitor) => monitor.activeSource)).toEqual(sourcesBefore);
     } finally {
       await act(async () => { await useAppStore.getState().updateSettings({ defaultFitMode: fitBefore }); });
@@ -202,6 +224,23 @@ describe('Main studio window', () => {
     } finally {
       await act(async () => { await useAppStore.getState().updateSettings({ defaultFitMode: fitBefore }); });
     }
+    // Drive the Match-display-orientation checkbox itself (counting it
+    // alone let a dead onChange pass): toggling must flip
+    // skipMismatchedOrientation locally AND in the backend, then restore.
+    const skipBefore = useAppStore.getState().settings!.skipMismatchedOrientation ?? true;
+    const nextSkip = !skipBefore;
+    try {
+      const toggle = screen.getByRole('checkbox', { name: /Match display orientation/ }) as HTMLInputElement;
+      expect(toggle.checked).toBe(skipBefore);
+      await act(async () => { fireEvent.click(toggle); });
+      await vi.waitFor(() => expect(useAppStore.getState().settings!.skipMismatchedOrientation).toBe(nextSkip));
+      await vi.waitFor(async () => {
+        const saved = await invoke<{ skipMismatchedOrientation: boolean }>('settings_get');
+        expect(saved.skipMismatchedOrientation).toBe(nextSkip);
+      });
+    } finally {
+      await act(async () => { await useAppStore.getState().updateSettings({ skipMismatchedOrientation: skipBefore }); });
+    }
   });
 
   it('shows the offline queue only in Photography and filters Library by installed wallpaper types', async () => {
@@ -226,6 +265,29 @@ describe('Main studio window', () => {
     expect(screen.getByRole('button', { name: 'Videos' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Scenes' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Web' })).toBeNull();
+
+    // Chip PRESENCE (above, from the pre-filtered store) is not the filter
+    // itself: restore the full library and DRIVE the Videos/Scenes chips,
+    // asserting the grid predicate — every visible tile's type matches the
+    // clicked chip, and the other type's tiles are gone.
+    await act(async () => { useAppStore.setState({ wallpapers }); });
+    const visibleTypes = () => tileEls().map((tile) => {
+      const label = tile.getAttribute('aria-label') ?? '';
+      return wallpapers.find((w) => label.startsWith(w.title))?.type ?? `unknown:${label}`;
+    });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Videos' })); });
+    await vi.waitFor(() => expect(visibleTypes().length).toBeGreaterThan(0));
+    expect(visibleTypes().every((type) => type === 'video')).toBe(true);
+    expect(screen.getByRole('button', { name: 'Details for Lo-fi Train Window' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Details for Neon Rain City' })).toBeNull();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Scenes' })); });
+    await vi.waitFor(() => expect(visibleTypes().length).toBeGreaterThan(0));
+    expect(visibleTypes().every((type) => type === 'scene')).toBe(true);
+    expect(screen.getByRole('button', { name: 'Details for Neon Rain City' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Details for Lo-fi Train Window' })).toBeNull();
+    // Back to All so the Photography offline leg below starts unfiltered.
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'All' })); });
+    await vi.waitFor(() => expect(screen.getByRole('button', { name: 'Details for Lo-fi Train Window' })).toBeTruthy());
 
     fireEvent.click(screen.getByRole('button', { name: 'Photography' }));
     expect(await screen.findByText('8 photos ready offline')).toBeTruthy();
@@ -253,6 +315,10 @@ describe('Main studio window', () => {
       await vi.waitFor(async () => {
         const backendMonitors = await invoke<Array<{ monitorId: string; userPaused: boolean }>>('monitors_list');
         expect(backendMonitors.find((m) => m.monitorId === 'DISPLAY-1')?.userPaused).toBe(true);
+        // Studio Pause must be DISPLAY-1 ONLY: a pause-all regression
+        // (dropped monitorId) would flip DISPLAY-2 as well and pass a
+        // DISPLAY-1-only pin — assert the second display stays unpaused.
+        expect(backendMonitors.find((m) => m.monitorId === 'DISPLAY-2')?.userPaused).toBe(false);
       });
       expect(trayUi.getByRole('button', { name: 'Resume this display' })).toBeTruthy();
       expect(studioUi.getByRole('button', { name: 'Resume' })).toBeTruthy();
@@ -282,6 +348,10 @@ describe('Main studio window', () => {
         try { await act(async () => { await op(); }); } catch { /* keep cleaning up the rest */ }
       };
       await cleanupOp(async () => { await useAppStore.getState().setPlaybackPaused(false, 'DISPLAY-1'); });
+      // Reset DISPLAY-2 too: if the pause-all regression above ever lands,
+      // the finally must not leak its paused flag into later tests by
+      // resetting only the display the (correct) code paused.
+      await cleanupOp(async () => { await useAppStore.getState().setPlaybackPaused(false, 'DISPLAY-2'); });
       await cleanupOp(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-1', current); });
     }
   });

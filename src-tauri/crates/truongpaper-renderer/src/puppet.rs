@@ -357,7 +357,13 @@ fn parse_mdla(
     // ahead) stop paying a window scan (and candidate sort) per clip.
     let mut resync_memo: std::collections::HashMap<usize, Option<usize>> =
         std::collections::HashMap::new();
-    let mut exact_resyncs: Vec<(usize, usize)> = Vec::new();
+    // Keyed by scan start (insertion starts only move forward), so the
+    // covering entry is an O(log n) first-entry probe after pruning —
+    // the old Vec was linearly scanned on every resync and never pruned
+    // as `tracks_end` advanced, so a many-clip crafted MDLA paid
+    // O(clips²) scan steps in parse.
+    let mut exact_resyncs: std::collections::BTreeMap<usize, usize> =
+        std::collections::BTreeMap::new();
     // Certified no-anchor ranges `[start, end)` (merged, in order): a
     // scan whose anchored pass exhausted its whole window without
     // meeting one mode anchor proves no anchor starts in that range, so
@@ -436,12 +442,26 @@ fn parse_mdla(
             {
                 // Newer exports append extra per-clip blocks (e.g. float tracks); resync on the
                 // next valid clip header instead of trusting a fixed trailer size.
+                // Prune entries whose found header is now behind us: their
+                // `[scan_start, found]` range can never cover a later
+                // `tracks_end` (starts only move forward).
+                while exact_resyncs
+                    .first_entry()
+                    .is_some_and(|e| *e.get() < tracks_end)
+                {
+                    exact_resyncs.pop_first();
+                }
+                // Earliest remaining entry covers iff its range includes
+                // `tracks_end` (its start precedes every later start, and
+                // covering ranges found the same next header).
+                let exact_hit = exact_resyncs
+                    .iter()
+                    .next()
+                    .filter(|(&scan_start, &found)| scan_start <= tracks_end && tracks_end <= found)
+                    .map(|(_, &p)| p);
                 let next = if let Some(v) = resync_memo.get(&tracks_end) {
                     *v
-                } else if let Some(&(_, p)) = exact_resyncs
-                    .iter()
-                    .find(|&&(scan_start, found)| scan_start <= tracks_end && tracks_end <= found)
-                {
+                } else if let Some(p) = exact_hit {
                     Some(p)
                 } else {
                     let skip_until = no_anchor_ranges
@@ -462,7 +482,7 @@ fn parse_mdla(
                     }
                     if exact {
                         if let Some(p) = found {
-                            exact_resyncs.push((tracks_end, p));
+                            exact_resyncs.insert(tracks_end, p);
                         }
                     }
                     found

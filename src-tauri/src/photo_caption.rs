@@ -540,8 +540,13 @@ fn exif_settings_from_jpeg<R: Read + Seek>(reader: &mut R) -> Option<CameraSetti
     }
     let mut scanned: u64 = 2;
     for _ in 0..MAX_JPEG_HEADER_SEGMENTS {
-        // Segment prefix: 0xFF, then any 0xFF fill bytes, then the marker code.
-        let marker = loop {
+        // Segment prefix: 0xFF, then any run of 0xFF fill bytes, then the
+        // marker code. The fill run must be skipped as bytes (the first
+        // non-FF byte is the code), not re-paired as fresh (0xFF, code)
+        // pairs: an even-length fill run would otherwise read the code as
+        // the next pair's prefix and abandon the walk (see the slice walk
+        // in `parse_jpeg_exif`).
+        let marker = {
             let mut byte = [0u8; 1];
             reader.read_exact(&mut byte).ok()?;
             scanned += 1;
@@ -551,14 +556,16 @@ fn exif_settings_from_jpeg<R: Read + Seek>(reader: &mut R) -> Option<CameraSetti
             if byte[0] != 0xFF {
                 return None;
             }
-            let mut code = [0u8; 1];
-            reader.read_exact(&mut code).ok()?;
-            scanned += 1;
-            if scanned > MAX_EXIF_HEADER_SCAN {
-                return None;
-            }
-            if code[0] != 0xFF {
-                break code[0];
+            loop {
+                let mut code = [0u8; 1];
+                reader.read_exact(&mut code).ok()?;
+                scanned += 1;
+                if scanned > MAX_EXIF_HEADER_SCAN {
+                    return None;
+                }
+                if code[0] != 0xFF {
+                    break code[0];
+                }
             }
         };
         if marker == 0xD8 || (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
@@ -918,6 +925,28 @@ pub(crate) mod tests {
             settings.line().as_deref(),
             Some("Canon EOS R7 · 12mm · f/6.3 · 1/125s · ISO 100")
         );
+    }
+
+    #[test]
+    fn exif_stream_walk_skips_even_ff_fill_runs() {
+        // Even-length 0xFF fill runs before the APP1 code: re-pairing
+        // (0xFF, code) bytes reads the code as the next prefix and loses
+        // the segment (the sweep then deletes the cached JPEG as
+        // EXIF-less). One and three extra FFs (2- and 4-FF runs total,
+        // counting APP1's own FF prefix in the sample) both work.
+        let sample = sample_exif();
+        for extra in [1usize, 3] {
+            let mut filled = vec![0xFF, 0xD8];
+            filled.resize(2 + extra, 0xFF);
+            filled.extend_from_slice(&sample[2..]);
+            let mut cursor = std::io::Cursor::new(filled);
+            let settings = exif_settings_from_jpeg(&mut cursor).unwrap();
+            assert_eq!(
+                settings.line().as_deref(),
+                Some("Canon EOS R7 · 12mm · f/6.3 · 1/125s · ISO 100"),
+                "{extra} extra FF fill bytes"
+            );
+        }
     }
 
     #[test]

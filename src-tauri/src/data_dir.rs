@@ -666,7 +666,6 @@ fn remove_verified_file(path: &Path, expected: VerifiedFileIdentity) -> std::io:
 }
 
 fn identical_identity(a: &Path, b: &Path) -> Option<VerifiedFileIdentity> {
-    use std::io::Read;
     // `symlink_metadata`, never following links: a symlinked input is not
     // the regular file it points at, and comparing through a swap-in link
     // could bless (and delete) the wrong copy.
@@ -719,7 +718,16 @@ fn identical_identity(a: &Path, b: &Path) -> Option<VerifiedFileIdentity> {
     let mut bufa = [0u8; 64 * 1024];
     let mut bufb = [0u8; 64 * 1024];
     loop {
-        let (Ok(na), Ok(nb)) = (fa.read(&mut bufa), fb.read(&mut bufb)) else {
+        // Fill both buffers before comparing: a single `read` per side can
+        // legitimately return different counts on SMB/FUSE/network shares
+        // even for identical files, which used to judge the pair different
+        // and wedge every launch's `move_contents` rollback on
+        // "already exists". Fill-until-full-or-EOF keeps the streaming
+        // compare exact on such filesystems.
+        let (Some(na), Some(nb)) = (
+            fill_buffer(&mut fa, &mut bufa),
+            fill_buffer(&mut fb, &mut bufb),
+        ) else {
             return None;
         };
         if na != nb || bufa[..na] != bufb[..nb] {
@@ -731,9 +739,31 @@ fn identical_identity(a: &Path, b: &Path) -> Option<VerifiedFileIdentity> {
     }
 }
 
+/// Reads until `buf` is full or EOF, returning the byte count (short only at
+/// EOF); `None` on an I/O error (interrupts retried). Used by
+/// [`identical_identity`] so short reads from network filesystems do not
+/// desynchronize the streaming compare.
+fn fill_buffer<R: std::io::Read>(reader: &mut R, buf: &mut [u8]) -> Option<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    Some(filled)
+}
+
 /// Whether a marker's recorded old folder is the one this launch expects to migrate from.
-/// Path equality is component-wise; Windows additionally ignores case. A marker naming any
-/// other folder is not this migration's resume state and must not drive the move.
+/// Path equality is component-wise; Windows additionally ignores case (its
+/// filesystems are case-insensitive, so a case-variant spelling still names
+/// the same folder). On case-sensitive filesystems the canonical comparison
+/// is exact: folding case there would let a stale marker for a distinct
+/// case-variant folder drive the move from the wrong folder. A marker naming
+/// any other folder is not this migration's resume state and must not drive
+/// the move.
 fn marker_matches(marker_old: &Path, expected_old: &Path) -> bool {
     if marker_old == expected_old {
         return true;
@@ -745,7 +775,12 @@ fn marker_matches(marker_old: &Path, expected_old: &Path) -> bool {
     // stays stranded at the old root.
     let marker_canon = canonical_dir_string(marker_old);
     let expected_canon = canonical_dir_string(expected_old);
-    if !marker_canon.is_empty() && eq_ignore_case_unicode(&marker_canon, &expected_canon) {
+    #[cfg(windows)]
+    let canon_matches =
+        !marker_canon.is_empty() && eq_ignore_case_unicode(&marker_canon, &expected_canon);
+    #[cfg(not(windows))]
+    let canon_matches = !marker_canon.is_empty() && marker_canon == expected_canon;
+    if canon_matches {
         return true;
     }
     #[cfg(windows)]

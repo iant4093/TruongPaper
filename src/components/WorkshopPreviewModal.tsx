@@ -315,6 +315,10 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
   // The progress transitions now reuse this origin + token guard, and a
   // shared sequence number makes the latest scheduled settle win.
   const downloadFocusOriginRef = useRef<{ workshopId: string; token: number; el: HTMLElement | null; source: WorkshopDownloadSource } | null>(null);
+  // Workshop whose downloading→finished handoff landed on the Download
+  // buttons before the library landing (installed) swaps them for Apply
+  // Now: the landing effect below consumes this and moves focus there.
+  const downloadFinishedAwaitingInstallRef = useRef<string | null>(null);
   const settleRefocusSeqRef = useRef(0);
   const prevEpisodeIdRef = useRef<string | undefined>(preview?.workshopId);
   const previewIdRef = useRef<string | undefined>(preview?.workshopId);
@@ -333,6 +337,10 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
   // any error its starter writes after the remount).
   React.useEffect(() => {
     invalidateAttempts();
+    // A stale focus origin from the previous episode must not veto (or
+    // supply) later external download handoffs in this one.
+    downloadFocusOriginRef.current = null;
+    downloadFinishedAwaitingInstallRef.current = null;
     const pid = preview?.workshopId;
     const prevPid = prevEpisodeIdRef.current;
     prevEpisodeIdRef.current = pid;
@@ -348,6 +356,8 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
   }, [preview?.workshopId]);
   useEffect(() => () => {
     invalidateAttempts();
+    downloadFocusOriginRef.current = null;
+    downloadFinishedAwaitingInstallRef.current = null;
     const pid = previewIdRef.current;
     if (pid && !startingSnapshot.has(pid) && !isDownloadRetrying(pid) && useAppStore.getState().downloadsById[pid]?.state !== 'downloading') {
       setDownloadErrorEntry(pid, null);
@@ -590,7 +600,8 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
       return { downloadsById: { ...state.downloadsById, [startedFor]: { ...cur, error: undefined } } };
     });
     setCancellingEntry(startedFor, false);
-    try { await download(preview.workshopId, source); }
+    let succeeded = false;
+    try { await download(preview.workshopId, source); succeeded = true; }
     catch (err) {
       if (isCancelMessage(err)) return; // the user stopped it
       const message = errorMessage(err);
@@ -614,6 +625,13 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
       }
       if (stillCurrent()) {
         refocusAfterModalSettle(hadFocus, () => isCurrentAttempt(startedFor, 'start', startToken) && stillCurrent(), sourceEl, source);
+      }
+      // A start that never enqueued has no progress transition to consume
+      // the origin: clear it so a later EXTERNAL attempt for the same item
+      // never inherits this attempt's button/token.
+      if (!succeeded && downloadFocusOriginRef.current?.token === startToken
+        && downloadFocusOriginRef.current?.workshopId === startedFor) {
+        downloadFocusOriginRef.current = null;
       }
     }
   };
@@ -709,9 +727,23 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
         });
       }
     }
-    if (prev === 'downloading' && progressState !== 'downloading' && cancelHadFocusRef.current && document.activeElement === document.body) {
+    if (prev === 'downloading' && progressState !== 'downloading') {
+      const hadCancelFocus = cancelHadFocusRef.current && document.activeElement === document.body;
       cancelHadFocusRef.current = false;
-      refocusAfterModalSettle(true, originForPreview ? originStillCurrent : undefined, originForPreview?.el ?? undefined, originForPreview?.source);
+      if (hadCancelFocus) {
+        // Success can settle BEFORE the library landing makes this item
+        // `installed`: the handoff below then lands on the originating
+        // Download button, which the landing unmounts (focus → <body>).
+        // Record that so the installed-landing effect can move focus on
+        // to Apply Now when the actions swap.
+        const installedNow = previewWorkshopId
+          ? useAppStore.getState().wallpapers.some((w) => w.workshopId === previewWorkshopId)
+          : false;
+        if (!installedNow && previewWorkshopId) downloadFinishedAwaitingInstallRef.current = previewWorkshopId;
+        refocusAfterModalSettle(true, originForPreview ? originStillCurrent : undefined, originForPreview?.el ?? undefined, originForPreview?.source);
+      }
+      // The downloading→finished settle consumes the focus origin.
+      if (originForPreview && downloadFocusOriginRef.current === originForPreview) downloadFocusOriginRef.current = null;
     }
   }, [progressState]);
   // A downloading/completed progress invalidates any stale download error;
@@ -726,6 +758,22 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
       : (progress?.state === 'error' && progress.error ? progress.error : downloadError);
   const installed = preview ? wallpapers.find((w) => w.workshopId === preview.workshopId) : undefined;
   const monitorId = selectedMonitorId ?? monitors[0]?.monitorId;
+  // Installed landing after a downloading→finished handoff: the Download
+  // actions the handoff focused unmount as Apply Now swaps in, dropping
+  // focus to <body> — and progressState does not change again for the
+  // effect above to rerun. Land on Apply Now instead.
+  useEffect(() => {
+    if (!installed || !preview) return;
+    if (downloadFinishedAwaitingInstallRef.current !== preview.workshopId) return;
+    downloadFinishedAwaitingInstallRef.current = null;
+    if (document.activeElement !== document.body) return;
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    const applyBtn = [...dialog.querySelectorAll<HTMLButtonElement>('button:not(:disabled)')]
+      .find((b) => b.textContent?.includes('Apply Now'))
+      ?? dialog.querySelector<HTMLElement>('.button-primary:not(:disabled)');
+    applyBtn?.focus();
+  }, [installed, preview?.workshopId]);
 
   const downloadedBytes = preview && progress ? (preview.fileSizeBytes * progress.progressPercent) / 100 : 0;
   // BBCode-stripped description: a BBCode-only description strips to

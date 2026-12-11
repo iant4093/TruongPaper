@@ -834,6 +834,77 @@ fn top_level_object_members(json: &str) -> Option<Vec<(&str, &str)>> {
 /// than serde_json's limit INSIDE a kept member still drops that whole
 /// top-level member; the document parses only if the root is an object
 /// whose members can be span-extracted.
+
+/// Replace unpaired-surrogate `\uXXXX` escapes with `\uFFFD` (in-string
+/// aware), matching the renderer lenient parser: serde_json rejects such
+/// escapes outright, which would drop the whole containing member from
+/// typed parses while the raw tree keeps it.
+fn sanitize_unpaired_surrogates(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let hex4 = |at: usize| -> Option<u32> {
+        let s = text.get(at..at + 4)?;
+        s.bytes()
+            .all(|b| b.is_ascii_hexdigit())
+            .then(|| u32::from_str_radix(s, 16).ok())
+            .flatten()
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    let mut in_string = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !in_string {
+            let ch_len = text[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+            out.push_str(&text[i..i + ch_len]);
+            if b == b'"' {
+                in_string = true;
+            }
+            i += ch_len;
+            continue;
+        }
+        if b == b'\\' && bytes.get(i + 1) == Some(&b'u') {
+            if let Some(cp) = hex4(i + 2) {
+                let escape = &text[i..i + 6];
+                if (0xD800..0xDC00).contains(&cp) {
+                    let paired = bytes.get(i + 6) == Some(&b'\\')
+                        && bytes.get(i + 7) == Some(&b'u')
+                        && hex4(i + 8).is_some_and(|lo| (0xDC00..0xE000).contains(&lo));
+                    if paired {
+                        out.push_str(escape);
+                        out.push_str(&text[i + 6..i + 12]);
+                        i += 12;
+                    } else {
+                        out.push_str("\\uFFFD");
+                        i += 6;
+                    }
+                    continue;
+                }
+                if (0xDC00..0xE000).contains(&cp) {
+                    out.push_str("\\uFFFD");
+                    i += 6;
+                    continue;
+                }
+                out.push_str(escape);
+                i += 6;
+                continue;
+            }
+        }
+        let ch_len = text[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+        let ch = &text[i..i + ch_len];
+        out.push_str(ch);
+        if b == b'"' {
+            in_string = false;
+        }
+        i += ch_len;
+        if b == b'\\' && i < bytes.len() {
+            let esc_len = text[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+            out.push_str(&text[i..i + esc_len]);
+            i += esc_len;
+        }
+    }
+    out
+}
+
 fn parse_value_first<T>(json: &str) -> serde_json::Result<T>
 where
     T: DeserializeOwned,
@@ -842,7 +913,7 @@ where
     match serde_json::from_str::<serde_json::Value>(text) {
         Ok(value) => serde_json::from_value(value),
         Err(_) => {
-            let clamped = clamp_out_of_range_numbers(text);
+            let clamped = sanitize_unpaired_surrogates(&clamp_out_of_range_numbers(text));
             let value_err = serde_json::from_str::<serde_json::Value>(&clamped);
             match value_err {
                 Ok(value) => serde_json::from_value(value),

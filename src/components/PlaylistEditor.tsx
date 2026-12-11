@@ -1,5 +1,5 @@
 // The playlist form, shared by the Playlists page and the details drawer.
-import React, { useRef, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 
 type PlaylistItem = Playlist['items'][number];
 import { Check } from 'lucide-react';
@@ -45,6 +45,13 @@ export const PlaylistEditor: React.FC<{
   const wallpapers = useAppStore((s) => s.wallpapers);
   const photoSeconds = useAppStore((s) => s.settings?.transitionDurationSeconds ?? 1.2);
   const workshopItems = wallpapers.filter((w) => w.type !== 'photo');
+  // Library id set for the missing-filter below: precomputed once per
+  // library change instead of an O(chosen × library) `.some` scan per
+  // render/keystroke.
+  const workshopIds = useMemo(
+    () => new Set(wallpapers.filter((w) => w.type !== 'photo').map((w) => w.wallpaperId)),
+    [wallpapers],
+  );
   // `chosen` is derived stash-aware below (union of the draft view and the
   // full stash list), so picks past the 1000 cap still read as chosen.
   const photoDraws = draft.items.filter((i) => i.kind === 'photo_api_draw').length;
@@ -165,7 +172,11 @@ export const PlaylistEditor: React.FC<{
   // The hint is derived from the current draft each render (an externally
   // replaced over-cap draft shows it; one shrinking back under clears it),
   // OR from a refused add attempt at exactly the cap.
-  const [limitHitAttempt, setLimitHit] = useState(false);
+  // Scoped to the playlist the refusal happened on: switching drafts must
+  // not show playlist A's cap-refusal hint on playlist B.
+  const [limitHitState, setLimitHitState] = useState<{ playlistId: string; hit: boolean }>({ playlistId: draft.playlistId, hit: false });
+  const setLimitHit = (hit: boolean) => setLimitHitState({ playlistId: draft.playlistId, hit });
+  const limitHitAttempt = limitHitState.playlistId === draft.playlistId && limitHitState.hit;
   const limitHit = draft.items.length > MAX_PLAYLIST_ITEMS
     || (limitHitAttempt && draft.items.length >= MAX_PLAYLIST_ITEMS);
   const capItems = (items: PlaylistItem[]): PlaylistItem[] => {
@@ -340,7 +351,7 @@ export const PlaylistEditor: React.FC<{
             <div className="view-subtitle">No wallpapers in the library yet.</div>
           ) : (
             <div className="playlist-picks" role="group" aria-label="Wallpapers in this playlist">
-              {[...chosen].filter((id) => !workshopItems.some((w) => w.wallpaperId === id)).map((missingId) => (
+              {[...chosen].filter((id) => !workshopIds.has(id)).map((missingId) => (
                 <button key={`missing:${missingId}`} type="button" className="playlist-pick is-on"
                   aria-pressed={true} aria-label={`Remove ${missingId} (not in library)`} title={missingId}
                   disabled={disabled} onClick={() => toggle(missingId)}>

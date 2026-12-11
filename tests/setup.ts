@@ -6,8 +6,11 @@
 // `if (!g[key])` re-exposure loop here never fired for either key: in
 // jsdom suites both are truthy jsdom Storage objects before setup runs,
 // and in node suites `g.jsdom` does not exist at all. Node's own
-// experimental sessionStorage global also works standalone (unlike its
-// localStorage getter), so the sessionStorage arm was doubly dead.
+// sessionStorage global is unflagged only on Node 25+; on the supported
+// Node 22 it exists only behind --experimental-webstorage, which the test
+// command does not set — so no suite may rely on a standalone Node
+// sessionStorage global (the old sessionStorage arm was dead for this
+// reason on Node 22, and merely redundant under jsdom).
 // tests/setup.test.tsx pins the actual globals so a future
 // vitest/Node change that breaks this fails loudly instead of silently
 // stranding suites on undefined storage.)

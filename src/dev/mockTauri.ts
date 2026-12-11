@@ -609,8 +609,13 @@ export function createMockBackend(
   const isApplicationTrustedNow = (wallpaper: WallpaperItem): boolean =>
     trustedApplications.get(wallpaper.wallpaperId) === fullMockFingerprint(wallpaper);
 
-  /** In-flight Workshop downloads by workshop id; cancelling stops their scheduled steps. */
-  const activeDownloads = new Map<string, { cancelled: boolean }>();
+  /** In-flight Workshop downloads by workshop id; cancelling stops their scheduled steps.
+   *  `steamSource` distinguishes the Steam-sidecar source from GGNetwork:
+   *  an updater-shutdown abort of a Steam-source download surfaces as the
+   *  generic error progress (`Steam task was cancelled`), while a
+   *  requested cancellation (logout/cancel command, either source) fails
+   *  with "Download cancelled." and reports the cancelled state. */
+  const activeDownloads = new Map<string, { cancelled: boolean; steamSource: boolean }>();
   /** Wallpaper ids deleted while a download of that id was in flight (registered by
    *  `library_delete_wallpaper`): a completion landing while the id is in this set
    *  must not resurrect the deleted row (Rust refuses the commit while the folder
@@ -1378,6 +1383,40 @@ export function createMockBackend(
     return w;
   };
 
+  /** Cancel every in-flight download and emit its terminal progress BEFORE
+   *  clearing the registry, mirroring the Rust outer handler: a requested
+   *  cancellation fails the download command with "Download cancelled.",
+   *  which the handler reports as 0% `cancelled` progress with no error
+   *  detail. An updater-shutdown abort never requests the cancel signal:
+   *  a Steam-source sidecar task abort instead fails with the generic
+   *  "Steam task was cancelled", reported as 0% `error` progress carrying
+   *  that detail (a GGNetwork-source download still reports the cancelled
+   *  state via its token poll). Scheduled steps then no-op on the cleared
+   *  registry. */
+  const cancelActiveDownloads = (shutdownAbort: boolean): void => {
+    for (const [workshopId, record] of activeDownloads) {
+      record.cancelled = true;
+      const title = previewFor(workshopId).title;
+      if (shutdownAbort && record.steamSource) {
+        emitEvent('steam-download://progress', {
+          workshopId,
+          title,
+          progressPercent: 0,
+          state: 'error',
+          error: 'Steam task was cancelled',
+        });
+      } else {
+        emitEvent('steam-download://progress', {
+          workshopId,
+          title,
+          progressPercent: 0,
+          state: 'cancelled',
+        });
+      }
+    }
+    activeDownloads.clear();
+  };
+
   /** The Rust `application_exe_for_db` gate: fingerprint/trust commands only work for
    *  a library wallpaper whose type is `application`. */
   const applicationWallpaperFor = (id: string): WallpaperItem => {
@@ -1432,6 +1471,15 @@ export function createMockBackend(
     return null;
   };
 
+  /** Backend `transition_for(source)`: a playlist source with its own
+   *  transition reports THAT transition over the global setting (the
+   *  workshop branch of `showPlaylistItem` already mirrors this); every
+   *  other source reports the global one. */
+  const transitionForSource = (source: WallpaperSource): string =>
+    source.kind === 'playlist'
+      ? playlists.find((p) => p.playlistId === source.playlistId)?.transition?.type ?? settings.transitionType
+      : settings.transitionType;
+
   /** Mirror backend `show_photo` (draw_new=false) for a display whose source is
    *  already set: reuse a matching current photo, else draw one (which emits).
    *  On draw failure Rust does NOT swallow unconditionally: with a current
@@ -1448,8 +1496,9 @@ export function createMockBackend(
     // on the routed entry.
     const landedId = routedApplyId(monitorId, true);
     const current = currentByMonitor[monitorId] ?? null;
+    const transitionUsed = transitionForSource(source);
     if (photoMatchesMonitorOrientation(current, monitorId)) {
-      emitEvent('wallpaper://changed', { monitorId, source, currentItem: current, transitionUsed: settings.transitionType });
+      emitEvent('wallpaper://changed', { monitorId, source, currentItem: current, transitionUsed });
       emitEvent('wallpaper://loaded', { monitorId, wallpaperId: null });
       return current;
     }
@@ -1464,7 +1513,7 @@ export function createMockBackend(
       if (current) {
         // `current_any` fallback: re-show the previous assigned photo (any
         // orientation) and succeed.
-        emitEvent('wallpaper://changed', { monitorId, source, currentItem: current, transitionUsed: settings.transitionType });
+        emitEvent('wallpaper://changed', { monitorId, source, currentItem: current, transitionUsed });
         emitEvent('wallpaper://loaded', { monitorId, wallpaperId: null });
         return current;
       }
@@ -1477,7 +1526,7 @@ export function createMockBackend(
           ? { ...m, activeSource: previous.activeSource, activeWallpaperId: previous.activeWallpaperId } : m));
         throw error;
       }
-      emitEvent('wallpaper://changed', { monitorId, source, currentItem: null, transitionUsed: settings.transitionType });
+      emitEvent('wallpaper://changed', { monitorId, source, currentItem: null, transitionUsed });
       emitEvent('wallpaper://loaded', { monitorId, wallpaperId: null });
       return null;
     }
@@ -1527,7 +1576,7 @@ export function createMockBackend(
         // of throwing. Mirror that here: never throw out of a photo-draw
         // advance, emit the prev/empty fallback change.
         const prev = currentByMonitor[monitorId] ?? null;
-        emitEvent('wallpaper://changed', { monitorId, source, currentItem: prev, transitionUsed: settings.transitionType });
+        emitEvent('wallpaper://changed', { monitorId, source, currentItem: prev, transitionUsed: playlist.transition?.type ?? settings.transitionType });
         emitEvent('wallpaper://loaded', { monitorId, wallpaperId: null });
         return prev;
       }
@@ -2298,7 +2347,7 @@ export function createMockBackend(
       // deleting tombstone so its completion may re-add the row. (A download
       // started BEFORE the delete keeps the tombstone its completion checks.)
       deletingWallpaperIds.delete(wallpaperId);
-      const record = { cancelled: false };
+      const record = { cancelled: false, steamSource: resolvedSource === 'steam' };
       activeDownloads.set(workshopId, record);
       const steps = [0, 12, 27, 42, 58, 73, 88, 100];
       steps.forEach((pct, i) => {
@@ -2431,9 +2480,11 @@ export function createMockBackend(
     steam_logout: () => {
       // Quiesce downloads BEFORE the wipe (backend `quiesce_downloads` under the
       // login gate): cancel every in-flight download so no scheduled step can
-      // emit a completed progress or add its wallpaper after sign-out.
-      for (const record of activeDownloads.values()) record.cancelled = true;
-      activeDownloads.clear();
+      // emit a completed progress or add its wallpaper after sign-out. Each
+      // cancelled download first emits its terminal 0% cancelled progress
+      // (the Rust outer handler's cancelled report for the
+      // "Download cancelled." failure), before the registry clears.
+      cancelActiveDownloads(false);
       steamAccount = null;
       // Sign-out aborts in-flight sign-ins too (backend `cancel_logins_inner` under the
       // login gate): pending QR and credentials logins both reject as cancelled.
@@ -3256,11 +3307,41 @@ export function createMockBackend(
           // defaults to false (unknown parts are dropped); a present non-boolean
           // still rejects the whole update, like the serde type error would.
           const normalized: Record<string, { time: boolean; album: boolean; exif: boolean }> = {};
-          for (const [monitorId, parts] of Object.entries(value as Record<string, unknown>)) {
-            // Pre-filter BEFORE validating parts (backend `merge_settings_patch`
-            // retain, state.rs): Rust-whitespace-only/empty keys are dropped
-            // silently, so bogus parts under them cannot reject the whole update.
-            if (!rustTrim(monitorId)) continue;
+          const captionEntries = Object.entries(value as Record<string, unknown>);
+          // The Rust deserializer (`de_photo_caption_by_monitor`) reads each
+          // KEY first and parses the value only for keys that pass the
+          // sanitize rules; invalid-key entries are skipped via `IgnoredAny`,
+          // so bogus parts under them cannot reject the whole update. Mirror
+          // that pre-filter here: Rust-whitespace-only/empty keys, keys with
+          // control characters (Rust `char::is_control`: C0/C1 only), keys
+          // over 256 CODE POINTS, and keys past the 64-entry cap in sorted
+          // (code-point) order — the order the sanitizer's cap keeps — all
+          // skip WITHOUT validating their parts. Entries whose parts
+          // JSON-drop (undefined/function/symbol) never reach the wire, so
+          // they do not consume a cap slot either. Valid-key entries keep
+          // the full part validation below.
+          const isValidCaptionKey = (k: string): boolean =>
+            rustTrim(k).length > 0 && [...k].length <= 256 && !/[\u0000-\u001f\u007f-\u009f]/.test(k);
+          const compareCaptionKeys = (a: string, b: string): number => {
+            const aa = [...a];
+            const bb = [...b];
+            const n = Math.min(aa.length, bb.length);
+            for (let i = 0; i < n; i += 1) {
+              const diff = (aa[i].codePointAt(0) ?? 0) - (bb[i].codePointAt(0) ?? 0);
+              if (diff !== 0) return diff;
+            }
+            return aa.length - bb.length;
+          };
+          const withinCaptionCap = new Set(
+            captionEntries
+              .filter(([, p]) => p !== undefined && typeof p !== 'function' && typeof p !== 'symbol')
+              .map(([k]) => k)
+              .filter(isValidCaptionKey)
+              .sort(compareCaptionKeys)
+              .slice(0, 64),
+          );
+          for (const [monitorId, parts] of captionEntries) {
+            if (!isValidCaptionKey(monitorId) || !withinCaptionCap.has(monitorId)) continue;
             // JSON semantics: an undefined caption entry serializes away (key
             // dropped), so the monitor simply has no caption entry after the merge.
             // A function/symbol ENTRY value drops the same way (entry-level,
@@ -3349,16 +3430,16 @@ export function createMockBackend(
       // `abort_all_and_wait`: cancel active downloads (their scheduled steps
       // then no-op instead of emitting progress or adding the wallpaper) and
       // settle pending QR/credentials logins as cancelled (their scheduled
-      // QR/2FA/finish steps check the flag/generation at execution).
-      for (const record of activeDownloads.values()) record.cancelled = true;
-      activeDownloads.clear();
+      // QR/2FA/finish steps check the flag/generation at execution). Each
+      // download emits its terminal progress first: `error` for a
+      // Steam-source abort, `cancelled` otherwise.
+      cancelActiveDownloads(true);
       settlePendingSteamLogins();
       return null;
     },
     restart_app_after_update: () => {
       updaterShutdownRequested = true;
-      for (const record of activeDownloads.values()) record.cancelled = true;
-      activeDownloads.clear();
+      cancelActiveDownloads(true);
       settlePendingSteamLogins();
       return null;
     },

@@ -125,6 +125,28 @@ mod imp {
     /// it a stale thread could broadcast *after* a newer one succeeded, leaving the OS with
     /// the old color while `LAST` claimed the new one.
     static APPLY_TAIL: Mutex<()> = Mutex::new(());
+    /// Primary display identity last driven (or observed) by a refresh: a
+    /// topology change that redesignates the primary drives no apply (and no
+    /// span-source change when span is off), so [`topology_changed`] compares
+    /// against this to re-drive the accent from the new primary's wallpaper.
+    static LAST_PRIMARY: Mutex<Option<String>> = Mutex::new(None);
+
+    /// The current primary display's id, if one is enumerated.
+    fn current_primary_id(app: &AppHandle) -> Option<String> {
+        live_monitors(app)
+            .into_iter()
+            .find(|m| m.is_primary)
+            .map(|m| m.id)
+    }
+
+    /// Records `primary` as the observed primary and reports whether it
+    /// differs from the previously recorded identity.
+    fn note_primary(primary: Option<String>) -> bool {
+        let mut last = LAST_PRIMARY.lock();
+        let changed = *last != primary;
+        *last = primary;
+        changed
+    }
 
     fn enabled(state: &AppState) -> bool {
         state.settings.lock().adjust_windows_color
@@ -674,10 +696,23 @@ mod imp {
     /// The span source changed (`WallpaperHost::set_span_source`): bump the photo
     /// sequence so any claim tracked against the old routing aborts, then re-drive
     /// the accent from whatever the primary now draws (the span toggle can change
-    /// the primary's drawn entry with no apply involved).
+    /// the primary's drawn entry with no apply involved). The refresh also
+    /// records the current primary identity (see [`LAST_PRIMARY`]).
     pub fn span_source_changed(app: &AppHandle) {
         PHOTO_SEQ.fetch_add(1, Ordering::AcqRel);
         refresh(app);
+    }
+
+    /// The display topology changed (`monitors://changed`): when the primary
+    /// display's identity moved — including a redesignation with span off,
+    /// where no span-source change fires and no apply re-drives the accent —
+    /// re-drive the accent from the new primary's drawn wallpaper. An
+    /// unchanged primary is a no-op (the refresh also records the identity,
+    /// so a change already driven by an apply/refresh does not re-fire).
+    pub fn topology_changed(app: &AppHandle) {
+        if note_primary(current_primary_id(app)) {
+            refresh(app);
+        }
     }
 
     /// Re-reads the primary display's wallpaper (after a property or settings change).
@@ -714,9 +749,13 @@ mod imp {
         let Some(primary) = live_monitors(app).into_iter().find(|m| m.is_primary) else {
             // Nothing to refresh from: still supersede queued broadcasts, or one
             // lands untracked over the state this refresh just invalidated.
+            note_primary(None);
             supersede_queued_broadcasts_gated(Some(seq));
             return;
         };
+        // This refresh drives the accent from `primary`: record its identity
+        // so a later `topology_changed` only re-drives on an actual change.
+        note_primary(Some(primary.id.clone()));
         // Capture a stable (runtime, PHOTO_SEQ) pair: read the runtime, capture
         // the sequence, then re-read the runtime; while the sequence moved
         // between the bracketing reads (a photo shown, a disable, a newer
@@ -829,9 +868,13 @@ mod imp {
     pub fn refresh(_app: &AppHandle) {}
 
     pub fn span_source_changed(_app: &AppHandle) {}
+
+    pub fn topology_changed(_app: &AppHandle) {}
 }
 
-pub use imp::{photo_installed, photo_shown, refresh, span_source_changed, wallpaper_applied};
+pub use imp::{
+    photo_installed, photo_shown, refresh, span_source_changed, topology_changed, wallpaper_applied,
+};
 
 #[cfg(test)]
 mod tests {

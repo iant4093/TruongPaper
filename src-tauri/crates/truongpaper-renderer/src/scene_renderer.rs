@@ -217,6 +217,18 @@ pub fn vertex_wants_pixel_positions(vert: &str) -> bool {
     vert.contains("g_ModelViewProjectionMatrix") && copy.is_match(vert)
 }
 
+/// Layer size in whole pixels, the same rounding/cap the plan builder
+/// baked (`size_px` in `effect_chain`): the per-frame effective-size
+/// check compares against this so an unchanged size stays a cheap
+/// no-op and any difference means the baked FBOs/quads are stale.
+fn layer_baked_size_px(v: f32) -> u32 {
+    if v.is_finite() && v >= 1.0 {
+        v.round().min(16384.0) as u32
+    } else {
+        1
+    }
+}
+
 /// Orthographic projection mapping a layer-local quad of `size` onto a whole FBO.
 pub fn layer_local_projection(size: Vec2) -> Mat4 {
     let half = |v: f32| {
@@ -1291,6 +1303,11 @@ struct GpuPass {
     pixel_space: bool,
     /// Logical / allocated size of the pass's target; not 1 when `budget_fbo` shrank it.
     texel_scale: Vec2,
+    /// Reflected texture slots bound in `texture_bind_group` (texture
+    /// binding `slot`, sampler at `slot + WE_SAMPLER_BINDING_OFFSET`):
+    /// retained so a live layer-size resize can rebuild the bind group
+    /// against recreated targets without re-reading the shader.
+    texture_slots: Vec<u32>,
 }
 
 enum GpuStep {
@@ -1527,6 +1544,11 @@ struct GpuEffectLayer {
     /// Composition layers with child layers: the children render into this group target
     /// (layer-local space) instead of the scene, and it is the layer's base image.
     group: Option<GpuGroup>,
+    /// Layer size the plan FBOs/quads were baked at (mirrors
+    /// `plan.width`/`plan.height`): compared per frame against the live
+    /// `transform.size` so a size change rebuilds them instead of being
+    /// ignored until reload.
+    baked_size: (u32, u32),
 }
 
 /// Render group of a composition layer (Wallpaper Engine composition layers render their
@@ -4412,6 +4434,293 @@ impl SceneRenderer {
         Some((w, h))
     }
 
+    /// Returns a replaced target's bytes to the FBO budget (capped at
+    /// the scene total), so a live resize re-charges only the delta
+    /// instead of draining the budget on every size change.
+    fn refund_fbo_bytes(&mut self, w: u32, h: u32, format: wgpu::TextureFormat) {
+        let bpp = u64::from(format.block_copy_size(None).unwrap_or(8)).max(1);
+        let bytes = u64::from(w) * u64::from(h) * bpp;
+        self.fbo_bytes_left = self.fbo_bytes_left.saturating_add(bytes).min(MAX_FBO_BYTES);
+    }
+
+    /// Image-layer base-pass slot bindings against `targets` — the same
+    /// classification `load_effect_layer` builds at load (full-frame /
+    /// other-layer composite / own-white / asset), factored out so a
+    /// live resize rebinds identically.
+    fn base_slot_bindings<'a>(
+        &'a self,
+        layer: &'a SceneLayer,
+        targets: &'a HashMap<RenderTargetId, GpuTarget>,
+        plan: &'a EffectChainPlan,
+    ) -> BTreeMap<u32, SlotBinding<'a>> {
+        let mut bindings = BTreeMap::new();
+        let SceneLayerKind::Image { texture_paths, .. } = &layer.kind else {
+            return bindings;
+        };
+        for (slot, path) in texture_paths.iter().enumerate().take(8) {
+            if let Some(p) = path {
+                let b = if p == RT_FULL_FRAME_BUFFER {
+                    self.target_binding(
+                        &RenderTargetId::FullFrame,
+                        targets,
+                        plan.all_fbos()
+                            .find(|f| f.id == RenderTargetId::FullFrame)
+                            .and_then(|f| f.uvs),
+                    )
+                } else if let Some(id) = parse_layer_composite(p) {
+                    if Some(id) == layer.id {
+                        self.white_binding()
+                    } else {
+                        self.target_binding(
+                            &RenderTargetId::LayerOutput(id),
+                            targets,
+                            plan.all_fbos()
+                                .find(|f| f.id == RenderTargetId::LayerOutput(id))
+                                .and_then(|f| f.uvs),
+                        )
+                    }
+                } else if p.starts_with("_rt_") {
+                    self.white_binding()
+                } else {
+                    self.asset_binding(p)
+                };
+                bindings.insert(slot as u32, b);
+            }
+        }
+        bindings
+    }
+
+    /// Rebuilds a pass's texture bind group (same pipeline layout and
+    /// reflected slots as at load) against current target views, and
+    /// refreshes the pass's per-slot resolution uniforms.
+    fn rebind_pass_texture_bind_group(
+        &self,
+        device: &wgpu::Device,
+        pass: &mut GpuPass,
+        bindings: &BTreeMap<u32, SlotBinding<'_>>,
+    ) {
+        let layout = pass.pipeline.get_bind_group_layout(1);
+        let white = self.white_binding();
+        let mut entries = Vec::with_capacity(pass.texture_slots.len() * 2);
+        for &slot in &pass.texture_slots {
+            let b = bindings.get(&slot).unwrap_or(&white);
+            if let Some(r) = pass.resolutions.get_mut(slot as usize) {
+                *r = b.resolution;
+            }
+            entries.push(wgpu::BindGroupEntry {
+                binding: slot,
+                resource: wgpu::BindingResource::TextureView(b.view),
+            });
+            entries.push(wgpu::BindGroupEntry {
+                binding: slot + WE_SAMPLER_BINDING_OFFSET,
+                resource: wgpu::BindingResource::Sampler(if b.repeat {
+                    &self.repeat_sampler
+                } else {
+                    &self.clamp_sampler
+                }),
+            });
+        }
+        pass.texture_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("scene_we_textures_bg_rebind"),
+            layout: &layout,
+            entries: &entries,
+        });
+    }
+
+    /// Rebinds every bind group of `fx` that references a render target
+    /// (`base`/pass texture groups, copy/composite simple draws, the
+    /// plain-copy base) against the current targets — used after target
+    /// recreation on a live size change, for this layer and (when a
+    /// referenced layer's output was replaced) for every layer.
+    fn rebind_effect_layer(
+        &self,
+        device: &wgpu::Device,
+        layer: &SceneLayer,
+        fx: &mut GpuEffectLayer,
+    ) {
+        // Plain-copy base view (slot-0 composite/full-frame/asset rules
+        // mirror `load_effect_layer`'s fallback selection).
+        let base_copy_view: Option<&wgpu::TextureView> = if fx.base_copy.is_some() {
+            if fx.samples_scene {
+                Some(&self.full_frame.view)
+            } else if let SceneLayerKind::Image { texture_paths, .. } = &layer.kind {
+                let tex0 = texture_paths
+                    .first()
+                    .cloned()
+                    .flatten()
+                    .and_then(|p| self.textures.get(&p));
+                let named = texture_paths
+                    .first()
+                    .is_some_and(|p| p.as_deref().is_some_and(|p| !p.starts_with("_rt_")));
+                let slot0_full_frame =
+                    matches!(texture_paths.first(), Some(Some(p)) if p == RT_FULL_FRAME_BUFFER);
+                let slot0_composite = texture_paths
+                    .first()
+                    .and_then(|p| p.as_deref())
+                    .and_then(parse_layer_composite)
+                    .filter(|id| Some(*id) != layer.id)
+                    .and_then(|id| self.layer_outputs.get(&id))
+                    .map(|t| &t.view);
+                let fallback = if slot0_full_frame {
+                    &self.full_frame.view
+                } else if let Some(view) = slot0_composite {
+                    view
+                } else if named {
+                    &self.transparent.view
+                } else {
+                    &self.white.view
+                };
+                Some(tex0.map(|t| &t.view).unwrap_or(fallback))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(view) = base_copy_view {
+            fx.base_copy = Some(self.make_simple_draw(device, view));
+        }
+        let GpuEffectLayer {
+            plan,
+            targets,
+            base,
+            steps,
+            ..
+        } = fx;
+        if let Some(pass) = base.as_mut() {
+            let bindings = self.base_slot_bindings(layer, targets, plan);
+            self.rebind_pass_texture_bind_group(device, pass, &bindings);
+        }
+        for (gpu_step, plan_step) in steps.iter_mut().zip(plan.steps.iter()) {
+            match gpu_step {
+                GpuStep::Copy { draw, source, .. } | GpuStep::Composite { draw, source, .. } => {
+                    *draw = self
+                        .make_simple_draw(device, self.target_binding(source, targets, None).view);
+                }
+                GpuStep::Pass(Some(pass)) => {
+                    if let EffectStep::Pass(p) = plan_step {
+                        let mut bindings: BTreeMap<u32, SlotBinding<'_>> = BTreeMap::new();
+                        for (slot, b) in &p.textures {
+                            bindings.insert(
+                                *slot,
+                                match b {
+                                    TextureBinding::Target(id) => self.target_binding(
+                                        id,
+                                        targets,
+                                        plan.all_fbos().find(|f| &f.id == id).and_then(|f| f.uvs),
+                                    ),
+                                    TextureBinding::Asset(path) => self.asset_binding(path),
+                                },
+                            );
+                        }
+                        self.rebind_pass_texture_bind_group(device, pass, &bindings);
+                        if let (Some(d), Some(t)) = (
+                            plan.all_fbos().find(|f| f.id == p.target),
+                            targets.get(&p.target),
+                        ) {
+                            pass.texel_scale =
+                                shrink_ratio((d.width, d.height), (t.width, t.height));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Rebuilds a layer's plan targets, group target, layer output and
+    /// quads at `new_size` after a live `transform.size` change (the
+    /// baked sizes were only ever correct until reload). Returns true
+    /// when the layer's referenced output target was replaced, so
+    /// referencing layers rebind too.
+    fn refresh_effect_layer_size(
+        &mut self,
+        device: &wgpu::Device,
+        li: usize,
+        layer: &SceneLayer,
+        new_size: (u32, u32),
+    ) -> bool {
+        let Some(GpuLayer::Effects(mut fx)) = self.layers[li].take() else {
+            return false;
+        };
+        let mut output_replaced = false;
+        fx.plan.resize(new_size.0, new_size.1);
+        fx.baked_size = new_size;
+        // Plan FBOs: recreate exactly the targets allocated at load.
+        let old_targets = std::mem::take(&mut fx.targets);
+        for (id, old) in old_targets {
+            self.refund_fbo_bytes(old.width, old.height, old.format);
+            let Some(desc) = fx.plan.all_fbos().find(|d| d.id == id).cloned() else {
+                continue;
+            };
+            let (w, h) = self
+                .budget_fbo(device, desc.width, desc.height, desc.format)
+                .unwrap_or((1, 1));
+            let label = format!("{}:{:?}", layer.key(), id);
+            fx.targets
+                .insert(id, create_target(device, &label, w, h, desc.format));
+        }
+        // Composition group target (+ its base draw, which binds it).
+        if let Some(group) = fx.group.as_mut() {
+            self.refund_fbo_bytes(group.target.width, group.target.height, HDR_FORMAT);
+            let (w, h) = self
+                .budget_fbo(device, fx.plan.width, fx.plan.height, HDR_FORMAT)
+                .unwrap_or((1, 1));
+            group.target = create_target(device, "scene_group", w, h, HDR_FORMAT);
+            group.base = self.make_simple_draw(device, &group.target.view);
+        }
+        // Referenced composite output, if this layer has one.
+        if let Some(id) = layer.id {
+            if let Some(old) = self.layer_outputs.remove(&id) {
+                self.refund_fbo_bytes(old.width, old.height, FBO_FORMAT);
+                let (w, h) = self
+                    .budget_fbo(device, fx.plan.width, fx.plan.height, FBO_FORMAT)
+                    .unwrap_or((1, 1));
+                self.layer_outputs.insert(
+                    id,
+                    create_target(device, "scene_layer_output", w, h, FBO_FORMAT),
+                );
+                output_replaced = true;
+            }
+        }
+        // Quads at the new size (sprite-sheet plain-copy fallback keeps
+        // frame 0's rect, recomputed at the new size like at load).
+        let layer_size = Vec2::new(new_size.0 as f32, new_size.1 as f32);
+        let tex0 = match &layer.kind {
+            SceneLayerKind::Image { texture_paths, .. } => texture_paths
+                .first()
+                .cloned()
+                .flatten()
+                .and_then(|p| self.textures.get(&p)),
+            _ => None,
+        };
+        let base_uv = tex0
+            .filter(|t| t.sprite.is_none())
+            .map(|t| t.uv_scale)
+            .unwrap_or([1.0, 1.0]);
+        let base_vertices = if fx.base.is_none() {
+            match tex0.and_then(|t| t.sprite.clone()) {
+                Some(sheet) => sprite_frame_quad(layer_size, &sheet, 0),
+                None => layer_quad_vertices(layer_size, base_uv),
+            }
+        } else {
+            layer_quad_vertices(layer_size, base_uv)
+        };
+        fx.base_quad = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("scene_layer_base_quad"),
+            contents: bytemuck::cast_slice(&base_vertices),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        fx.effect_quad = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("scene_layer_effect_quad"),
+            contents: bytemuck::cast_slice(&layer_quad_vertices(layer_size, [1.0, 1.0])),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        self.rebind_effect_layer(device, layer, &mut fx);
+        self.layers[li] = Some(GpuLayer::Effects(fx));
+        output_replaced
+    }
+
     /// Loads a `.tex` asset into the cache. Returns `false` on failure (the failure is
     /// negative-cached for the rest of this load so repeat layers do not re-decode).
     fn ensure_texture(
@@ -4812,6 +5121,7 @@ impl SceneRenderer {
             target,
             effect_index: 0,
             pass_index: 0,
+            texture_slots: slots,
         })
     }
 
@@ -5685,6 +5995,12 @@ impl SceneRenderer {
                 }
                 if let Some(ai) = ancestor {
                     members_by_owner[ai].extend(reparented.iter().copied());
+                    // Later-built path: the ancestor's member list is taken
+                    // as-is when its group is built, so merged re-parented
+                    // members must be sorted into layer order here too
+                    // (the already-built path below sorts its fold-in).
+                    members_by_owner[ai].sort_unstable();
+                    members_by_owner[ai].dedup();
                 }
                 // An already-built ancestor group captured its members by value:
                 // fold the re-parented children into its list (index order kept).
@@ -6313,6 +6629,7 @@ impl SceneRenderer {
         self.diagnostics.extend(local_diag);
 
         Some(GpuEffectLayer {
+            baked_size: (plan.width, plan.height),
             plan,
             targets,
             base,
@@ -6884,6 +7201,39 @@ impl SceneRenderer {
             m.begin_frame();
         }
         let layer_count = graph.layers.len().min(self.layers.len());
+        // Live size refresh (cheap per-frame check): image/composition
+        // layers bake plan FBO sizes and quads at load, so a
+        // keyframe/script/user-bound `transform.size` change was ignored
+        // until reload (solid/text layers already honour it live).
+        // Rebuild when the effective size differs from the baked size;
+        // if a referenced layer's output was replaced, rebind every
+        // layer sampling it.
+        let mut outputs_replaced = false;
+        for li in 0..layer_count {
+            let layer = &graph.layers[li];
+            let effective = (
+                layer_baked_size_px(layer.transform.size.x),
+                layer_baked_size_px(layer.transform.size.y),
+            );
+            let stale = matches!(
+                &layer.kind,
+                SceneLayerKind::Image { .. } | SceneLayerKind::Composition { .. }
+            ) && matches!(
+                self.layers[li].as_ref(),
+                Some(GpuLayer::Effects(fx)) if fx.baked_size != effective
+            );
+            if stale {
+                outputs_replaced |= self.refresh_effect_layer_size(device, li, layer, effective);
+            }
+        }
+        if outputs_replaced {
+            for li in 0..layer_count {
+                if let Some(GpuLayer::Effects(mut fx)) = self.layers[li].take() {
+                    self.rebind_effect_layer(device, &graph.layers[li], &mut fx);
+                    self.layers[li] = Some(GpuLayer::Effects(fx));
+                }
+            }
+        }
         for li in 0..layer_count {
             let layer = &graph.layers[li];
             if !graph.effective_visible(li)
@@ -7591,6 +7941,50 @@ impl SceneRenderer {
                     Some(wgpu::Color::TRANSPARENT),
                     |_| {},
                 );
+                // Recurse into descendants: a referenced descendant's
+                // composite output (`_rt_imageLayerComposite_<id>`) is
+                // never cleared or copied this frame (its layer is not
+                // drawn), so it would retain its last visible image.
+                // Clear every descendant's group target and composite
+                // output too.
+                let mut descendants: Vec<usize> = Vec::new();
+                let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+                let mut stack: Vec<usize> = group.members.clone();
+                while let Some(mi) = stack.pop() {
+                    if !seen.insert(mi) {
+                        continue;
+                    }
+                    descendants.push(mi);
+                    if let Some(Some(GpuLayer::Effects(mfx))) = self.layers.get(mi) {
+                        if let Some(mg) = &mfx.group {
+                            stack.extend(mg.members.iter().copied());
+                        }
+                    }
+                }
+                for &mi in &descendants {
+                    if let Some(Some(GpuLayer::Effects(mfx))) = self.layers.get(mi) {
+                        if let Some(mg) = &mfx.group {
+                            run_pass(
+                                encoder,
+                                "scene_group_clear_descendant",
+                                &mg.target.view,
+                                Some(wgpu::Color::TRANSPARENT),
+                                |_| {},
+                            );
+                        }
+                    }
+                    if let Some(id) = graph.layers.get(mi).and_then(|l| l.id) {
+                        if let Some(out) = self.layer_outputs.get(&id) {
+                            run_pass(
+                                encoder,
+                                "scene_layer_output_clear_descendant",
+                                &out.view,
+                                Some(wgpu::Color::TRANSPARENT),
+                                |_| {},
+                            );
+                        }
+                    }
+                }
             }
         }
         // Builtin uniforms carry the *raw* layer values (sanitised only against
@@ -7923,6 +8317,7 @@ mod perf_tests {
             clear: true,
             uvs: None,
             unique: false,
+            spec: None,
         };
         EffectChainPlan {
             width: 8,

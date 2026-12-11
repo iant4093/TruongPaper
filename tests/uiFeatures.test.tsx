@@ -959,11 +959,18 @@ describe('Photography page', () => {
     const queueLengthBefore = useAppStore.getState().photoStatus!.unusedQueue.length;
     expect(bytesBefore).toBeGreaterThan(0);
     let clearedBytes = bytesBefore;
-    try {
+    // Clear cache is disabled while a refill is in flight (isRefilling):
+    // clicking through that window is a silent no-op, so wait for the
+    // ENABLED button before each click (subset/shuffle runs race refills).
+    const clickClearCacheWhenEnabled = async () => {
+      await waitFor(() => expect((screen.getByRole('button', { name: /Clear cache/ }) as HTMLButtonElement).disabled).toBe(false), { timeout: 5000 });
       await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Clear cache/ })); });
+    };
+    try {
+      await clickClearCacheWhenEnabled();
       await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Cancel' })); });
       expect(useAppStore.getState().photoStatus!.cachedBytes).toBe(bytesBefore);
-      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Clear cache/ })); });
+      await clickClearCacheWhenEnabled();
       await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Clear cache' })); });
       expect(await screen.findByText('Cache cleared')).toBeTruthy();
       // Only favorites and the photos on screen stay cached.
@@ -1022,6 +1029,12 @@ describe('Photography page', () => {
 
 describe('Workshop page', () => {
   it('has one Steam status line and no duplicate account buttons', async () => {
+    // Establish the signed-out state HERE: beforeAll signs in, and this
+    // leg previously only passed when the earlier sign-out test had run
+    // first (it failed standalone/shuffled). Sign out in the arrange and
+    // pin the backend precondition before rendering.
+    await act(async () => { await useAppStore.getState().steamLogout(); });
+    expect(await invoke('steam_account')).toBeNull();
     await openApp();
     await goto('Workshop', /^Workshop$/);
     expect(screen.getByText('Not signed in to Steam.')).toBeTruthy();
@@ -1556,10 +1569,17 @@ describe('status banner and photo timer', () => {
     await goto('Photography', /^Ian Truong Photography$/);
     const rotationBefore = useAppStore.getState().settings!.rotationIntervalSeconds;
     try {
+      await waitFor(() => expect((screen.getByRole('combobox', { name: 'Change photo every' }) as HTMLButtonElement).disabled).toBe(false), { timeout: 5000 });
       const picker = screen.getByRole('combobox', { name: 'Change photo every' });
       fireEvent.click(picker);
       await act(async () => { fireEvent.click(screen.getByRole('option', { name: '5 min' })); });
       expect(useAppStore.getState().settings!.rotationIntervalSeconds).toBe(300);
+      // Backend leg: local-only would pass if the save never reached the
+      // backend — read the persisted settings back.
+      await waitFor(async () => {
+        const saved = await invoke<{ rotationIntervalSeconds: number }>('settings_get');
+        expect(saved.rotationIntervalSeconds).toBe(300);
+      });
     } finally {
       await act(async () => { await useAppStore.getState().updateSettings({ rotationIntervalSeconds: rotationBefore }); });
     }
@@ -1630,16 +1650,29 @@ describe('status banner and photo timer', () => {
     // while Unlimited (0) is the stored value.
     const downloadsPerDayBefore = useAppStore.getState().settings!.photoDownloadsPerDay;
     try {
+      // The New photos picker is disabled while a refill is in flight
+      // (isRefilling): wait for ENABLED before clicking, or the click is
+      // a silent no-op in subset/shuffle runs that race a refill.
+      await waitFor(() => expect((screen.getByRole('combobox', { name: 'New photos' }) as HTMLButtonElement).disabled).toBe(false), { timeout: 5000 });
       const picker = screen.getByRole('combobox', { name: 'New photos' });
       expect(picker.textContent).toContain('48 a day');
       expect(screen.getByText(/Full-resolution originals are on iantruongphotography\.com/)).toBeTruthy();
       fireEvent.click(picker);
       await act(async () => { fireEvent.click(screen.getByRole('option', { name: 'Unlimited' })); });
       expect(useAppStore.getState().settings!.photoDownloadsPerDay).toBe(0);
+      await waitFor(async () => {
+        const saved = await invoke<{ photoDownloadsPerDay: number }>('settings_get');
+        expect(saved.photoDownloadsPerDay).toBe(0);
+      });
       expect(screen.getByText(/Unlimited uses more of the photographer’s bandwidth/)).toBeTruthy();
+      await waitFor(() => expect((screen.getByRole('combobox', { name: 'New photos' }) as HTMLButtonElement).disabled).toBe(false), { timeout: 5000 });
       fireEvent.click(screen.getByRole('combobox', { name: 'New photos' }));
       await act(async () => { fireEvent.click(screen.getByRole('option', { name: '48 a day' })); });
       expect(useAppStore.getState().settings!.photoDownloadsPerDay).toBe(48);
+      await waitFor(async () => {
+        const saved = await invoke<{ photoDownloadsPerDay: number }>('settings_get');
+        expect(saved.photoDownloadsPerDay).toBe(48);
+      });
     } finally {
       await act(async () => { await useAppStore.getState().updateSettings({ photoDownloadsPerDay: downloadsPerDayBefore }); });
     }
@@ -1700,6 +1733,10 @@ describe('playlist form', () => {
       fireEvent.click(screen.getByRole('combobox', { name: 'Photo transition' }));
       await act(async () => { fireEvent.click(screen.getByRole('option', { name: 'Blur dissolve' })); });
       expect(useAppStore.getState().settings!.transitionType).toBe('blur_dissolve');
+      await waitFor(async () => {
+        const saved = await invoke<{ transitionType: string }>('settings_get');
+        expect(saved.transitionType).toBe('blur_dissolve');
+      });
     } finally {
       await act(async () => { await useAppStore.getState().updateSettings({ transitionType: transitionBefore }); });
     }

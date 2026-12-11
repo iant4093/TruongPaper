@@ -113,14 +113,12 @@ const safeEntryWithId = <T extends object>(entry: unknown): { entry: T; id: numb
  *  in a well-behaved list are unaffected (per-entry throwing getters are
  *  still isolated by the `safeEntryWithId`/`safeToastWithId` guards). */
 const safeArraySnapshot = (value: unknown): unknown[] => {
-  const out: unknown[] = [];
   try {
-    if (!Array.isArray(value)) return out;
-    for (const entry of value) {
-      try { out.push(entry); } catch { break; }
-    }
-  } catch { return out; }
-  return out;
+    if (!Array.isArray(value)) return [];
+    const out: unknown[] = [];
+    for (const entry of value) out.push(entry);
+    return out;
+  } catch { return []; }
 };
 
 /** The settlement token for a published entry: identity (WeakMap) first, then

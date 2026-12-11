@@ -727,6 +727,13 @@ impl LibraryCache {
         self.allowed_previews.lock().insert(preview.to_path_buf())
     }
 
+    /// Whether `preview` was already granted this process (see
+    /// [`Self::mark_preview_allowed`]): a peek that lets repeat listings skip
+    /// the per-item `is_file`/canonicalize validation entirely.
+    fn is_preview_allowed(&self, preview: &Path) -> bool {
+        self.allowed_previews.lock().contains(preview)
+    }
+
     /// Forgets the local dedup entry so a later listing can re-grant. Tauri's asset scope
     /// has no "un-allow": `forbid_file` would revoke, but irreversibly for this process
     /// (a re-imported wallpaper reusing the same preview path could then never be granted
@@ -1309,6 +1316,12 @@ pub(crate) fn grant_preview_asset_scope(
     let scope = app.asset_protocol_scope();
     for item in items {
         let preview = Path::new(&item.preview_path);
+        // Fast path: already granted this process — skip the `is_file` stat
+        // and the `is_strictly_within` canonicalization that every listing
+        // otherwise repeats for every item.
+        if state.library.is_preview_allowed(preview) {
+            continue;
+        }
         // Local Steam installs live outside app data. Grant only a real preview image
         // within its wallpaper directory, never the whole Steam library or a symlink escape.
         // Validate first and mark only on success, so a missing/invalid preview (or a failed
@@ -3621,8 +3634,14 @@ mod tests {
         cache.project_json(&b);
         cache.retain_dirs(&HashSet::from([a.to_str().unwrap()]));
         assert_eq!(cache.projects.lock().len(), 1);
+        assert!(!cache.is_preview_allowed(&a));
         assert!(cache.mark_preview_allowed(&a));
+        assert!(cache.is_preview_allowed(&a), "peek sees the grant");
         assert!(!cache.mark_preview_allowed(&a), "granted once");
+        assert!(
+            cache.is_preview_allowed(&a),
+            "peek does not consume the grant"
+        );
         cache.forget_preview(&a);
         assert!(cache.mark_preview_allowed(&a));
         for d in [a, b] {

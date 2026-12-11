@@ -800,6 +800,22 @@ impl ForeignHtmlStack {
             .find(|&idx| self.depths[idx] < depth)
     }
 
+    /// Topmost index named `tag` inside the segment at `depth`
+    /// (the old `open[start..].iter().rposition(...)` scan domain),
+    /// answered from the per-name position index in O(log n): the
+    /// first position >= the segment start is the segment's first
+    /// entry of that name, so the list tail from there is the
+    /// nearest match. A scope-blocked auto-close performs NO
+    /// mutation, so rescanning the segment per repeat was O(n^2)
+    /// (200k spans/divs above a scope stop) — the index makes each
+    /// repeat a binary search instead.
+    fn segment_rposition(&self, depth: usize, tag: &str) -> Option<usize> {
+        let start = self.segment_start(depth);
+        let list = self.positions.get(tag)?;
+        let from = list.partition_point(|&p| p < start);
+        list.get(from..).and_then(|rest| rest.last().copied())
+    }
+
     /// Whether any scope-stop entry sits above index `idx` (binary
     /// search over the scope-stop index).
     fn has_scope_stop_above(&self, idx: usize) -> bool {
@@ -1293,15 +1309,14 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             tag: &str,
         ) -> bool {
             pop_implied_foreign_html_end_tags(stack, depth, Some(tag));
-            // Absent-tag fast path: the rposition scan below runs only
-            // when the tag is present (and then truncates through it, so
-            // its cost is amortized over the entries it removes).
+            // Absent-tag fast path: the position-index lookup below
+            // runs only when the tag is present: a scope-blocked
+            // verdict mutates nothing, so the lookup must not rescan
+            // the segment per repeat (it is O(log n) via the index).
             if !stack.seg_has(depth, tag) {
                 return false;
             }
-            let start = stack.segment_start(depth);
-            if let Some(pos) = stack.open[start..].iter().rposition(|n| n == tag) {
-                let idx = start + pos;
+            if let Some(idx) = stack.segment_rposition(depth, tag) {
                 // Scope-bound (mirrors `html_ancestor_close_in`): a
                 // scope-stop element above the target in ancestry
                 // order stops the auto-close truncation.
@@ -1370,12 +1385,18 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                     foreign_html_close_in_segment(stack, depth, "p");
                     pop_implied_foreign_html_end_tags(stack, depth, Some(eff));
                     if stack.seg_has(depth, "dd") || stack.seg_has(depth, "dt") {
-                        let start = stack.segment_start(depth);
-                        if let Some(pos) = stack.open[start..]
+                        let pos = ["dd", "dt"]
                             .iter()
-                            .rposition(|n| n == "dd" || n == "dt")
-                        {
-                            stack.truncate(start + pos);
+                            .filter_map(|t| stack.segment_rposition(depth, t))
+                            .max();
+                        // Scope-bound like the ordinary-HTML twin
+                        // (`html_ancestor_auto_close`'s dd/dt): never
+                        // truncate through a scope-stop element above
+                        // the dd/dt match.
+                        if let Some(pos) = pos {
+                            if !stack.has_scope_stop_above(pos) {
+                                stack.truncate(pos);
+                            }
                         }
                     }
                 }
@@ -1485,24 +1506,39 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                     None
                 };
                 pop_implied_foreign_html_end_tags(stack, depth, exclude);
-                let start = stack.segment_start(depth);
                 if is_heading {
                     let any_heading = ["h1", "h2", "h3", "h4", "h5", "h6"]
                         .iter()
                         .any(|h| stack.seg_has(depth, h));
                     if any_heading {
-                        if let Some(pos) = stack.open[start..].iter().rposition(|n| {
-                            matches!(n.as_str(), "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
-                        }) {
-                            stack.truncate(start + pos);
+                        let pos = ["h1", "h2", "h3", "h4", "h5", "h6"]
+                            .iter()
+                            .filter_map(|h| stack.segment_rposition(depth, h))
+                            .max();
+                        if let Some(pos) = pos {
+                            // Scope-bound: a scope-stop element above
+                            // the heading match stops the truncation
+                            // (truncating through it would pop roots
+                            // the spec keeps open, stranding the
+                            // following marker in foreign content).
+                            if stack.has_scope_stop_above(pos) {
+                                return false;
+                            }
+                            stack.truncate(pos);
                             return true;
                         }
                     }
                     return false;
                 }
                 if stack.seg_has(depth, tag) {
-                    if let Some(pos) = stack.open[start..].iter().rposition(|n| n == tag) {
-                        stack.truncate(start + pos);
+                    if let Some(pos) = stack.segment_rposition(depth, tag) {
+                        // Scope-bound like the heading case above:
+                        // never truncate through a scope-stop element
+                        // above the match.
+                        if stack.has_scope_stop_above(pos) {
+                            return false;
+                        }
+                        stack.truncate(pos);
                         return true;
                     }
                 }

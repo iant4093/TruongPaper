@@ -2612,6 +2612,21 @@ mod platform {
 // Embedded `.tex` MP4 decoders
 // ---------------------------------------------------------------------------------------------
 
+/// An embedded-video source whose settings/pause dispatch can fail without
+/// taking effect. [`VideoFrameSource::apply_settings`] / `set_paused` return
+/// `()`, so a timed-out dispatch would be indistinguishable from an applied
+/// one and the caller's cache (`SceneState::video_settings` / its paused
+/// state) would never retry it. These tracked variants report whether the
+/// dispatch actually ran; the caller caches only on `true` and retries on
+/// the next sync. (The Windows decoder's calls cannot fail this way and
+/// always report `true`.)
+trait TrackedVideoSource {
+    fn latest_frame(&mut self) -> Option<truongpaper_renderer::VideoFrame>;
+    fn apply_settings_tracked(&mut self, settings: VideoPlaybackSettings) -> bool;
+    fn set_paused_tracked(&mut self, paused: bool) -> bool;
+    fn recycle_frame(&mut self, frame: truongpaper_renderer::VideoFrame);
+}
+
 /// `MacVideoDecoder` as a [`VideoFrameSource`] (BGRA frames, row stride may be padded).
 #[cfg(target_os = "macos")]
 struct MacVideoSource {
@@ -2639,22 +2654,45 @@ impl VideoFrameSource for MacVideoSource {
     }
 
     fn apply_settings(&mut self, settings: VideoPlaybackSettings) {
-        let s = settings.clamped();
-        self.decoder.set_rate(s.speed);
-        self.decoder.set_volume(s.effective_volume());
-        self.decoder.set_muted(s.is_effectively_muted());
+        let _ = self.apply_settings_tracked(settings);
     }
 
     fn set_paused(&mut self, paused: bool) {
-        if paused {
-            self.decoder.pause();
-        } else {
-            self.decoder.play();
-        }
+        let _ = self.set_paused_tracked(paused);
     }
 
     fn recycle_frame(&mut self, frame: truongpaper_renderer::VideoFrame) {
         self.pool = frame.data;
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl TrackedVideoSource for MacVideoSource {
+    fn latest_frame(&mut self) -> Option<truongpaper_renderer::VideoFrame> {
+        <Self as VideoFrameSource>::latest_frame(self)
+    }
+
+    fn apply_settings_tracked(&mut self, settings: VideoPlaybackSettings) -> bool {
+        let s = settings.clamped();
+        // Every call is attempted (a timeout restores the decoder's previous
+        // value for that one, so a retry re-asserts all three); applied only
+        // when all three main-queue dispatches actually ran.
+        let rate = self.decoder.set_rate(s.speed);
+        let volume = self.decoder.set_volume(s.effective_volume());
+        let muted = self.decoder.set_muted(s.is_effectively_muted());
+        rate & volume & muted
+    }
+
+    fn set_paused_tracked(&mut self, paused: bool) -> bool {
+        if paused {
+            self.decoder.pause()
+        } else {
+            self.decoder.play()
+        }
+    }
+
+    fn recycle_frame(&mut self, frame: truongpaper_renderer::VideoFrame) {
+        <Self as VideoFrameSource>::recycle_frame(self, frame)
     }
 }
 
@@ -2705,9 +2743,30 @@ impl VideoFrameSource for WinVideoSource {
     }
 }
 
+#[cfg(target_os = "windows")]
+impl TrackedVideoSource for WinVideoSource {
+    fn latest_frame(&mut self) -> Option<truongpaper_renderer::VideoFrame> {
+        <Self as VideoFrameSource>::latest_frame(self)
+    }
+
+    fn apply_settings_tracked(&mut self, settings: VideoPlaybackSettings) -> bool {
+        <Self as VideoFrameSource>::apply_settings(self, settings);
+        true
+    }
+
+    fn set_paused_tracked(&mut self, paused: bool) -> bool {
+        <Self as VideoFrameSource>::set_paused(self, paused);
+        true
+    }
+
+    fn recycle_frame(&mut self, frame: truongpaper_renderer::VideoFrame) {
+        <Self as VideoFrameSource>::recycle_frame(self, frame)
+    }
+}
+
 struct EmbeddedVideo {
     path: String,
-    source: Box<dyn VideoFrameSource>,
+    source: Box<dyn TrackedVideoSource>,
 }
 
 /// Opens a platform decoder for every embedded MP4 `.tex` of the loaded scene.
@@ -2751,11 +2810,11 @@ fn open_embedded_videos(
                     pool: Vec::new(),
                 };
                 // Muted until the render loop makes this monitor the scene's sound owner.
-                source.apply_settings(VideoPlaybackSettings {
+                source.apply_settings_tracked(VideoPlaybackSettings {
                     muted: true,
                     ..video_settings(adj)
                 });
-                source.set_paused(false);
+                source.set_paused_tracked(false);
                 out.push(EmbeddedVideo {
                     path,
                     source: Box::new(source),
@@ -2773,11 +2832,11 @@ fn open_embedded_videos(
                     pool: Vec::new(),
                 };
                 // Muted until the render loop makes this monitor the scene's sound owner.
-                source.apply_settings(VideoPlaybackSettings {
+                source.apply_settings_tracked(VideoPlaybackSettings {
                     muted: true,
                     ..video_settings(adj)
                 });
-                source.set_paused(false);
+                source.set_paused_tracked(false);
                 out.push(EmbeddedVideo {
                     path,
                     source: Box::new(source),
@@ -3241,7 +3300,16 @@ struct SceneState {
     /// property event, so the flush gate compares it directly.
     sound_vis_snapshot: Vec<(usize, bool, u32)>,
     videos: Vec<EmbeddedVideo>,
+    /// Settings the embedded videos are known to have applied: recorded only
+    /// when every source's tracked dispatch ran (see
+    /// [`TrackedVideoSource`]), so a timed-out dispatch is retried on the
+    /// next `apply_adjustments` instead of being cached as applied.
     video_settings: Option<VideoPlaybackSettings>,
+    /// Paused state the embedded videos are known to have applied (`None` =
+    /// not yet confirmed): like `video_settings`, recorded only on a
+    /// successful tracked dispatch, and `set_paused` retries the videos
+    /// (only) while it disagrees with `paused`.
+    video_paused: Option<bool>,
     /// Details panel playback speed: scales scene time (animations, particles, scripts).
     speed: f32,
     rng: SoundRng,
@@ -3478,19 +3546,33 @@ impl SceneState {
     }
 
     fn set_paused(&mut self, paused: bool) {
-        if self.paused == paused {
+        // A video dispatch that timed out (see `TrackedVideoSource`) must be
+        // retried on the next sync even though the scene's own paused state
+        // already matches: only the videos are re-driven in that case.
+        let video_needs_sync = self.video_paused != Some(paused);
+        if self.paused == paused && !video_needs_sync {
             return;
         }
+        let changed = self.paused != paused;
         self.paused = paused;
-        self.runtime.set_paused(paused);
-        if let Some(sounds) = &mut self.sounds {
-            sounds.set_paused(paused);
+        if changed {
+            self.runtime.set_paused(paused);
+            if let Some(sounds) = &mut self.sounds {
+                sounds.set_paused(paused);
+            }
+            // No catch-up step after a pause.
+            self.last_frame = Instant::now();
         }
-        for v in &mut self.videos {
-            v.source.set_paused(paused);
+        if video_needs_sync {
+            let mut applied = true;
+            for v in &mut self.videos {
+                let ok = v.source.set_paused_tracked(paused);
+                applied &= ok;
+            }
+            if applied {
+                self.video_paused = Some(paused);
+            }
         }
-        // No catch-up step after a pause.
-        self.last_frame = Instant::now();
     }
 
     /// Opens (owner) or releases (non-owner) the scene's audio output. The next
@@ -3642,9 +3724,18 @@ impl SceneState {
         let mut settings = video_settings(adj);
         settings.muted |= !self.sound_owner;
         if self.video_settings != Some(settings) {
-            self.video_settings = Some(settings);
+            // Cache only when every source's dispatch actually ran: a
+            // timed-out dispatch (see `TrackedVideoSource`) leaves the
+            // previous settings in effect, so record nothing and retry on
+            // the next sync instead of stranding the video muted/audible
+            // at the old volume.
+            let mut applied = true;
             for v in &mut self.videos {
-                v.source.apply_settings(settings);
+                let ok = v.source.apply_settings_tracked(settings);
+                applied &= ok;
+            }
+            if applied {
+                self.video_settings = Some(settings);
             }
         }
     }
@@ -3665,6 +3756,19 @@ struct MonitorRenderer {
     scale_factor: f32,
     compositor: CompositorPipeline,
     generation: Option<u64>,
+    /// The span size `generation` was synced (submitted/kept) against: the
+    /// span canvas a scene load was laid out for (`None` = unspanned, its own
+    /// size). A span toggle/hotplug changes this with no host generation
+    /// change, so `sync_content` keys on it alongside the generation or
+    /// spanned scene copies stay on the old union canvas. `None` is also the
+    /// never-synced value, but the `generation: None` check keeps the first
+    /// sync from ever reading as a keep.
+    synced_span_size: Option<[f32; 2]>,
+    /// The photo-display cap (`max_display`) `generation` was synced against
+    /// (`None` = never synced): a span toggle grows the cap (the union
+    /// canvas), and a content kept at the pre-span cap would stay decoded
+    /// blurry, so `sync_content` resubmits when it changes too.
+    synced_photo_cap: Option<(u32, u32)>,
     content: Content,
     from: Option<LayerTexture>,
     to: Option<LayerTexture>,
@@ -3721,6 +3825,11 @@ struct MonitorRenderer {
 /// Renderer state that survives a surface rebuild of an unchanged display.
 struct Carry {
     generation: Option<u64>,
+    /// The span size / photo cap the carried generation was synced against
+    /// (see `MonitorRenderer::synced_span_size`): carried so a rebuild does
+    /// not read as a keep at a size/cap the content was never submitted at.
+    synced_span_size: Option<[f32; 2]>,
+    synced_photo_cap: Option<(u32, u32)>,
     content: Content,
     from: Option<LayerTexture>,
     to: Option<LayerTexture>,
@@ -3851,6 +3960,8 @@ impl MonitorRenderer {
             config,
             compositor,
             generation: None,
+            synced_span_size: None,
+            synced_photo_cap: None,
             content: Content::None,
             from: None,
             to: None,
@@ -3881,6 +3992,8 @@ impl MonitorRenderer {
     fn into_carry(self) -> Carry {
         let Self {
             generation,
+            synced_span_size,
+            synced_photo_cap,
             content,
             from,
             to,
@@ -3900,6 +4013,8 @@ impl MonitorRenderer {
         } = self;
         Carry {
             generation,
+            synced_span_size,
+            synced_photo_cap,
             content,
             from,
             to,
@@ -3920,6 +4035,8 @@ impl MonitorRenderer {
 
     fn restore(&mut self, carry: Carry) {
         self.generation = carry.generation;
+        self.synced_span_size = carry.synced_span_size;
+        self.synced_photo_cap = carry.synced_photo_cap;
         self.content = carry.content;
         self.from = carry.from;
         self.to = carry.to;
@@ -4187,7 +4304,18 @@ impl MonitorRenderer {
     ) {
         let (worker, scene_worker) = workers;
         let generation = rt.map_or(0, |r| r.generation);
-        if self.generation == Some(generation) {
+        // The generation alone is not the keep key: a span toggle/hotplug
+        // changes the union canvas (`span_size`) and grows the photo-display
+        // cap (`max_display`) with no host generation change. Keeping on the
+        // generation alone left spanned scene copies laid out on the old
+        // union canvas and a span-source photo decoded at the pre-span cap
+        // (blurry), so both keys must match the last sync to keep. Captured
+        // before the preview-deferral return below (which must not record
+        // them: the retry then re-derives the change) and recorded with the
+        // generation assignment after that gate.
+        let span_size_changed = self.synced_span_size != span_size;
+        let cap_changed = self.synced_photo_cap != Some(max_display);
+        if self.generation == Some(generation) && !span_size_changed && !cap_changed {
             return;
         }
         if let Some(ActiveRuntime::Webview {
@@ -4229,6 +4357,8 @@ impl MonitorRenderer {
             self.photo_retry_attempt = 0;
         }
         self.generation = Some(generation);
+        self.synced_span_size = span_size;
+        self.synced_photo_cap = Some(max_display);
         self.dirty = true;
         self.load_failed = false;
         // A fresh submission supersedes any paced decode retry armed by the
@@ -4287,9 +4417,12 @@ impl MonitorRenderer {
                 self.to = None;
                 self.transition_started = None;
                 // Re-applying / restoring the scene already on screen keeps it running; only
-                // changed user properties are pushed to it.
+                // changed user properties are pushed to it. A changed span size
+                // is not a keep, though: the running copy was laid out for the
+                // old union canvas, so it must reload at the new one below
+                // (a cap-only change does not affect a scene and still keeps).
                 if let Content::Scene(scene) = &mut self.content {
-                    if same_scene(&scene.desc, &desc) {
+                    if same_scene(&scene.desc, &desc) && !span_size_changed {
                         if scene.desc.user_properties_json != desc.user_properties_json {
                             // Fresh paused/owner first (the render loop
                             // re-syncs idempotently later in the pass): the
@@ -4873,6 +5006,10 @@ impl MonitorRenderer {
             for v in &mut scene.videos {
                 if let Some(frame) = v.source.latest_frame() {
                     scene.renderer.upload_video_frame(queue, &v.path, &frame);
+                    // Hand the uploaded buffer back so the source's pool
+                    // rotation engages instead of allocating a fresh buffer
+                    // every frame (both platform sources reuse it).
+                    v.source.recycle_frame(frame);
                 }
             }
 
@@ -5061,6 +5198,7 @@ fn finish_scene_gpu(
         sound_vis_snapshot: Vec::new(),
         videos,
         video_settings: None,
+        video_paused: None,
         speed: 1.0,
         rng: SoundRng::from_time(),
         last_cursor: None,
@@ -5985,6 +6123,7 @@ fn run_renderer(
         if host.span_epoch() != span_epoch_before {
             crate::accent::span_source_changed(app);
         }
+        crate::accent::topology_changed(app);
         if span_on {
             for (id, rt) in &snapshot {
                 if span_unsupported(&rt.active) && span_notified.insert((id.clone(), rt.generation))

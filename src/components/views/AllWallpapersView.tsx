@@ -315,13 +315,18 @@ export const AllWallpapersView: React.FC<{
       target instanceof Element && !!target.closest?.('.wallpaper-card.is-downloading');
     const clearIfOutside = (event: Event) => {
       if (!insideDownloadCard(event.target)) { downloadCardHadFocusRef.current = false; focusedDownloadIdRef.current = null; return; }
-      // Returning to the card via a POINTERDOWN, WHEEL or TOUCHMOVE inside
-      // it (a mouse press on a non-focusable part, a WKWebView button click
-      // that never focuses, or scrolling back over the card) fires no
-      // focusin: re-establish the had-focus/focused-id records and clear
-      // the stale away entry here, keyed by the LIVE card the event landed
-      // in (refreshing the captured element) — like the Steam twin.
-      if ((event.type === 'pointerdown' || event.type === 'wheel' || event.type === 'touchmove') && event.target instanceof Element) {
+      // Returning to the card via a POINTERDOWN inside it (a mouse press
+      // on a non-focusable part, or a WKWebView button click that never
+      // focuses) fires no focusin: re-establish the had-focus/focused-id
+      // records and clear the stale away entry here, keyed by the LIVE
+      // card the event landed in (refreshing the captured element) —
+      // like the Steam twin. Wheel/touchmove must NOT mint these records:
+      // merely scrolling with the cursor over a card while focus sits on
+      // <body> would let a later completion steal focus to search.
+      // (Wheel/touch OUTSIDE still clear above, and awayIfOutside still
+      // reads an in-card wheel/touch as a return for flights already
+      // tracking that card.)
+      if (event.type === 'pointerdown' && event.target instanceof Element) {
         const card = event.target.closest('.wallpaper-card.is-downloading');
         const id = card?.getAttribute('data-workshop-id');
         if (card && id) {
@@ -673,7 +678,11 @@ export const AllWallpapersView: React.FC<{
   // card root (data-workshop-id / data-wallpaper-id) and refreshes any
   // in-flight favorite/download record captured for that id.
   const refreshLiveCardEls = useCallback((event: { target: EventTarget | null; type?: string }) => {
-    const card = event.target instanceof HTMLElement ? event.target.closest?.('.wallpaper-card') : null;
+    // Element, not HTMLElement: an SVGElement target (the star icon's
+    // <path> inside its button) has closest() too, and requiring
+    // HTMLElement misread in-card star presses as outside — clearing the
+    // pointerdown record the WKWebView favorite recovery depends on.
+    const card = event.target instanceof Element ? event.target.closest?.('.wallpaper-card') : null;
     if (!card) {
       // A pointer press outside every card supersedes any earlier
       // pointerdown-inside record for the favorite initiation check.

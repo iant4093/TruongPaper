@@ -2546,7 +2546,9 @@ const PNG_ENTRY_OVERHEAD_BYTES: u64 = 112;
 /// copy + string capacity, `tEXt` at raw growth peak + retained-text
 /// growth peak (up to 2 B/byte expanded), `eXIf` at raw growth peak +
 /// cloned retained copy — every counted entry also charged
-/// [`PNG_ENTRY_OVERHEAD_BYTES`], and the chunk walk capped at 1<<20
+/// [`PNG_ENTRY_OVERHEAD_BYTES`] (for `iTXt`, capacity-bound for the
+/// whole Vec: `png_capacity_bound(entries) * PNG_ENTRY_OVERHEAD_BYTES`),
+/// and the chunk walk capped at 1<<20
 /// chunks (fail closed past it) like photo-api. `0` for other formats.
 fn embedded_retained_bound(raw: &[u8]) -> u64 {
     const CAP: u64 = 512 * 1024 * 1024;
@@ -2561,6 +2563,15 @@ fn embedded_retained_bound(raw: &[u8]) -> u64 {
     }
     let mut bound = 0u64;
     let mut rel = 8usize;
+    // iTXt entries are retained in a Vec<ITXtChunk>: its CAPACITY
+    // (next power of two at/above the entry count, up to 2x entries)
+    // is retained through decode, so the per-entry overhead for iTXt
+    // is charged once at the end as
+    // `png_capacity_bound(entries) * PNG_ENTRY_OVERHEAD_BYTES`
+    // (PNG_ENTRY_OVERHEAD_BYTES is the ITXtChunk struct size) instead
+    // of a flat per-entry charge that undercounts the Vec capacity
+    // by up to ~44 MiB at 524289 entries.
+    let mut itxt_entries: u64 = 0;
     // Chunk-count cap mirroring photo-api's walk budget: past 1<<20
     // pre-IDAT chunks the scan fails closed at the cap instead of
     // walking (and charging entry-by-entry) an unbounded chunk list.
@@ -2589,10 +2600,19 @@ fn embedded_retained_bound(raw: &[u8]) -> u64 {
                 .saturating_add(PNG_ENTRY_OVERHEAD_BYTES),
             // Raw chunk buffer growth peak + retained compressed copy
             // + string capacities (next-pow2) + entry overhead.
-            b"zTXt" | b"iTXt" => png_growth_peak(u64::from(chunk_len))
+            b"zTXt" => png_growth_peak(u64::from(chunk_len))
                 .saturating_add(u64::from(chunk_len))
                 .saturating_add(png_capacity_bound(u64::from(chunk_len)))
                 .saturating_add(PNG_ENTRY_OVERHEAD_BYTES),
+            // iTXt: raw/copy/capacity charges as zTXt, but the entry
+            // overhead is capacity-bound for the whole Vec (charged
+            // after the walk from `itxt_entries`), not flat per entry.
+            b"iTXt" => {
+                itxt_entries = itxt_entries.saturating_add(1);
+                png_growth_peak(u64::from(chunk_len))
+                    .saturating_add(u64::from(chunk_len))
+                    .saturating_add(png_capacity_bound(u64::from(chunk_len)))
+            }
             // Raw chunk buffer growth peak + retained text growth peak
             // (up to 2 B/byte as UTF-8) + entry overhead.
             b"tEXt" => png_growth_peak(u64::from(chunk_len))
@@ -2617,6 +2637,9 @@ fn embedded_retained_bound(raw: &[u8]) -> u64 {
             _ => break,
         }
     }
+    // Vec<ITXtChunk> capacity charge (see `itxt_entries` above).
+    bound = bound
+        .saturating_add(png_capacity_bound(itxt_entries).saturating_mul(PNG_ENTRY_OVERHEAD_BYTES));
     bound.min(CAP)
 }
 

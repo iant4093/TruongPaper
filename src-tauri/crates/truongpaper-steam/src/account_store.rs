@@ -113,7 +113,10 @@ fn read_store_bounded(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
 /// U+1E61 (ṡ, NOT `s`), Greek prosgegrammeni U+1FBE → U+03B9, the
 /// Greek symbol letters (U+03D0 ϐ → U+03B2, U+03D1 ϑ → U+03B8,
 /// U+03D5 ϕ → U+03C6, U+03D6 ϖ → U+03C0, U+03F0 ϰ → U+03BA,
-/// U+03F1 ϱ → U+03C1, U+03F5 ϵ → U+03B5), and the Cyrillic variant
+/// U+03F1 ϱ → U+03C1, U+03F5 ϵ → U+03B5), the Greek small letters
+/// whose canonical fold differs from their (identity) lowercase
+/// (U+1FD3 → U+0390, U+1FE3 → U+03B0), the long-s-t ligature
+/// U+FB05 → U+FB06, and the Cyrillic variant
 /// small letters U+1C80–U+1C88 (whose lowercase is themselves, so the
 /// lowercase fallback below would never equate them with the standard
 /// letters U+0432/0434/043E/0441/0442/044A/0463/A64B they fold to).
@@ -144,6 +147,9 @@ fn fold_key_char(c: char) -> char {
         '\u{03F0}' => '\u{03BA}',
         '\u{03F1}' => '\u{03C1}',
         '\u{03F5}' => '\u{03B5}',
+        '\u{1FD3}' => '\u{0390}',
+        '\u{1FE3}' => '\u{03B0}',
+        '\u{FB05}' => '\u{FB06}',
         '\u{1C80}' => '\u{0432}',
         '\u{1C81}' => '\u{0434}',
         '\u{1C82}' => '\u{043E}',

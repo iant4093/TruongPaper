@@ -21,7 +21,10 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
   // query's results), but the pager must stay available on error so the
   // user can STEP BACK from a deterministically failing page (e.g. a
   // page beyond the last) instead of Retry-ing the same page forever.
-  const [lastGoodPager, setLastGoodPager] = useState<{ page: number; totalPages: number } | null>(null);
+  // Keyed by query signature (search/sort/days/tags, page excluded): a
+  // retained pager belongs to the query that earned it, never to a later
+  // failed query with different filters.
+  const [lastGoodPager, setLastGoodPager] = useState<{ page: number; totalPages: number; signature: string } | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
@@ -126,6 +129,7 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
 
   useEffect(() => {
     let cancelled = false;
+    const signature = JSON.stringify({ search: query.search, sort: query.sort, days: query.days, tags: query.tags });
     setLoading(true); setError(null);
     void invoke<WorkshopBrowsePage>('steam_browse_workshop', { query }).then((page) => {
       if (!cancelled) {
@@ -134,9 +138,9 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
         // error, and across a beyond-last success that reports no pages:
         // stepping back from there needs a total to render against).
         setLastGoodPager((prev) => (page.totalPages > 1
-          ? { page: page.page, totalPages: page.totalPages }
-          : page.page > 1 && page.items.length === 0 && prev && prev.totalPages > 1 ? prev
-            : { page: page.page, totalPages: page.totalPages }));
+          ? { page: page.page, totalPages: page.totalPages, signature }
+          : page.page > 1 && page.items.length === 0 && prev && prev.totalPages > 1 && prev.signature === signature ? prev
+            : { page: page.page, totalPages: page.totalPages, signature }));
       }
     }, (err) => {
       // Clear the previous successful page on error: keeping it made the
@@ -286,19 +290,28 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
   const [jumpDraft, setJumpDraft] = useState('');
   const displayedPage = data ? (error ? query.page : data.page) : query.page;
   useEffect(() => { setJumpDraft(String(displayedPage)); }, [displayedPage]);
-  const flushedJumpPage = (() => {
-    if (!data || data.totalPages < 1 || !jumpDraft.trim()) return null;
-    const wanted = Math.round(Number(jumpDraft));
-    return Number.isFinite(wanted) ? Math.min(data.totalPages, Math.max(1, wanted)) : null;
-  })();
   // Pager total: the live page's when it has one, else the last good
-  // success's (on error `data` is cleared). The pager renders from the
-  // preserved total so step-back survives an error; Previous steps from
-  // the FAILED query page (`displayedPage` falls back to `query.page`
-  // with no data), never from a stale last-good page number.
-  const pagerTotalPages = data && data.totalPages > 1 ? data.totalPages : (lastGoodPager?.totalPages ?? data?.totalPages ?? 1);
-  const showPager = !!lastGoodPager && lastGoodPager.totalPages > 1
+  // success's FOR THIS QUERY SIGNATURE (on error `data` is cleared). The
+  // pager renders from the preserved total so step-back survives an
+  // error; Previous steps from the FAILED query page (`displayedPage`
+  // falls back to `query.page` with no data), never from a stale
+  // last-good page number. A failed page-1 query under NEW filters has
+  // no last-good of its own — suppressing the pager there avoids an
+  // inert "Page 1 of N" over a total this query never earned.
+  const querySignature = JSON.stringify({ search: query.search, sort: query.sort, days: query.days, tags: query.tags });
+  const lastGoodForQuery = lastGoodPager && lastGoodPager.signature === querySignature ? lastGoodPager : null;
+  const pagerTotalPages = data && data.totalPages > 1 ? data.totalPages : (lastGoodForQuery?.totalPages ?? data?.totalPages ?? 1);
+  const showPager = !!lastGoodForQuery && lastGoodForQuery.totalPages > 1
     && (!data || data.totalPages > 1 || query.page > 1);
+  // Clamp the flushed jump draft against the PAGER total, not the raw
+  // page total: a beyond-last success reports totalPages 1 while the
+  // retained pager total is the real one — clamping to 1 wrongly
+  // disabled Previous and stepped Next from page 1.
+  const flushedJumpPage = (() => {
+    if (!data || pagerTotalPages < 1 || !jumpDraft.trim()) return null;
+    const wanted = Math.round(Number(jumpDraft));
+    return Number.isFinite(wanted) ? Math.min(pagerTotalPages, Math.max(1, wanted)) : null;
+  })();
   const paginationBasePage = flushedJumpPage ?? displayedPage;
   const stepPage = (delta: number) => changePage(paginationBasePage + delta);
   // Tabbing OUT of the pager from a Prev/Next button (either direction)

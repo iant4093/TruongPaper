@@ -33,6 +33,24 @@ let flushingPrePush = false;
 // direct layers (the descendant owns Escape first), not append above
 // everything merely because the flush ran last.
 const layerSeqByToken = new Map<symbol, number>();
+/** Anchor element per token (the pusher's own element, when known): a
+ *  queued modal flushed at batch end slots against same-batch DIRECT
+ *  layers by TREE POSITION relative to these anchors, not blindly below
+ *  every one of them. */
+const layerAnchorByToken = new Map<symbol, Element | null>();
+/** Tree-order comparison (negative = `a` before/below `b`); disconnected
+ *  or incomparable pairs report 0 ("no opinion"). */
+const compareTreeOrder = (a: Element, b: Element): number => {
+  if (a === b) return 0;
+  try {
+    const pos = a.compareDocumentPosition(b);
+    const disconnected = typeof Node !== 'undefined' ? Node.DOCUMENT_POSITION_DISCONNECTED : 1;
+    if (pos & disconnected) return 0;
+    if (pos & Node.DOCUMENT_POSITION_PRECEDING) return 1;
+    if (pos & Node.DOCUMENT_POSITION_FOLLOWING) return -1;
+  } catch { /* not comparable */ }
+  return 0;
+};
 let layerPushSeq = 0;
 let layerBatchActive = false;
 let layerBatchStartSeq = 0;
@@ -71,11 +89,26 @@ export const captureEscapeLayerBatchStart = (): number => {
  *  layers), above everything older; `alreadyPlaced` (tokens this same flush
  *  already placed) never counts as the boundary, so the batch's tokens keep
  *  their sorted relative order while all landing below the boundary. */
-export const pushEscapeLayerBelowNewerThan = (batchStartSeq: number, alreadyPlaced: ReadonlySet<symbol>): symbol => {
+export const pushEscapeLayerBelowNewerThan = (batchStartSeq: number, alreadyPlaced: ReadonlySet<symbol>, anchor?: Element | null): symbol => {
   const token = Symbol('escape-layer');
   layerSeqByToken.set(token, ++layerPushSeq);
+  layerAnchorByToken.set(token, anchor ?? null);
   layerBatchFlushed = true;
-  const at = layers.findIndex((t) => !alreadyPlaced.has(t) && (layerSeqByToken.get(t) ?? 0) > batchStartSeq);
+  // Slot by TREE POSITION against same-batch direct layers: below the
+  // first such layer that follows this queued layer in tree order, above
+  // those that precede it. Without an anchor (or against an anchorless
+  // direct layer) the queued token keeps the old below-every-same-batch
+  // behaviour; tokens this same flush already placed never count as the
+  // boundary.
+  let at = -1;
+  for (let i = 0; i < layers.length; i += 1) {
+    const t = layers[i];
+    if (alreadyPlaced.has(t) || (layerSeqByToken.get(t) ?? 0) <= batchStartSeq) continue;
+    if (!anchor) { at = i; break; }
+    const directAnchor = layerAnchorByToken.get(t) ?? null;
+    if (!directAnchor) { at = i; break; }
+    if (compareTreeOrder(anchor, directAnchor) <= 0) { at = i; break; }
+  }
   if (at >= 0) layers.splice(at, 0, token);
   else layers.push(token);
   return token;
@@ -106,6 +139,7 @@ export const pushEscapeLayer = (anchor?: Element | null): symbol => {
   beginEscapeLayerBatch();
   const token = Symbol('escape-layer');
   layerSeqByToken.set(token, ++layerPushSeq);
+  layerAnchorByToken.set(token, anchor ?? null);
   if (prePushFlush && !flushingPrePush) {
     flushingPrePush = true;
     try { prePushFlush(token, anchor ?? null); } catch { /* a flush failure must not lose this layer */ } finally { flushingPrePush = false; }
@@ -117,7 +151,7 @@ export const pushEscapeLayer = (anchor?: Element | null): symbol => {
   layers.push(token);
   return token;
 };
-export const popEscapeLayer = (token: symbol) => { const i = layers.indexOf(token); if (i >= 0) layers.splice(i, 1); layerSeqByToken.delete(token); };
+export const popEscapeLayer = (token: symbol) => { const i = layers.indexOf(token); if (i >= 0) layers.splice(i, 1); layerSeqByToken.delete(token); layerAnchorByToken.delete(token); };
 export const isTopEscapeLayer = (token: symbol) => layers[layers.length - 1] === token;
 /** True when a layer registered after `token` is still open (a newer dialog). */
 export const hasNewerEscapeLayer = (token: symbol): boolean => {

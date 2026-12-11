@@ -137,6 +137,69 @@ impl Default for UniversalAdjustments {
     }
 }
 
+/// Whether `token` (one scanned number token) is valid JSON number syntax:
+/// `-?(0|[1-9]digits)(.digits)?([eE][+-]?digits)?`. The scanner can also
+/// produce syntax-invalid tokens (`-`, `1.`, `1e+`, `01`); those are left
+/// for the document parse to reject as usual, so the overflow oracle below
+/// only ever sees tokens serde_json could otherwise parse or range-reject.
+fn is_json_number_syntax(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    let mut i = 0;
+    if i < bytes.len() && bytes[i] == b'-' {
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return false;
+    }
+    if bytes[i] == b'0' {
+        i += 1;
+    } else if bytes[i].is_ascii_digit() {
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+    } else {
+        return false;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        let frac_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == frac_start {
+            return false;
+        }
+    }
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        i += 1;
+        if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+            i += 1;
+        }
+        let exp_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == exp_start {
+            return false;
+        }
+    }
+    i == bytes.len()
+}
+
+/// Whether serde_json's `f64` parser rejects `token` as out of range (or
+/// yields a non-finite value): the exact verdict the document parse in
+/// [`UniversalAdjustments::from_stored_json`] would reach for this literal.
+/// Syntax-invalid tokens return `false` (left for serde to reject).
+fn serde_json_number_overflows(token: &str) -> bool {
+    if !is_json_number_syntax(token) {
+        return false;
+    }
+    match serde_json::from_str::<f64>(token) {
+        Ok(value) => !value.is_finite(),
+        Err(_) => true,
+    }
+}
+
 /// Replaces numeric literals that overflow `f64` (`1e999`, `-1e999`, a
 /// several-hundred-digit integer) with `null`, outside strings only.
 /// `serde_json` rejects the whole document for one out-of-range number —
@@ -199,8 +262,14 @@ fn null_overflowing_number_literals(raw: &str) -> String {
             let token = &raw[start..i];
             // A bare `-` (invalid JSON anyway) scans as a token that fails
             // to parse; leave it for serde to reject as usual. A token that
-            // parses but overflows `f64` is exactly the `1e999` case.
-            if token.parse::<f64>().is_ok_and(|value| !value.is_finite()) {
+            // parses but overflows `f64` is exactly the `1e999` case. The
+            // oracle is serde_json's own `f64` parser, not std's: std parses
+            // correctly rounded, so a near-`f64::MAX` literal such as
+            // `17976931348623156225e289` is finite via std but overflows via
+            // serde_json's significand×10^exp arithmetic — and it is
+            // serde_json that parses the whole blob below, so only its
+            // verdict keeps the scan in sync with the document parse.
+            if serde_json_number_overflows(token) {
                 out.push_str(&raw[copied..start]);
                 out.push_str("null");
                 copied = i;
@@ -678,6 +747,17 @@ mod tests {
             IpcFitMode::Fill,
         );
         assert_eq!(c.contrast, 1.5);
+
+        // A near-`f64::MAX` literal that std's correctly-rounded parser
+        // accepts as finite but serde_json's significand×10^exp arithmetic
+        // overflows: the oracle must follow serde_json, or the whole blob
+        // still resets.
+        let e = UniversalAdjustments::from_stored_json(
+            r#"{"volume":17976931348623156225e289,"contrast":1.5}"#,
+            IpcFitMode::Fill,
+        );
+        assert_eq!(e.contrast, 1.5, "sibling fields survive a near-MAX literal");
+        assert_eq!(e.volume, 1.0, "the near-MAX field takes its default");
 
         // Overflow-shaped text inside a string is untouched, and a legal
         // huge-but-finite exponent still parses (then clamps per field).

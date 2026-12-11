@@ -927,6 +927,34 @@ it('reports offline errors and retries without showing fake catalog entries', as
   await act(async () => { fireEvent.click(screen.getByRole('button',{name:'Retry'})); });
   expect(await screen.findByRole('button',{name:'Preview Test mountain'})).toBeTruthy();
 });
+it('browse error after multi-page success: lastGoodPager keeps the pager (Previous enabled) and Previous steps back to working results', async () => {
+  render(<WorkshopBrowser />);
+  expect(await screen.findByRole('button',{name:'Preview Test mountain'})).toBeTruthy();
+  // Multi-page success: advance to page 2 so lastGoodPager holds
+  // {page: 2, totalPages: 3} (the mock's page has totalPages 3).
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Next Workshop page' })); });
+  expect(await screen.findByText(/wallpapers · Page 2/)).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Preview Test mountain' })).toBeTruthy();
+  // The page-3 browse now fails: results clear and the alert shows, but
+  // the pager must SURVIVE via lastGoodPager — deleting that retention
+  // (or clearing it on error) drops Previous and strands the user on
+  // Retry-of-a-doomed-page.
+  invokeMock.mockRejectedValueOnce(new Error('Cannot reach Steam Workshop'));
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Next Workshop page' })); });
+  expect((await screen.findByRole('alert')).textContent).toContain('Cannot reach Steam Workshop');
+  expect(screen.queryByRole('button',{name:'Preview Test mountain'})).toBeNull();
+  const previous = screen.getByRole('button', { name: 'Previous Workshop page' });
+  expect((previous as HTMLButtonElement).disabled).toBe(false);
+  // Forward stays disabled while errored; the failed page is the pager's
+  // current page (3), so Previous steps back from THERE, not page 1.
+  expect((screen.getByRole('button', { name: 'Next Workshop page' }) as HTMLButtonElement).disabled).toBe(true);
+  // Step back: the page-2 browse succeeds again and results return.
+  await act(async () => { fireEvent.click(previous); });
+  expect(await screen.findByRole('button',{name:'Preview Test mountain'})).toBeTruthy();
+  expect(await screen.findByText(/wallpapers · Page 2/)).toBeTruthy();
+  expect(screen.queryByRole('alert')).toBeNull();
+  expectLastBrowse({ query: { search: '', sort: 'trending', page: 2, days: 7, tags: [] } });
+});
 it('shows actual process RAM separately from disk cache and stops sampling after unmount', async () => {
   vi.useFakeTimers();
   const view = render(<ResourceUsage cachedBytes={1024 * 1024} />);

@@ -598,6 +598,14 @@ describe('store → invoke() contract', () => {
       invokeMock.mockClear();
       await useAppStore.getState().refreshAll();
       expect(calls().some(([cmd]) => cmd === 'photo_add_album')).toBe(false);
+      // Flag-gate isolation: re-seed the legacy key WITH the migrated flag
+      // set — key-removal alone must not be what suppresses the import;
+      // the backendListsMigrated gate itself must short-circuit it.
+      expect(localStorage.getItem('truongpaper.backendListsMigrated')).not.toBeNull();
+      localStorage.setItem('truongpaper.savedAlbums', JSON.stringify([local]));
+      invokeMock.mockClear();
+      await useAppStore.getState().refreshAll();
+      expect(calls().some(([cmd]) => cmd === 'photo_add_album')).toBe(false);
     } finally {
       delete responses.photo_list_albums;
     }
@@ -1496,6 +1504,12 @@ describe('store → listen() event wiring', () => {
     expect(invokeMock).not.toHaveBeenCalled();
 
     unlisten();
+    // Spy count must equal the DISTINCT subscribed keys (15): a duplicated
+    // listen for one event (16 spies over 15 keys — the Map would silently
+    // keep the last callback) passes an every(length===1) check alone, so
+    // pin the count against the key set AND each spy's single call.
+    expect(listeners.size).toBe(15);
+    expect(unlistenSpies.length).toBe(listeners.size);
     expect(unlistenSpies.every((s) => s.mock.calls.length === 1)).toBe(true);
   });
 
@@ -3156,6 +3170,20 @@ describe('round-9 landing/tombstone race pins', () => {
       invokeMock.mockClear();
       await useAppStore.getState().refreshAll();
       expect(calls().some(([cmd]) => cmd === 'photo_add_album')).toBe(false);
+      // Flag-gate isolation (the leg above cannot distinguish the two):
+      // re-seed BOTH legacy keys WITH the migrated flag still set. If the
+      // backendListsMigrated gate were deleted, the re-seeded albums would
+      // be imported (and the invalid-slug mock would fire) — only the flag
+      // may suppress the retry here, since the keys are present again.
+      expect(localStorage.getItem('truongpaper.backendListsMigrated')).not.toBeNull();
+      localStorage.setItem('truongpaper.savedAlbums', JSON.stringify([
+        { albumSlug: 'Bad Slug!', displayName: 'Bad', albumUrl: '', isEnabled: true, addedAt: 1 },
+        { albumSlug: 'valid-looking-slug', displayName: 'Valid Looking', albumUrl: '', isEnabled: true, addedAt: 2 },
+      ]));
+      localStorage.setItem('truongpaper.presets', JSON.stringify([{ presetId: 'legacy-p1' }]));
+      invokeMock.mockClear();
+      await useAppStore.getState().refreshAll();
+      expect(calls().some(([cmd]) => cmd === 'photo_add_album')).toBe(false);
     } finally {
       delete responses.photo_list_albums;
     }
@@ -3293,6 +3321,43 @@ describe('round-9 landing/tombstone race pins', () => {
     expect(wallpaper.adjustments).toEqual(localAdjustments);
     // Let the debounced writes fire and settle so nothing leaks onward.
     await Promise.all([propWrite, adjWrite]);
+  });
+
+  it('importLocalWallpaper pending-write merge: an edit that SETTLED during the re-import flight is not clobbered by the imported snapshot (not merely still-pending)', async () => {
+    // Settled twin of the pending-debounce import leg above (cf. the
+    // applyPreset settled twins): releasing the import while the writes
+    // are still debounced-pending passes via the LIVE-pending read even
+    // if the flight-start capture is broken. Here both writes fully land
+    // backend-side BEFORE the import snapshot is released, so nothing is
+    // pending at merge time — preservation must key off the schedule
+    // generation captured at flight start, not liveness.
+    const id = 'local:reimport-settled-92k';
+    const importedAdjustments = { volume: 0.5, muted: false, audioSensitivity: 1, playbackSpeed: 1, fitMode: 'fill', zoom: 1, offsetX: 0, offsetY: 0, brightness: 0, contrast: 1, saturation: 1, hueShift: 0 };
+    useAppStore.setState({
+      wallpapers: [{ wallpaperId: id, title: 'clip', userProperties: { rain_speed: 0.1, other: 'keep' }, adjustments: { volume: 1 } } as never],
+    });
+    let releaseImport!: (item: unknown) => void;
+    const importGate = new Promise<unknown>((resolve) => { releaseImport = resolve; });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'library_import_local') return importGate;
+      return responses[cmd] ?? null;
+    });
+    const importing = useAppStore.getState().importLocalWallpaper('/walls/clip.mp4');
+    await vi.waitFor(() => expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'library_import_local')).toBe(true));
+    // Both post-flight-start writes SETTLE (backend invokes land, nothing
+    // debounced-pending remains) while the import is still gated.
+    const localAdjustments = { ...importedAdjustments, volume: 0.11, brightness: 0.9 };
+    await useAppStore.getState().updateWallpaperProperty(id, 'rain_speed', 9.9);
+    await useAppStore.getState().updateWallpaperAdjustments(id, localAdjustments as never);
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'monitor_update_property')).toBe(true);
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'monitor_update_adjustments')).toBe(true);
+    // The stale imported snapshot must not clobber the settled edits for
+    // the touched fields; untouched fields take the snapshot's values.
+    releaseImport({ wallpaperId: id, title: 'clip', userProperties: { rain_speed: 2.5, other: 'imported-other' }, adjustments: importedAdjustments });
+    await importing;
+    const wallpaper = useAppStore.getState().wallpapers.find((w) => w.wallpaperId === id)!;
+    expect(wallpaper.userProperties).toEqual({ rain_speed: 9.9, other: 'imported-other' });
+    expect(wallpaper.adjustments).toEqual(localAdjustments);
   });
 
   it('compareSavedAlbums BINARY tie-break: equal addedAt orders slugs by code unit, not locale collation', () => {

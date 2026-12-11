@@ -83,8 +83,12 @@ const snapshotConfirmEntry = (entry: unknown): { snapshot: ConfirmRequest | null
     if (typeof title !== 'string' || typeof confirmLabel !== 'string') return { snapshot: null, id };
     const message = r.message;
     if (message !== undefined && typeof message !== 'string') return { snapshot: null, id };
-    const resolve = r.resolve;
-    return { snapshot: { id, title, message, confirmLabel, resolve: typeof resolve === 'function' ? resolve : () => {} }, id };
+    // resolve is read in its OWN guarded pass: a throwing resolve getter
+    // must not null an otherwise-valid confirm (the store ignores
+    // entry.resolve) — unreadable reads as missing, like a non-function.
+    let resolve: unknown;
+    try { resolve = r.resolve; } catch { resolve = undefined; }
+    return { snapshot: { id, title, message, confirmLabel, resolve: typeof resolve === 'function' ? (resolve as (ok: boolean) => void) : () => {} }, id };
   } catch { return { snapshot: null, id }; }
 };
 // Strict pending validation, snapshotted: non-empty ids, and a
@@ -413,9 +417,15 @@ const ConfirmDialogContent: React.FC<{ request: ConfirmRequest }> = ({ request }
     if (dispatched) {
       // Verify the prompt actually left (a foreign no-op answer leaves it):
       // a promoted successor (different id) or an empty slot means success.
+      // UNKNOWN state (getState threw / returned null, or the confirm read
+      // threw) is NOT success: `null !== id` used to skip the fallback and
+      // strand the dialog on every click — fall through instead.
+      let verifiedGone = false;
       try {
-        if (snapshotConfirmEntry(safeFeedbackState()?.confirm).id !== id) return;
-      } catch { return; }
+        const state = safeFeedbackState();
+        if (state) verifiedGone = snapshotConfirmEntry(state.confirm).id !== id;
+      } catch { verifiedGone = false; }
+      if (verifiedGone) return;
     }
     try {
       useFeedback.setState((state) => {
@@ -471,7 +481,10 @@ const ConfirmDialog: React.FC = () => {
         if (typeof answer === 'function') answer(false, snapshotId);
       }
     } catch { /* fall through to the setState fallback */ }
-    try { cleared = safeFeedbackState()?.confirm !== request; } catch { cleared = false; }
+    // Unknown state (throwing/null getState) is NOT cleared: `undefined
+    // !== request` used to skip the setState fallback below and mark the
+    // malformed entry evicted, squatting in the slot forever.
+    try { const state = safeFeedbackState(); cleared = state ? state.confirm !== request : false; } catch { cleared = false; }
     if (!cleared) {
       try {
         useFeedback.setState((state) => {
@@ -482,7 +495,7 @@ const ConfirmDialog: React.FC = () => {
           catch { return confirmPromotionFromQueue(state.confirmQueue) ?? { confirm: null }; }
         });
       } catch { /* fallback guarded */ }
-      try { cleared = safeFeedbackState()?.confirm !== request; } catch { cleared = false; }
+      try { const state = safeFeedbackState(); cleared = state ? state.confirm !== request : false; } catch { cleared = false; }
     }
     if (cleared) evictedRef.current = request;
   }, [request, snapshot, snapshotId]);
@@ -929,14 +942,21 @@ export const StatusBanner: React.FC = () => {
     } catch { /* dismiss guarded: fall through to the local fallback */ }
     let gone = false;
     try {
-      // Unknown state (getState threw → null) is NOT gone: `safeToasts` of
-      // an absent list reads empty, which used to report gone=true, skip
-      // the local-dismissal fallback below, and clear the Undo latch while
-      // the banner might still be on screen.
+      // Unknown state (getState threw → null, a non-array list, a throwing
+      // iterator, or ANY unreadable/invalid entry) is NOT gone: the old
+      // `safeToasts(...)` verify read those as an empty list, reported
+      // gone=true, skipped the local-dismissal fallback below, and cleared
+      // the Undo latch while the banner might still be on screen. Only a
+      // fully readable list with no trace of this id proves it left.
       const state = safeFeedbackState();
-      gone = state !== null && state !== undefined
-        ? !safeToasts(state.toasts).some((t) => t.id === id)
-        : false;
+      const raw = state ? state.toasts : undefined;
+      if (Array.isArray(raw)) {
+        gone = true;
+        for (const entry of raw) {
+          const entryId = safeToastId(entry);
+          if (entryId === id || entryId === null || !isValidToast(entry)) { gone = false; break; }
+        }
+      }
     } catch { gone = false; }
     if (!gone) {
       // Local fallback dismissal (identity splice, mirroring ToastItem):
@@ -1026,6 +1046,15 @@ export const StatusBanner: React.FC = () => {
     // dismissed. A genuinely new latest (not previously marked) shows.
     const wasShown = shownIdsRef.current.has(latest.id);
     for (const t of toasts) if (!t.undo) shownIdsRef.current.add(t.id);
+    // Bounded: ids are monotonic in the real store, so this set otherwise
+    // grows forever. Prune oldest-first (insertion order) past the cap —
+    // the store only ever holds a handful of toasts, so ~200 retained
+    // predecessors is far more than any live list can resurrect.
+    while (shownIdsRef.current.size > 200) {
+      const oldest = shownIdsRef.current.values().next().value;
+      if (oldest === undefined) break;
+      shownIdsRef.current.delete(oldest);
+    }
     if (!wasShown) {
       setShownId(latest.id);
     } else if (shownId === null || !toasts.some((t) => t.id === shownId)) {
@@ -1041,7 +1070,13 @@ export const StatusBanner: React.FC = () => {
   // must not inherit focus through the stale record. A transient shown=null
   // with toasts still present (successor selection in flight) keeps it.
   useEffect(() => {
-    if (toasts.length === 0) { bannerFocusHeldRef.current = false; bannerFocusHeldForRef.current = null; }
+    if (toasts.length === 0) {
+      bannerFocusHeldRef.current = false;
+      bannerFocusHeldForRef.current = null;
+      // Slot empty: no predecessor can resurrect, so the shown-id record
+      // resets instead of growing across every toast ever shown.
+      shownIdsRef.current.clear();
+    }
   }, [toasts.length]);
   // A new banner message gets fresh pause state — but recomputed, not
   // blanket-reset: under a stationary cursor the replacement banner mounts

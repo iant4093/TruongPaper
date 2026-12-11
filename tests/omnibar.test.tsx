@@ -22,6 +22,12 @@ describe('parseImportLink classification', () => {
     ['https://steamcommunity.com/sharedfiles/filedetails/?id=2841928371&searchtext=rain', '2841928371'],
     ['https://steamcommunity.com/workshop/filedetails/?id=1100550912', '1100550912'],
     ['steamcommunity.com/sharedfiles/filedetails?l=english&id=1966389027', '1966389027'],
+    // Scheme-less host with a `://` later in the QUERY (searchtext=https://):
+    // scheme detection must look only at the scheme position — an
+    // includes('://') anywhere sent this to `new URL()` as a relative
+    // reference, which always threw (round-25 importLinks fix).
+    ['steamcommunity.com/sharedfiles/filedetails?id=2841928371&searchtext=https://example.com', '2841928371'],
+    ['steamcommunity.com/sharedfiles/filedetails?searchtext=https://example.com&id=1100550912', '1100550912'],
     ['steam://url/CommunityFilePage/2841928371', '2841928371'],
     ['  2841928371  ', '2841928371'],
     ['1234567', '1234567'],

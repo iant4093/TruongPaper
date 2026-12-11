@@ -1137,7 +1137,17 @@ globalThis.__WEColor = {
                 let j = i + 1;
                 if (src[j] === '?') {
                     let k = j + 1;
-                    if (src[k] === '<') {
+                    if (src[k] === '<' && (src[k + 1] === '=' || src[k + 1] === '!')) {
+                        // Lookbehind `(?<=` / `(?<!`: a fixed 4-char prefix.
+                        // ONLY the prefix is consumed; the body after it must
+                        // keep being scanned (and so must everything after
+                        // the closing `)`). Scanning to the next `>` here
+                        // (the named-group rule) blinded the guard to a
+                        // catastrophic tail such as `(?<=a)(b+)+$`, which
+                        // then backtracked uninterruptibly in native code.
+                        j = k + 2;
+                    } else if (src[k] === '<') {
+                        // Named capture `(?<name>`: skip to the closing `>`.
                         while (k < src.length && src[k] !== '>') k++;
                         j = Math.min(k + 1, src.length);
                     } else j = k + 1;
@@ -5949,7 +5959,17 @@ const LOCAL_TIME_JS: &str = r#"
     const __MathAbs = Math.abs, __MathFloor = Math.floor, __StringFn = String;
     const __reflectApply = Reflect.apply, __reflectConstruct = Reflect.construct, __objDefineProperty = Object.defineProperty, __objFreeze = Object.freeze;
     const now = D.now();
-    if (new D(now).getTimezoneOffset() === off(now)) return;
+    // Probe the current instant AND mid-winter/mid-summer instants of the
+    // current year: a Bias=0 zone (London/Lisbon) has QuickJS offset 0 ==
+    // OS offset 0 in winter, so a now-only probe skips the shim for the
+    // whole winter and every DST field is then off by an hour. The shim
+    // is needed if the engine disagrees with the OS in ANY season.
+    const probeYear = new D(now).getUTCFullYear();
+    const jan15 = D.UTC(probeYear, 0, 15, 12);
+    const jul15 = D.UTC(probeYear, 6, 15, 12);
+    if (new D(now).getTimezoneOffset() === off(now)
+        && new D(jan15).getTimezoneOffset() === off(jan15)
+        && new D(jul15).getTimezoneOffset() === off(jul15)) return;
     const getTime = P.getTime, setTime = P.setTime, engineOff = P.getTimezoneOffset;
     const MIN = 60000;
     // A date whose UTC fields read as this instant's local fields, and back.
@@ -9626,6 +9646,44 @@ export function update(v) { return v; }",
     }
 
     #[test]
+    fn regexp_lookbehind_prefix_does_not_blind_catastrophic_checker() {
+        // Round-26 #1: `(?<=`/`(?<!` are lookbehind (fixed prefix), NOT
+        // named groups. The old scanner skipped from `(?<` to the next
+        // `>` (or end-of-pattern), so `(?<=a)(b+)+$` passed the guard and
+        // backtracked uninterruptibly in native code. Named groups
+        // `(?<name>` still skip to `>`, and their catastrophic tails are
+        // still rejected; legit lookbehind/named patterns still match.
+        // Rejected cases use tiny subjects so a guard regression fails
+        // fast instead of hanging the suite in native backtracking.
+        let e = engine();
+        e.register_property_script(
+            "r",
+            "L",
+            r#"export function update(v) {
+             const t = (p, s) => { try { return new RegExp(p).test(s) ? 'T' : 'F'; } catch (err) { return 'X' + err.name; } };
+             const out = [
+              t('(?<=a)(b+)+$', 'ab!'),
+              t('(?<!x)(b+)+$', 'ab!'),
+              t('(?<=a)(b+)+$<', 'ab!<'),
+              t('(?<=(a+)+)b', 'aab'),
+              t('(?<word>b+)+$', 'bb!'),
+              t('(?<=a)b+', 'abbb'),
+              t('(?<=a)(b+)', 'abb'),
+              t('(?<!x)b+', 'abb'),
+              t('(?<word>b+)', 'bbb'),
+              t('(?=a)a', 'a'),
+             ];
+             return out.join('|'); }"#,
+            "0",
+        )
+        .unwrap();
+        assert_eq!(
+            step(&e)["r"],
+            "XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|T|T|T|T|T"
+        );
+    }
+
+    #[test]
     fn unstamped_async_timer_is_dropped_not_fired_on_last_slot() {
         let e = engine();
         e.register_property_script(
@@ -12727,6 +12785,42 @@ export function update(v) { return v; }",
             .find(|l| l.name == "LB")
             .expect("LB in layer_states");
         assert_eq!(lb.text, "t\u{FFFD}\u{1F600}\u{FFFD}z");
+    }
+
+    #[test]
+    fn windows_date_shim_installs_when_only_summer_offset_differs() {
+        // Round-26 #2: Bias=0 zone (London/Lisbon) — the engine offset is
+        // constantly 0 and the OS offset is also 0 in winter, so a
+        // current-instant-only probe skips the shim all winter and DST
+        // fields are off by an hour. Simulated with a constant-0 engine
+        // offset and an OS offset that is 0 except in July (-60, BST):
+        // the shim must install from the July probe.
+        let rt = Runtime::new().expect("runtime");
+        let ctx = Context::full(&rt).expect("context");
+        ctx.with(|ctx| {
+            ctx.eval::<(), _>(
+                "Date.prototype.getTimezoneOffset = function () { return 0; }; \
+                 globalThis.__tzOffset = (ms) => new Date(ms).getUTCMonth() === 6 ? -60 : 0;",
+            )
+            .expect("fake Bias=0 prelude");
+            ctx.eval::<(), _>(LOCAL_TIME_JS).expect("shim installs");
+            let ok: String = ctx
+                .eval(
+                    "(() => { \
+                       const jul = new Date(Date.UTC(2026, 6, 15, 12)); \
+                       if (jul.getTimezoneOffset() !== -60) return 'jul-offset:' + jul.getTimezoneOffset(); \
+                       if (jul.getHours() !== 13) return 'jul-hours:' + jul.getHours(); \
+                       const jan = new Date(Date.UTC(2026, 0, 15, 12)); \
+                       if (jan.getTimezoneOffset() !== 0) return 'jan-offset:' + jan.getTimezoneOffset(); \
+                       if (jan.getHours() !== 12) return 'jan-hours:' + jan.getHours(); \
+                       const local = new Date(2026, 6, 15, 12); \
+                       if (local.getHours() !== 12) return 'local-hours:' + local.getHours(); \
+                       if (local.getTime() !== Date.UTC(2026, 6, 15, 11)) return 'local-instant'; \
+                       return 'OK'; })()",
+                )
+                .expect("shim DST checks");
+            assert_eq!(ok, "OK");
+        });
     }
 
     #[test]

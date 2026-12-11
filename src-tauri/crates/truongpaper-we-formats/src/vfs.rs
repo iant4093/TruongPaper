@@ -1314,6 +1314,26 @@ impl WeVirtualFileSystem {
             "shaders/common_perspective.h",
             include_bytes!("shader_fallbacks/perspective.glsl"),
         );
+        // Workshop-only headers with no dedicated fallback copy above:
+        // register the bundled core-assets tree's clean-room headers
+        // directly so shaders including them resolve on the builtin
+        // layer when no wallpaper/core/bundled layer provides them.
+        builtin_virtual_files.insert(
+            "shaders/common_blur.h",
+            include_bytes!("../../../resources/core-assets/assets/shaders/common_blur.h"),
+        );
+        builtin_virtual_files.insert(
+            "shaders/common_composite.h",
+            include_bytes!("../../../resources/core-assets/assets/shaders/common_composite.h"),
+        );
+        builtin_virtual_files.insert(
+            "shaders/common_fragment.h",
+            include_bytes!("../../../resources/core-assets/assets/shaders/common_fragment.h"),
+        );
+        builtin_virtual_files.insert(
+            "shaders/common_vertex.h",
+            include_bytes!("../../../resources/core-assets/assets/shaders/common_vertex.h"),
+        );
 
         let mut vfs = Self {
             wallpaper_dir,

@@ -207,15 +207,18 @@ function isReadingFlowContainer(el: Element): boolean {
  *  Only meaningful inside a reading-flow container — the tab-order sort
  *  applies it there as the PRIMARY key (before rect and DOM order), per
  *  the reading-flow spec's simplified traversal. */
-function readingOrderOf(el: Element | null): number {
-  if (!el) return 0;
+/** An element's explicit INLINE integer declaration for `property`
+ *  (last winning declaration, !important beats normal like the cascade),
+ *  or null when no valid inline declaration exists — distinguishing an
+ *  explicit `0` from "not specified", which the computed style's default
+ *  makes indistinguishable. */
+function parseInlineIntegerDeclaration(el: Element, property: string): number | null {
   try {
     const styleAttr = (el as HTMLElement).getAttribute?.('style') ?? '';
-    // Duplicate declarations resolve like the cascade (an !important
-    // declaration wins over a later normal one), mirroring readingFlowOf.
     let chosen: string | null = null;
     let chosenImportant = false;
-    for (const match of styleAttr.matchAll(/(?:^|;)\s*reading-order\s*:\s*([^;]*)/gi)) {
+    const pattern = new RegExp(`(?:^|;)\\s*${property}\\s*:\\s*([^;]*)`, 'gi');
+    for (const match of styleAttr.matchAll(pattern)) {
       const rawValue = match[1] ?? '';
       const important = /!\s*important\s*$/i.test(rawValue);
       if (chosen === null || important === chosenImportant || (important && !chosenImportant)) {
@@ -226,9 +229,16 @@ function readingOrderOf(el: Element | null): number {
     if (chosen !== null) {
       const value = stripImportantPriority(chosen);
       if (/^[+-]?\d+$/.test(value)) return Number.parseInt(value, 10);
-      // An invalid inline value drops the declaration: fall through.
+      // An invalid inline value drops the declaration: no explicit value.
     }
-  } catch { /* fall through to computed style */ }
+  } catch { /* no explicit inline value */ }
+  return null;
+}
+
+function readingOrderOf(el: Element | null): number {
+  if (!el) return 0;
+  const inline = parseInlineIntegerDeclaration(el, 'reading-order');
+  if (inline !== null) return inline;
   try {
     if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
       const raw = (window.getComputedStyle(el as HTMLElement) as CSSStyleDeclaration & { readingOrder?: string }).readingOrder;
@@ -236,6 +246,40 @@ function readingOrderOf(el: Element | null): number {
       if (value && /^[+-]?\d+$/.test(value)) return Number.parseInt(value, 10);
     }
   } catch { /* not a reading-order item */ }
+  return 0;
+}
+
+/** Effective reading-order for flow sorting: the nearest ancestor-or-self
+ *  (within `scopeEl`, exclusive) carrying an explicit reading-order
+ *  decides — a wrapper's reading-order positions ALL its descendant stops
+ *  (the wrapper is the reading-flow item), not just the wrapper itself.
+ *  Falls back to the element's own (computed) reading-order. */
+function effectiveReadingOrderOf(el: Element | null, scopeEl: Element | null): number {
+  if (!el) return 0;
+  let node: Element | null = el;
+  const seen = new Set<Element>();
+  while (node && node !== scopeEl && !seen.has(node)) {
+    seen.add(node);
+    const explicit = parseInlineIntegerDeclaration(node, 'reading-order');
+    if (explicit !== null) return explicit;
+    node = composedParent(node);
+  }
+  return readingOrderOf(el);
+}
+
+/** The element's own CSS `order` value (integer, default 0) for the
+ *  order-modified tie-break in reading-flow scopes. */
+function cssOrderOf(el: Element | null): number {
+  if (!el) return 0;
+  const inline = parseInlineIntegerDeclaration(el, 'order');
+  if (inline !== null) return inline;
+  try {
+    if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+      const raw = (window.getComputedStyle(el as HTMLElement) as CSSStyleDeclaration & { order?: string }).order;
+      const value = raw ? stripImportantPriority(raw) : raw;
+      if (value && /^[+-]?\d+$/.test(value)) return Number.parseInt(value, 10);
+    }
+  } catch { /* default order */ }
   return 0;
 }
 
@@ -496,17 +540,6 @@ function focusScopeOwner(el: Element, startNode: Element | null = el): object {
   try { return el.ownerDocument ?? el.getRootNode(); } catch { return el; }
 }
 
-/** Whether `el` is a slot with assigned ELEMENT nodes (its fallback content is
- *  not rendered then — the assigned nodes stand in the slot's scope instead). */
-function slotHasAssignedElements(el: HTMLElement): boolean {
-  try {
-    if (el.tagName !== 'SLOT') return false;
-    const slot = el as unknown as HTMLSlotElement;
-    if (typeof slot.assignedNodes !== 'function') return false;
-    return slot.assignedNodes({ flatten: true }).some((n) => n.nodeType === 1);
-  } catch { return false; }
-}
-
 /** A `delegatesFocus` shadow host: focus delegation replaces the host as a
  *  sequential stop — its shadow scope is entered at the host's position. */
 function isDelegatesFocusHost(el: HTMLElement): boolean {
@@ -762,9 +795,12 @@ function isTabbable(el: HTMLElement): boolean {
   // its first summary (below) and is not a stop of its own.
   const isSummarylessDetails = el.tagName === 'DETAILS'
     && ![...el.children].some((child) => child.tagName === 'SUMMARY');
-  // A slot with assigned nodes is not a stop itself: its assigned nodes are
-  // stops in the slot's scope (see `focusScopeOwner`).
-  if (el.tagName === 'SLOT' && slotHasAssignedElements(el)) return false;
+  // A slot is never a stop ITSELF: assigned nodes stand in its scope when
+  // present, and its FALLBACK children occupy its position when none are
+  // assigned (fallback content is rendered then) — either way the slot
+  // element positions other stops, so a slot with only fallback/text
+  // content must not become a phantom stop of its own.
+  if (el.tagName === 'SLOT') return false;
   // A delegatesFocus host is not a stop: delegation replaces it with its
   // shadow scope, entered at the host's position.
   if (isDelegatesFocusHost(el)) return false;
@@ -920,6 +956,39 @@ function isTabbable(el: HTMLElement): boolean {
     } catch { /* keep the element */ }
   }
   return true;
+}
+
+/** Programmatically (not sequentially) focusable RIGHT NOW, for restore
+ *  candidates (lastFocused / initial-focus / previous): connected, not
+ *  disabled/inert/hidden, tabIndex >= -1 or naturally focusable — a
+ *  `tabindex="-1"` opener inside the dialog is a valid restore target
+ *  even though `isTabbable` rejects it as a sequential stop. Callers
+ *  still verify focus actually landed before trusting a candidate, so a
+ *  false positive here only costs a failed focus() attempt. */
+function isProgrammaticallyFocusable(el: HTMLElement | null | undefined): el is HTMLElement {
+  if (!el) return false;
+  try {
+    if (!el.isConnected) return false;
+    if (el === document.body || el === document.documentElement) return false;
+    const tag = el.tagName;
+    if (['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA'].includes(tag)
+      && ((el as HTMLButtonElement).disabled || el.hasAttribute('disabled'))) return false;
+    try { if (el.matches(':disabled')) return false; } catch { /* selector unsupported */ }
+    if (isInputElement(el) && el.type === 'hidden') return false;
+    if (hasInertAncestorOrSelf(el)) return false;
+    if (!isVisiblyRendered(el)) return false;
+    const parsed = parsedTabIndex(el);
+    if (parsed !== null) return parsed >= -1;
+    if (el.tabIndex >= 0) return true;
+    // Naturally focusable even where tabIndex reports -1 (jsdom reports
+    // -1 for summary / contenteditable / media-with-controls).
+    if (tag === 'BUTTON' || tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || tag === 'IFRAME') return true;
+    if ((tag === 'A' || tag === 'AREA') && el.hasAttribute('href')) return true;
+    if (tag === 'SUMMARY') return true;
+    if ((tag === 'AUDIO' || tag === 'VIDEO') && el.hasAttribute('controls')) return true;
+    if (el.getAttribute('contenteditable') !== null && isEditingHost(el)) return true;
+  } catch { return false; }
+  return false;
 }
 
 /** Focusable candidates in flat-tree order: the root itself first, then descendants
@@ -1273,18 +1342,15 @@ function tabbableIn(root: HTMLElement, includeForOrder?: HTMLElement | null): HT
     const readingFlow = scopeOwnerEl ? isReadingFlowContainer(scopeOwnerEl) : false;
     const byReadingOrder = (a: ScopedEntry, b: ScopedEntry): number => {
       if (readingFlow) {
-        // `reading-order` is the primary key inside a reading-flow
-        // container (spec traversal), then visual rect, then DOM/flat order.
-        const orderDiff = readingOrderOf(a.el) - readingOrderOf(b.el);
+        // Effective `reading-order` (nearest explicit ancestor-or-self
+        // within the scope) is the primary key inside a reading-flow
+        // container (spec traversal); ties break by order-modified
+        // source order (CSS `order`, then flat/source position) — never
+        // by visual rect, which misorders source/grid-order flows.
+        const orderDiff = effectiveReadingOrderOf(a.el, scopeOwnerEl) - effectiveReadingOrderOf(b.el, scopeOwnerEl);
         if (orderDiff !== 0) return orderDiff;
-        try {
-          const ra = a.el.getBoundingClientRect?.();
-          const rb = b.el.getBoundingClientRect?.();
-          if (ra && rb) {
-            if (ra.top !== rb.top) return ra.top - rb.top;
-            if (ra.left !== rb.left) return ra.left - rb.left;
-          }
-        } catch { /* fall through to flat order */ }
+        const cssOrderDiff = cssOrderOf(a.el) - cssOrderOf(b.el);
+        if (cssOrderDiff !== 0) return cssOrderDiff;
       }
       return (a.flatPos - b.flatPos) || (a.index - b.index);
     };
@@ -1336,26 +1402,18 @@ function tabbableIn(root: HTMLElement, includeForOrder?: HTMLElement | null): HT
       .filter((key) => ownerRankOf(anchorByChildScope.get(key) ?? null) === Number.POSITIVE_INFINITY)
       .map((key): ScopeEvent => ({ kind: 'scope', rank: Number.POSITIVE_INFINITY, pos: anchorPosOf(key), seq: 0, key }));
     // Reading-flow order must survive the event re-sort: sorting purely by
-    // flat DOM position discards byReadingOrder (tab order ≠ rect reading
-    // order, positive-tie ranks included). Compare events by their rects
-    // in a reading-flow scope (anchor element for scope events), falling
-    // back to flat position / construction sequence.
+    // flat DOM position discards byReadingOrder (positive-tie ranks
+    // included). Compare events by effective reading-order (anchor
+    // element for scope events), then order-modified source order,
+    // falling back to flat position / construction sequence.
     const eventEl = (event: ScopeEvent): Element | null =>
       event.kind === 'item' ? event.entry.el : (anchorByChildScope.get(event.key) ?? scopeOwnerElement(event.key));
     const compareByReading = (a: ScopeEvent, b: ScopeEvent): number => {
       if (readingFlow) {
-        const orderDiff = readingOrderOf(eventEl(a)) - readingOrderOf(eventEl(b));
+        const orderDiff = effectiveReadingOrderOf(eventEl(a), scopeOwnerEl) - effectiveReadingOrderOf(eventEl(b), scopeOwnerEl);
         if (orderDiff !== 0) return orderDiff;
-        try {
-          const ea = eventEl(a);
-          const eb = eventEl(b);
-          const ra = ea?.getBoundingClientRect?.();
-          const rb = eb?.getBoundingClientRect?.();
-          if (ra && rb) {
-            if (ra.top !== rb.top) return ra.top - rb.top;
-            if (ra.left !== rb.left) return ra.left - rb.left;
-          }
-        } catch { /* fall through to flat order */ }
+        const cssOrderDiff = cssOrderOf(eventEl(a)) - cssOrderOf(eventEl(b));
+        if (cssOrderDiff !== 0) return cssOrderDiff;
       }
       return (a.pos - b.pos) || (a.seq - b.seq);
     };
@@ -1469,10 +1527,13 @@ function escapeBatchComparator(batch: PendingEscapeLayer[]): (a: PendingEscapeLa
   }
   const groups = [...groupFirstSeq.entries()].sort((x, y) => x[1] - y[1]).map(([root]) => root);
   const groupIndex = new Map<Node | null, number>(groups.map((root, i) => [root, i]));
-  // Flat-tree position per element, computed once per tree root: within
-  // one root this is a total order, so no pairwise disconnected fallback
-  // can reintroduce a cycle.
-  const flatPosOf = new Map<Element, number>();
+  // Flat-tree position per element, computed once per tree root and
+  // SCOPED PER GROUP: within one root this is a total order, so no
+  // pairwise disconnected fallback can reintroduce a cycle. A single
+  // shared map let the first group enumerated claim a slotted element
+  // with a shadow-local index that was then reused as its DOCUMENT-group
+  // position, inverting that group's order.
+  const flatPosByGroup = new Map<Node | null, Map<Element, number>>();
   const INF = Number.POSITIVE_INFINITY;
   const posOf = new Map<PendingEscapeLayer, number>();
   for (const root of groups) {
@@ -1486,11 +1547,13 @@ function escapeBatchComparator(batch: PendingEscapeLayer[]): (a: PendingEscapeLa
         }
       }
     } catch { members = []; }
-    members.forEach((el, i) => { if (!flatPosOf.has(el)) flatPosOf.set(el, i); });
+    const groupPos = new Map<Element, number>();
+    members.forEach((el, i) => { if (!groupPos.has(el)) groupPos.set(el, i); });
+    flatPosByGroup.set(root, groupPos);
   }
   for (const entry of batch) {
     const el = entry.dialogRef.current;
-    posOf.set(entry, el ? (flatPosOf.get(el) ?? INF) : INF);
+    posOf.set(entry, el ? (flatPosByGroup.get(rootOf.get(entry) ?? null)?.get(el) ?? INF) : INF);
   }
   return (a, b) => {
     const ga = groupIndex.get(rootOf.get(a) ?? null) ?? 0;
@@ -1515,10 +1578,12 @@ function flushPendingEscapeLayers(): Array<{ entry: PendingEscapeLayer; token: s
     const flushed: Array<{ entry: PendingEscapeLayer; token: symbol }> = [];
     const placed = new Set<symbol>();
     for (const entry of live) {
-      // Slot below same-batch direct layers pushed after this batch began
-      // (a descendant direct layer from this commit owns Escape before this
-      // ancestor modal) instead of appending above every pre-existing layer.
-      const token = pushEscapeLayerBelowNewerThan(entry.batchStartSeq, placed);
+      // Slot against same-batch direct layers pushed after this batch
+      // began BY TREE POSITION (a descendant direct layer from this
+      // commit owns Escape before this ancestor modal, but a direct layer
+      // preceding this modal in tree order stays below it) instead of
+      // appending above every pre-existing layer.
+      const token = pushEscapeLayerBelowNewerThan(entry.batchStartSeq, placed, entry.dialogRef.current ?? null);
       placed.add(token);
       entry.assign(token);
       flushed.push({ entry, token });
@@ -2028,30 +2093,43 @@ export function useModalFocus(
         }
         const prev = previous;
         const topDialog = topRemaining?.dialogRef.current ?? null;
-        // Tabbable revalidation (R25): connected+contained alone passed
-        // for a target disabled/inert/hidden since mount — its focus()
-        // silently no-ops and the fallback below never ran. A previous
-        // still inside the top scope only wins when it is tabbable NOW.
-        const tabbableNow = (el: HTMLElement | null | undefined): el is HTMLElement => {
+        // Focusable revalidation (R25, widened): connected+contained alone
+        // passed for a target disabled/inert/hidden since mount — its
+        // focus() silently no-ops and the fallback below never ran. But
+        // SEQUENTIAL tabbability is the wrong gate for restore targets:
+        // a tabindex=-1 opener inside the dialog is programmatically
+        // focusable and must win. Accept connected+contained+
+        // programmatically-focusable NOW for previous/lastFocused/
+        // initial; sequential tabbability is only the final fallback.
+        const focusableNow = (el: HTMLElement | null | undefined): el is HTMLElement => {
           if (!el) return false;
-          try { return el.isConnected && isTabbable(el); } catch { return false; }
+          try { return isProgrammaticallyFocusable(el); } catch { return false; }
         };
         const prevUsable = !!prev?.isConnected && prev !== document.body && prev !== document.documentElement
           && (!topRemaining || (!!topDialog && composedContains(topDialog, prev)))
-          && (!topRemaining || tabbableNow(prev));
+          && (!topRemaining || focusableNow(prev));
         if (prevUsable && prev) {
           prev.focus();
         } else if (topRemaining && topDialog) {
           const usable = (el: HTMLElement | null | undefined): el is HTMLElement =>
-            !!el && el.isConnected && composedContains(topDialog, el) && tabbableNow(el);
-          let candidates: Array<HTMLElement | undefined> = [];
-          try {
-            candidates = [
-              usable(topRemaining.lastFocused) ? topRemaining.lastFocused : undefined,
-              usable(topRemaining.initialFocusRef?.current) ? topRemaining.initialFocusRef.current : undefined,
-              tabbableIn(topDialog)[0],
-            ];
-          } catch { candidates = []; }
+            !!el && el.isConnected && composedContains(topDialog, el) && focusableNow(el);
+          // Each candidate is read/gated in its OWN try, and the tabbable
+          // fallback in a separate one: previously all three shared one
+          // try whose catch reset candidates=[], discarding valid
+          // lastFocused/initial candidates when the eager fallback threw.
+          const tryUsable = (read: () => HTMLElement | null | undefined): HTMLElement | undefined => {
+            try {
+              const el = read();
+              return usable(el) ? (el as HTMLElement) : undefined;
+            } catch { return undefined; }
+          };
+          let tabbableFallback: HTMLElement | undefined;
+          try { tabbableFallback = tabbableIn(topDialog)[0]; } catch { tabbableFallback = undefined; }
+          const candidates: Array<HTMLElement | undefined> = [
+            tryUsable(() => topRemaining?.lastFocused),
+            tryUsable(() => topRemaining?.initialFocusRef?.current),
+            tabbableFallback,
+          ];
           // Attempt each candidate and VERIFY the focus landed (deep
           // active element, across shadow hosts): a no-op focus() on the
           // first usable-looking target falls through to the next instead

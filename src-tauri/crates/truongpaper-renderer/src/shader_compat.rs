@@ -335,6 +335,11 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                         | "highp"
                         | "mediump"
                         | "lowp"
+                        | "flat"
+                        | "smooth"
+                        | "centroid"
+                        | "noperspective"
+                        | "sample"
                 ) && word_end < trimmed.len()
                 {
                     rest = trimmed[word_end..].trim_start();
@@ -649,10 +654,18 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                     if let Some(close) = matching_close_paren(body, i) {
                         let inner = &body[i + 1..close];
                         let mut inherited: Option<&str> = None;
+                        // Declarator-aware position tracking: a bare
+                        // identifier segment AFTER a complete declarator
+                        // in this list is a grouped continuator name, not
+                        // a type (`float f(mat3 a, b)` — `b` used to be
+                        // swallowed as a custom type and never recorded,
+                        // so `const float k = b[0][0];` stayed const).
+                        let mut declarator_seen = false;
                         for segment in split_top_level(inner) {
                             for (clause_idx, clause) in segment.split(';').enumerate() {
                                 if clause_idx > 0 {
                                     inherited = None;
+                                    declarator_seen = false;
                                 }
                                 let mut rest = clause.trim();
                                 loop {
@@ -679,6 +692,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                                 let Some(first) = toks.next() else {
                                     continue;
                                 };
+                                let tok_count = rest.split_whitespace().count();
                                 if first == "struct" {
                                     // `struct S s` parameter: `s` is the
                                     // declared name (second token after
@@ -695,6 +709,27 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                                             declared_names.insert(name);
                                         }
                                     }
+                                    declarator_seen = true;
+                                } else if declarator_seen && tok_count == 1 {
+                                    // Bare single-token segment after a
+                                    // complete declarator: a continuator
+                                    // NAME (`b` in `mat3 a, b`), not a type
+                                    // — record it and keep the inherited
+                                    // type for later continuators. A builtin
+                                    // type token alone stays an unnamed
+                                    // parameter type, handled below.
+                                    let base = first.split(['[', '(', '=']).next().unwrap_or(first);
+                                    let name = clean_nc_name(first);
+                                    if !is_nc_type(base)
+                                        && is_custom_type(base)
+                                        && !first.contains('(')
+                                        && !name.is_empty()
+                                        && name
+                                            .chars()
+                                            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                                    {
+                                        declared_names.insert(name);
+                                    }
                                 } else if is_nc_type(first) || is_custom_type(first) {
                                     inherited = Some(first);
                                     if let Some(name_tok) = toks.next() {
@@ -707,6 +742,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                                             declared_names.insert(name);
                                         }
                                     }
+                                    declarator_seen = true;
                                 } else if inherited.is_some() {
                                     let name = clean_nc_name(first);
                                     if !name.is_empty()
@@ -717,6 +753,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                                     {
                                         declared_names.insert(name);
                                     }
+                                    declarator_seen = true;
                                 }
                             }
                         }
@@ -1616,7 +1653,7 @@ fn type_width(ty: &str) -> usize {
 /// widths (shadowing) are left out.
 fn vector_widths(body: &str) -> HashMap<String, usize> {
     let decl = re!(
-        r"(?m)^\s*(?:(?:varying|uniform|in|out|attribute|const)\s+)*(?:(?:highp|mediump|lowp)\s+)?(vec[234]|[ibu]vec[234]|float[234]?|int|uint|bool|mat[234])\s+(\w+)\s*[;=,]"
+        r"(?m)^\s*(?:(?:varying|uniform|in|out|attribute|const|flat|smooth|centroid|noperspective|sample)\s+)*(?:(?:highp|mediump|lowp|flat|smooth|centroid|noperspective|sample)\s+)?(vec[234]|[ibu]vec[234]|float[234]?|int|uint|bool|mat[234])\s+(\w+)\s*[;=,]"
     );
     let mut widths: HashMap<String, Option<usize>> = HashMap::new();
     let record = |name: &str, width: usize, widths: &mut HashMap<String, Option<usize>>| {
@@ -1638,7 +1675,7 @@ fn vector_widths(body: &str) -> HashMap<String, usize> {
     }
     // Grouped declarators (`vec2 a = x, b = y;`): record every name, not just the first.
     let grouped = re!(
-        r"(?m)^\s*(?:(?:varying|uniform|in|out|attribute|const)\s+)*(?:(?:highp|mediump|lowp)\s+)?(vec[234]|[ibu]vec[234]|float[234]?|int|uint|bool)\s+(.+?);\s*(?://.*)?$"
+        r"(?m)^\s*(?:(?:varying|uniform|in|out|attribute|const|flat|smooth|centroid|noperspective|sample)\s+)*(?:(?:highp|mediump|lowp|flat|smooth|centroid|noperspective|sample)\s+)?(vec[234]|[ibu]vec[234]|float[234]?|int|uint|bool)\s+(.+?);\s*(?://.*)?$"
     );
     for c in grouped.captures_iter(body) {
         let width = type_width(&c[1]);
@@ -1742,6 +1779,11 @@ fn vector_widths(body: &str) -> HashMap<String, usize> {
                         | "highp"
                         | "mediump"
                         | "lowp"
+                        | "flat"
+                        | "smooth"
+                        | "centroid"
+                        | "noperspective"
+                        | "sample"
                 ) {
                     rest = rest[first.len()..].trim_start();
                 } else {
@@ -3537,7 +3579,7 @@ fn ternary_condition_bool(line: &str, bools: &HashSet<String>) -> String {
     // are covered by the `[^<>=!]\s*=\s*` alternative, which refuses to read a
     // comparison's `=` as an assignment.
     let ternary = re!(
-        r"(^\s*|[^<>=!]\s*=\s*|[(,:?\[]\s*|\breturn\s+|&&\s*|\|\|\s*)(\(*\s*[A-Za-z_]\w*(?:\s*\.\s*\w+|\s*\[[^\]]*\])*\s*\)*)(\s*\?)"
+        r"(^\s*|[^<>=!]\s*=\s*|[(,:?\[;{}]\s*|\breturn\s+|\belse\s+|\bdo\s+|&&\s*|\|\|\s*)(\(*\s*[A-Za-z_]\w*(?:\s*\.\s*\w+|\s*\[[^\]]*\])*\s*\)*)(\s*\?)"
     );
     let base = ternary
         .replace_all(line, |c: &regex::Captures| {
@@ -3671,9 +3713,14 @@ fn ternary_condition_bool(line: &str, bools: &HashSet<String>) -> String {
         }
         let before = s[..start].trim_end();
         let context_ok = before.is_empty()
-            || before.ends_with(['(', ',', ':', '?', '[', ';', '{'])
+            || before.ends_with(['(', ',', ':', '?', '[', ';', '{', '}'])
             || before.ends_with("&&")
             || before.ends_with("||")
+            || ((before.ends_with("else") || before.ends_with("do"))
+                && before[..before.len() - if before.ends_with("else") { 4 } else { 2 }]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_')))
             || (before.ends_with('=')
                 && !before[..before.len() - 1].ends_with(['<', '>', '=', '!']))
             || (before.ends_with("return")
@@ -3798,14 +3845,29 @@ fn for_loop_int_bounds_typed(
     let form: InitForm;
     let conv: &'static str;
     let ty_tok: Option<&str>;
+    // Strip precision qualifiers at the init head (`highp int i = …`):
+    // the bare `int`/`uint` match fell through to the predeclared-var
+    // path, looked up a bogus `highp` variable there, and left the loop
+    // unconverted.
+    let init_head = {
+        let mut head = init_t;
+        loop {
+            let word = head.split_whitespace().next().unwrap_or("");
+            if matches!(word, "highp" | "mediump" | "lowp") && head.len() > word.len() {
+                head = head[word.len()..].trim_start();
+            } else {
+                break head;
+            }
+        }
+    };
     if let Some(ty) = ["int", "uint"].into_iter().find(|ty| {
-        init_t
+        init_head
             .strip_prefix(ty)
             .is_some_and(|rest| rest.starts_with(char::is_whitespace))
     }) {
         ty_tok = Some(ty);
         conv = if ty == "uint" { "uint" } else { "int" };
-        let after_ty = init_t[ty.len()..].trim_start();
+        let after_ty = init_head[ty.len()..].trim_start();
         let Some((var, rest)) = leading_ident(after_ty) else {
             return line.to_string();
         };
@@ -4852,7 +4914,12 @@ fn truncate_texture_calls(expr: &str, width: usize) -> String {
                                     }
                                 }
                             }
-                            if !swizzled {
+                            // Never insert the truncation before an index
+                            // postfix: `texture(…)[i]` selects a component
+                            // of the full vec4, `.x[i]` would select from
+                            // the truncated value instead.
+                            let indexed = k < bytes.len() && bytes[k] == b'[';
+                            if !swizzled && !indexed {
                                 out.push('.');
                                 out.push_str(&"xyzw"[..width]);
                             }
@@ -5185,7 +5252,7 @@ fn convert_vector_statement(
     // LHS may be bare, indexed (`arr[i] = ...`, width from the array's declaration) or
     // carry a 1–4 component swizzle (`da.x = ...` truncates to a scalar).
     let assign = re!(
-        r"^((?:.*?[;{}):]|\s*.*?\b(?:else|do)\b|\s*case\b[^;{}]*?:|\s*default\s*:)?\s*)(\w+)(\[[^\]]*\])?(\.[xyzwrgba]{1,4})?\s*(=|\+=|-=|\*=|/=)\s*([^=].*?)\s*;(.*)$"
+        r"^((?:.*?[;{}):]|\s*.*?\b(?:else|do)\b|\s*case\b[^;{}]*?:|\s*default\s*:)?\s*)(\w+)(\[[^\]]*\])?(\.[xyzwrgba]{1,4})?\s*(\+=|-=|\*=|/=|&=|\|=|\^=|<<=|>>=|%=|=)\s*([^=].*?)\s*;(.*)$"
     );
     if let Some(c) = decl.captures(line) {
         if !c[4].contains('=') {
@@ -5670,7 +5737,21 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
     let rename_uses = |text: &str| -> String {
         let mut out_line = text.to_string();
         for (_, local, word) in &word_res {
-            out_line = word.replace_all(&out_line, local.as_str()).into_owned();
+            // Skip member accesses (`obj.v_P` is a struct field, not the
+            // varying): a bare `\bname\b` replacement corrupted them to
+            // `obj.tp_local_v_P`.
+            let mut rebuilt = String::with_capacity(out_line.len() + local.len());
+            let mut last = 0usize;
+            for m in word.find_iter(&out_line) {
+                if out_line[..m.start()].trim_end().ends_with('.') {
+                    continue;
+                }
+                rebuilt.push_str(&out_line[last..m.start()]);
+                rebuilt.push_str(local);
+                last = m.end();
+            }
+            rebuilt.push_str(&out_line[last..]);
+            out_line = rebuilt;
         }
         out_line
     };

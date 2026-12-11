@@ -657,13 +657,22 @@ fn tga_expansion_bound<R: BufRead + Seek>(reader: &mut R, start: u64) -> u64 {
         return 0;
     }
     // The colour map itself is read into a Vec retained in the decoder
-    // for the whole decode (map_length entries of ceil(entry_size/8)
-    // bytes each — up to ~256 KiB): charge it alongside the expansion
-    // copy whenever a map is present (`map_type == 1`), including on the
-    // Rgb5x1 path.
+    // for the whole decode: charge it alongside the expansion copy
+    // whenever a map is present (`map_type == 1`), including on the
+    // Rgb5x1 path. The vendored decoder PRE-EXPANDS 15/16-bit entries
+    // to 3-byte RGB entries before retaining the map, so a <=16-bit
+    // entry is retained at max(ceil(bits/8), 3) bytes (charging the
+    // raw 2 bytes undercounted ~128 KiB at the maximum map length);
+    // 24/32-bit entries retain their raw byte count. The retained
+    // Vec's capacity is the next power of two at/above its length
+    // (the doubling-growth capacity model used for the PNG Vecs).
     let color_map_bytes = if info.map_type == 1 {
-        info.map_length
-            .saturating_mul(info.map_entry_size.div_ceil(8))
+        let retained_entry_bytes = if info.map_entry_size <= 16 {
+            info.map_entry_size.div_ceil(8).max(3)
+        } else {
+            info.map_entry_size.div_ceil(8)
+        };
+        png_capacity_bound(info.map_length.saturating_mul(retained_entry_bytes))
     } else {
         0
     };
@@ -1325,6 +1334,10 @@ pub const MAX_INSPECT_BYTES: u64 = 64 * 1024 * 1024;
 #[derive(Debug, Default)]
 struct JpegPrescanInfo {
     dims: Option<(u32, u32)>,
+    /// SOF component count of the dims frame (0 when no SOF was
+    /// recorded): the colour type's bytes-per-pixel basis for the
+    /// inspect precheck (1 = grayscale L8, 3 = RGB8, 4 = RGBA/CMYK).
+    num_components: usize,
     coeff_bytes: u64,
     header_metadata_bytes: u64,
 }
@@ -1695,6 +1708,7 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
     .unwrap_or_default();
     let _ = reader.seek(SeekFrom::Start(start));
     let mut info = acc.info;
+    info.num_components = acc.sof_num_components;
     if !acc.finished {
         // Segment/scan budget exhausted (or the walk broke down) before
         // SOS/EOI: uncounted APP segments may still be copied by the
@@ -1720,13 +1734,6 @@ fn app_segment_copy_len(peek: &[u8], payload_len: u64) -> u64 {
     } else {
         0
     }
-}
-
-/// Bounded JPEG SOF prescan (dims only): see [`jpeg_prescan`]. `Some((w, h))`
-/// means "JPEG SOF dims found"; `None` means "not a JPEG, or no SOF before
-/// SOS/EOI/EOF" (the normal decoder path then decides).
-fn jpeg_prescan_dimensions<R: BufRead + Seek>(reader: &mut R, start: u64) -> Option<(u32, u32)> {
-    jpeg_prescan(reader, start).dims
 }
 
 /// Pre-construction JPEG verdict: the image JPEG decoder `read_to_end`s the
@@ -2089,13 +2096,28 @@ pub fn inspect_display_dimensions_from_reader<R: BufRead + Seek>(
     if prescan.over_exif_limit {
         return None;
     }
-    let jpeg_dims = jpeg_prescan_dimensions(&mut reader, start);
-    if let Some((w, h)) = jpeg_dims {
+    let jpeg_info = jpeg_prescan(&mut reader, start);
+    if let Some((w, h)) = jpeg_info.dims {
+        // Colour-type-aware bound: the SOF component count is the
+        // output bytes-per-pixel basis (1 = grayscale, 2 = LA, 3 = RGB,
+        // anything else at the 4 B/px ceiling). A flat x4 precheck
+        // rejected valid 16384x16384 grayscale JPEGs whose real peak
+        // (~320 MiB) fits the budget; `check_decoder_limits` still
+        // models the exact retained total after construction.
+        let bytes_per_pixel: u64 = match jpeg_info.num_components {
+            1 => 1,
+            2 => 2,
+            3 => 3,
+            _ => 4,
+        };
         let over = w == 0
             || h == 0
             || w > MAX_DECODE_DIMENSION
             || h > MAX_DECODE_DIMENSION
-            || u64::from(w).saturating_mul(u64::from(h)).saturating_mul(4) > MAX_DECODE_BYTES;
+            || u64::from(w)
+                .saturating_mul(u64::from(h))
+                .saturating_mul(bytes_per_pixel)
+                > MAX_DECODE_BYTES;
         if over {
             return None;
         }
@@ -2632,12 +2654,21 @@ mod tests {
         let hdr = tga_header(2, 0, 0, 100, 50, 16);
         assert_eq!(tga_expansion_bound(&mut Cursor::new(&hdr), 0), 100 * 50 * 2);
         // Colour map retained alongside the copy: 256 entries x 3 B
-        // (24-bit entries) on top of the 100*50 raw copy.
+        // (24-bit entries) charged at the retained Vec's pow2 capacity
+        // (768 -> 1024) on top of the 100*50 raw copy.
         let mut hdr = tga_header(1, 1, 24, 100, 50, 8);
         hdr[5..7].copy_from_slice(&256u16.to_le_bytes());
         assert_eq!(
             tga_expansion_bound(&mut Cursor::new(&hdr), 0),
-            100 * 50 + 256 * 3
+            100 * 50 + png_capacity_bound(256 * 3)
+        );
+        // 15-bit entries retain the vendored decoder's 3 B/entry
+        // pre-expansion (not the raw ceil(15/8) = 2 B/entry).
+        let mut hdr = tga_header(1, 1, 15, 100, 50, 8);
+        hdr[5..7].copy_from_slice(&256u16.to_le_bytes());
+        assert_eq!(
+            tga_expansion_bound(&mut Cursor::new(&hdr), 0),
+            100 * 50 + png_capacity_bound(256 * 3)
         );
         // 24-bit true-colour reads straight into the output: no copy.
         let hdr = tga_header(2, 0, 0, 100, 50, 24);

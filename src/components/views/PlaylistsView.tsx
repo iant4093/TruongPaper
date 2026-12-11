@@ -318,6 +318,26 @@ export const PlaylistsView: React.FC<{
   const draftPanelHadFocusRef = useRef(false);
   const draftBusyRenderRef = useRef(false);
   draftBusyRenderRef.current = savingDraft || importingPlaylists || deletingPlaylist;
+  // Export settle refocus (like saving/importing above): disabling Export
+  // while the dialog/write is in flight drops a focused button's focus to
+  // <body>; on settle hand it back to Export (or the heading when Export
+  // itself is still disabled, e.g. playlists unloaded meanwhile).
+  const exportBtnRef = useRef<HTMLButtonElement>(null);
+  const exportHadFocusRef = useRef(false);
+  const exportingRenderRef = useRef(false);
+  exportingRenderRef.current = exportingPlaylists;
+  const prevExportingRef = useRef(exportingPlaylists);
+  React.useEffect(() => {
+    const was = prevExportingRef.current;
+    prevExportingRef.current = exportingPlaylists;
+    if (!was || exportingPlaylists) return;
+    const hadFocus = exportHadFocusRef.current;
+    exportHadFocusRef.current = false;
+    if (!hadFocus || document.activeElement !== document.body) return;
+    const btn = exportBtnRef.current;
+    if (btn && !btn.disabled) { btn.focus(); return; }
+    document.querySelector<HTMLElement>('.view-content h2[tabindex="-1"]')?.focus();
+  }, [exportingPlaylists]);
   // Cancel / deleted-elsewhere close refocus: closing the draft unmounts
   // the focused Cancel/Save button with no busy-settle to recover it.
   // Armed only by those close paths (cancelDraft, the deleted-elsewhere
@@ -351,8 +371,12 @@ export const PlaylistsView: React.FC<{
     draftCloseIdRef.current = null;
     let btn: HTMLButtonElement | null | undefined;
     if (closingId) {
-      const escaped = closingId.replace(/["\\]/g, (c) => `\\${c}`);
-      btn = document.querySelector<HTMLButtonElement>(`button[data-playlist-id="${escaped}"]:not(:disabled)`);
+      // Attribute-value-safe matching (never interpolate the id into a
+      // selector): an id carrying a newline/control char makes
+      // querySelector throw SyntaxError, which would abort the whole
+      // fallback chain below. Compare getAttribute values instead.
+      btn = [...document.querySelectorAll<HTMLButtonElement>('button[data-playlist-id]')]
+        .find((b) => b.getAttribute('data-playlist-id') === closingId && !b.disabled);
     }
     if (!btn && name) {
       btn = [...document.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.getAttribute('aria-label') === `Edit ${name}` && !b.disabled);
@@ -1115,6 +1139,11 @@ export const PlaylistsView: React.FC<{
       if (duplicatePresetKeysTotal > 0) problems.push(`${plural(duplicatePresetKeysTotal, 'duplicate preset key')} differing only by padding collapsed to the last value`);
       if (!parsed.invalidPresets && !parsed.overBudgetPresets && parsed.droppedPresets) problems.push(`${plural(parsed.droppedPresets, 'preset')} skipped`);
       if (parsed.invalidAlbumSlugs) problems.push(`${plural(parsed.invalidAlbumSlugs, 'invalid album')} skipped`);
+      // Per-entry drops (non-string / empty / duplicate slugs) are counted
+      // in droppedAlbumSlugs but NOT in invalidAlbumSlugs (which only counts
+      // a present-but-non-array section): disclose the remainder too.
+      const droppedAlbumEntries = (parsed.droppedAlbumSlugs ?? 0) - (parsed.invalidAlbumSlugs ?? 0);
+      if (droppedAlbumEntries > 0) problems.push(`${plural(droppedAlbumEntries, 'album')} skipped (empty, duplicate or not text)`);
       if (partialPresets > 0) problems.push(`${plural(partialPresets, 'preset')} restored except ${plural(partialMissingKeys, 'key')} with no default remain live on the wallpaper`);
       if (skippedPresets > 0) problems.push(`${plural(skippedPresets, 'preset')} skipped (wallpaper not installed, or already saved)`);
       if (rollbackFailedPresets > 0) problems.push(`${plural(rollbackFailedPresets, 'preset')} saved, but the live wallpaper still shows the imported values (it could not be put back)`);
@@ -1124,7 +1153,14 @@ export const PlaylistsView: React.FC<{
       if (refreshError !== null) problems.push(`the library could not be refreshed after the restore (${refreshError instanceof Error ? refreshError.message : String(refreshError)})`);
       if (problems.length > 0) toast.error(new Error(problems.join('; ')), 'Some entries were skipped');
       if (failures.length > 0) {
-        toast.error(failures[0], `Could not load ${plural(failures.length, 'entry')} from the file`);
+        // A preserved CancelledError first in the list is suppressed by
+        // toast.error and would hide later REAL failures: surface the
+        // first non-cancelled failure instead (an all-cancelled import
+        // stays silent, as before).
+        const firstRealFailure = failures.find((f) => !(f instanceof CancelledError));
+        if (firstRealFailure !== undefined) {
+          toast.error(firstRealFailure, `Could not load ${plural(failures.length, 'entry')} from the file`);
+        }
       }
       const savedPresets = restoredPresets + partialPresets + rollbackFailedPresets;
       if (savedCount > 0 || savedAlbumsCount > 0 || savedPresets > 0) {
@@ -1152,7 +1188,13 @@ export const PlaylistsView: React.FC<{
         subtitle="Mix photos and wallpapers. Pick a playlist for each display in Displays."
         actions={
           <>
-            <button type="button" className="button" disabled={!playlistsLoaded || savingDraft || importingPlaylists || deletingPlaylist || exportingPlaylists} aria-busy={exportingPlaylists} onClick={() => void exportPlaylists()}>
+            <button type="button" ref={exportBtnRef} className="button" disabled={!playlistsLoaded || savingDraft || importingPlaylists || deletingPlaylist || exportingPlaylists} aria-busy={exportingPlaylists}
+              onFocus={() => { exportHadFocusRef.current = true; }}
+              onBlur={(event) => {
+                if (exportingRenderRef.current) return;
+                if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) exportHadFocusRef.current = false;
+              }}
+              onClick={() => void exportPlaylists()}>
               <Download size={14} /> Save playlists to a file
             </button>
             <button type="button" className="button" disabled={!playlistsLoaded || importingPlaylists || savingDraft || deletingPlaylist} aria-busy={importingPlaylists} onClick={() => fileRef.current?.click()}>

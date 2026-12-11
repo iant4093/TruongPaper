@@ -244,6 +244,12 @@ fn prefix_dos_device_stem(name: &str) -> String {
             '\u{2074}'..='\u{2079}' => char::from_digit(c as u32 - 0x2070, 10).unwrap_or(c),
             '\u{2084}'..='\u{2089}' => char::from_digit(c as u32 - 0x2080, 10).unwrap_or(c),
             '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+            // Windows filename normalization folds U+3002 (ideographic
+            // full stop) and U+FF61 (halfwidth ideographic full stop) to
+            // `.`, so `COM1。txt` names the COM1 device with a `.txt`
+            // extension just like `COM1.txt` — fold them here too or
+            // the stem split missed the device.
+            '\u{3002}' | '\u{FF61}' => '.',
             c => c,
         })
         .collect();

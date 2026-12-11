@@ -781,7 +781,13 @@ pub fn load_rgba_image(
     // (RGBA8 inputs convert in place) plus the shared WebP retained
     // allowance — over the meta-group cap maps to `u64::MAX`, so the
     // peak check rejects outright like the scene path.
-    let decoder = make_reader()?.into_decoder()?;
+    let mut decoder = make_reader()?.into_decoder()?;
+    // EXIF orientation (rotated phone JPEGs): captured here, under the same
+    // limits, and applied to the decoded image below — decoding without it
+    // left rotated photos sideways.
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
     let (w, h) = decoder.dimensions();
     if w > MAX_PHOTO_DECODE_DIMENSION || h > MAX_PHOTO_DECODE_DIMENSION {
         anyhow::bail!("photo {w}x{h} exceeds the {MAX_PHOTO_DECODE_DIMENSION}px side cap");
@@ -814,12 +820,14 @@ pub fn load_rgba_image(
             "photo {w}x{h} would peak at {peak_bytes} bytes (carrier + native {native_bpp}bpp + RGBA + WebP retained), over the {MAX_PHOTO_DECODE_ALLOC} byte cap"
         );
     }
-    let img = make_reader()?.decode()?;
-    let img = if needs_resize {
-        img.resize(max, max, image::imageops::FilterType::Triangle)
-    } else {
-        img
-    };
+    let mut img = make_reader()?.decode()?;
+    // Shrink first (square box: orientation only swaps the axes), then
+    // rotate/flip into display orientation so no second full-size buffer
+    // is allocated beyond the resize's own.
+    if needs_resize {
+        img = img.resize(max, max, image::imageops::FilterType::Triangle);
+    }
+    img.apply_orientation(orientation);
     let rgba = match img {
         image::DynamicImage::ImageRgba8(buf) => buf,
         other => other.to_rgba8(),

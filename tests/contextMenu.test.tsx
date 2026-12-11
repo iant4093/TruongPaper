@@ -681,7 +681,7 @@ describe('context menu', () => {
       await act(async () => { fireEvent.contextMenu(opener, { clientX: 10, clientY: 10 }); });
       const menuEl = screen.getByRole('menu');
       expect(menuEl).toBeTruthy();
-      expect(document.activeElement).toBe(menuEl);
+      expect(document.activeElement).toBe(opener);
       const newer = pushEscapeLayer();
       try {
         // Right-click INSIDE the open menu: reposition only (same
@@ -694,7 +694,7 @@ describe('context menu', () => {
         // and focus must NOT be restored underneath it.
         await act(async () => { fireEvent.keyDown(screen.getByRole('menu'), { key: 'Escape' }); });
         expect(screen.getByRole('menu'), 'newer layer owns Escape after reposition').toBeTruthy();
-        expect(document.activeElement).toBe(screen.getByRole('menu'));
+        expect(document.activeElement).toBe(opener);
       } finally {
         popEscapeLayer(newer);
       }

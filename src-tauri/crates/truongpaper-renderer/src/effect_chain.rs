@@ -195,6 +195,12 @@ pub struct FboDesc {
     /// Declared `unique`: a per-layer-instance accumulation buffer, not a
     /// shared scratch target (plumbed from [`EffectFboSpec::unique`]).
     pub unique: bool,
+    /// The declaring effect FBO spec for named FBOs (`None` for the
+    /// ping-pong buffers, whose size is the layer size): retained so a
+    /// live layer-size change can recompute this FBO's size exactly
+    /// (`scale`/`fit`/explicit dims) instead of guessing from the
+    /// baked size.
+    pub spec: Option<EffectFboSpec>,
 }
 
 /// One material pass of an effect.
@@ -553,6 +559,7 @@ impl EffectChainPlan {
                     clear: true,
                     uvs: None,
                     unique: false,
+                    spec: None,
                 },
                 FboDesc {
                     id: RenderTargetId::FboB,
@@ -562,6 +569,7 @@ impl EffectChainPlan {
                     clear: true,
                     uvs: None,
                     unique: false,
+                    spec: None,
                 },
             ],
             fbos: Vec::new(),
@@ -931,6 +939,7 @@ impl EffectChainPlan {
                     clear: fbo.clear,
                     uvs: fbo.uvs,
                     unique: fbo.unique,
+                    spec: Some(fbo.clone()),
                 });
             }
             let resolver = Resolver {
@@ -1318,6 +1327,23 @@ impl EffectChainPlan {
     /// Every FBO the plan uses (ping-pong first).
     pub fn all_fbos(&self) -> impl Iterator<Item = &FboDesc> {
         self.ping_pong.iter().chain(self.fbos.iter())
+    }
+
+    /// Re-bakes the plan at a new layer size (live `transform.size`
+    /// changes from keyframes/scripts/user bindings): ping-pong buffers
+    /// follow the layer size, named FBOs recompute through their
+    /// retained spec (`scale`/`fit`/explicit dims win per axis).
+    pub fn resize(&mut self, width: u32, height: u32) {
+        self.width = width.max(1);
+        self.height = height.max(1);
+        for desc in self.ping_pong.iter_mut().chain(self.fbos.iter_mut()) {
+            let (w, h) = match &desc.spec {
+                Some(spec) => fbo_size_for_spec(self.width, self.height, spec),
+                None => (self.width, self.height),
+            };
+            desc.width = w;
+            desc.height = h;
+        }
     }
 }
 

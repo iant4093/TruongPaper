@@ -35,6 +35,22 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
     get length() { return this.owner._namedLength(); }
     item(index: number) { return this.owner._namedItem(index) ?? null; }
   }
+  // Native Attr value write (round-26 fake fidelity): a real string-form
+  // setAttribute updates an attached Attr node's INTERNAL value without
+  // invoking the JS `value` setter. Routing the fake's native setters
+  // through `prevNode.value = …` dispatched through the preload's WRAPPED
+  // Attr.prototype setter, whose trap cleared the deferred play and masked
+  // a deleted media/source string-set wrap. Updating the backing store
+  // directly (FakeAttr._setValueNative) leaves the media/source wraps as
+  // the ONLY clearers on the string-set path. Plain-object nodes have no
+  // native slot and invoke no trap either way.
+  function nativeAttrValueSet(node: unknown, value: string) {
+    try {
+      const n = node as { _setValueNative?: (v: string) => void; value?: string };
+      if (typeof n._setValueNative === 'function') n._setValueNative(String(value));
+      else n.value = String(value);
+    } catch {}
+  }
   class Media extends EventTarget {
     paused = true;
     ended = false;
@@ -47,6 +63,41 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
     // Real element tagName: the playing fixture is a <video>, the idle
     // fixture is promoted to <audio> below (harness selector fidelity).
     tagName = 'VIDEO';
+    // Child list + descendant query + own animations (round-26): without
+    // these, track-time <source>-child discovery (element.querySelectorAll
+    // ('source') / element.children in wrapChildSourceAttrMaps) and the
+    // detached-park collection legs (el.getAnimations() /
+    // el.querySelectorAll('*') in collectAnimations; el.querySelectorAll
+    // ('svg') in collectSmilSvgs) were unreachable on the media fakes.
+    children: unknown[] = [];
+    animations: Array<{ id?: string; playState: string; playbackRate: number; pause(): void; play(): void }> = [];
+    getAnimations() { return this.animations; }
+    querySelectorAll(selector?: string) {
+      const descendants: unknown[] = [];
+      const seen = new Set<unknown>();
+      const walk = (node: unknown): void => {
+        if (!node || (typeof node !== 'object' && typeof node !== 'function') || seen.has(node)) return;
+        seen.add(node);
+        descendants.push(node);
+        try {
+          const kids = (node as { children?: unknown }).children;
+          if (Array.isArray(kids)) for (const kid of kids) walk(kid);
+        } catch {}
+      };
+      for (const child of this.children) walk(child);
+      if (typeof selector === 'string' && selector.includes('source')) {
+        return descendants.filter((el) => (el as { tagName?: unknown }).tagName === 'SOURCE' || (el as { localName?: unknown }).localName === 'source' || (el as { nodeName?: unknown }).nodeName === 'SOURCE');
+      }
+      if (typeof selector === 'string' && selector.includes('svg')) {
+        return descendants.filter((el) => String((el as { tagName?: unknown }).tagName ?? '').toLowerCase() === 'svg' || (el as { localName?: unknown }).localName === 'svg');
+      }
+      if (typeof selector === 'string' && (selector.includes('video') || selector.includes('audio'))) {
+        const wantVideo = selector.includes('video');
+        const wantAudio = selector.includes('audio');
+        return descendants.filter((el) => el instanceof Media && ((wantVideo && el.tagName === 'VIDEO') || (wantAudio && el.tagName === 'AUDIO')));
+      }
+      return descendants;
+    }
     private level = 1;
     private rateLevel = 1;
     get volume() { return this.level; }
@@ -93,7 +144,7 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
       // removeAttributeNode(old) throw after a string set, which no
       // browser does).
       const prevNode = this.attrNodes.get(key) as { value?: string } | undefined;
-      if (prevNode) { try { prevNode.value = String(value); } catch {} }
+      if (prevNode) nativeAttrValueSet(prevNode, value);
       this.attrs.set(key, String(value));
       if (key === 'src') this.srcLevel = String(value);
     }
@@ -248,13 +299,13 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
         // Foreign-ns string set also updates an attached (ns,local) node
         // in place (identity retained), still without reflecting.
         const prevNsNode = this.nsAttrNodes.get(`${ns}|${key}`) as { value?: string } | undefined;
-        if (prevNsNode) { try { prevNsNode.value = String(value); } catch {} }
+        if (prevNsNode) nativeAttrValueSet(prevNsNode, value);
         this.nsAttrs.set(`${ns}|${key}`, String(value));
         return;
       }
       // Null-ns setAttributeNS is setAttribute: update the node in place.
       const prevNode = this.attrNodes.get(key) as { value?: string } | undefined;
-      if (prevNode) { try { prevNode.value = String(value); } catch {} }
+      if (prevNode) nativeAttrValueSet(prevNode, value);
       this.attrs.set(key, String(value));
       if (key === 'src') this.srcLevel = String(value);
     }
@@ -494,6 +545,7 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
   }
   class FakeSvg extends FakeSVGSVGElement {
     tagName = 'svg';
+    localName = 'svg';
     children: unknown[] = [];
     constructor(initialTime = 0, initiallyPaused = false) {
       super();
@@ -524,6 +576,21 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
     querySelectorAll(selector?: string) {
       if (typeof selector === 'string' && selector.includes('iframe')) {
         return this.elements.filter((el) => (el as { tagName?: unknown }).tagName === 'IFRAME');
+      }
+      if (typeof selector === 'string' && selector.includes('source')) {
+        const out: unknown[] = [];
+        const seen = new Set<unknown>();
+        const walk = (node: unknown): void => {
+          if (!node || (typeof node !== 'object' && typeof node !== 'function') || seen.has(node)) return;
+          seen.add(node);
+          out.push(node);
+          try {
+            const kids = (node as { children?: unknown }).children;
+            if (Array.isArray(kids)) for (const kid of kids) walk(kid);
+          } catch {}
+        };
+        for (const el of this.elements) walk(el);
+        return out.filter((el) => (el as { tagName?: unknown }).tagName === 'SOURCE' || (el as { localName?: unknown }).localName === 'source');
       }
       if (typeof selector === 'string' && selector.includes('svg')) {
         return this.elements.filter((el) => el instanceof FakeSvg);
@@ -563,6 +630,9 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
     style = {} as Record<string, string>;
     children: unknown[] = [];
     querySelectorAll(selector?: string) {
+      if (typeof selector === 'string' && selector.includes('source')) {
+        return this.children.filter((el) => (el as { tagName?: unknown }).tagName === 'SOURCE' || (el as { localName?: unknown }).localName === 'source');
+      }
       if (typeof selector === 'string' && selector.includes('iframe')) {
         return this.children.filter((el) => (el as { tagName?: unknown }).tagName === 'IFRAME');
       }
@@ -592,6 +662,10 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
     ownerElement: unknown = null;
     private valueLevel: string;
     constructor(readonly name: string, value = '') { this.valueLevel = String(value); }
+    // Native-slot write bypassing the JS `value` setter (and therefore the
+    // preload's wrapped Attr.prototype trap): used by the fakes' native
+    // string-form setAttribute paths — see nativeAttrValueSet above.
+    _setValueNative(value: string) { this.valueLevel = String(value); }
     get value() { return this.valueLevel; }
     set value(value: string) {
       this.valueLevel = String(value);
@@ -616,6 +690,9 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
   // child's src swap / observer add-remove resets its parent media.
   class FakeSourceElement {
     parentNode: unknown = null;
+    tagName = 'SOURCE';
+    localName = 'source';
+    nodeName = 'SOURCE';
     private srcLevel = '';
     private attrs = new Map<string, string>();
     get src() { return this.srcLevel; }
@@ -627,7 +704,7 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
       // the same node stays associated with its new value, so a later
       // removeAttributeNode(old) succeeds.
       const prevNode = this.attrNodes.get(key) as { value?: string } | undefined;
-      if (prevNode) { try { prevNode.value = String(value); } catch {} }
+      if (prevNode) nativeAttrValueSet(prevNode, value);
       this.attrs.set(key, String(value));
       if (key === 'src') this.srcLevel = String(value);
     }
@@ -770,13 +847,13 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
         // Foreign-ns string set also updates an attached (ns,local) node
         // in place (identity retained), still without reflecting.
         const prevNsNode = this.nsAttrNodes.get(`${ns}|${key}`) as { value?: string } | undefined;
-        if (prevNsNode) { try { prevNsNode.value = String(value); } catch {} }
+        if (prevNsNode) nativeAttrValueSet(prevNsNode, value);
         this.nsAttrs.set(`${ns}|${key}`, String(value));
         return;
       }
       // Null-ns setAttributeNS is setAttribute: update the node in place.
       const prevNode = this.attrNodes.get(key) as { value?: string } | undefined;
-      if (prevNode) { try { prevNode.value = String(value); } catch {} }
+      if (prevNode) nativeAttrValueSet(prevNode, value);
       this.attrs.set(key, String(value));
       if (key === 'src') this.srcLevel = String(value);
     }
@@ -988,6 +1065,21 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
       if (typeof selector === 'string' && selector.includes('svg')) {
         return rootChildren.filter((el) => el instanceof FakeSvg);
       }
+      if (typeof selector === 'string' && selector.includes('source')) {
+        const out: unknown[] = [];
+        const seen = new Set<unknown>();
+        const walk = (node: unknown): void => {
+          if (!node || (typeof node !== 'object' && typeof node !== 'function') || seen.has(node)) return;
+          seen.add(node);
+          out.push(node);
+          try {
+            const kids = (node as { children?: unknown }).children;
+            if (Array.isArray(kids)) for (const kid of kids) walk(kid);
+          } catch {}
+        };
+        for (const el of rootChildren) walk(el);
+        return out.filter((el) => (el as { tagName?: unknown }).tagName === 'SOURCE' || (el as { localName?: unknown }).localName === 'source');
+      }
       if (typeof selector === 'string' && (selector.includes('video') || selector.includes('audio'))) {
         const wantVideo = selector.includes('video');
         const wantAudio = selector.includes('audio');
@@ -1029,6 +1121,25 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
     querySelectorAll: (selector?: string) => {
       if (typeof selector === 'string' && selector.includes('iframe')) return documentIframes;
       if (typeof selector === 'string' && selector.includes('svg')) return [...documentSvgs];
+      if (typeof selector === 'string' && selector.includes('source')) {
+        // Real <source> elements only (children of the media fixtures /
+        // rootChildren subtrees) — previously this fell through to the
+        // media pair, making the preload's document-wide source scan
+        // (wrapChildSourceAttrMaps) unreachable in this harness.
+        const out: unknown[] = [];
+        const seen = new Set<unknown>();
+        const walk = (node: unknown): void => {
+          if (!node || (typeof node !== 'object' && typeof node !== 'function') || seen.has(node)) return;
+          seen.add(node);
+          out.push(node);
+          try {
+            const kids = (node as { children?: unknown }).children;
+            if (Array.isArray(kids)) for (const kid of kids) walk(kid);
+          } catch {}
+        };
+        for (const el of [playing, idle, ...rootChildren]) walk(el);
+        return out.filter((el) => (el as { tagName?: unknown }).tagName === 'SOURCE' || (el as { localName?: unknown }).localName === 'source');
+      }
       if (typeof selector === 'string' && (selector.includes('video') || selector.includes('audio'))) {
         // Tag-respecting: a video-ONLY query returns only the <video>
         // fixture, audio-only only the <audio> one; the preload's combined
@@ -1277,7 +1388,16 @@ it('rIC NATIVE path (sandbox pair exposed): options forward verbatim, the platfo
   const entry2 = p.pendingIdle.get(handle2)!;
   entry2.cb(platformDeadline);
   expect(cb).toHaveBeenCalledTimes(1);
-  expect(seen[0].deadline).toBe(platformDeadline);
+  // Round-26: the platform deadline is WRAPPED onto the page clock, not
+  // delivered by identity — didTimeout passes through, timeRemaining
+  // counts down in page ms from the platform budget (7ms here), and
+  // timeStamp is page time (the delivery instant, as the platform
+  // deadline carries none; the fake clock sits at 0).
+  const deliveredDeadline = seen[0].deadline as { didTimeout: boolean; timeStamp: number; timeRemaining: () => number };
+  expect(seen[0].deadline).not.toBe(platformDeadline);
+  expect(deliveredDeadline.didTimeout).toBe(false);
+  expect(deliveredDeadline.timeStamp).toBe(0);
+  expect(deliveredDeadline.timeRemaining()).toBe(7);
   expect(seen[0].receiver).toBe(win);
   // Cancel the first: the NATIVE cancel receives its native handle, and
   // a stale native delivery afterwards never reaches the page callback.
@@ -1397,7 +1517,12 @@ it('rIC pause-freeze-thaw (native): pause cancels the native handle, stale nativ
   const platformDeadline = { didTimeout: false, timeRemaining: () => 3 };
   entry2.cb(platformDeadline);
   expect(cb).toHaveBeenCalledTimes(1);
-  expect(cb.mock.calls[0][0]).toBe(platformDeadline);
+  // Wrapped onto the page clock (round-26), not delivered by identity:
+  // didTimeout/timeRemaining pass through (3ms page budget at delivery).
+  const delivered = cb.mock.calls[0][0] as { didTimeout: boolean; timeStamp: number; timeRemaining: () => number };
+  expect(cb.mock.calls[0][0]).not.toBe(platformDeadline);
+  expect(delivered.didTimeout).toBe(false);
+  expect(delivered.timeRemaining()).toBe(3);
 });
 
 it('non-function callbacks: rAF delegates to the native (TypeError propagates, nothing queued); rIC throws its own TypeError without a native pair and delegates with one', () => {
@@ -5710,4 +5835,240 @@ it('round-25: toggleAttribute + NamedNodeMap resource resets (media and <source>
   expect(playing.src).toBe('map-detached.mp4');
   reinsert();
   expect(playing.paused).toBe(true); // NOT played
+});
+
+it('round-26: <source> OWN attributes-map resets clear the PARENT deferred play (track-time child discovery via children + querySelectorAll)', async () => {
+  const p = page();
+  const { win, idle, playing } = p;
+  const source = new p.FakeSourceElement();
+  source.parentNode = idle;
+  idle.children.push(source);
+  // Discovery fidelity: the media fake's own 'source' query AND the
+  // document-wide 'source' scan (previously returning the media pair)
+  // both surface the real <source> child, so wrapChildSourceAttrMaps at
+  // track time can wrap source.attributes.
+  expect(idle.querySelectorAll('source')).toEqual([source]);
+  expect(p.document.querySelectorAll('source')).toEqual([source]);
+  // Leg A — source.attributes.setNamedItem(src node) while paused: the
+  // map wrap (installed at track time via the child discovery above)
+  // clears the PARENT's deferred play; the thaw must not replay it.
+  win.__truongpaper_set_paused(true);
+  await idle.play();
+  await playing.play();
+  source.attributes.setNamedItem(new p.FakeAttr('src', 'source-map.mp4'));
+  expect(source.src).toBe('source-map.mp4');
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(true); // NOT replayed
+  expect(playing.paused).toBe(false); // control replayed
+  // Leg B — source.attributes.removeNamedItem('src') while paused.
+  win.__truongpaper_set_paused(true);
+  await idle.play();
+  await playing.play();
+  source.attributes.removeNamedItem('src');
+  expect(source.src).toBe('');
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(true); // NOT replayed
+  expect(playing.paused).toBe(false); // control replayed
+  // Leg C — source.attributes.setNamedItemNS(null, src node) while paused.
+  win.__truongpaper_set_paused(true);
+  await idle.play();
+  await playing.play();
+  source.attributes.setNamedItemNS(null, new p.FakeAttr('src', 'source-map-ns.mp4'));
+  expect(source.src).toBe('source-map-ns.mp4');
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(true); // NOT replayed
+  expect(playing.paused).toBe(false); // control replayed
+  // Leg D — source.attributes.removeNamedItemNS(null, 'src') while paused.
+  win.__truongpaper_set_paused(true);
+  await idle.play();
+  source.attributes.removeNamedItemNS(null, 'src');
+  expect(source.src).toBe('');
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(true); // NOT replayed
+  // Leg E — an unrelated source map mutation is NOT a resource reset.
+  win.__truongpaper_set_paused(true);
+  await idle.play();
+  source.attributes.setNamedItem(new p.FakeAttr('poster', 'source-poster.png'));
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(false); // replayed
+  // Leg F — detached+unpaused: a source map reset withdraws the parent's
+  // detached-resume park (reinsertion must not play).
+  const source2 = new p.FakeSourceElement();
+  source2.parentNode = playing;
+  playing.children.push(source2);
+  const observer = p.mutationObservers[0];
+  const fireRecords = (records: unknown[]) => observer.cb(records as never);
+  await playing.play();
+  expect(playing.paused).toBe(false);
+  win.__truongpaper_set_paused(true);
+  expect(playing.paused).toBe(true);
+  playing.isConnected = false;
+  fireRecords([{ target: p.root, removedNodes: [playing], addedNodes: [] }]);
+  win.__truongpaper_set_paused(false);
+  expect(playing.paused).toBe(true); // park kept through thaw
+  source2.attributes.setNamedItem(new p.FakeAttr('src', 'source-map-detached.mp4'));
+  expect(source2.src).toBe('source-map-detached.mp4');
+  playing.isConnected = true;
+  fireRecords([{ target: p.root, addedNodes: [playing], removedNodes: [] }]);
+  expect(playing.paused).toBe(true); // NOT played: park withdrawn by the source map reset
+});
+
+it('round-26: detached-parked media animations (own via getAnimations, descendant via querySelectorAll) are rate-synced/paused/resumed; a detached SMIL descendant is paused and rate-stepped', async () => {
+  const p = page();
+  const { win, playing } = p;
+  const observer = p.mutationObservers[0];
+  const fireRecords = (records: unknown[]) => observer.cb(records as never);
+  // Park `playing` as a detached-resume (removed while host-paused, park
+  // kept through the thaw) so collectAnimations/collectSmilSvgs must
+  // reach it through their detached-park legs — document.getAnimations()
+  // and the document 'svg' query never see this subtree (the svg is NOT
+  // pushed to documentSvgs).
+  await playing.play();
+  win.__truongpaper_set_paused(true);
+  playing.isConnected = false;
+  fireRecords([{ target: p.root, removedNodes: [playing], addedNodes: [] }]);
+  win.__truongpaper_set_paused(false);
+  expect(playing.paused).toBe(true); // park kept through thaw
+  const ownAnim = {
+    id: 'detached-own-anim',
+    playState: 'running',
+    playbackRate: 1,
+    pause() { this.playState = 'paused'; },
+    play() { this.playState = 'running'; },
+  };
+  playing.animations.push(ownAnim);
+  const descAnim = {
+    id: 'detached-desc-anim',
+    playState: 'running',
+    playbackRate: 1,
+    pause() { this.playState = 'paused'; },
+    play() { this.playState = 'running'; },
+  };
+  const svg = p.makeSvg(3);
+  const wrapper = {
+    tagName: 'DIV',
+    children: [svg, { tagName: 'SPAN', children: [] as unknown[], getAnimations: () => [descAnim] }],
+    getAnimations: () => [],
+  };
+  playing.children.push(wrapper);
+  // Rate sync reaches BOTH the parked element's own animations
+  // (el.getAnimations()) and its descendants' (el.querySelectorAll('*')).
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 });
+  expect(ownAnim.playbackRate).toBe(2);
+  expect(descAnim.playbackRate).toBe(2);
+  expect(p.animation.playbackRate).toBe(2); // document control
+  // Host pause freezes detached animations + the detached SMIL descendant.
+  win.__truongpaper_set_paused(true);
+  expect(ownAnim.playState).toBe('paused');
+  expect(descAnim.playState).toBe('paused');
+  expect(svg.pauseCalls).toBe(1);
+  expect(svg.animationsPaused()).toBe(true);
+  // Thaw resumes them (SMIL at its captured time).
+  win.__truongpaper_set_paused(false);
+  expect(ownAnim.playState).toBe('running');
+  expect(descAnim.playState).toBe('running');
+  expect(svg.setTimeCalls).toEqual([3]);
+  expect(svg.unpauseCalls).toBe(1);
+  // SMIL rate stepper (rate still 2): baseline frame records, next steps
+  // the detached descendant by dt*(rate-1) = 0.5.
+  p.frame(1000);
+  expect(svg.setTimeCalls).toEqual([3]); // baseline: no step yet
+  p.frame(1500);
+  expect(svg.setTimeCalls.at(-1)).toBeCloseTo(3.5, 10);
+});
+
+it('round-26: map-wrap install sites — pauseMedia (sweep-only, never play()-tracked) and dropRemovedMediaNodes (removed while paused/playing)', async () => {
+  // Leg A (pauseMedia site): `idle` is natively playing WITHOUT ever
+  // going through the wrapped play()/trackMedia, so its OWN attributes
+  // map is unwrapped until the host-pause document sweep's pauseMedia
+  // installs the wrap. A map-form src reset while paused must then
+  // discard its sweep-recorded deferred play.
+  const p = page();
+  const { win, idle, playing } = p;
+  idle.paused = false; // native playing state, no play() call, no tracking
+  await playing.play(); // control: properly play()-tracked
+  win.__truongpaper_set_paused(true); // sweep pauseMedia(idle) records intent + wraps its map
+  expect(idle.paused).toBe(true);
+  idle.attributes.setNamedItem(new p.FakeAttr('src', 'sweep-map.mp4'));
+  expect(idle.src).toBe('sweep-map.mp4');
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(true); // NOT replayed: only the pauseMedia-installed map wrap could clear
+  expect(playing.paused).toBe(false); // control replayed
+
+  // Leg B (dropRemovedMediaNodes site): a never-tracked, natively-playing
+  // element removed from the document parks was-playing AND gets its map
+  // wrapped by the removal leg. A map reset while detached withdraws the
+  // park; the control twin (same removal, no reset) replays on reinsert.
+  const q = page();
+  const qObserver = q.mutationObservers[0];
+  const qFire = (records: unknown[]) => qObserver.cb(records as never);
+  // Control — removal park restored on reinsertion plays.
+  q.playing.paused = false;
+  q.playing.isConnected = false;
+  qFire([{ target: q.root, removedNodes: [q.playing], addedNodes: [] }]);
+  q.playing.paused = true; // fixture: make the replay observable
+  q.playing.isConnected = true;
+  qFire([{ target: q.root, addedNodes: [q.playing], removedNodes: [] }]);
+  expect(q.playing.paused).toBe(false); // replayed via the detached-playing park
+  // Subject — same removal, then a map-form src reset while detached.
+  q.idle.paused = false;
+  q.idle.isConnected = false;
+  qFire([{ target: q.root, removedNodes: [q.idle], addedNodes: [] }]);
+  q.idle.attributes.setNamedItem(new q.FakeAttr('src', 'removed-map.mp4'));
+  expect(q.idle.src).toBe('removed-map.mp4');
+  q.idle.paused = true; // fixture: make any replay observable
+  q.idle.isConnected = true;
+  qFire([{ target: q.root, addedNodes: [q.idle], removedNodes: [] }]);
+  expect(q.idle.paused).toBe(true); // NOT played: park withdrawn by the dropRemoved-installed map wrap
+});
+
+it('round-26: string-form setAttribute updates the attached Attr node WITHOUT its JS setter, so only the media/source string-set wraps clear', async () => {
+  const p = page();
+  const { win, idle, playing } = p;
+  // Media leg: attach a src Attr node for real, defer a play, then a
+  // STRING-form set. The fake's native setter updates the node's backing
+  // store directly (no Attr.prototype setter dispatch), so if the
+  // media-prototype setAttribute wrap were deleted nothing would clear
+  // the deferred play and the thaw would replay.
+  const mediaAttr = new p.FakeAttr('src', 'media-old.mp4');
+  idle.setAttributeNode(mediaAttr);
+  expect(mediaAttr.ownerElement).toBe(idle);
+  win.__truongpaper_set_paused(true);
+  await idle.play();
+  await playing.play();
+  idle.setAttribute('src', 'media-string.mp4');
+  expect(idle.src).toBe('media-string.mp4');
+  expect(mediaAttr.value).toBe('media-string.mp4'); // same node, updated in place
+  expect(idle.attributes.getNamedItem('src')).toBe(mediaAttr);
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(true); // NOT replayed
+  expect(playing.paused).toBe(false); // control replayed
+  // <source> leg: same shape on the source element — only the
+  // source-prototype setAttribute wrap can clear the parent here.
+  const source = new p.FakeSourceElement();
+  source.parentNode = idle;
+  const sourceAttr = new p.FakeAttr('src', 'source-old.mp4');
+  source.setAttributeNode(sourceAttr);
+  expect(sourceAttr.ownerElement).toBe(source);
+  win.__truongpaper_set_paused(true);
+  await idle.play();
+  await playing.play();
+  source.setAttribute('src', 'source-string.mp4');
+  expect(source.src).toBe('source-string.mp4');
+  expect(sourceAttr.value).toBe('source-string.mp4');
+  expect(source.attributes.getNamedItem('src')).toBe(sourceAttr);
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(true); // NOT replayed
+  expect(playing.paused).toBe(false); // control replayed
+  // Media NS leg (null namespace = default): setAttributeNS string form
+  // likewise bypasses the Attr setter; only the media NS wrap clears.
+  win.__truongpaper_set_paused(true);
+  await idle.play();
+  await playing.play();
+  idle.setAttributeNS(null, 'src', 'media-ns-string.mp4');
+  expect(idle.src).toBe('media-ns-string.mp4');
+  expect(mediaAttr.value).toBe('media-ns-string.mp4');
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(true); // NOT replayed
+  expect(playing.paused).toBe(false); // control replayed
 });

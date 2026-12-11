@@ -97,6 +97,16 @@ fn remove_cached_photo_files_retry(path: &Path) -> bool {
     }
 }
 
+/// Whether `path` may be deleted as a cached photo: it must be a direct
+/// child of the no-follow-walked cache root (the same confinement the
+/// camera-settings sweep applies before its deletes). A stored path that
+/// escapes the root (`../` rel paths, a swapped-in symlink) must never be
+/// deleted on the strength of the DB row alone — callers treat `false`
+/// exactly like a removal failure (row restored/kept, retried later).
+fn confined_photo_delete(path: &Path, app_data_dir: &Path) -> bool {
+    crate::photo_caption::is_confined_cache_path(path, &crate::data_dir::photos_root(app_data_dir))
+}
+
 #[derive(Clone)]
 pub struct PhotoServiceState {
     pub db: Arc<Mutex<Connection>>,
@@ -271,8 +281,8 @@ impl PhotoServiceState {
         if let Some(state) = app.try_state::<AppState>() {
             state.host.wake();
         }
-        let source = if let Some(state) = app.try_state::<AppState>() {
-            let (source, _installed_transition) = set_photo_host_source(&state, monitor_id)?;
+        let (source, installed_transition) = if let Some(state) = app.try_state::<AppState>() {
+            let (source, installed_transition) = set_photo_host_source(&state, monitor_id)?;
             set_host_caption(app, &state, item);
             let path = PathBuf::from(&item.file_path);
             crate::commands::updater::ensure_not_updater_shutdown()?;
@@ -283,17 +293,23 @@ impl PhotoServiceState {
             // Install-time seq bump (round-9): closes the refresh stable-pair
             // window across `set_photo` (hosts agent's `photo_installed`).
             crate::accent::photo_installed(app, monitor_id, &path_keep, decoded_keep.as_deref());
-            source
+            (source, Some(installed_transition))
         } else {
-            WallpaperSource::PhotoApi
+            (WallpaperSource::PhotoApi, None)
         };
+        // Report the transition actually installed with the source (a
+        // playlist's own transition when the persisted source is a playlist),
+        // not the global setting: `set_photo_host_source` already resolved
+        // it, and the global snapshot would misreport playlist shows.
         let _ = app.emit(
             EVENT_WALLPAPER_CHANGED,
             WallpaperChangedPayload {
                 monitor_id,
                 source: &source,
                 current_item: Some(item),
-                transition_used: self.transition_used(),
+                transition_used: installed_transition
+                    .map(|transition| transition.as_str())
+                    .unwrap_or_else(|| self.transition_used()),
             },
         );
         Ok(())
@@ -760,7 +776,7 @@ fn unshow_photo(
     if !shown_here && !shown_on_routed_elsewhere {
         return;
     }
-    let restored_source = match previous {
+    let (restored_source, installed_transition) = match previous {
         Some(prev) => {
             host.set_source(
                 monitor_id,
@@ -796,7 +812,12 @@ fn unshow_photo(
                     );
                 }
             }
-            prev.source.clone()
+            // The restored source's own transition (a playlist's own effect
+            // when the previous source is a playlist), matching the
+            // transition_secs restored just above — not the caller's global
+            // snapshot, which misreports playlist restores.
+            let installed = crate::commands::monitor::transition_for(&state, &prev.source).0;
+            (prev.source.clone(), Some(installed))
         }
         None => {
             // Restore the host source fields too: `show_prepared` installed the
@@ -806,11 +827,11 @@ fn unshow_photo(
             // back to the previous one. `set_photo_host_source` re-reads the DB
             // source (callers roll the DB back before unshowing) and re-installs
             // it on the routed entry with the photo defaults.
-            let restored = set_photo_host_source(&state, monitor_id)
-                .map(|(source, _transition)| source)
-                .unwrap_or(WallpaperSource::PhotoApi);
+            let (restored, installed) = set_photo_host_source(&state, monitor_id)
+                .map(|(source, transition)| (source, Some(transition)))
+                .unwrap_or((WallpaperSource::PhotoApi, None));
             install_unshow_fallback_runtime(host, monitor_id, &routed_at_check, &restored);
-            restored
+            (restored, installed)
         }
     };
     crate::accent::refresh(app);
@@ -853,7 +874,12 @@ fn unshow_photo(
             monitor_id,
             source: &restored_source,
             current_item: restored_item.as_ref(),
-            transition_used,
+            // The transition installed with the restored source (see the
+            // match above); the caller's entry-time global snapshot is only
+            // the fallback when no source could be re-installed.
+            transition_used: installed_transition
+                .map(|transition| transition.as_str())
+                .unwrap_or(transition_used),
         },
     );
     // The unshow installs on the routed entry (span source in span mode), so the
@@ -910,8 +936,19 @@ async fn drop_undecodable_photo(state: &PhotoServiceState, item: &PhotoItem) {
     match evicted {
         Ok(path) => {
             let check_path = path.clone();
-            let removed =
-                tokio::task::spawn_blocking(move || remove_cached_photo_files_retry(&path)).await;
+            // Confinement gate (mirroring the camera-settings sweep): a path
+            // outside the cache root is never deleted; it reads as a removal
+            // failure below, so the evicted row is restored instead.
+            let removed = if confined_photo_delete(&path, &state.app_data_dir) {
+                tokio::task::spawn_blocking(move || remove_cached_photo_files_retry(&path)).await
+            } else {
+                tracing::warn!(
+                    "undecodable photo file {} is outside the photo cache; \
+                     skipping its deletion and restoring its cache row",
+                    path.display()
+                );
+                Ok(false)
+            };
             // `Ok(false)` is a removal failure too: the final may be gone
             // while a preview/kept sibling survives, which the final-only
             // `exists()` check cannot see. Checking the returned bool (not
@@ -2361,10 +2398,28 @@ fn show_photos_on_empty_displays(app: &AppHandle) {
     }
 }
 
+/// Total refill attempts one empty-display episode may make (20 s doubling
+/// to 5 min ≈ the documented ~25 min): bound across every reschedule of the
+/// episode, so a display that stays empty stops being retried instead of
+/// looping forever at a fresh 20 s backoff.
+const MAX_EMPTY_DISPLAY_RETRY_ATTEMPTS: u32 = 8;
+
 /// A photo display was left empty because nothing could be downloaded: keep trying in the
 /// background (20 s, then up to every 5 min, for about 25 min), so photos appear once the
 /// network is up. One retry task at a time.
 pub(crate) fn retry_empty_displays_later(app: &AppHandle) {
+    retry_empty_displays_with_budget(app, 0, std::time::Duration::from_secs(20));
+}
+
+/// [`retry_empty_displays_later`] carrying the episode's spent attempt count
+/// and next backoff across the post-loop reschedule below: both used to
+/// reset unconditionally (fresh counter, 20 s), so the documented bounded
+/// retry repeated indefinitely while any display stayed empty.
+fn retry_empty_displays_with_budget(
+    app: &AppHandle,
+    attempts_used: u32,
+    wait: std::time::Duration,
+) {
     static RUNNING: AtomicBool = AtomicBool::new(false);
     static RUN_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if RUNNING.swap(true, Ordering::AcqRel) {
@@ -2386,10 +2441,12 @@ pub(crate) fn retry_empty_displays_later(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let _guard = RetryGuard(token);
-        let mut wait = std::time::Duration::from_secs(20);
-        for _ in 0..8 {
+        let mut attempts_used = attempts_used;
+        let mut wait = wait;
+        while attempts_used < MAX_EMPTY_DISPLAY_RETRY_ATTEMPTS {
             tokio::time::sleep(wait).await;
             wait = (wait * 2).min(std::time::Duration::from_secs(300));
+            attempts_used += 1;
             if empty_photo_displays(&app).is_empty() {
                 break;
             }
@@ -2403,12 +2460,15 @@ pub(crate) fn retry_empty_displays_later(app: &AppHandle) {
         // window (after the loop's last empty check, while RUNNING was still ours)
         // would otherwise have its `retry_empty_displays_later` call swallowed by the
         // still-set flag and never retried. Clear first, then reschedule if any
-        // display is still empty; a racing new caller either wins the flag (its task
-        // handles it and ours no-ops) or sees ours.
+        // display is still empty and the episode's attempt budget is not spent;
+        // a racing new caller either wins the flag (its task handles it and ours
+        // no-ops) or sees ours.
         if RUN_TOKEN.load(Ordering::Acquire) == token {
             RUNNING.store(false, Ordering::Release);
-            if !empty_photo_displays(&app).is_empty() {
-                retry_empty_displays_later(&app);
+            if attempts_used < MAX_EMPTY_DISPLAY_RETRY_ATTEMPTS
+                && !empty_photo_displays(&app).is_empty()
+            {
+                retry_empty_displays_with_budget(&app, attempts_used, wait);
             }
         }
     });
@@ -2527,6 +2587,10 @@ pub async fn photo_add_album(
     };
     let mut image_count = catalog_entry.as_ref().map(|c| c.image_count);
     let mut added_at = now_ms();
+    // Whether this add changes the enabled album set (a brand-new album, or
+    // a re-enabled one): only then may a stale quiet-filter verdict be
+    // lifted below, exactly like `photo_toggle_album`'s refill.
+    let mut enabled_set_changed = true;
 
     {
         let conn = state.db.lock();
@@ -2542,6 +2606,7 @@ pub async fn photo_add_album(
         let existing_rows = list_saved_albums(&conn).unwrap_or_default();
         let existing = preservation_album_row(&existing_rows, &slug);
         if let Some(existing) = &existing {
+            enabled_set_changed = !existing.is_enabled;
             if catalog_entry.is_none() {
                 if explicit_title.is_none() && !existing.title.trim().is_empty() {
                     title = existing.title.clone();
@@ -2611,6 +2676,14 @@ pub async fn photo_add_album(
     }
 
     state.emit_status(&app);
+
+    // Re-adding/enabling an album changes the enabled filter set: clear any
+    // quiet (nothing-new) verdict and refill now, like `photo_toggle_album`
+    // — otherwise a filter exhausted before the re-add keeps suppressing
+    // downloads for up to the 6 h quiet period.
+    if enabled_set_changed {
+        let _ = photo_trigger_refill(app, state).await;
+    }
 
     Ok(SavedAlbum {
         album_slug: slug,
@@ -2708,12 +2781,25 @@ pub async fn photo_remove_album(
     state: State<'_, PhotoServiceState>,
     album_slug: String,
 ) -> Result<(), String> {
-    {
+    let was_enabled = {
         let conn = state.db.lock();
         let slug = resolve_stored_album_slug(&conn, &album_slug)?;
+        let was_enabled = list_saved_albums(&conn)
+            .map_err(e)?
+            .iter()
+            .find(|row| row.album_slug == slug)
+            .is_some_and(|row| row.is_enabled);
         remove_saved_album(&conn, &slug).map_err(e)?;
-    }
+        was_enabled
+    };
     state.emit_status(&app);
+    // Removing an enabled album changes the enabled filter set: clear any
+    // quiet (nothing-new) verdict and refill now, like `photo_toggle_album`
+    // — a later re-add must not inherit the stale exhausted-filter verdict
+    // (and suppress downloads for up to the 6 h quiet period).
+    if was_enabled {
+        let _ = photo_trigger_refill(app, state).await;
+    }
     Ok(())
 }
 
@@ -3106,8 +3192,20 @@ pub async fn photo_blacklist_and_skip(
     let blacklisted_path = file_to_delete.clone();
     if let Some(path) = file_to_delete {
         let check_path = path.clone();
-        let removed =
-            tokio::task::spawn_blocking(move || remove_cached_photo_files_retry(&path)).await;
+        // Confinement gate (mirroring the camera-settings sweep): a path
+        // outside the cache root is never deleted; it reads as a removal
+        // failure below, so the cache row is restored (the blacklist row
+        // itself still applies either way).
+        let removed = if confined_photo_delete(&path, &state.app_data_dir) {
+            tokio::task::spawn_blocking(move || remove_cached_photo_files_retry(&path)).await
+        } else {
+            tracing::warn!(
+                "photo_blacklist_and_skip: file {} is outside the photo cache; \
+                 skipping its deletion",
+                path.display()
+            );
+            Ok(false)
+        };
         // `Ok(false)` (final gone, preview/kept sibling surviving) is a
         // failure the final-only `exists()` check cannot see — gate on the
         // removal result so the sibling stays accounted for and retryable.
@@ -3280,6 +3378,31 @@ pub async fn photo_blacklist_and_skip(
                         // color. Without it, a queued broadcast from the
                         // blacklisted photo could land after the clear.
                         crate::accent::photo_installed(&app, &mid, Path::new(""), None);
+                        // Tell listeners the blacklisted photo is gone: the
+                        // clear installed `Photo { path: None }` but emitted
+                        // nothing (unlike `unshow_photo`), so the frontend
+                        // kept showing the blacklisted photo as current until
+                        // an unrelated changed event repainted it. The source
+                        // reported is the drawn entry's, with its transition.
+                        let drawn_source = app_state
+                            .host
+                            .monitor(&app_state.host.routed_entry_id(&mid))
+                            .map(|rt| rt.source)
+                            .unwrap_or(WallpaperSource::PhotoApi);
+                        let _ = app.emit(
+                            EVENT_WALLPAPER_CHANGED,
+                            WallpaperChangedPayload::<PhotoItem> {
+                                monitor_id: &mid,
+                                source: &drawn_source,
+                                current_item: None,
+                                transition_used: crate::commands::monitor::transition_for(
+                                    &app_state,
+                                    &drawn_source,
+                                )
+                                .0
+                                .as_str(),
+                            },
+                        );
                         retry_empty_displays_later(&app);
                     }
                     settled = true;
@@ -3407,8 +3530,19 @@ pub async fn photo_clear_cache(
             continue;
         }
         let path = full_path.clone();
-        let removed =
-            tokio::task::spawn_blocking(move || remove_cached_photo_files_retry(&path)).await;
+        // Confinement gate (mirroring the camera-settings sweep): a path
+        // outside the cache root is never deleted; it reads as a removal
+        // failure below, so the claimed row is restored and retried later.
+        let removed = if confined_photo_delete(&path, &state.app_data_dir) {
+            tokio::task::spawn_blocking(move || remove_cached_photo_files_retry(&path)).await
+        } else {
+            tracing::warn!(
+                "photo_clear_cache: file {} is outside the photo cache; \
+                 skipping its deletion",
+                path.display()
+            );
+            Ok(false)
+        };
         // `Ok(false)` means a preview/kept sibling survived even though the
         // final is gone — the final-only `exists()` check cannot see it, so
         // gate on the removal result too. Without this the sibling is

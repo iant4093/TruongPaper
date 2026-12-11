@@ -377,6 +377,27 @@ impl MonitorRuntime {
     pub fn should_render(&self) -> bool {
         !self.user_paused && !self.policy.is_paused()
     }
+
+    /// Whether this entry's *live* (landed) runtime is `wallpaper_id` (the
+    /// `monitors_showing` semantics): keyed on the landed stamp
+    /// `runtime_wallpaper_id`, not the pending `wallpaper_id`, which a paired
+    /// `set_source` overwrites before its runtime lands. During that window the
+    /// monitor still shows the old runtime, so a live update for the old
+    /// wallpaper must land here and an update for the incoming wallpaper must
+    /// not be applied to it. The pending `wallpaper_id` is only consulted when
+    /// no runtime has landed at all (`active` still `None` and no stamp): a
+    /// first apply still in flight (or a `set_source`-only entry) has no landed
+    /// identity to key on. A landed runtime whose wallpaper has no id (a photo:
+    /// stamp `None`, `active` Photo) is not matched by any id.
+    fn shows_wallpaper_live(&self, wallpaper_id: &str) -> bool {
+        match &self.runtime_wallpaper_id {
+            Some(landed) => landed == wallpaper_id,
+            None => {
+                matches!(self.active, ActiveRuntime::None)
+                    && self.wallpaper_id.as_deref() == Some(wallpaper_id)
+            }
+        }
+    }
 }
 
 /// The span-source fields a routed write installs or finds: everything the restore guard
@@ -429,6 +450,26 @@ impl SpanSourceSnapshot {
             && self.generation == other.generation
             && self.active == other.active
             && adjustments_equal(&self.adjustments, &other.adjustments)
+    }
+
+    /// Whether this snapshot describes a photo draw by its source fields: a Photo API
+    /// source, or a Playlist source whose pending item is a photo draw (identified by
+    /// the photo fields `set_source` installed for it: `wallpaper_id` is `None`, where
+    /// a workshop item's is `Some`). The snapshot's `active` is deliberately not read:
+    /// a pending snapshot captured during the `set_source` -> landing window still
+    /// carries the *previous* runtime there, so a pending scene write on a photo
+    /// source (active still Photo) must not classify as a photo draw.
+    fn is_photo_draw(&self) -> bool {
+        self.source == WallpaperSource::PhotoApi
+            || (matches!(self.source, WallpaperSource::Playlist { .. })
+                && self.wallpaper_id.is_none())
+    }
+
+    /// Whether this snapshot is a photo snapshot (live or pending): a photo draw by
+    /// its source fields (see [`Self::is_photo_draw`]), or a snapshot whose landed
+    /// runtime is a photo.
+    fn is_photo_snapshot(&self) -> bool {
+        self.is_photo_draw() || matches!(self.active, ActiveRuntime::Photo { .. })
     }
 }
 
@@ -1155,25 +1196,29 @@ impl WallpaperHost {
         // lands per-display, `replace_runtime` restores the stash. (The
         // renderer/`routed_entry_id` pin checks are about installed
         // attribution and are unchanged.)
-        // A missing source entry is eligible only while the source is
-        // (still) connected: once `retain_monitors` has pruned a removed
-        // display, routing an apply onto it would resurrect a phantom
-        // entry for a monitor that no longer exists (the renderer draws
-        // from the *geoms* span source, so the apply would land nowhere
-        // visible). The connected set is primed at renderer setup (see
+        // The source is eligible only while (still) connected, entry or not:
+        // once `retain_monitors` has pruned a removed display, routing an
+        // apply onto it would resurrect a phantom entry for a monitor that
+        // no longer exists (the renderer draws from the *geoms* span source,
+        // so the apply would land nowhere visible) — and a later mutator
+        // recreating an entry for the disconnected source must not make it
+        // eligible again. Same connected check `routed_entry_id` performs.
+        // The connected set is primed at renderer setup (see
         // `desktop_host::run_renderer`); an empty set means retain has
-        // never run, in which case connected-entry-less eligibility is
-        // kept (unit tests, pre-priming applies).
-        let source_eligible = match monitors.get(source) {
+        // never run, in which case eligibility is kept (unit tests,
+        // pre-priming applies).
+        let source_connected = {
+            let connected = self.connected_monitors.lock();
+            connected.is_empty() || connected.iter().any(|id| id == source)
+        };
+        let entry_eligible = match monitors.get(source) {
             Some(rt) => !matches!(
                 rt.active,
                 ActiveRuntime::Webview { .. } | ActiveRuntime::Application { .. }
             ),
-            None => {
-                let connected = self.connected_monitors.lock();
-                connected.is_empty() || connected.iter().any(|id| id == source)
-            }
+            None => true,
         };
+        let source_eligible = source_connected && entry_eligible;
         if source_eligible {
             source.to_string()
         } else {
@@ -1456,17 +1501,32 @@ impl WallpaperHost {
             let Some(&(from_fit, to_fit, transition, fit_mode)) = new_fit.get(&key.0) else {
                 continue;
             };
+            // Generation/active equality alone does not make `previous` a photo
+            // snapshot: a pending photo routed onto a scene-showing span source
+            // has exactly that pairing (the routed `set_source` changed the
+            // source fields, not generation/active), and rewriting the scene
+            // `previous` would install the photo defaults on the live scene
+            // when the stash later restores. Only a photo-sourced `previous`
+            // (see `SpanSourceSnapshot::is_photo_snapshot`) takes the globals.
             let previous_qualifies = entry.previous.as_ref().is_some_and(|previous| {
                 previous.generation == entry.written.generation
                     && previous.active == entry.written.active
+                    && previous.is_photo_snapshot()
             });
             // The fit/transition globals on the `written` snapshot too: for a
             // predecessor this is the refresh its restore guard needs (see above);
             // for the standing entry it is already the new fit (idempotent).
-            entry.written.uniforms.from_fit_mode = from_fit;
-            entry.written.uniforms.to_fit_mode = to_fit;
-            entry.written.uniforms.transition_mode = transition;
-            entry.written.adjustments.fit_mode = fit_mode;
+            // Only a photo-sourced `written` takes them: a cascade predecessor
+            // whose `written` is the scene snapshot a pending photo's `previous`
+            // points at must keep the scene's own fit, or its restore guard
+            // (compared against the restored scene fields) strands and the
+            // scene lands under the photo defaults.
+            if entry.written.is_photo_snapshot() {
+                entry.written.uniforms.from_fit_mode = from_fit;
+                entry.written.uniforms.to_fit_mode = to_fit;
+                entry.written.uniforms.transition_mode = transition;
+                entry.written.adjustments.fit_mode = fit_mode;
+            }
             if let Some(previous) = &mut entry.previous {
                 if previous_qualifies {
                     previous.uniforms.from_fit_mode = from_fit;
@@ -2151,7 +2211,13 @@ impl WallpaperHost {
         let mut monitors = self.monitors.lock();
         let mut affected = Vec::new();
         for (id, rt) in monitors.iter_mut() {
-            if rt.wallpaper_id.as_deref() == Some(wallpaper_id) {
+            // Landed stamp, as in `monitors_showing` (see
+            // `MonitorRuntime::shows_wallpaper_live`): during the
+            // `set_source` -> landing window the pending `wallpaper_id`
+            // names the incoming wallpaper while the old runtime is still
+            // the live one, so keying on it missed the live entry's update
+            // and applied the incoming wallpaper's update to it.
+            if rt.shows_wallpaper_live(wallpaper_id) {
                 let pre = SpanSourceSnapshot::of(rt);
                 rt.adjustments = adjustments;
                 rt.uniforms = uniforms;
@@ -2198,12 +2264,17 @@ impl WallpaperHost {
             (span_source, snapshot, connected, global_paused)
         };
         // Span-drawn only when the renderer actually draws the span source: the source
-        // entry exists and is span-eligible. With no (or an ineligible) source entry the
-        // eligible entries draw on their own displays and must count.
+        // entry exists and is span-eligible *and* the source is still connected
+        // (same connected check `routed_entry_id` performs). A recreated entry for
+        // a disconnected source must not shadow the entries that do draw: with no
+        // (or an ineligible, or a disconnected) source entry the eligible entries
+        // draw on their own displays and must count. An empty connected set means
+        // retain has never run, so it is unknown, not disconnected.
         let source_id = span_source.as_deref().filter(|source| {
-            snapshot
-                .iter()
-                .any(|(id, rt)| id == source && rt.active.span_eligible())
+            (connected.is_empty() || connected.iter().any(|id| id == source))
+                && snapshot
+                    .iter()
+                    .any(|(id, rt)| id == source && rt.active.span_eligible())
         });
         // Is entry `(id, rt)` drawn on any unpaused display? The span source's runtime is
         // drawn on its own display and on every spanned display (eligible or not-yet-set
@@ -2259,8 +2330,15 @@ impl WallpaperHost {
             }
         };
         snapshot.iter().find_map(|(id, rt)| {
-            (drawn_unpaused(id, rt) && rt.audio_reactive && rt.active.consumes_audio())
-                .then_some(rt.adjustments.audio_sensitivity)
+            // An entry for a disconnected display (pruned by `retain_monitors`,
+            // then recreated by a later mutator) is drawn nowhere: it must not
+            // itself demand audio once the connected check above stops it
+            // shadowing the connected entries as a phantom span source.
+            ((connected.is_empty() || connected.contains(id))
+                && drawn_unpaused(id, rt)
+                && rt.audio_reactive
+                && rt.active.consumes_audio())
+            .then_some(rt.adjustments.audio_sensitivity)
         })
     }
 
@@ -2709,6 +2787,45 @@ impl WallpaperHost {
             })
             .map(|(key, _)| key.0.clone())
             .collect();
+        // Span sources whose *standing* pending routed write (the maximal
+        // insertion sequence among still-pending entries whose `written`
+        // still matches the live source entry, see
+        // `refresh_clobbered_written_locked`) is *not* a photo draw: a live
+        // photo on such a source is about to be replaced by that pending
+        // scene write, whose fields `set_source` already installed on the
+        // entry (only `active` still shows the photo). The live-photo branch
+        // below must not overwrite the entry's uniforms wholesale there —
+        // the standing refresh would propagate the photo defaults into the
+        // scene's stash `written`, and the scene would land at the photo
+        // fit. A standing pending *photo* write (or no pending routed write
+        // at all) keeps the live-photo update.
+        let standing_nonphoto_sources: std::collections::HashSet<String> = {
+            let mut standing: HashMap<String, (&(String, String), &ClobberedSpanSource)> =
+                HashMap::new();
+            for (key, entry) in stash.iter() {
+                if entry.landed
+                    || !monitors
+                        .get(&key.0)
+                        .is_some_and(|rt| entry.written.matches(rt))
+                {
+                    continue;
+                }
+                let replace = match standing.get(&key.0) {
+                    Some((cur_key, cur_entry)) => {
+                        entry.seq > cur_entry.seq || (entry.seq == cur_entry.seq && key > *cur_key)
+                    }
+                    None => true,
+                };
+                if replace {
+                    standing.insert(key.0.clone(), (key, entry));
+                }
+            }
+            standing
+                .into_iter()
+                .filter(|(_, (_, entry))| !entry.written.is_photo_draw())
+                .map(|(source_id, _)| source_id)
+                .collect()
+        };
         let mut affected = Vec::new();
         for (id, rt) in monitors.iter_mut() {
             let is_photo = matches!(rt.active, ActiveRuntime::Photo { .. });
@@ -2734,13 +2851,13 @@ impl WallpaperHost {
                     && rt.wallpaper_id.is_none()
                     && (matches!(rt.active, ActiveRuntime::None)
                         || rt.runtime_wallpaper_id.is_some()));
-            if is_photo {
+            if is_photo && !standing_nonphoto_sources.contains(id) {
                 let pre = SpanSourceSnapshot::of(rt);
                 rt.adjustments.fit_mode = fit;
                 rt.uniforms = rt.adjustments.compositor_uniforms(transition);
                 let post = SpanSourceSnapshot::of(rt);
                 affected.push((id.clone(), pre, post));
-            } else if pending_photo {
+            } else if pending_photo && !standing_nonphoto_sources.contains(id) {
                 // Only the fit/transition globals move: the rest of the
                 // uniforms are the pending apply's (`set_source` installed
                 // them), not a live photo's to recompute from adjustments.
@@ -2832,7 +2949,8 @@ impl WallpaperHost {
         let mut monitors = self.monitors.lock();
         let mut affected = Vec::new();
         for (id, rt) in monitors.iter_mut() {
-            if rt.wallpaper_id.as_deref() == Some(wallpaper_id) {
+            // Landed stamp, as in `update_adjustments_for_wallpaper`.
+            if rt.shows_wallpaper_live(wallpaper_id) {
                 let pre = SpanSourceSnapshot::of(rt);
                 rt.uniforms = uniforms;
                 let post = SpanSourceSnapshot::of(rt);
@@ -3072,7 +3190,12 @@ impl WallpaperHost {
                 let ActiveRuntime::Webview { kind, .. } = &rt.active else {
                     return None;
                 };
-                let key = match &rt.wallpaper_id {
+                // Group by the landed stamp, not the pending `wallpaper_id`:
+                // a paired `set_source` overwrites the pending id before its
+                // runtime lands, so grouping by it split identical landed
+                // copies (each heard as its own owner) and collided different
+                // landed wallpapers under the incoming id (wrongly muted).
+                let key = match &rt.runtime_wallpaper_id {
                     Some(wallpaper) => format!("{kind:?}|{wallpaper}"),
                     None => format!("{kind:?}#{id}"),
                 };

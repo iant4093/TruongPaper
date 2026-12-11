@@ -20,7 +20,9 @@ void main() {
 #if GREYSCALE == 1
 	grain = vec3(greyscale(grain));
 #endif
-	grain = pow(saturate(grain * 2.0), vec3(g_NoisePower));
+	// pow(0, 0) is NaN and g_NoisePower's documented range includes 0:
+	// clamp the base to a tiny epsilon so exponent 0 yields ~1 instead.
+	grain = pow(max(saturate(grain * 2.0), vec3(1e-6)), vec3(g_NoisePower));
 	float amount = saturate(g_NoiseAlpha * 0.25);
 #if MASK == 1
 	amount *= texSample2D(g_Texture2, v_TexCoord).r;

@@ -3,12 +3,12 @@
 import React, { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { SkipForward, Trash2 } from 'lucide-react';
 import { FIT_MODE_HINT, FIT_MODE_LABEL, PHOTO_POOL_OPTIONS, PHOTO_ROTATION_INTERVALS, TRANSITION_LABEL, plural, rustTrim } from '../lib/format';
-import { useAppStore } from '../store/useAppStore';
+import { currentWallpaperForMonitor, useAppStore } from '../store/useAppStore';
 import { confirmAction, toast } from '../store/feedback';
 import type { AppSettings, FilterMode, FitMode, Playlist, TransitionType } from '../types/ipc';
 import { bumpSavingCount, isBackupImporting, useSettingsBusy } from './settingsBusy';
 import { Dropdown } from './Dropdown';
-import { PlaylistEditor, TRANSITION_LENGTHS, playlistIsValid } from './PlaylistEditor';
+import { PlaylistEditor, TRANSITION_LENGTHS, playlistIsValid, type PlaylistModeStash } from './PlaylistEditor';
 import { isAnyPlaylistsBusy, setPlaylistsBusy, usePlaylistsBusy } from './playlistsBusy';
 import { ToggleRow } from './ui';
 
@@ -353,8 +353,10 @@ export const PhotoSourceSettings: React.FC<{ onMore: () => void }> = ({ onMore }
  * guard via the parked base. A clean park (identical to the stored copy)
  * is consumed without seeding.
  */
-const parkedPlaylistDrafts = new Map<string, { draft: Playlist; baseJson: string }>();
+const parkedPlaylistDrafts = new Map<string, { draft: Playlist; baseJson: string; stash?: PlaylistModeStash | null }>();
 const clonePlaylistDraft = (p: Playlist): Playlist => JSON.parse(JSON.stringify(p)) as Playlist;
+const clonePlaylistStash = (s: PlaylistModeStash | null | undefined): PlaylistModeStash | null =>
+  s ? (JSON.parse(JSON.stringify(s)) as PlaylistModeStash) : null;
 
 export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void; onMore: () => void; onPlaylistDeleted?: (playlistId: string) => void; active?: boolean }> = ({ playlist, onClose, onMore, onPlaylistDeleted, active = true }) => {
   const savePlaylist = useAppStore((s) => s.savePlaylist);
@@ -365,13 +367,41 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     const m = s.monitors.find((x) => x.monitorId === s.selectedMonitorId) ?? s.monitors[0];
     return m?.activeSource.kind === 'playlist' && m.activeSource.playlistId === playlist.playlistId;
   });
-  // Parked-draft seed (see parkedPlaylistDrafts above): only a park that
-  // DIVERGES from the currently stored playlist reseeds; a clean park is
-  // just the stored copy and is dropped.
+  // Parked-draft seed (see parkedPlaylistDrafts above), consumed ONCE at
+  // mount: the park is deleted whatever the outcome, so a lingering park
+  // can never reseed edits that were later discarded (Undo / save /
+  // playlist switch) on a subsequent remount. A park reseeds only when it
+  // is genuinely dirty against BOTH its own edit base and the current
+  // store copy: a clean park (draft == baseJson) is just the old stored
+  // copy, and a stale base (the playlist changed while away) means those
+  // edits were superseded elsewhere — seeding either would resurrect a
+  // phantom-dirty draft over the current copy.
   const parkedAtMount = parkedPlaylistDrafts.get(playlist.playlistId) ?? null;
-  const parkedDraftSeed = parkedAtMount && parkedAtMount.draft.playlistId === playlist.playlistId
-    && JSON.stringify(parkedAtMount.draft) !== JSON.stringify(playlist) ? parkedAtMount : null;
-  const [draft, setDraft] = useState<Playlist>(() => (parkedDraftSeed ? clonePlaylistDraft(parkedDraftSeed.draft) : playlist));
+  const parkSeed: { draft: Playlist; baseJson: string; stash: PlaylistModeStash | null } | null = (() => {
+    if (!parkedAtMount || parkedAtMount.draft.playlistId !== playlist.playlistId) return null;
+    if (JSON.stringify(parkedAtMount.draft) === parkedAtMount.baseJson) return null;
+    if (parkedAtMount.baseJson !== JSON.stringify(playlist)) return null;
+    return { draft: parkedAtMount.draft, baseJson: parkedAtMount.baseJson, stash: parkedAtMount.stash ?? null };
+  })();
+  // Consume the park once this mount commits (not during render, so a
+  // discarded/StrictMode-doubled render can never eat a seed it did not
+  // commit): whatever was seeded above, the park is gone afterwards.
+  useEffect(() => {
+    parkedPlaylistDrafts.delete(playlist.playlistId);
+  }, []);
+  const [draft, setDraft] = useState<Playlist>(() => (parkSeed ? clonePlaylistDraft(parkSeed.draft) : playlist));
+  // Editor mode stash (other-mode picks + explicit-zero flag), parked with
+  // the draft above: the draft alone is only the current mode's view, so
+  // without the stash a selection switch would lose the other mode's
+  // picks (reseeded on remount from the park, keyed by playlistId).
+  const [editorStash, setEditorStash] = useState<PlaylistModeStash | null>(() =>
+    parkSeed?.stash && parkSeed.stash.playlistId === playlist.playlistId ? parkSeed.stash : null);
+  const editorStashRef = useRef<PlaylistModeStash | null>(editorStash);
+  const setEditorStashBoth = (next: PlaylistModeStash | null): void => {
+    editorStashRef.current = next;
+    setEditorStash(next);
+  };
+  const handleEditorStashChange = (next: PlaylistModeStash): void => setEditorStashBoth(next);
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
   const [deleting, setDeleting] = useState(false);
@@ -383,6 +413,29 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
   const nextPending = usePlaybackNextPending(monitorId ?? null);
   const nextPendingRef = useRef(nextPending);
   nextPendingRef.current = nextPending;
+  // This surface's shared Next claim, HELD until the monitor's item
+  // identity actually changes (like the PlaybackBar's snapshot): releasing
+  // at invoke settle re-enabled Next on a fast ack before the next item
+  // landed (double-advance), while a never-settling invoke would leak the
+  // registry claim forever — hence the 8s failsafe release.
+  const nextClaimRef = useRef<{ monitorId: string; token: number; itemId: string | null; timer: ReturnType<typeof setTimeout> | null } | null>(null);
+  const releaseNextClaim = (expectedToken?: number): void => {
+    const claim = nextClaimRef.current;
+    if (!claim) return;
+    if (expectedToken !== undefined && claim.token !== expectedToken) return;
+    nextClaimRef.current = null;
+    if (claim.timer) clearTimeout(claim.timer);
+    endPlaybackNext(claim.monitorId, claim.token);
+    if (!isPlaybackNextPending(claim.monitorId)) nextPendingRef.current = false;
+  };
+  useEffect(() => useAppStore.subscribe((state) => {
+    const claim = nextClaimRef.current;
+    if (!claim) return;
+    const m = state.monitors.find((x) => x.monitorId === claim.monitorId);
+    if (!m) return;
+    const itemId = m.activeWallpaperId ?? currentWallpaperForMonitor(m, state.wallpapers, state.photoStatus).photo?.id ?? null;
+    if (itemId !== claim.itemId) releaseNextClaim(claim.token);
+  }), []);
   // Shared busy registry (Playlists view save/import/delete): subscribing
   // disables this panel's editor/Save/Undo/Delete while any of them is in
   // flight.
@@ -504,7 +557,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
   // Edit-base token: the store JSON this draft was seeded/synced from.
   // save() rechecks it against the live store copy so a playlist changed
   // elsewhere since editing began is never silently overwritten.
-  const baseJsonRef = useRef(parkedDraftSeed?.baseJson ?? JSON.stringify(playlist));
+  const baseJsonRef = useRef(parkSeed?.baseJson ?? JSON.stringify(playlist));
   // Park the live draft on unmount (selection switch unmounts this panel):
   // switching back reseeds it instead of silently discarding the edits.
   // Keyed to the playlist the draft belongs to, so a switch that already
@@ -513,7 +566,12 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
   useEffect(() => () => {
     const current = draftRef.current;
     if (current && current.playlistId === playlistRef.current.playlistId) {
-      parkedPlaylistDrafts.set(current.playlistId, { draft: clonePlaylistDraft(current), baseJson: baseJsonRef.current });
+      const stash = editorStashRef.current;
+      parkedPlaylistDrafts.set(current.playlistId, {
+        draft: clonePlaylistDraft(current),
+        baseJson: baseJsonRef.current,
+        stash: stash && stash.playlistId === current.playlistId ? clonePlaylistStash(stash) : null,
+      });
     }
   }, []);
   // A different playlist, or a save from elsewhere, resets the form — but never while a
@@ -563,6 +621,10 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     }
     pendingResetRef.current = null;
     baseJsonRef.current = json;
+    // The draft was reset to the incoming copy (different playlist, or a
+    // clean draft refreshed from a changed-elsewhere copy): the editor
+    // stash must reseed from THAT copy, not resurrect the old picks.
+    setEditorStashBoth(null);
     setDraft(playlist);
   }, [playlist]);
   // Edit-base resync when the draft REACHES the store copy: editing back to
@@ -618,6 +680,21 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
       // of warning "changed elsewhere" over our own save; an untouched
       // draft adopts it outright (trimmed name, normalized items).
       baseJsonRef.current = JSON.stringify(returned);
+      // Mid-save unmount park (see the unmount effect): it still holds the
+      // PRE-save draft, and the setDraft below only reaches this (possibly
+      // unmounted) instance's refs — a remount would reseed the submitted
+      // draft over the returned copy. Move an existing park to the
+      // returned copy/base (keeping any edits made after the save started
+      // as the parked draft, now based on the returned copy).
+      const existingPark = parkedPlaylistDrafts.get(savingFor);
+      if (existingPark) {
+        const untouched = JSON.stringify(draftRef.current) === JSON.stringify(submittedDraft);
+        parkedPlaylistDrafts.set(savingFor, {
+          draft: untouched ? clonePlaylistDraft(returned) : clonePlaylistDraft(draftRef.current),
+          baseJson: JSON.stringify(returned),
+          stash: clonePlaylistStash(editorStashRef.current) ?? existingPark.stash ?? null,
+        });
+      }
       if (JSON.stringify(draftRef.current) === JSON.stringify(submittedDraft)) setDraft(returned);
       toast.success(`Saved “${returned.name}”`);
     }
@@ -645,6 +722,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
         }
         pendingResetRef.current = null;
         baseJsonRef.current = JSON.stringify(playlistRef.current);
+        if (pendingFor !== savingFor) setEditorStashBoth(null);
         setDraft(playlistRef.current);
       }
     }
@@ -758,6 +836,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
         }
         pendingResetRef.current = null;
         baseJsonRef.current = JSON.stringify(playlistRef.current);
+        if (pendingFor !== deletingFor || draftClean) setEditorStashBoth(null);
         setDraft(playlistRef.current);
       }
     }
@@ -795,17 +874,30 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
             const claim = tryBeginPlaybackNext(monitorId);
             if (claim === null) return;
             nextPendingRef.current = true;
+            const stateAtClaim = useAppStore.getState();
+            const claimMonitor = stateAtClaim.monitors.find((x) => x.monitorId === monitorId);
+            const claimInfo: { monitorId: string; token: number; itemId: string | null; timer: ReturnType<typeof setTimeout> | null } = {
+              monitorId,
+              token: claim,
+              itemId: claimMonitor ? (claimMonitor.activeWallpaperId ?? currentWallpaperForMonitor(claimMonitor, stateAtClaim.wallpapers, stateAtClaim.photoStatus).photo?.id ?? null) : null,
+              timer: null,
+            };
+            nextClaimRef.current = claimInfo;
+            claimInfo.timer = setTimeout(() => releaseNextClaim(claim), 8000);
             playbackNext(monitorId)
-              .catch((e) => toast.error(e, 'Could not go to the next one'))
-              .finally(() => {
-                endPlaybackNext(monitorId, claim);
-                if (!isPlaybackNextPending(monitorId)) nextPendingRef.current = false;
+              .catch((e) => {
+                toast.error(e, 'Could not go to the next one');
+                // A rejected advance will not change the item: release now
+                // instead of holding the claim until the failsafe.
+                releaseNextClaim(claim);
               });
           }}>
           Next in playlist<SkipForward size={14} />
         </button>
       )}
-      <PlaylistEditor value={draft} onChange={setDraft} compact disabled={saving || deleting || sharedBusy} />
+      <PlaylistEditor value={draft} onChange={setDraft} compact disabled={saving || deleting || sharedBusy}
+        stash={editorStash && editorStash.playlistId === draft.playlistId ? editorStash : null}
+        onStashChange={handleEditorStashChange} />
       <div className="inspector-buttons">
         <button type="button" ref={saveBtnRef} className="button button-primary" disabled={!dirty || saving || deleting || sharedBusy || !playlistIsValid(draft)}
           onFocus={() => { saveHadFocusRef.current = true; }}
@@ -826,6 +918,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
             const hadUndoFocus = undoHadFocusRef.current || document.activeElement === event.currentTarget;
             undoHadFocusRef.current = false;
             baseJsonRef.current = JSON.stringify(playlist);
+            setEditorStashBoth(null);
             setDraft(playlist);
             // Undo unmounts itself (no longer dirty): land focus on the
             // editor's name field instead of <body>.

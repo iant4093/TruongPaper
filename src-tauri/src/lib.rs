@@ -289,15 +289,34 @@ pub fn tray_reopenable() -> bool {
 fn startup_fail(app: &tauri::App, what: &str, err: impl std::fmt::Display) -> ! {
     tracing::error!("startup failed while {what}: {err}");
     eprintln!("TruongPaper could not start ({what}): {err}");
-    {
-        use tauri_plugin_dialog::DialogExt;
-        let _ = app
-            .dialog()
-            .message(format!(
-                "TruongPaper could not start because it could not {what}:\n\n{err}\n\nPlease free up space / check permissions for its data folder, then try again."
-            ))
-            .title("TruongPaper")
-            .blocking_show();
+    // Show the dialog off the setup/main thread: this runs inside the setup
+    // hook, and the macOS sheet behind `blocking_show` needs the main thread's
+    // runloop to service it — parking that thread in the blocking show waits
+    // for a dialog its own runloop can never present, so a critical startup
+    // failure would hang forever instead of informing the user. A dedicated
+    // thread owns the dialog and exits the process once it is dismissed; this
+    // thread only joins it (which returns only if the dialog thread panics or
+    // cannot be spawned) and then exits, preserving show-then-exit semantics.
+    let handle = app.handle().clone();
+    let what = what.to_string();
+    let err = err.to_string();
+    let spawned = std::thread::Builder::new()
+        .name("truongpaper-startup-fail".into())
+        .spawn(move || {
+            {
+                use tauri_plugin_dialog::DialogExt;
+                let _ = handle
+                    .dialog()
+                    .message(format!(
+                        "TruongPaper could not start because it could not {what}:\n\n{err}\n\nPlease free up space / check permissions for its data folder, then try again."
+                    ))
+                    .title("TruongPaper")
+                    .blocking_show();
+            }
+            std::process::exit(1);
+        });
+    if let Ok(dialog_thread) = spawned {
+        let _ = dialog_thread.join();
     }
     std::process::exit(1);
 }
@@ -448,6 +467,18 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     app.manage(state);
     app.manage(photo);
     controls::listen_selected_monitor(app.handle());
+    // Accent follows the primary display: a topology change can redesignate
+    // the primary with span off (no span-source change fires then), so listen
+    // for the monitors-changed broadcast and let the accent module re-drive
+    // only when the primary identity actually moved.
+    {
+        use tauri::Listener as _;
+        let accent_handle = app.handle().clone();
+        let listener_handle = accent_handle.clone();
+        accent_handle.listen(crate::desktop_host::EVENT_MONITORS_CHANGED, move |_| {
+            crate::accent::topology_changed(&listener_handle)
+        });
+    }
     // Sync the login item to the stored setting, both ways: enabling
     // rewrites an existing item so it carries `--autostart` (older builds
     // registered it without, which opened Studio at every sign-in), and
@@ -458,12 +489,21 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     {
         use tauri_plugin_autostart::ManagerExt;
         let autolaunch = app.autolaunch();
+        // Warn, not debug: the default filter is `info`, so a debug line here
+        // would silently leave the stored `launch_at_login` diverged from the
+        // OS login item with no trace in a release log.
         if settings.lock().launch_at_login {
             if let Err(err) = autolaunch.enable() {
-                tracing::debug!("could not refresh the login item: {err}");
+                tracing::warn!(
+                    "could not refresh the login item (stored launch_at_login is on but \
+                     the OS entry may be stale): {err}"
+                );
             }
         } else if let Err(err) = autolaunch.disable() {
-            tracing::debug!("could not remove the stale login item: {err}");
+            tracing::warn!(
+                "could not remove the stale login item (stored launch_at_login is off \
+                 but the OS entry may remain): {err}"
+            );
         }
     }
     clock.mark("state restored");

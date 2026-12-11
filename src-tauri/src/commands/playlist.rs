@@ -83,11 +83,22 @@ pub async fn playlist_delete(
     for pass in 0..2 {
         if pass == 1 {
             let mut candidates: BTreeSet<String> = BTreeSet::new();
-            if let Ok(sources) = db::monitor_sources(&state.db.lock()) {
-                for (monitor_id, source) in sources {
-                    if source == deleted_source {
-                        candidates.insert(monitor_id);
+            // A sources-read failure must fail closed like the per-monitor
+            // reads below: swallowing it here would miss a resurrected
+            // deleted source, visit nothing, and return `Ok` while the
+            // dangling playlist source stays persisted.
+            match db::monitor_sources(&state.db.lock()) {
+                Ok(sources) => {
+                    for (monitor_id, source) in sources {
+                        if source == deleted_source {
+                            candidates.insert(monitor_id);
+                        }
                     }
+                }
+                Err(err) => {
+                    first_error.get_or_insert_with(|| {
+                        format!("could not read the display sources: {err}")
+                    });
                 }
             }
             for (monitor_id, _) in state.host.monitors_snapshot() {
@@ -267,7 +278,15 @@ pub async fn playlist_delete(
                 let is_live = crate::commands::monitor::live_monitors(&app)
                     .iter()
                     .any(|m| &m.id == monitor_id);
-                if !is_live {
+                // Span-shadowed secondaries are DB-only too: this monitor's
+                // own persisted source was rewritten to PhotoApi by the
+                // delete, but what it *draws* is the span source's entry —
+                // a live PhotoApi apply here would route onto that entry
+                // and overwrite the spanned wallpaper. The rewrite (for the
+                // resurrect case) happens in the DB branch below; the span
+                // source's own visit owns the drawn entry.
+                let span_shadowed = state.host.routed_entry_id(monitor_id) != *monitor_id;
+                if !is_live || span_shadowed {
                     if resurrects_deleted {
                         let conn = state.db.lock();
                         // Only rewrite the persisted source when it is

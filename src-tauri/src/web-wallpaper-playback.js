@@ -141,6 +141,46 @@
   // over both a live `playingMedia` entry and a detached-resume intent.
   // The host's own pauses bypass the wrappers (native pause directly), so
   // they never clear the intent they just recorded.
+  //
+  // Async-reset generations (round-26): events and observer records carry
+  // no creation sequence, so an `emptied`/`<source>`-observer leg cannot
+  // tell a stale signal for the OLD resource from a fresh one for the new
+  // resource when both land after a same-task `src` swap + `play()`.
+  // Tracked per element (WeakMap, so no strong reference is added):
+  // `gen` increments on every deferred-intent recording
+  // (`recordDeferredPlay`); synchronous resource-reset legs clear the old
+  // intent immediately AND stamp a one-shot stale budget
+  // (`resetDeferredPlay`), which the next async leg consumes instead of
+  // clearing, sparing intent recorded after that reset. The budget is
+  // bounded by the current host pause/thaw period (`hostToggleSeq`): a
+  // stale signal landing after a host toggle no longer matches the
+  // reset, while one landing in the same period (however many awaited
+  // microtasks intervened) still spares the post-reset intent. Async
+  // legs without a live budget defer their clear to a microtask that
+  // rechecks `gen` unchanged since the leg ran — a `play()` recorded
+  // after the leg was detected bumps `gen` and survives. Pending async
+  // clears are flushed synchronously where intent is consumed (thaw,
+  // reattach), so a same-task thaw/reinsertion still observes the clear.
+  const mediaIntentStates = new WeakMap();
+  const pendingAsyncResetMedia = new Set();
+  function mediaIntentState(element) {
+    let state = mediaIntentStates.get(element);
+    if (!state) {
+      state = { gen: 0, staleResets: 0, staleToggle: -1, pending: null };
+      mediaIntentStates.set(element, state);
+    }
+    return state;
+  }
+  function enqueueTaskMicrotask(fn) {
+    try {
+      if (typeof queueMicrotask === 'function') { queueMicrotask(fn); return; }
+    } catch {}
+    try { Promise.resolve().then(fn); } catch {}
+  }
+  function recordDeferredPlay(element) {
+    mediaIntentState(element).gen += 1;
+    playingMedia.add(element);
+  }
   function clearDeferredPlay(element) {
     playingMedia.delete(element);
     unparkDetachedResume(element);
@@ -148,6 +188,55 @@
     // a later reinsertion must not resurrect playback the page stopped
     // while the element was detached.
     unparkDetachedPlaying(element);
+    // Round-26: an already-paused element's page pause/reset never fires
+    // a `pause` event, so the listener leg above cannot drop it from the
+    // strong `activeMedia` set — every later sweep would keep reaching
+    // a dead element. Drop it here too when it has no playing state
+    // (mirrors the `ended`/`pause`-event leg in the listener below).
+    try { if (element.paused || element.ended) activeMedia.delete(element); } catch {}
+  }
+  // Synchronous resource-reset legs: clear now, and stamp the stale
+  // budget an async `emptied`/observer signal for the old resource may
+  // still consume (see the generation note above).
+  function resetDeferredPlay(element) {
+    const state = mediaIntentState(element);
+    state.staleResets += 1;
+    state.staleToggle = hostToggleSeq;
+    clearDeferredPlay(element);
+  }
+  function scheduleAsyncResetClear(element) {
+    if (!element) return;
+    const state = mediaIntentState(element);
+    if (state.staleToggle !== hostToggleSeq) state.staleResets = 0;
+    if (state.staleResets > 0) {
+      // Presumed stale for the pre-reset resource: the synchronous leg
+      // already cleared that intent; spare any intent recorded after
+      // the reset.
+      state.staleResets -= 1;
+      return;
+    }
+    const gen = state.gen;
+    if (state.pending && state.pending.gen === gen) return;
+    const token = { gen };
+    state.pending = token;
+    pendingAsyncResetMedia.add(element);
+    enqueueTaskMicrotask(() => {
+      if (state.pending !== token) return;
+      state.pending = null;
+      pendingAsyncResetMedia.delete(element);
+      if (state.gen === gen) clearDeferredPlay(element);
+    });
+  }
+  function flushAsyncResetClear(element) {
+    const state = mediaIntentStates.get(element);
+    if (!state || !state.pending) return;
+    const token = state.pending;
+    state.pending = null;
+    pendingAsyncResetMedia.delete(element);
+    if (state.gen === token.gen) clearDeferredPlay(element);
+  }
+  function flushAllAsyncResetClears() {
+    for (const element of [...pendingAsyncResetMedia]) flushAsyncResetClear(element);
   }
   const runningAnimations = new Set();
   const activeMedia = new Set();
@@ -321,6 +410,11 @@
   let nextId = 0;
   let nextIdleId = 0;
   let paused = false;
+  // Host pause/thaw period counter (incremented on every accepted
+  // `__truongpaper_set_paused` toggle): bounds the stale-async-reset
+  // budget in `mediaIntentState` above to the period its synchronous
+  // reset leg ran in.
+  let hostToggleSeq = 0;
   // Host controls below are token-gated: the token lives only in this closure and is handed
   // over by the backend so wallpaper script naming `__truongpaper_set_paused(false)` etc.
   // cannot drive them. The setter and the controls are defined non-writable/
@@ -403,11 +497,14 @@
           // unconditional (not paused-only): a post-thaw detached-resume
           // park and an unpaused detached-playing park must also be
           // withdrawn by a reset while detached, or a reinsertion would
-          // play a new resource the page never played.
+          // play a new resource the page never played. The clear is
+          // generation-checked (`scheduleAsyncResetClear`): a stale
+          // `emptied` for the pre-reset resource must not discard intent
+          // a same-task `play()` recorded after the synchronous reset.
           // (A plain `pause` event must NOT do this: the host's own pause
           // fires it right after recording the intent. The page's pause
           // wrapper below clears intent instead.)
-          if (ev && ev.type === 'emptied') clearDeferredPlay(element);
+          if (ev && ev.type === 'emptied') scheduleAsyncResetClear(element);
         });
       }
     } catch {}
@@ -437,7 +534,7 @@
               if (resets(...args)) {
                 let target = element;
                 try { if (resolveClearTarget) target = resolveClearTarget(); } catch {}
-                if (target) clearDeferredPlay(target);
+                if (target) resetDeferredPlay(target);
               }
               return native.apply(this, args);
             },
@@ -613,6 +710,10 @@
   // disconnected restore keeps only a paused-intent park (for a later
   // genuine reinsertion) and drops the was-playing park.
   function reattachDetachedMedia(element) {
+    // A pending async-reset clear (emptied/observer) lands before the
+    // park it targets can be restored; a play recorded after that leg
+    // bumped the generation and is spared by the flush.
+    flushAsyncResetClear(element);
     try {
       if (element.isConnected === false) {
         unparkDetachedPlaying(element);
@@ -646,10 +747,10 @@
       }
       if (paused) {
         if (hadResume) {
-          playingMedia.add(element);
+          recordDeferredPlay(element);
         } else if (hadPlaying) {
           if (element.paused === false) pauseMedia(element);
-          else playingMedia.add(element);
+          else recordDeferredPlay(element);
         }
       } else if (element.paused) {
         if (element.isConnected === false) {
@@ -753,7 +854,7 @@
     media.load = function () {
       // Unconditional: also withdraws detached parks (post-thaw resume
       // park / unpaused was-playing park) for a reset while detached.
-      clearDeferredPlay(this);
+      resetDeferredPlay(this);
       return loadMedia.call(this);
     };
   }
@@ -766,7 +867,7 @@
       Object.defineProperty(media, 'src', {
         ...srcDesc,
         set(value) {
-          clearDeferredPlay(this);
+          resetDeferredPlay(this);
           return nativeSrcSet.call(this, value);
         },
       });
@@ -781,7 +882,7 @@
       Object.defineProperty(media, 'srcObject', {
         ...srcObjectDesc,
         set(value) {
-          clearDeferredPlay(this);
+          resetDeferredPlay(this);
           return nativeSrcObjectSet.call(this, value);
         },
       });
@@ -806,7 +907,7 @@
       const nativeRemoveAttribute = media.removeAttribute;
       media.removeAttribute = function (name) {
         const attr = String(name).toLowerCase();
-        if (attr === 'src' || attr === 'srcobject') clearDeferredPlay(this);
+        if (attr === 'src' || attr === 'srcobject') resetDeferredPlay(this);
         return nativeRemoveAttribute.call(this, name);
       };
     }
@@ -814,21 +915,21 @@
       const nativeSetAttribute = media.setAttribute;
       media.setAttribute = function (name, value) {
         const attr = String(name).toLowerCase();
-        if (attr === 'src' || attr === 'srcobject') clearDeferredPlay(this);
+        if (attr === 'src' || attr === 'srcobject') resetDeferredPlay(this);
         return nativeSetAttribute.call(this, name, value);
       };
     }
     if (typeof media.removeAttributeNS === 'function') {
       const nativeRemoveAttributeNS = media.removeAttributeNS;
       media.removeAttributeNS = function (namespace, name) {
-        if (nsResets(name)) clearDeferredPlay(this);
+        if (nsResets(name)) resetDeferredPlay(this);
         return nativeRemoveAttributeNS.apply(this, arguments);
       };
     }
     if (typeof media.setAttributeNS === 'function') {
       const nativeSetAttributeNS = media.setAttributeNS;
       media.setAttributeNS = function (namespace, name, value) {
-        if (nsResets(name)) clearDeferredPlay(this);
+        if (nsResets(name)) resetDeferredPlay(this);
         return nativeSetAttributeNS.apply(this, arguments);
       };
     }
@@ -836,7 +937,7 @@
       const nativeToggleAttribute = media.toggleAttribute;
       media.toggleAttribute = function (name, force) {
         const attr = String(name).toLowerCase();
-        if (attr === 'src' || attr === 'srcobject') clearDeferredPlay(this);
+        if (attr === 'src' || attr === 'srcobject') resetDeferredPlay(this);
         return nativeToggleAttribute.apply(this, arguments);
       };
     }
@@ -853,14 +954,14 @@
     if (typeof media.setAttributeNode === 'function') {
       const nativeSetAttributeNode = media.setAttributeNode;
       media.setAttributeNode = function (attr) {
-        if (attrResets(attr)) clearDeferredPlay(this);
+        if (attrResets(attr)) resetDeferredPlay(this);
         return nativeSetAttributeNode.call(this, attr);
       };
     }
     if (typeof media.removeAttributeNode === 'function') {
       const nativeRemoveAttributeNode = media.removeAttributeNode;
       media.removeAttributeNode = function (attr) {
-        if (attrResets(attr)) clearDeferredPlay(this);
+        if (attrResets(attr)) resetDeferredPlay(this);
         return nativeRemoveAttributeNode.call(this, attr);
       };
     }
@@ -870,7 +971,7 @@
     if (typeof media.setAttributeNodeNS === 'function') {
       const nativeSetAttributeNodeNS = media.setAttributeNodeNS;
       media.setAttributeNodeNS = function (namespace, attr) {
-        if (attrResets(attr)) clearDeferredPlay(this);
+        if (attrResets(attr)) resetDeferredPlay(this);
         return nativeSetAttributeNodeNS.apply(this, arguments);
       };
     }
@@ -878,7 +979,7 @@
       const nativeRemoveAttributeNodeNS = media.removeAttributeNodeNS;
       media.removeAttributeNodeNS = function (namespace, name) {
         const attr = String(name ?? '').toLowerCase().split(':').pop();
-        if (attr === 'src' || attr === 'srcobject') clearDeferredPlay(this);
+        if (attr === 'src' || attr === 'srcobject') resetDeferredPlay(this);
         return nativeRemoveAttributeNodeNS.apply(this, arguments);
       };
     }
@@ -905,7 +1006,7 @@
                 wrapSourceAttrMap(owner, mediaOwner);
               }
               if (mediaOwner && (attrName === 'src' || attrName === 'srcobject')) {
-                clearDeferredPlay(mediaOwner);
+                resetDeferredPlay(mediaOwner);
               }
             } catch {}
             return nativeAttrValueSet.call(this, value);
@@ -925,7 +1026,7 @@
             try {
               const parent = this.parentNode;
               wrapSourceAttrMap(this, parent instanceof HTMLMediaElement ? parent : null);
-              if (parent instanceof HTMLMediaElement) clearDeferredPlay(parent);
+              if (parent instanceof HTMLMediaElement) resetDeferredPlay(parent);
             } catch {}
             return nativeSourceSrcSet.call(this, value);
           },
@@ -947,7 +1048,7 @@
         try {
           const parent = el.parentNode;
           wrapSourceAttrMap(el, parent instanceof HTMLMediaElement ? parent : null);
-          if (parent instanceof HTMLMediaElement) clearDeferredPlay(parent);
+          if (parent instanceof HTMLMediaElement) resetDeferredPlay(parent);
         } catch {}
       };
       const sourceNsResets = (name) => String(name ?? '').toLowerCase().split(':').pop() === 'src';
@@ -1030,7 +1131,7 @@
       // changes, wired in `trackMedia`) clear this intent instead of
       // the thaw replaying the new resource.
       trackMedia(this);
-      playingMedia.add(this);
+      recordDeferredPlay(this);
       return Promise.resolve();
     }
     trackMedia(this);
@@ -1203,7 +1304,8 @@
   // option is not even handed to the platform yet, so the paused
   // stretch does not consume the timeout budget — delivery timestamps
   // stay on the frozen page clock); the thaw reschedules every queued
-  // entry natively, which supplies a genuine `IdleDeadline`. Cancelling
+  // entry natively, whose deadline is then wrapped onto the page clock
+  // (`wrapNativeIdleDeadline` below). Cancelling
   // removes the queued entry (and its native handle, when scheduled).
   // Without a native pair, queued entries flush through the captured
   // native rAF with a synthetic deadline. The deadline is the frame's own
@@ -1219,20 +1321,84 @@
   // which would distort the timeout budget. Host pause unschedules the
   // entry (timer cleared), and the thaw re-arms it, so a paused stretch
   // does not consume the budget — matching the native path above.
+  // Every delivered deadline rides the PAGE clock (round-26): its
+  // `timeStamp` is page time and `timeRemaining()` counts down in page
+  // milliseconds (frozen while host-paused, scaled by the host rate),
+  // whether the platform supplied the deadline natively or the fallback
+  // frame/timeout synthesized it. The fallback's budget is the frame's
+  // page timestamp plus 50 page-ms.
   function makeIdleDeadline(frameTime, didTimeout = false) {
-    let start = frameTime;
-    if (typeof start !== 'number' || !Number.isFinite(start)) {
-      try { start = realPerfNow(); } catch { start = 0; }
+    let startReal = frameTime;
+    if (typeof startReal !== 'number' || !Number.isFinite(startReal)) {
+      try { startReal = realPerfNow(); } catch { startReal = 0; }
     }
-    const deadlineAt = start + 50;
+    let startPage;
+    try { startPage = pageClock(startReal); } catch { startPage = startReal; }
+    if (typeof startPage !== 'number' || !Number.isFinite(startPage)) startPage = 0;
+    const deadlineAt = startPage + 50;
     return {
+      timeStamp: startPage,
       didTimeout: !!didTimeout,
       timeRemaining() {
         if (didTimeout) return 0;
         let now;
-        try { now = realPerfNow(); } catch { return 50; }
+        try { now = pageClock(realPerfNow()); } catch { return 50; }
         if (typeof now !== 'number' || !Number.isFinite(now)) return 50;
         return Math.max(0, Math.min(50, deadlineAt - now));
+      },
+    };
+  }
+  // Wrap a platform IdleDeadline onto the page clock: `timeStamp` remaps
+  // through `pageClock` (falling back to the delivery instant's page
+  // time when the platform deadline carries none), `didTimeout` passes
+  // through, and `timeRemaining()` counts down from the page-time
+  // deadline (delivery page time plus the platform's remaining budget
+  // scaled through `pageClock`) against the live page clock — so it
+  // freezes while paused and scales with the host rate instead of
+  // ticking in real time.
+  function wrapNativeIdleDeadline(deadline) {
+    let nativeStamp = null;
+    try {
+      const ts = deadline ? deadline.timeStamp : undefined;
+      if (typeof ts === 'number' && Number.isFinite(ts)) nativeStamp = ts;
+    } catch {}
+    let deliveryReal = null;
+    try { deliveryReal = realPerfNow(); } catch {}
+    let deliveryPage;
+    try { deliveryPage = pageClock(deliveryReal); } catch { deliveryPage = deliveryReal; }
+    if (typeof deliveryPage !== 'number' || !Number.isFinite(deliveryPage)) deliveryPage = 0;
+    let timeStamp;
+    try { timeStamp = nativeStamp !== null ? pageClock(nativeStamp) : deliveryPage; } catch { timeStamp = deliveryPage; }
+    if (typeof timeStamp !== 'number' || !Number.isFinite(timeStamp)) timeStamp = deliveryPage;
+    let didTimeout = false;
+    try { didTimeout = !!(deadline && deadline.didTimeout); } catch {}
+    let remainingAtDelivery = null;
+    try {
+      if (deadline && typeof deadline.timeRemaining === 'function') {
+        const remaining = Number(deadline.timeRemaining());
+        if (Number.isFinite(remaining)) remainingAtDelivery = remaining;
+      }
+    } catch {}
+    let deadlinePage;
+    if (remainingAtDelivery !== null) {
+      let scaled = remainingAtDelivery;
+      try {
+        const mapped = pageClock((typeof deliveryReal === 'number' ? deliveryReal : 0) + remainingAtDelivery) - deliveryPage;
+        if (typeof mapped === 'number' && Number.isFinite(mapped) && mapped >= 0) scaled = mapped;
+      } catch {}
+      deadlinePage = deliveryPage + scaled;
+    } else {
+      deadlinePage = timeStamp + 50;
+    }
+    return {
+      timeStamp,
+      didTimeout,
+      timeRemaining() {
+        if (didTimeout) return 0;
+        let now;
+        try { now = pageClock(realPerfNow()); } catch { return Math.max(0, deadlinePage - deliveryPage); }
+        if (typeof now !== 'number' || !Number.isFinite(now)) return Math.max(0, deadlinePage - deliveryPage);
+        return Math.max(0, deadlinePage - now);
       },
     };
   }
@@ -1299,7 +1465,7 @@
         entry.handle = null;
         if (paused) return; // stale delivery: stay queued for the thaw
         if (!idleCallbacks.delete(id)) return;
-        entry.callback.call(window, deadline);
+        entry.callback.call(window, wrapNativeIdleDeadline(deadline));
       }, entry.options);
     } catch {
       entry.scheduled = false;
@@ -1357,7 +1523,7 @@
     // for an element `trackMedia` never saw): its resets — `emptied`
     // included — must be able to withdraw this intent.
     ensureMediaEventListeners(element);
-    playingMedia.add(element);
+    recordDeferredPlay(element);
     pause.call(element);
   }
 
@@ -1447,7 +1613,7 @@
               && record.target instanceof HTMLMediaElement) {
             for (const node of [...(record.addedNodes ?? []), ...(record.removedNodes ?? [])]) {
               if (node instanceof HTMLSourceElement) {
-                clearDeferredPlay(record.target);
+                scheduleAsyncResetClear(record.target);
                 wrapSourceAttrMap(node, record.target);
               }
             }
@@ -1562,15 +1728,27 @@
         if (own && own.get === getter) timingTraps[prop] = getter;
       } catch {}
     }
-    wrappedAnimations.set(animation, { nativePause, ownPause, timingTraps });
+    wrappedAnimations.set(animation, { nativePause, ownPause, wrapper, timingTraps });
   }
   function unwrapAnimationPauses() {
     for (const [animation, record] of wrappedAnimations) {
+      // Only unwrap when the CURRENT own `pause` is still the wrapper
+      // this preload installed (descriptor value identical): a page
+      // replacement installed during the pause must survive the thaw
+      // instead of being blindly deleted/restored over.
+      let ownPauseNow;
+      let isOwnWrapper = false;
       try {
-        if (record.ownPause) Object.defineProperty(animation, 'pause', record.ownPause);
-        else delete animation.pause;
-      } catch {
-        try { if (record.ownPause && 'value' in record.ownPause) animation.pause = record.ownPause.value; } catch {}
+        ownPauseNow = Object.getOwnPropertyDescriptor(animation, 'pause');
+        isOwnWrapper = !!ownPauseNow && 'value' in ownPauseNow && ownPauseNow.value === record.wrapper;
+      } catch {}
+      if (isOwnWrapper) {
+        try {
+          if (record.ownPause) Object.defineProperty(animation, 'pause', record.ownPause);
+          else delete animation.pause;
+        } catch {
+          try { if (record.ownPause && 'value' in record.ownPause) animation.pause = record.ownPause.value; } catch {}
+        }
       }
       // Drop the timing traps installed by `wrapAnimationPause` (only
       // ours — a page replacement of the accessor is left alone).
@@ -1672,7 +1850,10 @@
   }
   function resumeSmilAnimations() {
     for (const [svg, svgTime] of [...hostPausedSmil]) {
-      hostPausedSmil.delete(svg);
+      // The record is dropped only after a successful unpause (below):
+      // deleting it up front lost it forever when `setCurrentTime` /
+      // `unpauseAnimations` threw, leaving the timeline paused with no
+      // record for a later thaw to retry.
       try {
         // Respect a page seek made while paused: the timeline's current
         // time is authoritative (the recorded pre-pause time is only the
@@ -1688,6 +1869,7 @@
         } catch {}
         if (typeof svg.setCurrentTime === 'function') svg.setCurrentTime(targetTime);
         if (typeof svg.unpauseAnimations === 'function') svg.unpauseAnimations();
+        hostPausedSmil.delete(svg);
       } catch {}
     }
     try { syncSmilRateStepper(); } catch {}
@@ -1696,9 +1878,10 @@
   // delegate natively, then immediately re-pause and keep the timeline
   // recorded for the thaw (at its current, possibly page-seeked, time).
   // The thaw's own `unpauseAnimations()` runs with `paused` already
-  // cleared and its record already dropped, so it passes through.
+  // cleared, so it passes through (its record is dropped right after).
   // `setCurrentTime` seeks while paused update the record in step, so
-  // the thaw resumes from the seeked time (see `resumeSmilAnimations`).
+  // the thaw resumes from the seeked time (see `resumeSmilAnimations`,
+  // which drops a record only after its unpause succeeds).
   // Symmetrically, a page `pauseAnimations()` while host-paused is the
   // page's own pause intent and wins over the host record: clear it, so
   // the thaw cannot unpause a timeline the page itself paused (host
@@ -2205,7 +2388,7 @@
           if (!(record.target instanceof HTMLMediaElement)) continue;
           for (const node of [...(record.addedNodes ?? []), ...(record.removedNodes ?? [])]) {
             if (node instanceof HTMLSourceElement) {
-              clearDeferredPlay(record.target);
+              scheduleAsyncResetClear(record.target);
               // Map-form resets on this (possibly newly inserted) source
               // child must clear its parent media too (see wrapSourceAttrMap).
               wrapSourceAttrMap(node, record.target);
@@ -2615,6 +2798,7 @@
     if (!hostToken || token !== hostToken) return;
     if (paused === next) return;
     paused = next;
+    hostToggleSeq += 1;
     propagatePausedToSubframes(next);
     syncMasterNodes();
     if (paused) {
@@ -2682,6 +2866,10 @@
       // still queued (not yet delivered) at thaw time.
       try { pruneDisconnectedShadowRoots(); } catch {}
       try { pruneDetachedMedia(); } catch {}
+      // Pending async-reset clears (emptied/observer legs detected in
+      // this same task) land before the thaw replays anything; intent
+      // recorded after such a leg has bumped its generation and survives.
+      flushAllAsyncResetClears();
       for (const element of [...playingMedia]) {
         try {
           if (!element.ended) element.play()?.catch(() => {});

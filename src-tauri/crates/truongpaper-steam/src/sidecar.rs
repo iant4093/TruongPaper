@@ -362,8 +362,19 @@ fn download_failure(output: &str) -> Option<&'static str> {
 /// failures must not fail the whole sign-in.
 fn download_failure_inner(output: &str, ignore_depot_info: bool) -> Option<&'static str> {
     let output = output.to_ascii_lowercase();
-    if output.contains("is not available from this account") {
+    // The four GetDepotInfo failure spellings (no valid depot key,
+    // missing public subsection/manifest section, this account does
+    // not have the app, unable to create install directories) are
+    // non-fatal on `-manifest-only` sign-in runs (exit 0, token
+    // saved): every one is scoped out under `ignore_depot_info` so
+    // the whole sign-in (and account save) does not fail there.
+    if !ignore_depot_info && output.contains("is not available from this account") {
         Some("Steam says this account does not have access to Wallpaper Engine. Use a Steam account that owns it.")
+    } else if output.contains("warning: unable to load filelist:") {
+        // A `-filelist` run (the core-assets bootstrap) with an
+        // unreadable list file downloads zero files yet still exits
+        // 0, which would otherwise report Completed.
+        Some("Steam could not load the file list for this download, so no files were downloaded. Try again.")
     } else if output.contains("enter account password for")
         || output.contains("access token was rejected")
         || output.contains("unable to login to steam3: expired")
@@ -374,7 +385,7 @@ fn download_failure_inner(output: &str, ignore_depot_info: bool) -> Option<&'sta
     } else if output.contains("read-only file system")
         || output.contains("unauthorizedaccessexception")
         || output.contains("failed to save account settings")
-        || output.contains("unable to create install directories")
+        || (!ignore_depot_info && output.contains("unable to create install directories"))
         || output.contains("failed to allocate file")
         || output.contains("failed to resize file")
         || output.contains("failed to allocate")
@@ -2531,6 +2542,14 @@ where
     .await
 }
 
+/// Whether the exact argument `token` is present, in any casing:
+/// upstream DepotDownloader compares argument tokens with .NET
+/// `OrdinalIgnoreCase`, so `-LOGINID` / `-MANIFEST-ONLY` count as
+/// the exact token (`-loginid=<n>` form still does not).
+fn args_token_present(args: &[String], token: &str) -> bool {
+    args.iter().any(|a| a.eq_ignore_ascii_case(token))
+}
+
 /// `drive_streams` with an explicit prompt policy: `codes_enabled` false (no 2FA codes
 /// channel wired) suppresses `Need2Fa` emission and shuts stdin down on a prompt.
 async fn drive_streams_inner<O, E, I>(
@@ -2568,12 +2587,13 @@ where
 /// [`crate::commands::generate_login_id`] pair is appended, so concurrent
 /// runs never share DepotDownloader's default LogonID and kick each other
 /// off Steam. A caller-set login id is passed through untouched. Only the
-/// exact `-loginid` token counts as caller-set: DepotDownloader 3.4.0
+/// exact `-loginid` token counts as caller-set (in any casing, matching
+/// upstream's `OrdinalIgnoreCase` token compare): DepotDownloader 3.4.0
 /// matches that exact token, so a `-loginid=<n>` form is ignored by the
 /// binary (it would fall back to the shared default) and must NOT
 /// suppress the fresh pair.
 fn args_with_unique_login_id(args: &[String]) -> Vec<String> {
-    if args.iter().any(|a| a == "-loginid") {
+    if args_token_present(args, "-loginid") {
         return args.to_vec();
     }
     let mut out = args.to_vec();
@@ -2608,7 +2628,7 @@ pub async fn run_depot_downloader_sidecar(
     // `-manifest-only` sign-in runs (QR/password): a failed GetDepotInfo
     // there is non-fatal (exit 0, token saved), so the depot-info
     // failure latch is scoped to download runs only.
-    let ignore_depot_info = owned_args.iter().any(|a| a == "-manifest-only");
+    let ignore_depot_info = args_token_present(&owned_args, "-manifest-only");
     let mut cmd = Command::new(sidecar_bin);
     cmd.current_dir(working_dir)
         .args(&owned_args)

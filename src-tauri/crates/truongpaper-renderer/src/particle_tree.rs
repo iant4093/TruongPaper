@@ -17,8 +17,8 @@ use std::sync::Arc;
 use glam::Vec3;
 
 use crate::particles::{
-    ParticleChildKind, ParticleChildSpec, ParticleFile, ParticleSystemInstance, SingleParticle,
-    SpriteParticleVertex,
+    ParticleChildKind, ParticleChildSpec, ParticleFile, ParticleOverrides, ParticleSystemInstance,
+    SingleParticle, SpriteParticleVertex,
 };
 use crate::sprite::SpriteSheet;
 
@@ -99,6 +99,15 @@ fn finite_or_per_component(v: Vec3, fallback: Vec3) -> Vec3 {
 const MAX_CHILD_DRAW_SCALE: f32 = 1024.0;
 /// Largest sane sprite-sequence multiplier (cycles per lifetime).
 const MAX_SEQUENCE_MULTIPLIER: f32 = 1024.0;
+
+/// One prewarm step's particle-step charge for a child of `file` under
+/// `overrides` — mirrors `ParticleSystemInstance::max_count` (with the
+/// `max(1)` floor `try_charge_prewarm_step` applies), so creation-time
+/// budget peeks charge exactly what the first step would.
+fn prewarm_step_charge(file: &ParticleFile, overrides: &ParticleOverrides) -> usize {
+    let base = file.maxcount.clamp(1, 10_000) as f32;
+    ((base * overrides.count.max(0.0)).round().clamp(0.0, base) as usize).max(1)
+}
 
 fn sane_draw_scale(v: f32, fallback: f32) -> f32 {
     if v.is_finite() && v > 0.0 && v <= MAX_CHILD_DRAW_SCALE {
@@ -328,6 +337,12 @@ impl ParticleSystemInstance {
             };
             let spec = g.spec.clone();
             let cap = (spec.maxcount.max(1) as usize).min(MAX_GROUP_INSTANCES);
+            // Prewarm-driven stepping (this system is in its own prewarm loop,
+            // or an ancestor's prewarm is stepping this system) charges every
+            // child step to the shared prewarm budget (see the stepping loop
+            // below). Computed before creation so burst creation can refuse
+            // to create instances the exhausted budget could never step.
+            let prewarm_context = self.prewarming || self.prewarm_driven;
             match spec.kind {
                 ParticleChildKind::Static => {
                     // Orphan/expired parent chain first: when this system was
@@ -430,6 +445,18 @@ impl ParticleSystemInstance {
                         if g.instances.len() >= cap {
                             break;
                         }
+                        // During prewarm, a burst created after the shared
+                        // prewarm budget ran out could never be stepped
+                        // (charge-fail skipped it): it neither emitted nor
+                        // drained, held its slot, and fired with every other
+                        // stale burst after prewarm ended. Skip creation
+                        // entirely when one step no longer fits the budget.
+                        if prewarm_context
+                            && self.prewarm_budget.load(Ordering::Acquire)
+                                < prewarm_step_charge(&file, &self.overrides)
+                        {
+                            break;
+                        }
                         let Some(slot) = BudgetSlot::acquire(&self.budget) else {
                             break;
                         };
@@ -445,16 +472,27 @@ impl ParticleSystemInstance {
                 }
             }
             let overrides = self.overrides;
-            // Prewarm-driven stepping (this system is in its own prewarm loop,
-            // or an ancestor's prewarm is stepping this system) charges every
-            // child step to the shared prewarm budget. Without the charge, an
-            // ancestor's ~200 prewarm steps each stepped the whole subtree
-            // for free on top of every child's own prewarm claim.
-            let prewarm_context = self.prewarming || self.prewarm_driven;
+            // Prewarm-driven stepping charges every child step to the shared
+            // prewarm budget (`prewarm_context`, computed above). Without the
+            // charge, an ancestor's ~200 prewarm steps each stepped the whole
+            // subtree for free on top of every child's own prewarm claim.
             for ci in &mut g.instances {
                 ci.inst.overrides = overrides;
                 if prewarm_context {
                     if !ci.inst.try_charge_prewarm_step() {
+                        // Burst children that can no longer be stepped in
+                        // prewarm must not linger unstepped (created this
+                        // frame, or missed by the creation peek when earlier
+                        // instances consumed the last charge): mark them dead
+                        // so the retain below drains fresh ones immediately
+                        // and frees their slots instead of firing stale.
+                        if matches!(
+                            spec.kind,
+                            ParticleChildKind::EventSpawn | ParticleChildKind::EventDeath
+                        ) {
+                            ci.orphan = true;
+                            ci.inst.emitting = false;
+                        }
                         continue;
                     }
                     ci.inst.prewarm_driven = true;

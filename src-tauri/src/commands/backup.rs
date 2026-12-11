@@ -1673,6 +1673,11 @@ pub async fn backup_import(
                 Superseded,
                 Shutdown,
                 Disconnected,
+                /// Span-shadowed secondary: its imported source is persisted,
+                /// but what it draws is the span source's entry — refreshing
+                /// it here would route onto that entry and fight the span
+                /// source's own refresh (last in map order would win).
+                Shadowed,
             }
             let outcome = {
                 let _apply = crate::commands::monitor::lock_monitor_apply(&monitor_id).await;
@@ -1706,6 +1711,13 @@ pub async fn backup_import(
                         .unwrap_or(false);
                     if !still_imported {
                         RefreshOutcome::Superseded
+                    } else if state.host.routed_entry_id(&monitor_id) != *monitor_id {
+                        // Span-shadowed secondary (see `RefreshOutcome`):
+                        // skip the live apply; the span source's own refresh
+                        // drives the drawn entry, and this monitor's
+                        // imported source is already persisted for when the
+                        // span ends.
+                        RefreshOutcome::Shadowed
                     } else {
                         let res = crate::commands::monitor::apply_source(
                             &app,
@@ -1740,6 +1752,13 @@ pub async fn backup_import(
                          refresh (imported sources are persisted)"
                     );
                     break;
+                }
+                RefreshOutcome::Shadowed => {
+                    tracing::warn!(
+                        "backup import: {monitor_id} is span-shadowed; skipping its \
+                         refresh (its imported source is persisted and applies when \
+                         the span ends; the span source's refresh drives the display)"
+                    );
                 }
                 RefreshOutcome::Superseded => {
                     tracing::warn!(

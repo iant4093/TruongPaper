@@ -6,7 +6,7 @@ import { ClipboardPaste, Copy, Pause, Play, Scissors, Settings, SkipForward, Tex
 import { useAppStore } from '../store/useAppStore';
 import { toast } from '../store/feedback';
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../lib/escapeStack';
-import { endPlaybackNext, tryBeginPlaybackNext } from './SourceDetails';
+import { endPlaybackNext, isPlaybackNextPending, tryBeginPlaybackNext } from './SourceDetails';
 
 export interface ContextMenuItem {
   label: string;
@@ -222,7 +222,7 @@ export function contextMenuItems(
 }
 
 export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSettings }) => {
-  const [menu, setMenu] = useState<{ x: number; y: number; items: ContextMenuItem[]; instance: number } | null>(null);
+  const [menu, setMenu] = useState<{ x: number; y: number; items: ContextMenuItem[]; instance: number; keyboardInvoked?: boolean } | null>(null);
   // Open-instance counter: the escape-layer effect keys on this identity,
   // NOT the menu object — an in-menu right-click reposition replaces the
   // object and would otherwise pop/re-push the layer, stealing top from a
@@ -235,6 +235,13 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
   // resting over the opened menu) cannot steal it — Enter/Arrows then act
   // on the keyboard-highlighted row, not the hovered one.
   const [keyboardActive, setKeyboardActive] = useState(false);
+  // Latest-value mirrors for the document-level navigation handler below,
+  // which runs from the menu-instance effect while focus stays on the
+  // opener (the list is no longer focused on open).
+  const highlightRef = useRef(-1);
+  highlightRef.current = highlight;
+  const menuRef = useRef(menu);
+  menuRef.current = menu;
   const listRef = useRef<HTMLUListElement>(null);
   const openerRef = useRef<HTMLElement | null>(null);
   const layerRef = useRef<symbol | null>(null);
@@ -260,6 +267,49 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
     }
   }, []);
 
+  // Held-key repeat swallower, armed when an Enter/Space press ACTIVATES a
+  // menu item: that first press closes+unmounts the menu and restores
+  // focus to the opener, so the SAME held press's auto-repeats (and, for
+  // Space, its activating keyup) land on the opener — re-clicking it,
+  // re-submitting its form, or inserting spaces into its field. The ul's
+  // own `event.repeat` guard can never see those (the ul is gone). Watch
+  // capture-phase on document: swallow repeat keydowns of the arming key
+  // that target the opener, swallow the arming press's own keyup there
+  // too, and remove both listeners at that keyup.
+  const armRepeatSwallower = useCallback((activationKey: string) => {
+    const rawOpener = openerRef.current;
+    const opener = rawOpener && rawOpener !== document.body && rawOpener !== document.documentElement ? rawOpener : null;
+    if (!opener?.isConnected) return;
+    const targetsOpener = (event: Event): boolean => {
+      try {
+        if (typeof event.composedPath === 'function' && event.composedPath().includes(opener)) return true;
+      } catch { /* fall through to the target check */ }
+      const target = event.target;
+      return target === opener || (target instanceof Node && opener.contains(target));
+    };
+    function cleanup(): void {
+      document.removeEventListener('keydown', onRepeatKeyDown, true);
+      document.removeEventListener('keyup', onRepeatKeyUp, true);
+    }
+    const onRepeatKeyDown = (event: KeyboardEvent): void => {
+      if (!event.repeat || event.key !== activationKey || !targetsOpener(event)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation();
+    };
+    const onRepeatKeyUp = (event: KeyboardEvent): void => {
+      if (event.key !== activationKey) return;
+      if (targetsOpener(event)) {
+        event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation();
+      }
+      cleanup();
+    };
+    document.addEventListener('keydown', onRepeatKeyDown, true);
+    document.addEventListener('keyup', onRepeatKeyUp, true);
+  }, []);
+
   useEffect(() => {
     const onContextMenu = (event: MouseEvent) => {
       event.preventDefault();
@@ -268,12 +318,27 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
       // composed path to the nearest focusable/control ancestor, else fall back.
       const pathEl = event.composedPath?.().find((n): n is Element => n instanceof Element);
       const targetEl = pathEl ?? (event.target instanceof Element ? event.target : null);
+      // Keyboard-invoked context menus (Menu key / Shift+F10) carry
+      // clientX/clientY 0,0 (or invalid values): anchor those to the
+      // captured opener's rect instead of opening at the top-left corner.
+      const anchoredCoords = (anchorEl: HTMLElement | null): { x: number; y: number; keyboardInvoked: boolean } => {
+        let x = event.clientX;
+        let y = event.clientY;
+        const invalid = !Number.isFinite(x) || !Number.isFinite(y) || (x === 0 && y === 0);
+        if (!invalid) return { x, y, keyboardInvoked: false };
+        try {
+          const rect = anchorEl?.getBoundingClientRect?.();
+          if (rect && Number.isFinite(rect.left) && Number.isFinite(rect.top)) { x = rect.left; y = rect.top; }
+        } catch { /* keep the raw coords */ }
+        return { x, y, keyboardInvoked: true };
+      };
       // A right-click INSIDE the already-open menu: keep the open menu and
       // its items exactly as they are (rebuilding from the menu's own
       // target would make the field entries vanish and turn selection
       // Copy into a copy of the menu label). Only reposition it.
       if (listRef.current && targetEl && listRef.current.contains(targetEl)) {
-        setMenu((prev) => (prev ? { ...prev, x: event.clientX, y: event.clientY } : prev));
+        const anchor = anchoredCoords(openerRef.current);
+        setMenu((prev) => (prev ? { ...prev, x: anchor.x, y: anchor.y } : prev));
         return;
       }
       // Skip disabled controls while walking to the opener: a disabled
@@ -307,7 +372,10 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
       const kind = monitor?.activeSource.kind;
       const paused = s.monitors.length > 0 && s.monitors.every((m) => m.userPaused);
       const items = contextMenuItems(event.target, {
-        canNext: !!monitor && (kind === 'photo_api' || kind === 'playlist'),
+        // Disabled while a shared Next advance is already in flight for
+        // this monitor (another surface owns it): choosing it would
+        // silently no-op at the claim instead of advancing.
+        canNext: !!monitor && (kind === 'photo_api' || kind === 'playlist') && !isPlaybackNextPending(monitor.monitorId),
         next: () => {
           if (!monitor) return;
           // Shared per-monitor Next claim (SourceDetails registry): a Next
@@ -326,7 +394,8 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
       setHighlight(-1);
       setKeyboardActive(false);
       menuInstanceSeqRef.current += 1;
-      setMenu({ x: event.clientX, y: event.clientY, items, instance: menuInstanceSeqRef.current });
+      const anchor = anchoredCoords(openerRef.current ?? (targetEl instanceof HTMLElement ? targetEl : null));
+      setMenu({ x: anchor.x, y: anchor.y, items, instance: menuInstanceSeqRef.current, keyboardInvoked: anchor.keyboardInvoked });
     };
     document.addEventListener('contextmenu', onContextMenu);
     return () => document.removeEventListener('contextmenu', onContextMenu);
@@ -341,7 +410,13 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
     const y = Math.min(menu.y, window.innerHeight - rect.height - 4);
     list.style.left = `${Math.max(4, x)}px`;
     list.style.top = `${Math.max(4, y)}px`;
-    list.focus();
+    // No list.focus() for MOUSE opens: moving focus off the opener blurs
+    // its field, firing blur-commits (e.g. a PageJump draft commits on a
+    // right-click). Focus stays on the opener and navigation keys are
+    // handled document-wide below (plus the ul's own handler inside the
+    // list), with aria-activedescendant tracking the highlight. Only a
+    // KEYBOARD-invoked open (0,0/invalid coords) moves focus to the list.
+    if (menu.keyboardInvoked) list.focus();
   }, [menu]);
 
   const menuInstance = menu?.instance ?? null;
@@ -373,8 +448,46 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
         closeAndRestore();
       }
     };
+    // Navigation/activation for keys landing OUTSIDE the list (focus stays
+    // on the opener now — see the layout effect): the ul's own React
+    // handler below owns events inside the list, so this handler stands
+    // down there to avoid handling one press twice. Layer-gated like the
+    // ul handler.
+    const onNavKey = (event: KeyboardEvent) => {
+      const key = event.key;
+      const isNav = key === 'ArrowDown' || key === 'ArrowUp' || key === 'Home' || key === 'End';
+      const isActivation = key === 'Enter' || key === ' ' || key === 'Spacebar';
+      if (!isNav && !isActivation) return;
+      if (!isTopEscapeLayer(layer)) return;
+      const target = event.target;
+      if (target instanceof Node && listRef.current?.contains(target)) return;
+      const currentMenu = menuRef.current;
+      if (!currentMenu) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (isActivation) {
+        if (event.repeat) return;
+        const item = currentMenu.items[highlightRef.current];
+        if (item && !item.disabled) {
+          closeAndRestore();
+          armRepeatSwallower(key);
+          void item.run();
+        }
+        return;
+      }
+      setKeyboardActive(true);
+      const enabledNow = currentMenu.items.map((it, i) => (it.disabled ? -1 : i)).filter((i) => i >= 0);
+      if (enabledNow.length === 0) return;
+      if (key === 'Home') { setHighlight(enabledNow[0]); return; }
+      if (key === 'End') { setHighlight(enabledNow[enabledNow.length - 1]); return; }
+      const at = enabledNow.indexOf(highlightRef.current);
+      const step = key === 'ArrowDown' ? 1 : -1;
+      setHighlight(at < 0 ? enabledNow[step === 1 ? 0 : enabledNow.length - 1]
+        : enabledNow[(at + step + enabledNow.length) % enabledNow.length]);
+    };
     window.addEventListener('pointerdown', onPointer, true);
     window.addEventListener('keydown', onKey, true);
+    document.addEventListener('keydown', onNavKey, true);
     window.addEventListener('blur', close);
     window.addEventListener('resize', close);
     document.addEventListener('scroll', close, true);
@@ -383,19 +496,23 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
       if (layerRef.current === layer) layerRef.current = null;
       window.removeEventListener('pointerdown', onPointer, true);
       window.removeEventListener('keydown', onKey, true);
+      document.removeEventListener('keydown', onNavKey, true);
       window.removeEventListener('blur', close);
       window.removeEventListener('resize', close);
       document.removeEventListener('scroll', close, true);
     };
-  }, [menuInstance, close, closeAndRestore]);
+  }, [menuInstance, close, closeAndRestore, armRepeatSwallower]);
 
   if (!menu) return null;
   const enabled = menu.items.map((item, i) => (item.disabled ? -1 : i)).filter((i) => i >= 0);
-  const run = (item: ContextMenuItem) => {
+  const run = (item: ContextMenuItem, activationKey?: string) => {
     if (item.disabled) return;
     // Restore focus like Escape/Tab do; the action itself may move focus on (e.g. paste
     // into a field), which then wins because it runs after the restore.
     closeAndRestore();
+    // Keyboard activation: swallow this held press's repeats (and its
+    // Space keyup) if they land on the restored opener.
+    if (activationKey) armRepeatSwallower(activationKey);
     void item.run();
   };
   const onKeyDown = (event: React.KeyboardEvent) => {
@@ -429,7 +546,7 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
       // ran and closed+restored focus to the opener, so a repeat landing
       // there would activate the opener (double action).
       if (event.repeat) return;
-      if (highlight >= 0) run(menu.items[highlight]);
+      if (highlight >= 0) run(menu.items[highlight], event.key);
     }
   };
   // A REAL pointer move ends keyboard ownership AND syncs the highlight to

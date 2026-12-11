@@ -304,6 +304,20 @@ pub struct FontMetrics<'a> {
     advance_cache: std::cell::RefCell<HashMap<char, f32>>,
     /// Memoised `kern` results by char pair.
     kern_cache: std::cell::RefCell<HashMap<(char, char), f32>>,
+    /// Per-char primary glyph id + fallback resolution, shared by the
+    /// `advance` and `kern` paths: `kern` alone re-ran
+    /// `fallback_font_for`/`glyph_id` (linear cmap walks) on every pair
+    /// cache miss, so pair-diverse text over a cmap-heavy face paid a
+    /// full walk per distinct pair instead of per distinct char.
+    glyph_cache: std::cell::RefCell<
+        HashMap<
+            char,
+            (
+                ab_glyph::GlyphId,
+                Option<(&'static FontRef<'static>, ab_glyph::GlyphId)>,
+            ),
+        >,
+    >,
     /// Frozen vertical metrics: `as_scaled` re-parses variation deltas
     /// (mvar/gvar phantoms on variable fonts) per call, and layout asked
     /// per line — freeze each once per instance instead.
@@ -321,6 +335,7 @@ impl<'a> FontMetrics<'a> {
             scale_factor: 1.0,
             advance_cache: std::cell::RefCell::new(HashMap::new()),
             kern_cache: std::cell::RefCell::new(HashMap::new()),
+            glyph_cache: std::cell::RefCell::new(HashMap::new()),
             ascent_cache: std::cell::Cell::new(None),
             descent_cache: std::cell::Cell::new(None),
             line_gap_cache: std::cell::Cell::new(None),
@@ -345,10 +360,35 @@ impl<'a> FontMetrics<'a> {
             scale_factor: factor,
             advance_cache: std::cell::RefCell::new(HashMap::new()),
             kern_cache: std::cell::RefCell::new(HashMap::new()),
+            glyph_cache: std::cell::RefCell::new(HashMap::new()),
             ascent_cache: std::cell::Cell::new(None),
             descent_cache: std::cell::Cell::new(None),
             line_gap_cache: std::cell::Cell::new(None),
         }
+    }
+
+    /// Cached `(primary glyph id, fallback face + its glyph id)` for `c`:
+    /// one cmap resolution per distinct char per instance, shared by the
+    /// `advance` and `kern` paths (the rasterize loop has its own cache).
+    fn cached_glyph(
+        &self,
+        c: char,
+    ) -> (
+        ab_glyph::GlyphId,
+        Option<(&'static FontRef<'static>, ab_glyph::GlyphId)>,
+    ) {
+        if let Some(&v) = self.glyph_cache.borrow().get(&c) {
+            return v;
+        }
+        let primary = self.font.glyph_id(c);
+        let fallback = if primary.0 == 0 {
+            fallback_font_for(self.font, c).map(|fb| (fb, fb.glyph_id(c)))
+        } else {
+            None
+        };
+        let v = (primary, fallback);
+        cache_insert_bounded(&mut self.glyph_cache.borrow_mut(), c, v);
+        v
     }
 }
 
@@ -375,13 +415,14 @@ impl TextMetrics for FontMetrics<'_> {
             return adv;
         }
         let f = self.font.as_scaled(self.scale);
-        let adv = if let Some(fb) = fallback_font_for(self.font, c) {
+        let (gid, fallback) = self.cached_glyph(c);
+        let adv = if let Some((fb, fb_id)) = fallback {
             let fs = fb.as_scaled(PxScale::from(
                 text_px_scale(fb, self.base_pointsize) * self.scale_factor,
             ));
-            fs.h_advance(fs.glyph_id(c))
+            fs.h_advance(fb_id)
         } else {
-            f.h_advance(f.glyph_id(c))
+            f.h_advance(gid)
         };
         let mut cache = self.advance_cache.borrow_mut();
         cache_insert_bounded(&mut cache, c, adv);
@@ -415,13 +456,16 @@ impl TextMetrics for FontMetrics<'_> {
         if let Some(&k) = self.kern_cache.borrow().get(&(left, right)) {
             return k;
         }
-        let k = if fallback_font_for(self.font, left).is_some()
-            || fallback_font_for(self.font, right).is_some()
-        {
+        // Through the shared per-char glyph cache (not a bare
+        // `fallback_font_for`/`glyph_id` per pair): pair-diverse text
+        // re-walked the cmap for both chars on every kern-cache miss.
+        let (left_id, left_fb) = self.cached_glyph(left);
+        let (right_id, right_fb) = self.cached_glyph(right);
+        let k = if left_fb.is_some() || right_fb.is_some() {
             0.0
         } else {
             let f = self.font.as_scaled(self.scale);
-            f.kern(f.glyph_id(left), f.glyph_id(right))
+            f.kern(left_id, right_id)
         };
         let mut cache = self.kern_cache.borrow_mut();
         cache_insert_bounded(&mut cache, (left, right), k);

@@ -3093,6 +3093,34 @@ fn texcoord_ctor_width(word: &str) -> Option<usize> {
     }
 }
 
+/// Width after a postfix chain (`.swizzle` / `[index]`) applied to a
+/// value of `width`: a swizzle's length determines the width, an index
+/// scalarizes to 1. An invalid swizzle run yields `None`.
+fn postfix_chain_width(mut width: Option<usize>, mut rest: &str) -> Option<usize> {
+    loop {
+        rest = rest.trim_start();
+        if let Some(sw) = rest.strip_prefix('.') {
+            let run = sw.chars().take_while(|c| "xyzwrgba".contains(*c)).count();
+            let after = sw[run.min(sw.len())..].chars().next();
+            if !(1..=4).contains(&run)
+                || after.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                return None;
+            }
+            width = Some(run);
+            rest = &sw[run.min(sw.len())..];
+        } else if rest.starts_with('[') {
+            let Some(close) = matching_close_after(rest.as_bytes(), 0, b'[', b']') else {
+                return None;
+            };
+            width = Some(1);
+            rest = &rest[close + 1..];
+        } else {
+            return width;
+        }
+    }
+}
+
 /// Known width of the factor at the start of `s` (the operand after an
 /// operator): constructor, declared identifier (swizzle/index suffixes
 /// applied), grouping parens recursed, numeric literal = 1. Calls take
@@ -3126,14 +3154,7 @@ fn texcoord_right_operand_width(
     if bytes[0] == b'(' {
         let close = matching_close_after(bytes, 0, b'(', b')')?;
         let inner_w = texcoord_right_operand_width(&t[1..close], widths, fn_returns);
-        let rest = t[close + 1..].trim_start();
-        if let Some(sw) = rest.strip_prefix('.') {
-            let run = sw.chars().take_while(|c| "xyzwrgba".contains(*c)).count();
-            if (1..=4).contains(&run) {
-                return Some(run);
-            }
-        }
-        return inner_w;
+        return postfix_chain_width(inner_w, &t[close + 1..]);
     }
     if !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
         return None;
@@ -3145,15 +3166,19 @@ fn texcoord_right_operand_width(
     let word = &t[..end];
     let rest = t[end..].trim_start();
     if rest.starts_with('(') {
-        return texcoord_ctor_width(word).or_else(|| fn_returns.get(word).copied());
+        // Postfix after the call governs: `texture(t, uv).xy` reads
+        // width 2, `f(x)[i]` reads scalar — the bare call width (vec4
+        // for sampling builtins) suppressed both before.
+        let base = texcoord_ctor_width(word).or_else(|| fn_returns.get(word).copied());
+        let Some(close) = matching_close_after(rest.as_bytes(), 0, b'(', b')') else {
+            return base;
+        };
+        return postfix_chain_width(base, &rest[close + 1..]);
     }
-    if let Some(sw) = rest.strip_prefix('.') {
-        let run = sw.chars().take_while(|c| "xyzwrgba".contains(*c)).count();
-        let after = sw[run.min(sw.len())..].chars().next();
-        if (1..=4).contains(&run) && !after.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
-            return Some(run);
-        }
-        return None;
+    if rest.starts_with('.') {
+        // Swizzle (then any further postfix, e.g. `[i]` scalarizing the
+        // swizzled vector) determines the width.
+        return postfix_chain_width(widths.get(word).copied(), rest);
     }
     widths.get(word).copied()
 }
@@ -3902,7 +3927,32 @@ fn restore_newline_count(original: &str, converted: String) -> String {
         return converted;
     }
     let pad = "\n".repeat(missing);
-    match converted.rfind(';') {
+    // Last `;` OUTSIDE comments: padding before a `;` inside a trailing
+    // `//` comment ends the comment early, turning the comment tail
+    // into code. Scan skipping `//…` (to the next newline) and
+    // `/*…*/` regions; with no code `;` at all, pad at the very end.
+    let bytes = converted.as_bytes();
+    let mut last_semi: Option<usize> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"//") {
+            match converted[i..].find('\n') {
+                Some(nl) => i += nl + 1,
+                None => break,
+            }
+        } else if bytes[i..].starts_with(b"/*") {
+            match converted[i + 2..].find("*/") {
+                Some(end) => i += 2 + end + 2,
+                None => break,
+            }
+        } else {
+            if bytes[i] == b';' {
+                last_semi = Some(i);
+            }
+            i += 1;
+        }
+    }
+    match last_semi {
         Some(at) => format!("{}{}{}", &converted[..at], pad, &converted[at..]),
         None => format!("{converted}{pad}"),
     }
@@ -6071,9 +6121,61 @@ fn modulo_operand_width_depth(
     None
 }
 
-/// Whether `op` is a whole int-vector constructor call (`ivec2(…)` etc.).
+/// Whether `op` is an int-vector constructor call (`ivec2(…)` etc.),
+/// allowing whole-expression grouping parens and a postfix
+/// swizzle/index chain (`(ivec2(…))`, `ivec2(…).xy`, `ivec2(…)[0]`):
+/// the result stays integer-typed through all of them.
 fn operand_is_int_vector_ctor(op: &str) -> bool {
-    let s = op.trim();
+    let mut s = op.trim();
+    // Strip trailing postfix (`.swizzle` / `[index]`) repeatedly.
+    loop {
+        if s.ends_with(']') {
+            // Find the matching `[` scanning backwards with nesting.
+            let bytes = s.as_bytes();
+            let mut depth = 0i32;
+            let mut open = None;
+            for i in (0..bytes.len()).rev() {
+                match bytes[i] {
+                    b']' => depth += 1,
+                    b'[' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            open = Some(i);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            match open {
+                Some(o) => s = s[..o].trim_end(),
+                None => break,
+            }
+            continue;
+        }
+        // Trailing swizzle: `.` + 1..=4 swizzle chars at the very end.
+        let run = s
+            .chars()
+            .rev()
+            .take_while(|c| "xyzwrgba".contains(*c))
+            .count();
+        if (1..=4).contains(&run) && s.len() > run && s[..s.len() - run].ends_with('.') {
+            s = s[..s.len() - run - 1].trim_end();
+            continue;
+        }
+        break;
+    }
+    // Unwrap whole-expression grouping parens.
+    loop {
+        s = s.trim();
+        if s.starts_with('(')
+            && matching_close_after(s.as_bytes(), 0, b'(', b')') == Some(s.len() - 1)
+        {
+            s = s[1..s.len() - 1].trim();
+        } else {
+            break;
+        }
+    }
     for name in [
         "ivec2", "ivec3", "ivec4", "uvec2", "uvec3", "uvec4", "int2", "int3", "int4", "uint2",
         "uint3", "uint4",
@@ -6163,10 +6265,15 @@ fn rewrite_modulo_typed_dims(
         // converts through float `mod()` like any float operation; a lone
         // integer literal counts as integer-typed for this pairing, so
         // `intVar % 32` keeps its `%` while `floatVar % 32` converts.
+        // Int-vector constructors (parenthesized/swizzled/indexed) are
+        // integer-typed too: `ivec2(-5, 3) % 2` must keep its `%` —
+        // converting through float `mod()` flips negative remainders.
         let left_int = operand_is_integer_typed(&l[lstart..], int_names)
-            || operand_is_int_literal(&l[lstart..]);
-        let right_int =
-            operand_is_integer_typed(&r[..rlen], int_names) || operand_is_int_literal(&r[..rlen]);
+            || operand_is_int_literal(&l[lstart..])
+            || operand_is_int_vector_ctor(&l[lstart..]);
+        let right_int = operand_is_integer_typed(&r[..rlen], int_names)
+            || operand_is_int_literal(&r[..rlen])
+            || operand_is_int_vector_ctor(&r[..rlen]);
         if inside_index_bracket(&s, pos) || (left_int && right_int) {
             searched = pos + 1;
             continue;
@@ -6751,6 +6858,18 @@ fn uniform_decl_rest(trimmed: &str) -> Option<&str> {
     Some(rest)
 }
 
+/// Whether comment-stripped `code` ends with an unterminated `uniform`
+/// starter segment (the segment after the last `;`, or the whole text
+/// when there is none): `uniform vec4 g_A,` and mid-line
+/// `float g = 1.0; uniform vec4 g_A,` both qualify, a terminated
+/// `…;` does not. The shared joining test for wrapped uniform lines —
+/// a starter preceded by another statement on the same line used to
+/// never join, losing every continuation declarator.
+fn unterminated_uniform_start(code: &str) -> bool {
+    let seg = code.rsplit(';').next().unwrap_or(code).trim();
+    !seg.is_empty() && uniform_decl_rest(seg).is_some()
+}
+
 /// Whether `ty` is an opaque sampler/image type that can never live in the
 /// std140 UBO: `sampler*`/`isampler*`/`usampler*` (incl. `samplerCube`,
 /// `sampler3D`, shadow and array variants), `image*`/`iimage*`/`uimage*`
@@ -6975,8 +7094,11 @@ pub(crate) fn attribute_declarations(src: &str) -> Vec<(u32, String, String)> {
             // Wrapped attribute declarations (`attribute vec4 a_P,\n
             // a_T;`) join their continuation lines here exactly like
             // the 450 rewrite, so continuation declarators get slots
-            // instead of being missed by reflection.
-            let mut joined_text = text.trim().to_string();
+            // instead of being missed by reflection. The trailing `//`
+            // comment is stripped first (mirroring the rewrite): a `;`
+            // inside it suppressed the starter test, and joining past
+            // it reflected the continuation as a `//` declarator.
+            let mut joined_text = text.split("//").next().unwrap_or(&text).trim().to_string();
             {
                 // Shared joining rule with the 450 rewrite (every wrap
                 // shape, `in` included) so reflected locations advance
@@ -7366,10 +7488,13 @@ pub(crate) fn joined_uniform_lines(src: &str) -> Vec<String> {
     while i < lines.len() {
         let first = lines[i].trim();
         let first_code = first.split("//").next().unwrap_or(first).trim();
-        if uniform_decl_rest(first_code).is_some() && !first_code.contains(';') {
+        // Mid-line starters count too (`float g = 1.0; uniform vec4
+        // g_A,`): the segment after the last `;` is the starter, and
+        // joining runs until that segment terminates.
+        if unterminated_uniform_start(first_code) {
             let mut acc = first_code.to_string();
             let mut j = i + 1;
-            while j < lines.len() && !acc.contains(';') {
+            while j < lines.len() && unterminated_uniform_start(&acc) {
                 let cont = lines[j].trim();
                 let cont_code = cont.split("//").next().unwrap_or(cont).trim();
                 acc.push(' ');
@@ -7400,7 +7525,7 @@ fn joined_uniform_lines_with_comments(src: &str) -> Vec<String> {
             Some((code, comment)) => (code.trim(), Some(comment.trim())),
             None => (first, None),
         };
-        if uniform_decl_rest(first_code).is_some() && !first_code.contains(';') {
+        if unterminated_uniform_start(first_code) {
             let mut acc = first_code.to_string();
             let mut comments: Vec<&str> = Vec::new();
             if let Some(c) = first_comment {
@@ -7409,7 +7534,7 @@ fn joined_uniform_lines_with_comments(src: &str) -> Vec<String> {
                 }
             }
             let mut j = i + 1;
-            while j < lines.len() && !acc.contains(';') {
+            while j < lines.len() && unterminated_uniform_start(&acc) {
                 let cont = lines[j].trim();
                 let (cont_code, cont_comment) = match cont.split_once("//") {
                     Some((code, comment)) => (code.trim(), Some(comment.trim())),
@@ -7472,8 +7597,39 @@ fn collect_global_const_ints(
 ) -> (HashMap<String, i64>, std::collections::HashSet<String>) {
     let mut raw: HashMap<String, Vec<String>> = HashMap::new();
     for src in sources {
+        // Join wrapped `const` declarations first (shared
+        // `wrapped_decl_starter` rule): a continuation declarator of a
+        // grouped/wrapped `const int` (`const int A = 1,\n B = 2;`)
+        // was never collected per-physical-line, so the UBO emitted
+        // ahead of the body sized/declared without it.
+        let physical: Vec<&str> = src.lines().collect();
+        let mut logical: Vec<String> = Vec::with_capacity(physical.len());
+        let mut li = 0usize;
+        while li < physical.len() {
+            let code_i = physical[li].split("//").next().unwrap_or(physical[li]);
+            let seg = code_i.rsplit(';').next().unwrap_or(code_i).trim();
+            if wrapped_decl_starter(seg, &["const"]) {
+                let mut acc = code_i.to_string();
+                let mut j = li + 1;
+                while j < physical.len() {
+                    let cont_code = physical[j].split("//").next().unwrap_or(physical[j]);
+                    let terminated = cont_code.contains(';');
+                    acc.push(' ');
+                    acc.push_str(cont_code.trim());
+                    j += 1;
+                    if terminated {
+                        break;
+                    }
+                }
+                logical.push(acc);
+                li = j;
+            } else {
+                logical.push(physical[li].to_string());
+                li += 1;
+            }
+        }
         let mut depth = 0i32;
-        for line in src.lines() {
+        for line in &logical {
             let code = line.split("//").next().unwrap_or(line);
             if depth == 0 {
                 for segment in code.split(';') {
@@ -8101,14 +8257,25 @@ fn upgrade_to_naga_glsl450(
                 // dropped with the UBO uniforms below, so without
                 // joining, the continuation leaked into the 450 body
                 // as a bare `g_B;` (and the collection scan missed it).
-                let is_uniform_start = uniform_decl_rest(first_code).is_some();
+                // A uniform starter after another statement on the same
+                // line (`float g = 1.0; uniform vec4 g_A,`) joins too:
+                // scan the segment after the last `;` like the other
+                // passes, and run until that segment terminates.
+                let is_uniform_start = unterminated_uniform_start(first_code);
                 let is_attribute_start = wrapped_decl_starter(first_code, &["attribute", "in"]);
-                if (is_varying_start || is_attribute_start || is_uniform_start)
-                    && !first_code.contains(';')
+                if ((is_varying_start || is_attribute_start) && !first_code.contains(';'))
+                    || is_uniform_start
                 {
+                    let uniform_only = is_uniform_start && !is_varying_start && !is_attribute_start;
                     let mut acc = first_code.to_string();
                     let mut j = line_idx;
-                    while j < src_lines.len() && !acc.contains(';') {
+                    while j < src_lines.len()
+                        && if uniform_only {
+                            unterminated_uniform_start(&acc)
+                        } else {
+                            !acc.contains(';')
+                        }
+                    {
                         let cont = src_lines[j].trim();
                         let cont_code = cont.split("//").next().unwrap_or(cont).trim();
                         acc.push(' ');

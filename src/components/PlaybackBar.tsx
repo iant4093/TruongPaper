@@ -95,8 +95,12 @@ export const PlaybackBar: React.FC = () => {
   const nextPendingRef = useRef(false);
   const applyMonitorSourceForRetry = useAppStore((s) => s.applyMonitorSource);
   const dismissWallpaperError = useAppStore((s) => s.dismissWallpaperError);
+  // Shared per-monitor Next claim (SourceDetails registry): a Next fired
+  // from the drawer/context menu disables this bar too, and vice versa.
+  // Declared before the guards below so every one of them can gate on it.
+  const sharedNextPending = usePlaybackNextPending(info.monitorId ?? null);
   const retryLoadError = (monitorId: string) => {
-    if (retryingIds.has(monitorId) || pending || nextPendingRef.current) return;
+    if (retryingIds.has(monitorId) || pending || nextPendingRef.current || sharedNextPending) return;
     const stateNow = useAppStore.getState();
     const failure = stateNow.wallpaperErrors[monitorId];
     const monitor = stateNow.monitors.find((m) => m.monitorId === monitorId);
@@ -133,7 +137,7 @@ export const PlaybackBar: React.FC = () => {
       .finally(() => setRetryingIds((set) => { const next = new Set(set); next.delete(monitorId); return next; }));
   };
   const runOnce = (action: () => Promise<unknown>) => {
-    if (pending || nextPendingRef.current || retryingIds.size > 0) return;
+    if (pending || nextPendingRef.current || sharedNextPending || retryingIds.size > 0) return;
     setPending(true);
     void Promise.resolve(action()).finally(() => setPending(false));
   };
@@ -144,9 +148,6 @@ export const PlaybackBar: React.FC = () => {
   // a refresh that only touches them must not clear the pending state.
   const [nextPending, setNextPending] = useState(false);
   nextPendingRef.current = nextPending;
-  // Shared per-monitor Next claim (SourceDetails registry): a Next fired
-  // from the drawer/context menu disables this bar too, and vice versa.
-  const sharedNextPending = usePlaybackNextPending(info.monitorId ?? null);
   const nextClaimRef = useRef<{ monitorId: string; token: number } | null>(null);
   const releaseNextClaim = () => {
     const claim = nextClaimRef.current;
@@ -169,7 +170,7 @@ export const PlaybackBar: React.FC = () => {
     }
   }, [info, nextPending]);
   const runNext = () => {
-    if (!info.monitorId || pending || nextPending || retryingIds.size > 0) return;
+    if (!info.monitorId || pending || nextPending || sharedNextPending || retryingIds.size > 0) return;
     const claimToken = tryBeginPlaybackNext(info.monitorId);
     if (claimToken === null) return;
     nextClaimRef.current = { monitorId: info.monitorId, token: claimToken };
@@ -231,7 +232,7 @@ export const PlaybackBar: React.FC = () => {
   const none = info.kind === 'none';
   const state = !info.monitorId ? 'No display' : none ? 'System wallpaper' : info.paused ? 'Paused' : info.autoPaused ? 'Auto-paused' : 'Playing';
   const removeWallpaper = () => {
-    if (!info.monitorId || pending || nextPending || retryingIds.size > 0) return;
+    if (!info.monitorId || pending || nextPending || sharedNextPending || retryingIds.size > 0) return;
     removalSeqRef.current += 1;
     const monitorId = info.monitorId;
     runOnce(() => applyMonitorSource(monitorId, { kind: 'none' }).then(
@@ -388,7 +389,7 @@ export const PlaybackBar: React.FC = () => {
   };
   return (
     <>
-      <LoadErrors retryingIds={retryingIds} actionsDisabled={pending || nextPending} onRetry={retryLoadError} />
+      <LoadErrors retryingIds={retryingIds} actionsDisabled={pending || nextPending || sharedNextPending} onRetry={retryLoadError} />
       <footer ref={footerRef} className="playback-bar" onFocusCapture={captureAction} onClickCapture={captureAction}>
         <div className="now-playing-image"><Thumb src={info.preview} alt={info.title} height={36} /></div>
         <div className="now-playing-copy">
@@ -398,20 +399,20 @@ export const PlaybackBar: React.FC = () => {
           </div>
         </div>
         {!info.canRotate && <span className="playback-hint" id="next-photo-hint">Next is for photos and playlists.</span>}
-        <button type="button" className="button playback-control" data-playback-action="remove" disabled={!info.monitorId || none || pending || nextPending || retryingIds.size > 0}
+        <button type="button" className="button playback-control" data-playback-action="remove" disabled={!info.monitorId || none || pending || nextPending || sharedNextPending || retryingIds.size > 0}
           title="Stop TruongPaper on this display and show the system wallpaper"
           onClick={removeWallpaper}>
           <MonitorOff size={14} />No wallpaper
         </button>
-        <button type="button" className="button playback-control" data-playback-action="pause" disabled={!info.monitorId || none || pending || nextPending || retryingIds.size > 0}
-          aria-busy={pending || nextPending}
+        <button type="button" className="button playback-control" data-playback-action="pause" disabled={!info.monitorId || none || pending || nextPending || sharedNextPending || retryingIds.size > 0}
+          aria-busy={pending || nextPending || sharedNextPending}
           title={info.paused ? 'Resume playback on this display' : 'Pause playback on this display'}
           onClick={() => { if (info.monitorId) runOnce(() => setPlaybackPaused(!info.paused, info.monitorId).catch((err) => toast.error(err, 'Could not change playback'))); }}>
           {info.paused ? <Play size={14} /> : <Pause size={14} />}{info.paused ? 'Resume' : 'Pause'}
         </button>
-        <button type="button" className="button playback-control" data-playback-action="next" disabled={!info.canRotate || !info.monitorId || pending || nextPending || retryingIds.size > 0}
+        <button type="button" className="button playback-control" data-playback-action="next" disabled={!info.canRotate || !info.monitorId || pending || nextPending || sharedNextPending || retryingIds.size > 0}
           aria-describedby={info.canRotate ? undefined : 'next-photo-hint'}
-          aria-busy={pending || nextPending || retryingIds.size > 0}
+          aria-busy={pending || nextPending || sharedNextPending || retryingIds.size > 0}
           onClick={runNext}>
           {nextLabel}<SkipForward size={14} />
         </button>

@@ -20,6 +20,12 @@ impl DiagnosticsLog {
             }
             msg.truncate(end);
             msg.push('…');
+            // `truncate` keeps the original capacity: shrink so a
+            // pathological overlong message does not retain its full-size
+            // buffer for the log's lifetime (50 entries).
+            if msg.capacity() > msg.len() {
+                msg.shrink_to_fit();
+            }
         }
         if msg.is_empty() || self.items.len() >= MAX_DIAGNOSTICS || self.items.contains(&msg) {
             return;

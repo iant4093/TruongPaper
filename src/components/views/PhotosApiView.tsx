@@ -261,8 +261,27 @@ export const PhotosApiView: React.FC = () => {
   // listeners below) ends the record.
   const photosRootRef = useRef<HTMLDivElement>(null);
   const settleFocusKeyRef = useRef<string | null>(null);
-  const settleElForKey = (key: string): HTMLElement | null =>
-    photosRootRef.current?.querySelector<HTMLElement>(`[data-settle-key="${key.replace(/["\\]/g, '\\$&')}"]`) ?? null;
+  const settleElForKey = (key: string): HTMLElement | null => {
+    const el = photosRootRef.current?.querySelector<HTMLElement>(`[data-settle-key="${key.replace(/["\\]/g, '\\$&')}"]`) ?? null;
+    if (!el) return null;
+    // A key on a wrapper (the New photos Dropdown, whose trigger button
+    // carries no key of its own) resolves to the actual focusable control
+    // inside it — focusing the wrapper would not restore the control.
+    if (!/^(BUTTON|INPUT|SELECT|TEXTAREA)$/.test(el.tagName)) {
+      return el.querySelector<HTMLElement>('button:not(:disabled), input:not(:disabled), select:not(:disabled)')
+        ?? el.querySelector<HTMLElement>('button, input, select, textarea') ?? el;
+    }
+    return el;
+  };
+  // Consume-or-clear for exit paths that never start a pending action
+  // (confirm cancels, post-confirm aborts, invalid submits): the away
+  // listeners only run while pending, so a key recorded before such an
+  // exit would otherwise survive and let a LATER settle steal focus to
+  // the stale control. Only the matching key is cleared — a record a
+  // newer initiation replaced belongs to that initiation.
+  const clearSettleFocusKey = (key: string) => {
+    if (settleFocusKeyRef.current === key) settleFocusKeyRef.current = null;
+  };
   const focusPhotosHeading = () => photosRootRef.current?.querySelector<HTMLElement>('h2[tabindex="-1"]')?.focus();
   // Controls disabled solely by a refill (isRefilling) drop focus the same
   // way pending-disabled ones do, so the settle watch and the away
@@ -346,6 +365,11 @@ export const PhotosApiView: React.FC = () => {
   // Seeded from the persisted, mode-independent preference (see SourceDetails),
   // not from a hardcoded false or the mode-derived status flag.
   const [albumsFeaturedOnly, setAlbumsFeaturedOnly] = useState<boolean>(() => storedAlbumsFeaturedOnly() ?? false);
+  // While a featured-only toggle write is in flight, the optimistic value
+  // is authoritative: a status event landing before the backend reflects
+  // the change must not re-sync (and snap the toggle back) from the
+  // not-yet-updated derived/persisted flags.
+  const albumsFeaturedOnlyFlightRef = useRef(0);
   const [albumSubmitting, setAlbumSubmitting] = useState(false);
   const catalogSeq = useRef(0);
   const pendingCacheWrite = useRef<number | null>(null);
@@ -419,6 +443,10 @@ export const PhotosApiView: React.FC = () => {
   const prevModeRef = useRef(mode);
   const seenStatusRef = useRef(false);
   useEffect(() => {
+    if (albumsFeaturedOnlyFlightRef.current > 0) {
+      prevModeRef.current = mode;
+      return;
+    }
     if (persistedFeaturedOnly !== null) {
       // The persisted field wins over the mirror in every mode: seed from
       // it and reconcile the mirror to it when the status arrives.
@@ -635,32 +663,49 @@ export const PhotosApiView: React.FC = () => {
     runPhotoAction(() => blacklistAndSkipPhoto(photo.id), 'Photo hidden — it will not show again.');
   const clearCache = async () => {
     // Not loaded yet: the cached figure would be the fictitious 0 fallback.
-    if (settings === null || photoStatus === null) return;
-    if (!await confirmAction(`Clear ${formatBytes(cached)} of cached photos?`, 'Clear cache', 'They will be downloaded again when needed. Favorites stay.')) return;
+    if (settings === null || photoStatus === null) { clearSettleFocusKey('clear-cache'); return; }
+    const confirmedCached = cached;
+    if (!await confirmAction(`Clear ${formatBytes(confirmedCached)} of cached photos?`, 'Clear cache', 'They will be downloaded again when needed. Favorites stay.')) { clearSettleFocusKey('clear-cache'); return; }
     // A refill may have started while the confirm was open: recheck at action time.
     if (useAppStore.getState().photoStatus?.isRefilling) {
+      clearSettleFocusKey('clear-cache');
       toast.info('Photos are downloading right now — try clearing the cache again in a moment.');
       return;
     }
     // A photo action may have started while the confirm was open: recheck
     // the synchronous pending mirror at action time too.
     if (pendingActionsRef.current > 0) {
+      clearSettleFocusKey('clear-cache');
       toast.info('Another photo change is in progress — try clearing the cache again in a moment.');
+      return;
+    }
+    // The amount itself may have changed while the confirm was open (a
+    // refill that finished during the confirm no longer shows as
+    // refilling): the user consented to the amount at click time, so a
+    // different amount now is not what they agreed to clear. Re-read it
+    // and abort with a try-again message, like the rechecks above.
+    const currentCached = useAppStore.getState().photoStatus?.cachedBytes;
+    if (currentCached !== undefined && currentCached !== confirmedCached) {
+      clearSettleFocusKey('clear-cache');
+      toast.info(`Cached photos changed from ${formatBytes(confirmedCached)} to ${formatBytes(currentCached)} while confirming — try clearing the cache again in a moment.`);
       return;
     }
     await runPhotoAction(clearPhotoCache, 'Cache cleared');
   };
   const removeSavedAlbum = async (slug: string, name: string) => {
-    if (!await confirmAction(`Remove the album “${name}”?`, 'Remove album', 'It will be removed from your saved albums. Its downloaded photos stay on this computer.')) return;
+    const settleKey = `remove-album:${slug}`;
+    if (!await confirmAction(`Remove the album “${name}”?`, 'Remove album', 'It will be removed from your saved albums. Its downloaded photos stay on this computer.')) { clearSettleFocusKey(settleKey); return; }
     // A refill may have started while the confirm was open: recheck at action
     // time, like clearCache, instead of mutating under it.
     if (useAppStore.getState().photoStatus?.isRefilling) {
+      clearSettleFocusKey(settleKey);
       toast.info('Photos are downloading right now — try removing the album again in a moment.');
       return;
     }
     // A mutation may have started while the confirm was open: recheck the
     // synchronous pending mirror at action time, like isRefilling above.
     if (pendingActionsRef.current > 0) {
+      clearSettleFocusKey(settleKey);
       toast.info('Another photo change is in progress — try removing the album again in a moment.');
       return;
     }
@@ -686,16 +731,24 @@ export const PhotosApiView: React.FC = () => {
 
   const submitAlbum = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (albumSubmitting || photoActionPending || pendingActionsRef.current > 0 || photoStatus?.isRefilling || useAppStore.getState().photoStatus?.isRefilling) return;
+    // Every early exit below never starts a pending action, so the
+    // settle-focus record the Add click (or the input's focus) recorded
+    // must be cleared here — otherwise a later unrelated settle would
+    // consume it and steal focus to the stale control. The input key
+    // covers submits via Enter, where no Add-button record was made.
+    const clearSubmitSettleKeys = () => { clearSettleFocusKey('album-add'); clearSettleFocusKey('album-input'); };
+    if (albumSubmitting || photoActionPending || pendingActionsRef.current > 0 || photoStatus?.isRefilling || useAppStore.getState().photoStatus?.isRefilling) { clearSubmitSettleKeys(); return; }
     // Backup-restore gate (this path bypasses runPhotoAction): an add landing
     // mid-restore would be overwritten by the restored album list.
     if (isBackupImporting()) {
+      clearSubmitSettleKeys();
       setAlbumMsg('A backup is being restored — wait for it to finish before changing photos');
       return;
     }
     const submittedInput = albumInput;
     const parsed = parseImportLink(submittedInput);
     if (!parsed || parsed.kind !== 'photo_album') {
+      clearSubmitSettleKeys();
       setAlbumMsg('Enter an iantruongphotography.com album URL or slug');
       return;
     }
@@ -827,16 +880,25 @@ export const PhotosApiView: React.FC = () => {
           <div style={{ marginTop: 12 }}>
             <ToggleRow
               label="Featured only"
-              checked={featuredOnly}
+              // Bound to the OPTIMISTIC preference, not the backend-derived
+              // status flag: the derived flag only changes when the
+              // refill-start status lands, so binding to it snapped the
+              // toggle back until then (and the failure rollback below had
+              // no visual effect at all).
+              checked={albumsFeaturedOnly}
               disabled={photoStatus?.isRefilling || photoActionPending}
               onChange={(next) => {
                 if (photoStatus?.isRefilling || pendingActionsRef.current > 0) return;
                 // Roll the remembered preference back when the save fails, so it never
-                // diverges from what the backend actually applied.
+                // diverges from what the backend actually applied. The
+                // rollback is now visible (checked binds the optimistic
+                // value) and runPhotoAction toasts the failure.
                 const previous = albumsFeaturedOnly;
+                albumsFeaturedOnlyFlightRef.current += 1;
                 setAlbumsFeaturedOnly(next);
                 void runPhotoAction(() => setPhotoFilter('albums', next))
                   .then((ok) => {
+                    albumsFeaturedOnlyFlightRef.current = Math.max(0, albumsFeaturedOnlyFlightRef.current - 1);
                     if (ok) rememberAlbumsFeaturedOnly(next);
                     else setAlbumsFeaturedOnly(previous);
                   });
@@ -1016,8 +1078,13 @@ export const PhotosApiView: React.FC = () => {
             </div>
           </div>
         ))}
-      </div> : albumsLoadState === 'failed'
+      </div> : albumsLoadState === 'failed' && mode !== 'albums'
         ? <p className="saved-album-hint" role="alert">Your saved albums could not be loaded. <button type="button" className="button" data-settle-key="saved-albums-retry" disabled={photoActionPending || albumSubmitting} onClick={() => { unmountFocusKeyRef.current = 'saved-albums-retry'; setAlbumsLoadState('unknown'); setAlbumsRetry((n) => n + 1); }}>Retry</button></p>
+        : albumsLoadState === 'failed'
+          // Albums mode already shows this same failed-load alert + Retry in
+          // the Photo source card above — dedupe to that one banner here
+          // (and don't fall through to the "Loading…" hint below).
+          ? null
         : albumsConfirmed
           ? <p className="saved-album-hint">No saved albums yet.</p>
           : <p className="saved-album-hint">Loading saved albums…</p>}
@@ -1149,10 +1216,19 @@ export const PhotosApiView: React.FC = () => {
 
         <div className="settings-field" style={{ marginTop: 14 }}>
           <span>New photos</span>
-          <Dropdown<number> label="New photos" value={settings === null ? -1 : downloadsPerDay}
-            placeholder={settings === null ? 'Loading settings…' : undefined} disabled={settings === null || photoStatus?.isRefilling}
-            options={downloadsOptions}
-            onChange={(photoDownloadsPerDay) => void runPhotoAction(() => saveSettings({ photoDownloadsPerDay }), 'Saved')} />
+          {/* Wrapper key (the Dropdown trigger carries no data-settle-key of
+              its own): the root focus capture records it from the trigger's
+              focus, settleElForKey resolves it back to the trigger, and the
+              explicit records below cover WKWebView clicks that never
+              focus. Without it, a refill starting while this dropdown is
+              focused disabled it, stranded focus on <body>, and no settle
+              ever restored it — unlike its refill-disabled siblings. */}
+          <div data-settle-key="new-photos-downloads-per-day" onPointerDown={() => { settleFocusKeyRef.current = 'new-photos-downloads-per-day'; }}>
+            <Dropdown<number> label="New photos" value={settings === null ? -1 : downloadsPerDay}
+              placeholder={settings === null ? 'Loading settings…' : undefined} disabled={settings === null || photoStatus?.isRefilling}
+              options={downloadsOptions}
+              onChange={(photoDownloadsPerDay) => { settleFocusKeyRef.current = 'new-photos-downloads-per-day'; void runPhotoAction(() => saveSettings({ photoDownloadsPerDay }), 'Saved'); }} />
+          </div>
           <span className="view-subtitle">
             {settings === null || photoStatus === null
               ? 'Loading…'

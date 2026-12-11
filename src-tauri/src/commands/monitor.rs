@@ -510,7 +510,10 @@ fn seed_persisted_pause_volume(state: &AppState, monitor_id: &str) {
 
 /// Transition for what `source` shows: a playlist's own effect and length, otherwise the global
 /// (Photography) setting with no length override.
-fn transition_for(state: &AppState, source: &WallpaperSource) -> (IpcTransitionType, Option<f32>) {
+pub(crate) fn transition_for(
+    state: &AppState,
+    source: &WallpaperSource,
+) -> (IpcTransitionType, Option<f32>) {
     if let WallpaperSource::Playlist { playlist_id } = source {
         if let Ok(Some(playlist)) = db::get_playlist(&state.db.lock(), playlist_id) {
             if let Some(t) = playlist.transition {
@@ -1263,9 +1266,30 @@ struct CompanionCandidate {
     hash_path: PathBuf,
 }
 
+/// Folds `name` for extension comparison against the ASCII companion
+/// suffixes: ASCII chars lowercase directly, other chars go through
+/// `char::to_lowercase`, and the two letters whose Unicode lowercase is
+/// themselves but whose Windows/NTFS uppercase is ASCII — `ſ` (U+017F,
+/// upcases to `S`) and `ı` (U+0131, upcases to `I`) — map explicitly to
+/// `s`/`i`. An ASCII-only fold misses those, so `helper.pſ1` or
+/// `app.exe.confıg` would evade classification while NTFS resolves the
+/// canonical ASCII name (`.ps1`/`.config`) and the loader still loads it.
+fn fold_companion_name(name: &str) -> String {
+    let mut folded = String::with_capacity(name.len());
+    for c in name.chars() {
+        match c {
+            'ſ' => folded.push('s'),
+            'ı' => folded.push('i'),
+            _ if c.is_ascii() => folded.push(c.to_ascii_lowercase()),
+            _ => folded.extend(c.to_lowercase()),
+        }
+    }
+    folded
+}
+
 /// Whether `name` names loadable code (.dll/.dylib/.so, incl. versioned .so).
 fn is_loadable_companion_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
+    let lower = fold_companion_name(name);
     lower.ends_with(".dll")
         || lower.ends_with(".dylib")
         || lower.ends_with(".so")
@@ -1283,7 +1307,9 @@ fn is_loadable_companion_name(name: &str) -> bool {
 /// script/binary entry points), .psrc PowerShell role-capability files
 /// (FunctionDefinitions/ScriptsToProcess/VisibleExternalCommands can each
 /// name script/binary entry points a host loads) — .vbs/.vbe and .js/.jse
-/// Windows Script Host, .wsf/.wsh WSH files, and .hta HTML applications —
+/// Windows Script Host, .wsf/.wsh WSH files plus .sct/.wsc (the WSH
+/// scriptlet/component files a bound .wsf/.hta loads as plain-text script),
+/// and .hta HTML applications —
 /// plus the loader-redirect text files: .manifest external assembly
 /// manifests (the loader reads the manifest beside the exe, and its
 /// contents can redirect loading), .config (subsumes the `<exe>.config`
@@ -1292,13 +1318,17 @@ fn is_loadable_companion_name(name: &str) -> bool {
 /// loads, so the config text is fingerprint-bound; this classifier is
 /// name-only and cannot compare stems against the exe, so any sibling
 /// `.config` is bound — over-inclusion only hashes a file, never executes
-/// it), and .msc MMC console files (a PATHEXT executable extension: the
-/// console XML names snap-ins a host loads).
+/// it), .msc MMC console files (a PATHEXT executable extension: the
+/// console XML names snap-ins a host loads), and the .NET apphost
+/// companions .deps.json/.runtimeconfig.json/.runtimeconfig.dev.json (the
+/// host reads them beside the exe automatically; deps probing paths and
+/// runtimeconfig redirects can point loading elsewhere, so the text is
+/// fingerprint-bound like .config).
 /// Every name classified here is both hashed into the fingerprint by the
 /// companion walk and fail-closed when found under a skipped folder by the
 /// skipped-dir probe — the two call sites share this one classification.
 fn is_executable_companion_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
+    let lower = fold_companion_name(name);
     lower.ends_with(".exe")
         || lower.ends_with(".com")
         || lower.ends_with(".bat")
@@ -1319,8 +1349,13 @@ fn is_executable_companion_name(name: &str) -> bool {
         || lower.ends_with(".jse")
         || lower.ends_with(".wsf")
         || lower.ends_with(".wsh")
+        || lower.ends_with(".sct")
+        || lower.ends_with(".wsc")
         || lower.ends_with(".hta")
         || lower.ends_with(".msc")
+        || lower.ends_with(".deps.json")
+        || lower.ends_with(".runtimeconfig.json")
+        || lower.ends_with(".runtimeconfig.dev.json")
 }
 
 /// Whether leading `bytes` identify loadable code by magic, regardless of
@@ -1840,11 +1875,6 @@ fn companion_candidates(
             {
                 continue;
             }
-            if candidates.len() >= MAX_COMPANION_LIBRARIES {
-                return Err(format!(
-                    "Executable folder has more than {MAX_COMPANION_LIBRARIES} companion libraries; refusing to fingerprint it"
-                ));
-            }
             let path = entry.path();
             if kind.is_symlink() {
                 // Only an alias of the main exe itself is benign (the exe hash
@@ -1860,6 +1890,15 @@ fn companion_candidates(
             }
             if path == canon {
                 continue;
+            }
+            // The companion cap is checked only after every exclusion above
+            // (the main exe itself and its symlink aliases): counting those
+            // would falsely refuse a folder with exactly the cap's worth of
+            // real companions whenever the exe enumerated after them.
+            if candidates.len() >= MAX_COMPANION_LIBRARIES {
+                return Err(format!(
+                    "Executable folder has more than {MAX_COMPANION_LIBRARIES} companion libraries; refusing to fingerprint it"
+                ));
             }
             // Canonical target for hashing (see `hash_path`): under a
             // symlinked directory this resolves outside the walked
@@ -4633,6 +4672,26 @@ mod tests {
         );
         drop(outer);
         assert!(pending_apply_monitors_for_playlist("pl-1").is_empty());
+    }
+
+    #[test]
+    fn companion_name_classification_folds_unicode_case_evasions() {
+        // ſ (U+017F) upcases to S and ı (U+0131) to I on Windows/NTFS, so
+        // these names resolve to loadable/executable ASCII extensions.
+        assert!(is_executable_companion_name("helper.pſ1"));
+        assert!(is_executable_companion_name("app.exe.confıg"));
+        assert!(is_loadable_companion_name("lib.ſo"));
+        assert!(is_executable_companion_name("APP.EXE"));
+        // WSH scriptlets/components and .NET apphost companions bind.
+        assert!(is_executable_companion_name("x.wsf"));
+        assert!(is_executable_companion_name("x.sct"));
+        assert!(is_executable_companion_name("x.wsc"));
+        assert!(is_executable_companion_name("app.deps.json"));
+        assert!(is_executable_companion_name("app.runtimeconfig.json"));
+        assert!(is_executable_companion_name("app.runtimeconfig.dev.json"));
+        assert!(!is_executable_companion_name("notes.txt"));
+        assert!(!is_executable_companion_name("xdeps.json"));
+        assert!(!is_loadable_companion_name("readme.md"));
     }
 
     #[test]

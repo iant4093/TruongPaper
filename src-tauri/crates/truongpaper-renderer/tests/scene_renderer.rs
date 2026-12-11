@@ -231,6 +231,25 @@ fn round21_reflection_mirrors_translator_attributes_and_sampler_statements() {
         .map(|a| (a.location, a.glsl_type.as_str(), a.name.as_str()))
         .collect();
     assert_eq!(got, [(0, "vec4", "a_P"), (1, "vec4", "a_T")]);
+    // (34, round 24) Modern vertex `in` (including interpolation-
+    // qualified and const-int-sized forms) locates through the same
+    // shared parser the rewrite assigns locations with.
+    let attrs = vertex_attribute_locations(
+        "in vec3 a_Position;\nflat in vec2 a_TexCoord;\nconst int N = 2;\nin vec4 a_Arr[N];\nin vec2 a_Tail;\n",
+    );
+    let got: Vec<(u32, &str, &str)> = attrs
+        .iter()
+        .map(|a| (a.location, a.glsl_type.as_str(), a.name.as_str()))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (0, "vec3", "a_Position"),
+            (1, "vec2", "a_TexCoord"),
+            (2, "vec4", "a_Arr"),
+            (4, "vec2", "a_Tail"),
+        ]
+    );
 }
 
 #[test]

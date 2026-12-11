@@ -1249,7 +1249,15 @@ it('commitJumpIfLeavingPager: tabbing OUT of the pager from Next/Prev blur-commi
   expectLastBrowse({ query: expect.objectContaining({ page: 3 }) });
   expect(browseCount()).toBe(2);
   // Same from PREV: on page 3, type 2 (base 2 keeps Prev enabled), tab
-  // Prev → outside commits page 2.
+  // Prev → outside commits page 2. Wait for the page-3 landing to SETTLE
+  // first (round-24 #94 flake ~2/70): findByText(/Page 3/) fires as soon
+  // as the header text lands, but the loading flag + draft re-sync commit
+  // separately — a blur-commit started in that window hits commitJump's
+  // loading guard and silently no-ops. Poll the settled state (loading
+  // gone: Prev enabled on page 3; draft re-synced to '3') before typing.
+  await vi.waitFor(() => expect(box.value).toBe('3'));
+  await vi.waitFor(() => expect(prevBtn().disabled).toBe(false));
+  expect(screen.queryByText(/Loading Steam Workshop/)).toBeNull();
   fireEvent.change(box, { target: { value: '2' } });
   await act(async () => { prevBtn().focus(); });
   fireEvent.blur(prevBtn(), { relatedTarget: searchInput });
@@ -1260,6 +1268,9 @@ it('commitJumpIfLeavingPager: tabbing OUT of the pager from Next/Prev blur-commi
   // Empty draft on pager exit RESETS to the displayed page (no navigation):
   // clear the box, leave via Next, and the box must show '2' again with no
   // new browse — the stale empty text must not survive to the next visit.
+  // Same settled-landing poll as the PREV leg (loading guard skip race).
+  await vi.waitFor(() => expect(box.value).toBe('2'));
+  await vi.waitFor(() => expect(prevBtn().disabled).toBe(false));
   fireEvent.change(box, { target: { value: '' } });
   expect(box.value).toBe('');
   await act(async () => { nextBtn().focus(); });

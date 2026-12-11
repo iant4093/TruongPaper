@@ -670,10 +670,9 @@ impl ParticleSystemInstance {
 /// nothing itself (no renderer, only children).
 pub fn draw_kind(file: &ParticleFile) -> Option<bool> {
     match file.renderer.first() {
-        Some(r) => Some(matches!(
-            r.name.to_ascii_lowercase().as_str(),
-            "rope" | "ropetrail"
-        )),
+        Some(r) => {
+            Some(r.name.eq_ignore_ascii_case("rope") || r.name.eq_ignore_ascii_case("ropetrail"))
+        }
         // Stock presets without renderer and without children keep drawing as sprites.
         None if file.children.is_empty() => Some(false),
         None => None,
@@ -1005,6 +1004,14 @@ mod tests {
         assert_eq!(draw_kind(&f), Some(false));
         let f = parse(r#"{"children":[{"name":"x"}]}"#);
         assert_eq!(draw_kind(&f), None);
+        // Case-insensitive renderer names classify without allocating
+        // a lowercased copy per call.
+        let f = parse(r#"{"renderer":[{"name":"ROPE"}]}"#);
+        assert_eq!(draw_kind(&f), Some(true));
+        let f = parse(r#"{"renderer":[{"name":"RopeTrail"}]}"#);
+        assert_eq!(draw_kind(&f), Some(true));
+        let f = parse(r#"{"renderer":[{"name":"sprite"}]}"#);
+        assert_eq!(draw_kind(&f), Some(false));
     }
 
     #[test]

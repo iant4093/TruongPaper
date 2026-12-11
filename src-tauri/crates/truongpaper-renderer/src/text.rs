@@ -271,6 +271,22 @@ pub const TEXT_UNITS_PER_POINT: f32 = 300.0 / 72.0;
 /// its own `(font, char)` cache).
 const MAX_METRICS_GLYPH_CACHE: usize = 8192;
 
+/// Bounded cache insertion: past the cap, evict one arbitrary entry
+/// instead of stopping inserting altogether — a saturated cache used
+/// to re-walk the cmap for every repeated character past the cap
+/// (a many-subtable face froze there before any raster budget).
+fn cache_insert_bounded<K, V>(cache: &mut HashMap<K, V>, key: K, value: V)
+where
+    K: Eq + std::hash::Hash + Clone,
+{
+    if !cache.contains_key(&key) && cache.len() >= MAX_METRICS_GLYPH_CACHE {
+        if let Some(old) = cache.keys().next().cloned() {
+            cache.remove(&old);
+        }
+    }
+    cache.insert(key, value);
+}
+
 /// [`TextMetrics`] for an `ab_glyph` font at a Wallpaper Engine `pointsize`.
 pub struct FontMetrics<'a> {
     font: &'a FontVec,
@@ -352,9 +368,7 @@ impl TextMetrics for FontMetrics<'_> {
             f.h_advance(f.glyph_id(c))
         };
         let mut cache = self.advance_cache.borrow_mut();
-        if cache.len() < MAX_METRICS_GLYPH_CACHE {
-            cache.insert(c, adv);
-        }
+        cache_insert_bounded(&mut cache, c, adv);
         adv
     }
     fn ascent(&self) -> f32 {
@@ -379,9 +393,7 @@ impl TextMetrics for FontMetrics<'_> {
             f.kern(f.glyph_id(left), f.glyph_id(right))
         };
         let mut cache = self.kern_cache.borrow_mut();
-        if cache.len() < MAX_METRICS_GLYPH_CACHE {
-            cache.insert((left, right), k);
-        }
+        cache_insert_bounded(&mut cache, (left, right), k);
         k
     }
 }
@@ -578,9 +590,7 @@ pub fn rasterize(
                 Some(v) => *v,
                 None => {
                     let v = fallback_font_for(font, c);
-                    if fallback_cache.len() < MAX_METRICS_GLYPH_CACHE {
-                        fallback_cache.insert(c, v);
-                    }
+                    cache_insert_bounded(&mut fallback_cache, c, v);
                     v
                 }
             };
@@ -593,9 +603,7 @@ pub fn rasterize(
                     Some(&id) => id,
                     None => {
                         let id = fs.glyph_id(c);
-                        if glyph_id_cache.len() < MAX_METRICS_GLYPH_CACHE {
-                            glyph_id_cache.insert(fb_key, id);
-                        }
+                        cache_insert_bounded(&mut glyph_id_cache, fb_key, id);
                         id
                     }
                 };
@@ -627,9 +635,7 @@ pub fn rasterize(
                 Some(&id) => id,
                 None => {
                     let id = scaled.glyph_id(c);
-                    if glyph_id_cache.len() < MAX_METRICS_GLYPH_CACHE {
-                        glyph_id_cache.insert(primary_key, id);
-                    }
+                    cache_insert_bounded(&mut glyph_id_cache, primary_key, id);
                     id
                 }
             };
@@ -1249,14 +1255,22 @@ fn glyph_expansion_exceeds_cap_in_face(
                 && (f == 0 || f == 1)
                 && (loca_end - loca_off) / if f == 0 { 2 } else { 4 } <= u16::MAX as usize
     );
+    // Normalized-coordinate count for `blend` scalar evaluation (and
+    // the `gvar` charge below): the parser outlines at the face's
+    // fvar axis count, all-zero coordinates.
+    let gvar_coords_len = fvar_coords_len(table(b"fvar").map(|(off, end)| &data[off..end]));
     let (cff_exceeds, cff_work) = if glyf_usable {
         (false, 0)
     } else {
         let mut result = (false, 0u64);
         for tag in [b"CFF ", b"CFF2"] {
             if let Some((cff_off, cff_end)) = table(tag) {
-                let (exceeds, w) =
-                    cff_expansion_exceeds_cap_charged_memo(&data[cff_off..cff_end], glyph_id, memo);
+                let (exceeds, w) = cff_expansion_exceeds_cap_charged_memo(
+                    &data[cff_off..cff_end],
+                    glyph_id,
+                    memo,
+                    gvar_coords_len,
+                );
                 result.1 = result.1.saturating_add(w);
                 if exceeds {
                     result.0 = true;
@@ -1335,7 +1349,6 @@ fn glyph_expansion_exceeds_cap_in_face(
     // before `outline()` runs it.
     let gvar_range_opt = if glyf_usable { table(b"gvar") } else { None };
     let gvar_parsed = gvar_range_opt.and_then(|(off, end)| gvar_parse(&data[off..end]));
-    let gvar_coords_len = fvar_coords_len(table(b"fvar").map(|(off, end)| &data[off..end]));
     let mut gvar_work_total: u64 = 0;
     let mut visited = 0usize;
     // Component references *pushed* so far (root included): bounding
@@ -1825,9 +1838,15 @@ fn cff_number(data: &[u8], i: &mut usize) -> Option<f64> {
         }
         255 => {
             let bytes = data.get(*i + 1..*i + 5)?;
-            let v = i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f64 / 65536.0;
+            // Fixed16.16 converts through f32 in the parser
+            // (`Fixed(n as f32 / 65536.0)` on its f32 argument stack): an
+            // exact-f64 value here truncates differently at integer
+            // boundaries a large Fixed sits just below (f32 rounds it up
+            // to the integer), shifting a following subr/seac/blend
+            // operand by one versus the outline the parser executes.
+            let v = i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f32 / 65536.0;
             *i += 5;
-            Some(v)
+            Some(f64::from(v))
         }
         _ => None,
     }
@@ -2442,16 +2461,23 @@ struct CffExec<'a> {
     /// follows ttf-parser's CFF2 interpreter.
     cff2: bool,
     max_stack: usize,
-    /// Region scalars (`k`) for the current vsindex selection, resolved
-    /// from the Item Variation Store; `None` when the store (or the
-    /// index) could not be read, which makes any `blend` fail closed.
-    blend_scalars: Option<usize>,
+    /// Region scalar *values* (`k` of them) for the current vsindex
+    /// selection, evaluated at the default (all-zero) instance
+    /// coordinates the parser outlines with; `None` when the store
+    /// (or the index) could not be read, which makes any `blend`
+    /// fail closed.
+    blend_scalars: Option<Vec<f32>>,
+    /// Normalized-coordinate count the parser outlines with (the
+    /// face's fvar axis count, capped at 64; 0 when no fvar parses):
+    /// region scalars evaluate over exactly this many axes.
+    coords_len: usize,
     had_vsindex: bool,
     had_blend: bool,
-    /// `(data_start, offsets_start, entry_count)` of the Item Variation
-    /// Store data (after its skipped length word), for resolving a
-    /// vsindex to its region-scalar count.
-    varstore: Option<(usize, usize, usize)>,
+    /// `(data_start, offsets_start, entry_count, regions_start,
+    /// axis_count, regions_end)` of the Item Variation Store data
+    /// (after its skipped length word), for resolving a vsindex to
+    /// its region scalars.
+    varstore: Option<(usize, usize, usize, usize, usize, usize)>,
 }
 
 /// The parser's `u16::try_num_from(f32)` (vsindex/blend operands):
@@ -2738,8 +2764,13 @@ fn cff_exec_charstring(exec: &mut CffExec, cs: &[u8], depth: u8, st: &mut CffExe
                     return;
                 };
                 exec.had_vsindex = true;
-                match cff2_varstore_scalars_len(exec.cff, exec.varstore, vsindex as usize) {
-                    Some(k) => exec.blend_scalars = Some(k),
+                match cff2_varstore_scalars(
+                    exec.cff,
+                    exec.varstore,
+                    vsindex as usize,
+                    exec.coords_len,
+                ) {
+                    Some(scalars) => exec.blend_scalars = Some(scalars),
                     None => {
                         exec.exceeded = true;
                         return;
@@ -2751,15 +2782,22 @@ fn cff_exec_charstring(exec: &mut CffExec, cs: &[u8], depth: u8, st: &mut CffExe
             16 if exec.cff2 => {
                 // blend (CFF2 only): `n` base values are adjusted by
                 // `n * k` deltas (`k` = current region-scalar count) and
-                // stay on the stack. Keeping the base values (not the
-                // deltas) preserves the parser's stack shape for any
-                // following call operands.
+                // stay on the stack: `base[i] += delta[i][j] * scalar[j]`
+                // in f32, exactly as ttf-parser applies it (it pops the
+                // deltas last-in-first, so each base accumulates its
+                // delta group from the last scalar down). Keeping the
+                // *modified* bases matters beyond stack shape: a
+                // following callsubr/callgsubr pops the modified base
+                // as its subroutine index, so leaving bases untouched
+                // estimated a benign subroutine while the parser
+                // executed the bomb the deltas select.
                 count_op!();
                 exec.had_blend = true;
-                let Some(k) = exec.blend_scalars else {
+                let Some(scalars) = exec.blend_scalars.as_ref() else {
                     exec.exceeded = true;
                     return;
                 };
+                let k = scalars.len();
                 let Some(raw) = st.stack.pop() else {
                     // Empty-stack blend: ttf-parser pops an empty
                     // ArgumentsStack here (length underflow panic in
@@ -2787,9 +2825,15 @@ fn cff_exec_charstring(exec: &mut CffExec, cs: &[u8], depth: u8, st: &mut CffExe
                     return;
                 }
                 let top = st.stack.len() - blend_len;
-                let bases: Vec<f64> = st.stack[top..top + n].to_vec();
-                st.stack.truncate(top);
-                st.stack.extend(bases);
+                for base_i in 0..n {
+                    let mut base = st.stack[top + base_i] as f32;
+                    for j in (0..k).rev() {
+                        let delta = st.stack[top + n + base_i * k + j] as f32;
+                        base += delta * scalars[j];
+                    }
+                    st.stack[top + base_i] = f64::from(base);
+                }
+                st.stack.truncate(top + n);
                 i += 1;
             }
             0 | 2 | 9 | 13 | 15 | 16 | 17 => {
@@ -2817,34 +2861,114 @@ fn cff_exec_charstring(exec: &mut CffExec, cs: &[u8], depth: u8, st: &mut CffExe
 }
 
 /// Parses the head of a CFF2 Item Variation Store at `offset` (past its
-/// skipped `length` word): `(data_start, offsets_start, count)` where the
-/// per-index subtable offsets are `u32`s at `offsets_start`, relative to
-/// `data_start` (ttf-parser reads the store's `tail()` that way). `None`
-/// when the format is not 1 or the offset array runs past the buffer.
-fn cff2_varstore(cff: &[u8], offset: usize) -> Option<(usize, usize, usize)> {
+/// skipped `length` word): `(data_start, offsets_start, count,
+/// regions_start, axis_count, regions_end)` where the per-index
+/// subtable offsets are `u32`s at `offsets_start`, relative to
+/// `data_start` (ttf-parser reads the store's `tail()` that way), and
+/// the region list (`axisCount`, `regionCount`, then that many
+/// 6-byte axis records per region) sits at `regions_start`.
+/// `None` when the format is not 1, the offset array runs past the
+/// buffer, or the region list does not fit — the parser's store
+/// parse fails the whole CFF2 table in every one of those shapes.
+fn cff2_varstore(cff: &[u8], offset: usize) -> Option<(usize, usize, usize, usize, usize, usize)> {
     let pos = offset.checked_add(2)?;
     if sfnt_be_u16(cff, pos)? != 1 {
         return None;
     }
+    let region_list_offset = sfnt_be_u32(cff, pos.checked_add(2)?)? as usize;
     let count = sfnt_be_u16(cff, pos.checked_add(6)?)? as usize;
     let offsets_start = pos.checked_add(8)?;
     let offsets_end = offsets_start.checked_add(count.checked_mul(4)?)?;
     if offsets_end > cff.len() {
         return None;
     }
-    Some((pos, offsets_start, count))
+    let regions_start = pos.checked_add(region_list_offset)?;
+    let axis_count = sfnt_be_u16(cff, regions_start)? as usize;
+    let region_count = sfnt_be_u16(cff, regions_start.checked_add(2)?)? as usize;
+    let regions_end = regions_start
+        .checked_add(4)?
+        .checked_add(region_count.checked_mul(axis_count)?.checked_mul(6)?)?;
+    if regions_end > cff.len() {
+        return None;
+    }
+    Some((
+        pos,
+        offsets_start,
+        count,
+        regions_start,
+        axis_count,
+        regions_end,
+    ))
 }
 
-/// Region-scalar count (`k`) of variation-store index `ivs`: its subtable
-/// skips the item/word-delta counts, then reads the region-index count
-/// (ttf-parser `region_indices`). `None` for an unreadable store/index or
-/// more than the parser's 64-scalar cap allows.
-fn cff2_varstore_scalars_len(
+/// One region's scalar at the all-zero instance coordinates
+/// (ttf-parser `evaluate_region` over `coords_len` zero coordinates;
+/// a record index past the region list reads as scalar 0 there).
+fn cff2_region_scalar_zero(
     cff: &[u8],
-    varstore: Option<(usize, usize, usize)>,
+    regions_start: usize,
+    axis_count: usize,
+    regions_end: usize,
+    region_index: usize,
+    coords_len: usize,
+) -> f32 {
+    let mut scalar = 1.0f32;
+    for i in 0..coords_len {
+        let Some(record) = region_index
+            .checked_mul(axis_count)
+            .and_then(|r| r.checked_add(i))
+        else {
+            return 0.0;
+        };
+        let Some(at) = record
+            .checked_mul(6)
+            .and_then(|o| regions_start.checked_add(4)?.checked_add(o))
+            .filter(|&at| at.checked_add(6).is_some_and(|e| e <= regions_end))
+        else {
+            return 0.0;
+        };
+        let (Some(start), Some(peak), Some(end)) = (
+            sfnt_be_u16(cff, at).map(|v| v as i16),
+            sfnt_be_u16(cff, at + 2).map(|v| v as i16),
+            sfnt_be_u16(cff, at + 4).map(|v| v as i16),
+        ) else {
+            return 0.0;
+        };
+        // `RegionAxisCoordinatesRecord::evaluate_axis(0)`.
+        let factor = if start > peak || peak > end {
+            1.0
+        } else if start < 0 && end > 0 && peak != 0 {
+            1.0
+        } else if peak == 0 {
+            1.0
+        } else if 0 <= start || end <= 0 {
+            0.0
+        } else if 0 < peak {
+            f32::from(0 - start) / f32::from(peak - start)
+        } else {
+            f32::from(end - 0) / f32::from(end - peak)
+        };
+        if factor == 0.0 {
+            return 0.0;
+        }
+        scalar *= factor;
+    }
+    scalar
+}
+
+/// Region-scalar *values* of variation-store index `ivs`, evaluated
+/// at the default instance coordinates: its subtable skips the
+/// item/word-delta counts, then reads the region-index count
+/// (ttf-parser `region_indices` + `evaluate_region`). `None` for an
+/// unreadable store/index or more than the parser's 64-scalar cap
+/// allows (its `update_scalars` fails the outline there).
+fn cff2_varstore_scalars(
+    cff: &[u8],
+    varstore: Option<(usize, usize, usize, usize, usize, usize)>,
     ivs: usize,
-) -> Option<usize> {
-    let (data_start, offsets_start, count) = varstore?;
+    coords_len: usize,
+) -> Option<Vec<f32>> {
+    let (data_start, offsets_start, count, regions_start, axis_count, regions_end) = varstore?;
     if ivs >= count {
         return None;
     }
@@ -2858,7 +2982,19 @@ fn cff2_varstore_scalars_len(
     if indices_end > cff.len() {
         return None;
     }
-    Some(k)
+    let mut scalars = Vec::with_capacity(k);
+    for j in 0..k {
+        let idx = sfnt_be_u16(cff, sub.checked_add(6)?.checked_add(j.checked_mul(2)?)?)? as usize;
+        scalars.push(cff2_region_scalar_zero(
+            cff,
+            regions_start,
+            axis_count,
+            regions_end,
+            idx,
+            coords_len,
+        ));
+    }
+    Some(scalars)
 }
 
 fn cff_subr_bias(count: usize) -> f64 {
@@ -2890,7 +3026,9 @@ fn cff_expansion_exceeds_cap(cff: &[u8], glyph_id: u32) -> bool {
 
 #[cfg(test)]
 fn cff_expansion_exceeds_cap_charged(cff: &[u8], glyph_id: u32) -> (bool, u64) {
-    cff_expansion_exceeds_cap_charged_memo(cff, glyph_id, &mut CffIndexMemo::disabled())
+    // Raw CFF bytes carry no fvar: the parser outlines with zero
+    // coordinates, so every region scalar evaluates to 1.
+    cff_expansion_exceeds_cap_charged_memo(cff, glyph_id, &mut CffIndexMemo::disabled(), 0)
 }
 
 /// Charge for a CFF2 glyph whose container/execution could not be fully
@@ -2902,6 +3040,7 @@ fn cff_expansion_exceeds_cap_charged_memo(
     cff: &[u8],
     glyph_id: u32,
     memo: &mut CffIndexMemo,
+    coords_len: usize,
 ) -> (bool, u64) {
     // A CFF2 table (major version 2) has a different container entirely:
     // a raw Top DICT of header-declared length, u32-count INDEXes, an
@@ -2910,7 +3049,7 @@ fn cff_expansion_exceeds_cap_charged_memo(
     // of that through CFF1 shapes and fails open (no glyph found, no
     // charge), so dispatch on the major version.
     if cff.first() == Some(&2) {
-        return cff2_expansion_exceeds_cap_charged(cff, glyph_id, memo);
+        return cff2_expansion_exceeds_cap_charged(cff, glyph_id, memo, coords_len);
     }
     const MAX_CFF_CHARSTRING_BYTES: usize = 64 * 1024;
     // Header size: values below the 4-byte fixed header are treated
@@ -3020,6 +3159,7 @@ fn cff_expansion_exceeds_cap_charged_memo(
         cff2: false,
         max_stack: MAX_CFF_STACK,
         blend_scalars: None,
+        coords_len: 0,
         had_vsindex: false,
         had_blend: false,
         varstore: None,
@@ -3058,6 +3198,7 @@ fn cff2_expansion_exceeds_cap_charged(
     cff: &[u8],
     glyph_id: u32,
     memo: &mut CffIndexMemo,
+    coords_len: usize,
 ) -> (bool, u64) {
     const MAX_CFF_CHARSTRING_BYTES: usize = 64 * 1024;
     /// FDArray entries examined for a usable Private/Subrs before
@@ -3162,7 +3303,7 @@ fn cff2_expansion_exceeds_cap_charged(
             return fail_closed(index_charge);
         }
     }
-    let blend_scalars = varstore.and_then(|vs| cff2_varstore_scalars_len(cff, Some(vs), 0));
+    let blend_scalars = varstore.and_then(|vs| cff2_varstore_scalars(cff, Some(vs), 0, coords_len));
     let mut exec = CffExec {
         cff,
         charstrings: &charstrings_idx,
@@ -3179,6 +3320,7 @@ fn cff2_expansion_exceeds_cap_charged(
         cff2: true,
         max_stack: 513,
         blend_scalars,
+        coords_len,
         had_vsindex: false,
         had_blend: false,
         varstore,
@@ -4657,7 +4799,8 @@ mod tests {
             exceeded: false,
             cff2: true,
             max_stack: 513,
-            blend_scalars: Some(2),
+            blend_scalars: Some(vec![1.0, 1.0]),
+            coords_len: 0,
             had_vsindex: false,
             had_blend: false,
             varstore: None,
@@ -5118,6 +5261,116 @@ mod tests {
         let (w, h) = bitmap_size(&font, "\u{3042}\u{3044}", &style, (0.0, 0.0));
         let bmp = rasterize(&font, "\u{3042}\u{3044}", w, h, &style);
         assert!(bmp.rgba.chunks_exact(4).any(|p| p[3] > 128));
+    }
+
+    #[test]
+    fn round24_blend_modifies_bases_fixed_f32_and_cache_eviction() {
+        // (2) Fixed16.16 converts through f32 like the parser: the
+        // largest 16.16 below 4096 rounds *up* to 4096.0 in f32
+        // (exact in f64), which is the value truncating operands
+        // (subr/blend indexes) must see.
+        let raw = (4096i32 * 65536 - 1).to_be_bytes();
+        let mut data = vec![255u8];
+        data.extend(raw);
+        let mut i = 0usize;
+        assert_eq!(cff_number(&data, &mut i), Some(4096.0));
+        assert_eq!(i, 5);
+        // (1) Varstore region scalars evaluate at the default
+        // coordinates: region 0 (peak 0) is 1, region 1 (peak at the
+        // positive extreme, coord 0 out of band) is 0 with one axis,
+        // and both are 1 with zero coordinates (no fvar).
+        let mut vs: Vec<u8> = Vec::new();
+        vs.extend(0u16.to_be_bytes()); // skipped length word
+        let data_start = vs.len();
+        vs.extend(1u16.to_be_bytes()); // format
+        vs.extend(0u32.to_be_bytes()); // regionListOffset (patched)
+        vs.extend(1u16.to_be_bytes()); // item variation count
+        vs.extend(12u32.to_be_bytes()); // subtable offset from data_start
+                                        // Subtable: itemCount, wordDeltaCount, regionIndexCount=2, [0, 1].
+        vs.extend(1u16.to_be_bytes());
+        vs.extend(0u16.to_be_bytes());
+        vs.extend(2u16.to_be_bytes());
+        vs.extend(0u16.to_be_bytes());
+        vs.extend(1u16.to_be_bytes());
+        let region_list_offset = (vs.len() - data_start) as u32;
+        vs[data_start + 2..data_start + 6].copy_from_slice(&region_list_offset.to_be_bytes());
+        vs.extend(1u16.to_be_bytes()); // axisCount
+        vs.extend(2u16.to_be_bytes()); // regionCount
+        vs.extend(0i16.to_be_bytes()); // region 0: start/peak/end all 0
+        vs.extend(0i16.to_be_bytes());
+        vs.extend(0i16.to_be_bytes());
+        vs.extend(0i16.to_be_bytes()); // region 1: peak at +max
+        vs.extend(i16::MAX.to_be_bytes());
+        vs.extend(i16::MAX.to_be_bytes());
+        let varstore = cff2_varstore(&vs, 0);
+        assert!(varstore.is_some());
+        assert_eq!(
+            cff2_varstore_scalars(&vs, varstore, 0, 1),
+            Some(vec![1.0, 0.0])
+        );
+        assert_eq!(
+            cff2_varstore_scalars(&vs, varstore, 0, 0),
+            Some(vec![1.0, 1.0])
+        );
+        // (1) Blend modifies the base operand in f32 before a
+        // following callsubr pops it: base -107 (local 0, benign)
+        // plus delta 1 * scalar 1 selects local 1 (the bomb), so
+        // the estimator must now fail closed; scalar 0 leaves the
+        // benign subroutine selected.
+        let locals = cff2_index_encode(&[vec![11], cff_bomb_ops(70_000)]);
+        let parsed = cff_index_u32(&locals, 0).expect("locals index");
+        let empty = CffIndex {
+            count: 0,
+            data_start: 0,
+            offsets: Vec::new(),
+            after: Some(0),
+            scan_work: 0,
+        };
+        let run = |scalar: f32| {
+            let mut exec = CffExec {
+                cff: &locals,
+                charstrings: &empty,
+                local: Some(&parsed),
+                global: &empty,
+                cid: false,
+                charset: CffCharset::Unresolved,
+                ops: 0,
+                visits: 0,
+                exceeded: false,
+                cff2: true,
+                max_stack: 513,
+                blend_scalars: Some(vec![scalar]),
+                coords_len: 0,
+                had_vsindex: false,
+                had_blend: false,
+                varstore: None,
+            };
+            let mut st = CffExecState {
+                stack: Vec::new(),
+                stems: 0,
+                width_seen: false,
+                ended: false,
+                has_seac: false,
+                failed: false,
+            };
+            // push -107, push 1 (delta), push 1 (n), blend, callsubr, return
+            cff_exec_charstring(&mut exec, &[32, 140, 140, 16, 10, 11], 0, &mut st);
+            exec.exceeded
+        };
+        assert!(run(1.0), "blend-modified index must reach the bomb subr");
+        assert!(!run(0.0), "zero scalar must keep the benign subr");
+        // (3) Saturated caches evict instead of refusing inserts:
+        // the newest key is present at the cap, and the map stays
+        // bounded.
+        let mut cache: HashMap<u32, u32> = HashMap::new();
+        for n in 0..(MAX_METRICS_GLYPH_CACHE as u32 + 100) {
+            cache_insert_bounded(&mut cache, n, n);
+        }
+        assert_eq!(cache.len(), MAX_METRICS_GLYPH_CACHE);
+        assert_eq!(
+            cache.get(&(MAX_METRICS_GLYPH_CACHE as u32 + 99)),
+            Some(&(MAX_METRICS_GLYPH_CACHE as u32 + 99))
+        );
     }
 
     #[test]

@@ -334,6 +334,20 @@ describe('markdown plain-text + oversized-label bounds (round-23 #97)', () => {
     expect(markdownPlainText('~~gone~~')).toBe('gone');
     expect(markdownPlainText('a *b* c')).toBe('a b c');
   });
+
+  it('oversized "[a](" flood (80k): markdownPlainText completes bounded (<1s, like the "[" flood) and stays literal', () => {
+    // Round-24 #97: the '[a](' pattern is the link-end scan's worst case —
+    // every '[' finds its ']' quickly, then scans for the balanced ')'
+    // to end-of-text (none exists). A per-'[' rescan is quadratic
+    // (~1.9s measured at 80k); the bounded scan must complete like the
+    // plain-bracket flood above and return the text literally.
+    const raw = '[a]('.repeat(20000);
+    expect(raw.length).toBe(80000);
+    const t0 = performance.now();
+    const out = markdownPlainText(raw);
+    expect(performance.now() - t0).toBeLessThan(1000);
+    expect(out).toBe(raw);
+  });
 });
 
 describe('Import URL and slug parser', () => {

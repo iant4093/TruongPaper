@@ -1250,6 +1250,94 @@ describe('context menu', () => {
     }
   });
 
+  it('Cut/Copy RECHECKS a MUTATED SELECTION/VALUE after writeText: no delete of the new selection, no toast on late reject (selection arm)', async () => {
+    // Round-24 #95 selection arm of intentLost, distinct from the
+    // detach/focus-moved legs above: the field stays CONNECTED and
+    // FOCUSED throughout — only the selection (or value) changes during
+    // the writeText await. The clipboard captured the OLD 'el'; a Cut
+    // that proceeded would delete whatever the selection holds NOW.
+    const byLabel = (items: ReturnType<typeof contextMenuItems>, label: string) => items.find((i) => i.label === label)!;
+    const exec = vi.fn(() => false);
+    Object.defineProperty(document, 'execCommand', { configurable: true, value: exec });
+    const restoreClipboard = () => {
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: vi.fn(async () => {}), readText: vi.fn(async () => '') } });
+    };
+    const makeField = (value = 'hello') => {
+      const field = document.createElement('input');
+      field.value = value;
+      document.body.appendChild(field);
+      field.focus();
+      field.setSelectionRange(1, 3); // 'el'
+      return field;
+    };
+    try {
+      // (a) CUT, selection mutated mid-write (still focused/connected):
+      // clipboard took 'el', the user re-selected 'he' — nothing deleted,
+      // the new selection untouched, no yank (focus never left the field).
+      useFeedback.setState({ toasts: [] });
+      exec.mockClear();
+      let releaseWriteA!: () => void;
+      const gateA = new Promise<void>((resolve) => { releaseWriteA = resolve; });
+      const writeA = vi.fn(() => gateA);
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: writeA, readText: vi.fn(async () => '') } });
+      const fieldA = makeField();
+      try {
+        const runA = byLabel(contextMenuItems(fieldA, actions()), 'Cut').run();
+        await vi.waitFor(() => expect(writeA).toHaveBeenCalledWith('el'));
+        fieldA.setSelectionRange(0, 2); // user re-selects 'he' mid-flight
+        expect(document.activeElement).toBe(fieldA);
+        releaseWriteA();
+        await runA;
+        expect(fieldA.value).toBe('hello'); // NEW selection NOT deleted
+        expect(fieldA.selectionStart).toBe(0);
+        expect(fieldA.selectionEnd).toBe(2);
+        expect(exec).not.toHaveBeenCalledWith('insertText', false, '');
+        expect(useFeedback.getState().toasts).toEqual([]);
+      } finally { fieldA.remove(); }
+
+      // (b) CUT, VALUE mutated mid-write: no deletion either.
+      useFeedback.setState({ toasts: [] });
+      exec.mockClear();
+      let releaseWriteB!: () => void;
+      const gateB = new Promise<void>((resolve) => { releaseWriteB = resolve; });
+      const writeB = vi.fn(() => gateB);
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: writeB, readText: vi.fn(async () => '') } });
+      const fieldB = makeField();
+      try {
+        const runB = byLabel(contextMenuItems(fieldB, actions()), 'Cut').run();
+        await vi.waitFor(() => expect(writeB).toHaveBeenCalledWith('el'));
+        fieldB.value = 'hello!'; // typed during the flight
+        releaseWriteB();
+        await runB;
+        expect(fieldB.value).toBe('hello!');
+        expect(exec).not.toHaveBeenCalledWith('insertText', false, '');
+        expect(useFeedback.getState().toasts).toEqual([]);
+      } finally { fieldB.remove(); }
+
+      // (c) COPY, selection mutated mid-write AND writeText rejects late:
+      // intent lost — no toast over the user's new selection state.
+      useFeedback.setState({ toasts: [] });
+      let rejectWriteC!: (err: Error) => void;
+      const gateC = new Promise<void>((_resolve, reject) => { rejectWriteC = reject; });
+      const writeC = vi.fn(() => gateC);
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: writeC, readText: vi.fn(async () => '') } });
+      const fieldC = makeField();
+      try {
+        const runC = byLabel(contextMenuItems(fieldC, actions()), 'Copy').run();
+        await vi.waitFor(() => expect(writeC).toHaveBeenCalledWith('el'));
+        fieldC.setSelectionRange(3, 5);
+        rejectWriteC(new Error('write denied late'));
+        await runC;
+        expect(fieldC.value).toBe('hello');
+        expect(useFeedback.getState().toasts).toEqual([]);
+      } finally { fieldC.remove(); }
+    } finally {
+      delete (document as unknown as Record<string, unknown>).execCommand;
+      restoreClipboard();
+      useFeedback.setState({ toasts: [] });
+    }
+  });
+
   it('right-clicking INSIDE a FIELD-opened menu keeps Cut/Copy/Paste/Select all (in-menu guard, field twin)', async () => {
     // The plain-opener inOwnMenu leg above pins focus restore; this is
     // the field twin: the menu was built for a text field, so an in-menu
@@ -1413,12 +1501,14 @@ describe('context menu', () => {
       expect(byLabel(roItems, 'Copy').disabled).toBeFalsy();
       ro.remove();
 
-      // DISABLED field (round-23 #95): `readOnly` in the items builder
-      // folds in field.disabled, so Cut/Paste are disabled (and Select
-      // all, keyed directly on field.disabled); Copy is NOT disabled by
-      // the disabled flag itself — only by no-selection/password. Pin
-      // the full matrix on a disabled field WITH a selection, so
-      // !some cannot mask the disabled wiring.
+      // DISABLED field (round-23 #95, updated round-24): `readOnly` in
+      // the items builder folds in field.disabled, so Cut/Paste are
+      // disabled (and Select all, keyed directly on field.disabled).
+      // Copy's round-24 production semantics: disabled by field.disabled
+      // too (a disabled field's selection cannot be copied from), but
+      // NOT by readOnly alone (the read-only leg above keeps Copy
+      // enabled). Pin the full matrix on a disabled field WITH a
+      // selection, so !some cannot mask the disabled wiring.
       const dis = document.createElement('input');
       dis.disabled = true;
       dis.value = 'hello';
@@ -1429,7 +1519,7 @@ describe('context menu', () => {
         expect(byLabel(disItems, 'Cut').disabled, 'disabled field Cut').toBe(true);
         expect(byLabel(disItems, 'Paste').disabled, 'disabled field Paste').toBe(true);
         expect(byLabel(disItems, 'Select all').disabled, 'disabled field Select all').toBe(true);
-        expect(byLabel(disItems, 'Copy').disabled, 'disabled field Copy (selection present)').toBeFalsy();
+        expect(byLabel(disItems, 'Copy').disabled, 'disabled field Copy (selection present)').toBe(true);
       } finally { dis.remove(); }
 
       // Ordinary field: Paste really replaces the selection; Cut/Copy run execCommand.

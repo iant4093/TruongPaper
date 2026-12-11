@@ -375,3 +375,203 @@ it('guest probe IN FLIGHT at close+unmount, then fails AFTER unmount: settle-aft
   expect(screen.queryByRole('button', { name: 'Download via GGNetwork' })).toBeNull();
   expect(useAppStore.getState().guestAvailability['1234567890']).toBe('unavailable');
 });
+
+it('modal-close NOT-STEAL narrow window: a real control focused AFTER several exit frames (past the retry continuations) still wins once the dialog is gone', async () => {
+  // Round-24 #93 twin of the during-exit leg above, staged later: the
+  // tile-restore retry (WorkshopBrowser.tsx tryRestore) re-checks every
+  // rAF while the dialog exits (`ae === body` / in-dialog continue). Let
+  // those continuations actually RUN for a few frames — each re-check
+  // sees <body> with the dialog still present and schedules the next
+  // frame — and only THEN put focus on the search box, in the narrow
+  // window after the last continuation check but before the dialog-gone
+  // frame. The next check must observe the real control and stop: an
+  // unconditional deferred restore (capture body-ness once, focus when
+  // the dialog unmounts) would steal the tile here.
+  let releaseInspect!: (v: typeof item) => void;
+  const inspectGate = new Promise<typeof item>((resolve) => { releaseInspect = resolve; });
+  invokeMock.mockImplementation(async (cmd: string, args?: { query?: { page: number }; urlOrId?: string }) => {
+    if (cmd === 'steam_browse_workshop') return { ...page, page: args?.query?.page ?? 1 };
+    if (cmd === 'steam_inspect_url') return inspectGate;
+    return { residentBytes: 32 * 1024 * 1024 };
+  });
+  render(<><WorkshopBrowser /><WorkshopPreviewModal /></>);
+  const tile = await screen.findByRole('button', { name: 'Preview Test mountain' });
+  const searchInput = screen.getByLabelText('Search Steam Workshop');
+  await act(async () => { tile.focus(); });
+  await act(async () => { fireEvent.click(tile); });
+  document.body.tabIndex = -1;
+  try {
+    await act(async () => { document.body.focus(); });
+    expect(document.activeElement).toBe(document.body);
+  } finally {
+    document.body.removeAttribute('tabindex');
+  }
+  await act(async () => { releaseInspect(item); });
+  expect(await screen.findByRole('dialog', { name: 'Workshop Preview' })).toBeTruthy();
+  // jsdom completes the framer exit on the first real frame, so freeze
+  // the frame clock with a manually-stepped rAF stub: install it, close
+  // (tryRestore + the exit both queue into the stub), then run ONE frame
+  // batch — tryRestore's first check sees the dialog still present and
+  // schedules its continuation. That is the narrow window: focus a real
+  // control now, after that continuation check, before the next frame.
+  const rafQueue = new Map<number, FrameRequestCallback>();
+  let rafSeq = 0;
+  const origRaf = window.requestAnimationFrame;
+  const origCancelRaf = window.cancelAnimationFrame;
+  window.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+    const id = ++rafSeq;
+    rafQueue.set(id, cb);
+    return id;
+  }) as typeof window.requestAnimationFrame;
+  window.cancelAnimationFrame = ((id: number) => { rafQueue.delete(id); }) as typeof window.cancelAnimationFrame;
+  try {
+    await act(async () => { useAppStore.getState().closeWorkshopPreview(); });
+    // Intermediate pin (frozen clock, deterministic): dialog still
+    // exiting (present), tile NOT focused.
+    expect(screen.queryByRole('dialog', { name: 'Workshop Preview' })).not.toBeNull();
+    const tileDuringExit = screen.getByRole('button', { name: 'Preview Test mountain' });
+    expect(document.activeElement).not.toBe(tileDuringExit);
+    // Step queued frame callbacks ONE AT A TIME (never a whole batch —
+    // a batch races the framer exit completion in the same queue): each
+    // step runs at most one frame of the exit/retry machinery. Stop as
+    // soon as the dialog disappears (any still-queued retry callback
+    // has then NOT yet made its dialog-gone check) or after a few steps
+    // (retry continuations have run during the exit by then).
+    for (let step = 0; step < 6 && rafQueue.size > 0; step += 1) {
+      const first = rafQueue.entries().next().value as [number, FrameRequestCallback] | undefined;
+      if (!first) break;
+      rafQueue.delete(first[0]);
+      await act(async () => { first[1](performance.now()); });
+      if (screen.queryByRole('dialog', { name: 'Workshop Preview' }) === null) break;
+    }
+    // Narrow window: focus a real control now — after whatever exit
+    // frames ran, before the retry's next (dialog-gone) check fires.
+    await act(async () => { searchInput.focus(); });
+    expect(document.activeElement).toBe(searchInput);
+    expect(document.activeElement).not.toBe(tileDuringExit);
+  } finally {
+    // Restore the real clock AND flush callbacks stranded in the stub
+    // queue through it — otherwise the retry continuation never runs
+    // and the post-dialog asserts below would pass vacuously.
+    const stranded = [...rafQueue.values()];
+    rafQueue.clear();
+    window.requestAnimationFrame = origRaf;
+    window.cancelAnimationFrame = origCancelRaf;
+    for (const cb of stranded) origRaf(cb);
+  }
+  // Frames advance past dialog-gone: the scheduled continuation must see
+  // the real control and NOT steal focus to the tile.
+  await vi.waitFor(() => expect(screen.queryByRole('dialog', { name: 'Workshop Preview' })).toBeNull(), { timeout: 5000 });
+  const tileAfter = screen.getByRole('button', { name: 'Preview Test mountain' });
+  await act(async () => { await new Promise((r) => setTimeout(r, 80)); });
+  expect(document.activeElement).toBe(searchInput);
+  expect(document.activeElement).not.toBe(tileAfter);
+});
+
+it('guest pin restructure #92k: probe fails after CLOSE but before unmount (closed-mounted settle) publishes the retained unavailable keyed by the captured id', async () => {
+  // Distinct from the settle-after-unmount leg above: here the component
+  // is STILL MOUNTED (exiting) when the probe fails — preview is already
+  // undefined (the previewIdRef-cleared-in-old-code state), so a publish
+  // gated on the preview still being open, or keyed off a cleared ref,
+  // would skip it. The retained stale must reach the store NOW at settle,
+  // and survive the subsequent unmount cleanup + remount recapture.
+  useAppStore.setState({ inspectedWorkshop: item, guestAvailability: { '1234567890': 'unavailable' } });
+  const probeRejecters: Array<(e: Error) => void> = [];
+  invokeMock.mockImplementation(async (cmd: string) => {
+    if (cmd === 'steam_guest_availability') return new Promise<Record<string, string>>((_resolve, reject) => { probeRejecters.push(reject); });
+    return {};
+  });
+  const first = render(<WorkshopPreviewModal />);
+  expect((await screen.findByRole('button', { name: 'Not on GGNetwork' }) as HTMLButtonElement).disabled).toBe(true);
+  await vi.waitFor(() => expect(probeRejecters).toHaveLength(1));
+  expect(useAppStore.getState().guestAvailability['1234567890']).toBeUndefined();
+  // Close while the probe is in flight: preview -> undefined, component
+  // still mounted. Nothing may publish yet (probe has not settled).
+  await act(async () => { useAppStore.getState().closeWorkshopPreview(); });
+  expect(useAppStore.getState().guestAvailability['1234567890']).toBeUndefined();
+  // Fail the probe in this closed-but-mounted window.
+  await act(async () => { probeRejecters[0](new Error('probe down after close')); });
+  await act(async () => {});
+  expect(useAppStore.getState().guestAvailability['1234567890']).toBe('unavailable');
+  // Unmount cleanup must not drop it, and a remount recaptures it.
+  first.unmount();
+  expect(useAppStore.getState().guestAvailability['1234567890']).toBe('unavailable');
+  await act(async () => { useAppStore.setState({ inspectedWorkshop: item }); });
+  render(<WorkshopPreviewModal />);
+  await vi.waitFor(() => expect(probeRejecters).toHaveLength(2));
+  expect((screen.getByRole('button', { name: 'Not on GGNetwork' }) as HTMLButtonElement).disabled).toBe(true);
+  await act(async () => { probeRejecters[1](new Error('probe down again')); });
+  await act(async () => {});
+  expect(useAppStore.getState().guestAvailability['1234567890']).toBe('unavailable');
+});
+
+it('modal-close !dialog guard: focus stranded on <body> DURING the exit does not take the tile while the dialog exists, then takes it once gone', async () => {
+  // Round-24 #94: the retry's `ae === body && !dialog` conjunction, staged
+  // from the body side (the narrow-window twin stages a real control).
+  // While the dialog still exists the tile must NOT be focused even with
+  // focus on <body> — deleting the !dialog half would restore it during
+  // the exit, visibly behind/under the closing modal.
+  let releaseInspect!: (v: typeof item) => void;
+  const inspectGate = new Promise<typeof item>((resolve) => { releaseInspect = resolve; });
+  invokeMock.mockImplementation(async (cmd: string, args?: { query?: { page: number }; urlOrId?: string }) => {
+    if (cmd === 'steam_browse_workshop') return { ...page, page: args?.query?.page ?? 1 };
+    if (cmd === 'steam_inspect_url') return inspectGate;
+    return { residentBytes: 32 * 1024 * 1024 };
+  });
+  render(<><WorkshopBrowser /><WorkshopPreviewModal /></>);
+  const tile = await screen.findByRole('button', { name: 'Preview Test mountain' });
+  await act(async () => { tile.focus(); });
+  await act(async () => { fireEvent.click(tile); });
+  document.body.tabIndex = -1;
+  try {
+    await act(async () => { document.body.focus(); });
+    expect(document.activeElement).toBe(document.body);
+  } finally {
+    document.body.removeAttribute('tabindex');
+  }
+  await act(async () => { releaseInspect(item); });
+  expect(await screen.findByRole('dialog', { name: 'Workshop Preview' })).toBeTruthy();
+  // Freeze the frame clock (same staging as the narrow-window leg) so
+  // the exit cannot complete mid-assertion under load: jsdom otherwise
+  // finishes the exit on the first real frame, racing the body focus.
+  const rafQueue = new Map<number, FrameRequestCallback>();
+  let rafSeq = 0;
+  const origRaf = window.requestAnimationFrame;
+  const origCancelRaf = window.cancelAnimationFrame;
+  window.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+    const id = ++rafSeq;
+    rafQueue.set(id, cb);
+    return id;
+  }) as typeof window.requestAnimationFrame;
+  window.cancelAnimationFrame = ((id: number) => { rafQueue.delete(id); }) as typeof window.cancelAnimationFrame;
+  document.body.tabIndex = -1;
+  try {
+    await act(async () => { useAppStore.getState().closeWorkshopPreview(); });
+    // During the frozen exit: dialog present, focus stranded on <body>,
+    // tile NOT focused yet (the !dialog half of the guard).
+    expect(screen.queryByRole('dialog', { name: 'Workshop Preview' })).not.toBeNull();
+    await act(async () => { document.body.focus(); });
+    expect(document.activeElement).toBe(document.body);
+    const tileDuringExit = screen.getByRole('button', { name: 'Preview Test mountain' });
+    expect(document.activeElement).not.toBe(tileDuringExit);
+    // NOTE: no frame is stepped here — a stepped batch races the framer
+    // exit completion (same queue), which made this leg flaky under
+    // full-suite load. The frozen asserts above pin the guard's
+    // intermediate state deterministically (dialog present + focus on
+    // <body> + tile unfocused, retry queued behind the frozen clock);
+    // the post-unfreeze assert below pins the dialog-gone half.
+  } finally {
+    // Restore + flush stub-queued callbacks through the real clock, or
+    // the retry continuation is stranded and the tile never restores.
+    const stranded = [...rafQueue.values()];
+    rafQueue.clear();
+    window.requestAnimationFrame = origRaf;
+    window.cancelAnimationFrame = origCancelRaf;
+    document.body.removeAttribute('tabindex');
+    for (const cb of stranded) origRaf(cb);
+  }
+  // Once the dialog is gone, the retry takes the tile from <body>.
+  await vi.waitFor(() => expect(screen.queryByRole('dialog', { name: 'Workshop Preview' })).toBeNull(), { timeout: 5000 });
+  const tileAfter = screen.getByRole('button', { name: 'Preview Test mountain' });
+  await vi.waitFor(() => expect(document.activeElement).toBe(tileAfter), { timeout: 5000 });
+});

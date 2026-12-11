@@ -1207,11 +1207,22 @@ pub fn scan_local_root(local_root: &Path) -> Vec<DiscoveredWorkshopWallpaper> {
                     // aside that later scans never retry restoring.
                     let dest_valid =
                         dest_present && dest_path.exists() && finish(&dest_path, folder).is_ok();
-                    // A recovery-kept marker (failed restore this scan)
-                    // always survives, whatever the dest/aside probes
-                    // re-read here; otherwise clear only truly orphaned
-                    // markers (no aside, or dest present-and-valid).
-                    if !kept_markers.contains(folder) && (!aside_present || dest_valid) {
+                    // Retain the marker whenever an aside copy exists
+                    // AND the destination is not present-and-valid —
+                    // re-derived from the dest/aside probes on EVERY
+                    // scan, not only from this scan's recovery-kept
+                    // set: a same-scan recovery failure (e.g. removing
+                    // a broken dest with a read-only subdir failed
+                    // while the root stays writable) keeps the marker
+                    // here, and a later scan whose recovery pass fails
+                    // the same way re-derives the same verdict even if
+                    // the in-memory kept set were lost. A recovery-kept
+                    // marker (failed restore this scan) also always
+                    // survives. Clear only truly orphaned markers (no
+                    // aside copy to restore, or dest valid and winning).
+                    let retain_marker =
+                        kept_markers.contains(folder) || (aside_present && !dest_valid);
+                    if !retain_marker {
                         let _ = remove_marker_path(&entry.path());
                     }
                 }

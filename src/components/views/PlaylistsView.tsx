@@ -23,6 +23,13 @@ export interface PlaylistExportFile {
   /** Entries dropped by validation, so the import can tell the user instead of staying silent. */
   droppedPlaylists?: number;
   droppedPresets?: number;
+  /** Separate drop causes (the totals above remain for compatibility):
+   *  invalid entries, duplicate playlist ids, and valid presets skipped
+   *  over the aggregate property budget are NOT invalid entries. */
+  invalidPlaylists?: number;
+  duplicatePlaylists?: number;
+  invalidPresets?: number;
+  overBudgetPresets?: number;
 }
 
 const newPlaylistId = () =>
@@ -137,9 +144,10 @@ export function parsePlaylistExport(raw: string): PlaylistExportFile {
   if (Array.isArray(data.presets) && data.presets.length > MAX_IMPORT_PRESETS) throw new Error(`Too many presets in the file (limit ${MAX_IMPORT_PRESETS})`);
   if (Array.isArray(data.albumSlugs) && data.albumSlugs.length > MAX_IMPORT_ALBUMS) throw new Error(`Too many albums in the file (limit ${MAX_IMPORT_ALBUMS})`);
   // Normalize ids/names the way the backend trims them, and dedupe by trimmed playlist id.
+  const validPlaylistsRaw = data.playlists.filter(isValidPlaylist);
   const seenIds = new Set<string>();
   const playlists: Playlist[] = [];
-  for (const p of data.playlists.filter(isValidPlaylist)) {
+  for (const p of validPlaylistsRaw) {
     const playlistId = rustTrim(p.playlistId);
     if (seenIds.has(playlistId)) continue;
     seenIds.add(playlistId);
@@ -177,6 +185,10 @@ export function parsePlaylistExport(raw: string): PlaylistExportFile {
     albumSlugs,
     droppedPlaylists: data.playlists.length - playlists.length,
     droppedPresets: rawPresets.length - presets.length,
+    invalidPlaylists: data.playlists.length - validPlaylistsRaw.length,
+    duplicatePlaylists: validPlaylistsRaw.length - playlists.length,
+    invalidPresets: rawPresets.length - validPresets.length,
+    overBudgetPresets: validPresets.length - presets.length,
   };
 }
 
@@ -260,6 +272,30 @@ export const PlaylistsView: React.FC<{
   const draftPanelHadFocusRef = useRef(false);
   const draftBusyRenderRef = useRef(false);
   draftBusyRenderRef.current = savingDraft || importingPlaylists || deletingPlaylist;
+  // Cancel / deleted-elsewhere close refocus: closing the draft unmounts
+  // the focused Cancel/Save button with no busy-settle to recover it.
+  // Armed only by those close paths (cancelDraft, the deleted-elsewhere
+  // sync close in saveDraft); the draft→null effect below then lands the
+  // dropped-to-<body> focus on the playlist's Edit button in the list, or
+  // the view heading when there is none (new playlist / deleted row).
+  const draftCloseRefocusRef = useRef(false);
+  const draftCloseNameRef = useRef<string | null>(null);
+  const armDraftCloseRefocus = () => {
+    draftCloseNameRef.current = livePlaylistsDraftRef.current?.name ?? null;
+    draftCloseRefocusRef.current = true;
+  };
+  React.useEffect(() => {
+    if (draft || !draftCloseRefocusRef.current) return;
+    draftCloseRefocusRef.current = false;
+    if (document.activeElement !== document.body) return;
+    const name = draftCloseNameRef.current;
+    draftCloseNameRef.current = null;
+    const btn = name
+      ? [...document.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.getAttribute('aria-label') === `Edit ${name}` && !b.disabled)
+      : undefined;
+    if (btn) { btn.focus(); return; }
+    document.querySelector<HTMLElement>('.view-content h2[tabindex="-1"]')?.focus();
+  }, [draft]);
   const prevEditorBusyRef = useRef(savingDraft || importingPlaylists || deletingPlaylist);
   React.useEffect(() => {
     const busy = savingDraft || importingPlaylists || deletingPlaylist;
@@ -381,6 +417,7 @@ export const PlaylistsView: React.FC<{
 
   const cancelDraft = async () => {
     if (draftDirty && !(await confirmDiscardDraft())) return;
+    armDraftCloseRefocus();
     closeDraft();
   };
 
@@ -402,6 +439,7 @@ export const PlaylistsView: React.FC<{
     // Deleted elsewhere since this draft was opened: saving would resurrect it.
     // (A brand-new draft legitimately has no store copy — draftExisted is false.)
     if (!storePlaylist && draftExisted && draftOriginal) {
+      armDraftCloseRefocus();
       closeDraft();
       toast.error(new Error('This playlist was deleted elsewhere, so this draft was closed instead of being saved again. Your unsaved edits were not saved.'), 'Playlist deleted elsewhere');
       return;
@@ -544,7 +582,10 @@ export const PlaylistsView: React.FC<{
     // scheduled for the earlier prefix while the other was still draining
     // (e.g. during the adjustment drain) would slip past sequential drains.
     const drainWritesQuiescent = async (): Promise<void> => {
-      for (;;) {
+      // Bounded (like the rollback loops below): a writer that keeps
+      // rescheduling during every pass must fail honestly instead of
+      // hanging the restore — and with it importingPlaylists — forever.
+      for (let attempt = 0; attempt < 25; attempt += 1) {
         wallpaperWrites.flush(`prop:${preset.wallpaperId}:`);
         wallpaperWrites.flush(adjustmentWriteKey(preset.wallpaperId));
         // A drain rejection propagates (like savePreset's own drain): a
@@ -555,8 +596,9 @@ export const PlaylistsView: React.FC<{
           wallpaperWrites.drain(adjustmentWriteKey(preset.wallpaperId)),
         ]);
         if (!wallpaperWrites.hasPending(`prop:${preset.wallpaperId}:`)
-          && !wallpaperWrites.hasPending(adjustmentWriteKey(preset.wallpaperId))) break;
+          && !wallpaperWrites.hasPending(adjustmentWriteKey(preset.wallpaperId))) return;
       }
+      throw new Error(`Writes for “${preset.name}” kept changing, so its restore stopped instead of hanging — try again when nothing is adjusting this wallpaper`);
     };
     await drainWritesQuiescent();
     const refreshedWallpaper = useAppStore.getState().wallpapers.find((w) => w.wallpaperId === preset.wallpaperId);
@@ -698,8 +740,11 @@ export const PlaylistsView: React.FC<{
               try {
                 await invoke('monitor_update_property', { wallpaperId: preset.wallpaperId, propKey, propValue: target });
               } catch (err) { noteError(err); keyFailed = true; break; }
-              const scheduledDuringInvoke = wallpaperWrites.keysScheduledSince(fullKey, generationBeforeInvoke).length > 0
-                || wallpaperWrites.hasPending(fullKey);
+              // EXACT-key checks only: the prefix APIs on `fullKey` (no
+              // trailing separator) would count a sibling property key
+              // (`rain` vs `rainIntensity`) as scheduled for THIS key.
+              const scheduledDuringInvoke = wallpaperWrites.scheduledSince(fullKey, generationBeforeInvoke)
+                || wallpaperWrites.pendingKeys(fullKey).includes(fullKey);
               if (!scheduledDuringInvoke) quiescent = true;
             }
             if (!quiescent && !keyFailed) noteError(new Error(`Property “${propKey}” kept changing during rollback`));
@@ -752,7 +797,11 @@ export const PlaylistsView: React.FC<{
       // between the imported values and the snapshot invoke. The check,
       // the duplicate recheck below and the savePreset call then run in
       // one synchronous stretch (no await between them).
-      for (;;) {
+      // Bounded (like the rollback loops): a perpetual rescheduling writer
+      // fails honestly through the catch below instead of hanging the
+      // restore (and the whole import's busy flag) forever.
+      let rewriteQuiescent = false;
+      for (let attempt = 0; attempt < 25 && !rewriteQuiescent; attempt += 1) {
         await drainWritesQuiescent();
         // Quiescence includes debounce timers: a write scheduled during the
         // rewrite may debounce, land AND settle before the hasPending check
@@ -768,8 +817,9 @@ export const PlaylistsView: React.FC<{
           || wallpaperWrites.keysScheduledSince(adjustmentWriteKey(preset.wallpaperId), generationBeforeRewrite).length > 0;
         if (!scheduledDuringRewrite
           && !wallpaperWrites.hasPending(`prop:${preset.wallpaperId}:`)
-          && !wallpaperWrites.hasPending(adjustmentWriteKey(preset.wallpaperId))) break;
+          && !wallpaperWrites.hasPending(adjustmentWriteKey(preset.wallpaperId))) rewriteQuiescent = true;
       }
+      if (!rewriteQuiescent) throw new Error(`“${preset.name}” kept changing while it was being restored, so it was not saved`);
       // Duplicate-name recheck immediately before savePreset, after all the
       // awaits above: a same-name preset saved meanwhile must skip this one
       // (tagged so the catch rolls back and reports 'skipped', not a failure).
@@ -957,8 +1007,14 @@ export const PlaylistsView: React.FC<{
         try { await refreshAll(); } catch (err) { refreshError = err; }
       }
       const problems: string[] = [];
-      if (parsed.droppedPlaylists) problems.push(`${plural(parsed.droppedPlaylists, 'invalid playlist')} skipped`);
-      if (parsed.droppedPresets) problems.push(`${plural(parsed.droppedPresets, 'invalid preset')} skipped`);
+      // Label by cause: duplicates and budget-skipped presets are skipped
+      // entries, not invalid ones.
+      if (parsed.invalidPlaylists) problems.push(`${plural(parsed.invalidPlaylists, 'invalid playlist')} skipped`);
+      if (parsed.duplicatePlaylists) problems.push(`${plural(parsed.duplicatePlaylists, 'duplicate playlist')} skipped`);
+      if (!parsed.invalidPlaylists && !parsed.duplicatePlaylists && parsed.droppedPlaylists) problems.push(`${plural(parsed.droppedPlaylists, 'playlist')} skipped`);
+      if (parsed.invalidPresets) problems.push(`${plural(parsed.invalidPresets, 'invalid preset')} skipped`);
+      if (parsed.overBudgetPresets) problems.push(`${plural(parsed.overBudgetPresets, 'preset')} skipped over the file's property budget`);
+      if (!parsed.invalidPresets && !parsed.overBudgetPresets && parsed.droppedPresets) problems.push(`${plural(parsed.droppedPresets, 'preset')} skipped`);
       if (partialPresets > 0) problems.push(`${plural(partialPresets, 'preset')} restored except ${plural(partialMissingKeys, 'key')} with no default remain live on the wallpaper`);
       if (skippedPresets > 0) problems.push(`${plural(skippedPresets, 'preset')} skipped (wallpaper not installed, or already saved)`);
       if (rollbackFailedPresets > 0) problems.push(`${plural(rollbackFailedPresets, 'preset')} saved, but the live wallpaper still shows the imported values (it could not be put back)`);

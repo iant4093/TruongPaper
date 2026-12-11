@@ -131,7 +131,7 @@ describe('load', () => {
       if (cmd === 'photo_list_albums') return [];
       if (cmd === 'photo_add_album') {
         await gate;
-        if ((args as { urlOrSlug: string }).urlOrSlug === 'gone') throw new Error('Album not found');
+        if ((args as { urlOrSlug: string }).urlOrSlug === 'gone') throw new Error("Album 'gone' not found or has no public photos");
         return {};
       }
       return [];

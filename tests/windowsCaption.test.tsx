@@ -335,6 +335,14 @@ describe('WindowsCaptionButtons', () => {
     await act(async () => { await resizeHandler!(); });
     expect(screen.getByRole('button', { name: 'Maximize window' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Toggle window size' })).toBeNull();
+    // Traffic-light healthy-sync RECOVERY after the throw (round-24 #96):
+    // the Windows twin above recovers to Restore; the traffic-light resize
+    // handler must do the same once the getter is healthy again.
+    getterThrows.value = false;
+    win.max = true;
+    await act(async () => { await resizeHandler!(); });
+    expect(screen.getByRole('button', { name: 'Restore window' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Maximize window' })).toBeNull();
   });
 
   it('traffic-light DOM order and dot colours are pinned (close/minimize/maximize, red/yellow/green)', async () => {
@@ -934,5 +942,94 @@ describe('WindowsCaptionButtons', () => {
       stubPlatform(originalPlatform);
       cleanup();
     }
+  });
+
+  // ---- Round-24 #96 legs ----
+  it('mount-throw has NO resize handler (subscription never landed), and a toggle CLICK recovers the label once the getter is healthy (both variants)', async () => {
+    // Mount with the getter throwing: sync() fails closed AND the
+    // onResized subscription (inside its own try) never registers — so
+    // there is no resize handler to recover through. Recovery comes from
+    // the toggle click's own isMaximized re-query once healthy.
+    getterThrows.value = true;
+    win.max = false;
+    await act(async () => { render(<WindowsCaptionButtons />); });
+    expect(screen.getByRole('button', { name: 'Toggle window size' })).toBeTruthy();
+    expect(win.onResized).not.toHaveBeenCalled();
+    expect(resizeHandler).toBeNull();
+    getterThrows.value = false;
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Toggle window size' })); });
+    expect(win.toggleMaximize).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('button', { name: 'Restore window' })).toBeTruthy();
+
+    cleanup();
+    restoreMockDefaults();
+    getterThrows.value = true;
+    await act(async () => { render(<WindowControls />); });
+    expect(screen.getByRole('button', { name: 'Toggle window size' })).toBeTruthy();
+    expect(win.onResized).not.toHaveBeenCalled();
+    expect(resizeHandler).toBeNull();
+    getterThrows.value = false;
+    win.max = true;
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Toggle window size' })); });
+    expect(win.toggleMaximize).toHaveBeenCalledTimes(1);
+    // toggle flips max true->false; the re-query lands Maximize.
+    expect(screen.getByRole('button', { name: 'Maximize window' })).toBeTruthy();
+  });
+
+  it('titles matrix: Restore Down + fail-closed Close title + Minimize title (both variants)', async () => {
+    // Maximized: title 'Restore Down' (not 'Restore window' — the aria
+    // label and the title are DIFFERENT strings; pin both, both variants).
+    win.max = true;
+    invokeMock.mockResolvedValue(false); // tray query answers NOT reopenable
+    await act(async () => { render(<WindowsCaptionButtons />); });
+    const restoreBtn = await screen.findByRole('button', { name: 'Restore window' });
+    expect(restoreBtn.getAttribute('title')).toBe('Restore Down');
+    // Fail-closed close: reopenable=false -> aria 'Close window' AND title
+    // 'Close window' (never the hide promise).
+    const closeBtn = screen.getByRole('button', { name: 'Close window' });
+    expect(closeBtn.getAttribute('title')).toBe('Close window');
+    expect(screen.getByRole('button', { name: 'Minimize window' }).getAttribute('title')).toBe('Minimize');
+
+    // Traffic-light twins: same titles (Restore Down / Minimize), and the
+    // reopenable=true close title flips to the hide promise there too.
+    cleanup();
+    restoreMockDefaults();
+    win.max = true;
+    invokeMock.mockResolvedValue(true);
+    await act(async () => { render(<WindowControls />); });
+    expect((await screen.findByRole('button', { name: 'Restore window' })).getAttribute('title')).toBe('Restore Down');
+    expect(screen.getByRole('button', { name: 'Hide window' }).getAttribute('title')).toBe('Close (hide to tray)');
+    expect(screen.getByRole('button', { name: 'Minimize window' }).getAttribute('title')).toBe('Minimize');
+    // Traffic-light fail-closed: query rejects -> 'Close window' title.
+    cleanup();
+    restoreMockDefaults();
+    invokeMock.mockRejectedValue(new Error('tray query down'));
+    await act(async () => { render(<WindowControls />); });
+    await act(async () => {});
+    expect(screen.getByRole('button', { name: 'Close window' }).getAttribute('title')).toBe('Close window');
+  });
+
+  it('traffic-light dot GEOMETRY: 24px hit area, 50% radius, radial-gradient 6px dot -> transparent 6.5px stops', async () => {
+    await act(async () => { render(<WindowControls />); });
+    const buttons = screen.getAllByRole('button') as HTMLElement[];
+    const stops: Array<[string, string]> = [
+      ['#ff5f57', 'rgb(255, 95, 87)'],
+      ['#febc2e', 'rgb(254, 188, 46)'],
+      ['#28c840', 'rgb(40, 200, 64)'],
+    ];
+    buttons.forEach((btn, i) => {
+      const [hex, rgb] = stops[i];
+      const style = btn.getAttribute('style') ?? '';
+      // The painted dot is a radial-gradient: solid colour to 6px, then a
+      // hard transparent stop at 6.5px — a hex-only check (the older
+      // painted() legs) would pass a flat fill or a different radius.
+      expect(style, `dot ${i} gradient`).toContain('radial-gradient(circle');
+      expect(style, `dot ${i} colour`).toMatch(new RegExp(`${hex.replace('#', '#')}|${rgb.replace(/[()]/g, '\\$&')}`));
+      expect(style, `dot ${i} 6px stop`).toContain('6px');
+      expect(style, `dot ${i} 6.5px transparent stop`).toContain('transparent 6.5px');
+      expect(btn.style.width).toBe('24px');
+      expect(btn.style.height).toBe('24px');
+      expect(btn.style.borderRadius).toBe('50%');
+    });
   });
 });

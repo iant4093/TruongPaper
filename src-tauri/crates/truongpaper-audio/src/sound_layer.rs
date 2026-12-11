@@ -225,6 +225,19 @@ fn find_id3v2_in_window(slice: &[u8], search_limit: usize) -> Option<usize> {
 /// data (later ones overwrite its params), and a zero anywhere in that
 /// run feeds its TimeBase construction a zero denominator — checking
 /// only the first fmt (the old behaviour) missed a second rate-0 fmt.
+///
+/// Two further fail-closed fmt shapes (both return `true` here, i.e.
+/// "refuse before probing", exactly like a zero rate):
+/// - ADPCM (tag 0x0002/0x0011) and WAVE_FORMAT_EXTENSIBLE (0xFFFE)
+///   chunks whose DECLARED length differs from what symphonia actually
+///   consumes (ADPCM: 18 + cbSize; extensible: 40). Symphonia's chunk
+///   loop never skips the unread remainder of a fmt chunk, so a
+///   declared-longer remainder is parsed as the next chunk header —
+///   walking by declared length (the old behaviour) skipped a second
+///   fmt symphonia would apply. Any mismatch is a desync: refuse.
+/// - Extensible fmt with bits-per-coded-sample == 0: symphonia's
+///   extensible PCM-subtype match hits `unreachable!()` on 0 during
+///   probe construction, before any graceful error path.
 fn wav_any_fmt_zero_rate(bytes: &[u8]) -> bool {
     let mut pos = 12usize;
     while pos + 8 <= bytes.len() {
@@ -237,6 +250,45 @@ fn wav_any_fmt_zero_rate(bytes: &[u8]) -> bool {
             if let Some(rate) = bytes.get(pos + 12..pos + 16) {
                 if le32(rate) == 0 {
                     return true;
+                }
+            }
+            // Format tag at fmt-data offset 0 (chunk data starts pos+8).
+            if chunk_len >= 2 {
+                if let Some(tag_bytes) = bytes.get(pos + 8..pos + 10) {
+                    match le16(tag_bytes) {
+                        // MS/IMA ADPCM: symphonia consumes the 16-byte
+                        // WAVEFORMATEX core + cbSize field (2) + cbSize
+                        // extra bytes. Declared != consumed desyncs its
+                        // chunk walk.
+                        0x0002 | 0x0011 => {
+                            let extra = bytes
+                                .get(pos + 8 + 16..pos + 8 + 18)
+                                .map(le16)
+                                .map(usize::from);
+                            match extra {
+                                Some(extra) if chunk_len == 18 + extra => {}
+                                _ => return true,
+                            }
+                        }
+                        // WAVE_FORMAT_EXTENSIBLE: symphonia consumes
+                        // exactly 40 bytes (core + cbSize/valid-bits/
+                        // channel-mask/GUID = 24); bits-per-coded-sample
+                        // (fmt-data offset 14) of 0 reaches its
+                        // `unreachable!()` on the PCM subtype path.
+                        0xFFFE => {
+                            if chunk_len >= 16 {
+                                if let Some(bits) = bytes.get(pos + 8 + 14..pos + 8 + 16) {
+                                    if le16(bits) == 0 {
+                                        return true;
+                                    }
+                                }
+                            }
+                            if chunk_len != 40 {
+                                return true;
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
@@ -722,6 +774,261 @@ fn ogg_declared_zero_rate(bytes: &[u8]) -> bool {
             }
         }
         pos = body_end;
+    }
+    false
+}
+
+/// LSB-first bit reader over one reassembled Vorbis packet (Vorbis
+/// packs integers LSB-first). Reads past the packet return `None`.
+struct LsbBitReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl LsbBitReader<'_> {
+    fn read_bits(&mut self, n: u32) -> Option<u32> {
+        let n = n as usize;
+        if n > 32 || self.pos.checked_add(n)? > self.data.len().saturating_mul(8) {
+            return None;
+        }
+        let mut value = 0u32;
+        for i in 0..n {
+            let at = self.pos + i;
+            let bit = (self.data[at / 8] >> (at % 8)) & 1;
+            value |= u32::from(bit) << i;
+        }
+        self.pos += n;
+        Some(value)
+    }
+
+    fn skip_bits(&mut self, n: u64) -> Option<()> {
+        let n = usize::try_from(n).ok()?;
+        let end = self.pos.checked_add(n)?;
+        if end > self.data.len().saturating_mul(8) {
+            return None;
+        }
+        self.pos = end;
+        Some(())
+    }
+}
+
+/// Vorbis `ilog`: position of the highest set bit + 1 (0 for 0).
+fn vorbis_ilog(x: u32) -> u32 {
+    32 - x.leading_zeros()
+}
+
+/// Symphonia's lookup-1 multiplicand count, with its two asserts
+/// evaluated in checked `u128` arithmetic: `None` means symphonia's
+/// `value.pow(dims)` asserts would fire (or overflow) — a panic in
+/// `codecs.make()` / the Ogg mapper's setup skip — so the stream is
+/// dangerous. Dimensions 0 (1/0 = inf in their float root) lands in
+/// the checked-add overflow below, also `None`.
+fn vorbis_lookup1_values_checked(entries: u32, dimensions: u16) -> Option<u32> {
+    let value = (entries as f32)
+        .powf(1.0f32 / f32::from(dimensions))
+        .floor() as u32;
+    let dims = u32::from(dimensions);
+    let lo = u128::from(value).checked_pow(dims)?;
+    let hi = u128::from(value.checked_add(1)?).checked_pow(dims)?;
+    (lo <= u128::from(entries) && hi > u128::from(entries)).then_some(value)
+}
+
+/// The first reassembled Ogg packet starting with the Vorbis setup
+/// signature (`\x05vorbis`), walking pages sequentially (continuation
+/// packets reassembled). Bounded by the input length.
+fn ogg_first_setup_packet(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut pos = 0usize;
+    let mut packet: Vec<u8> = Vec::new();
+    while pos + 27 <= bytes.len() && &bytes[pos..pos + 4] == b"OggS" {
+        let continued = bytes[pos + 5] & 0x01 != 0;
+        let seg_count = bytes[pos + 26] as usize;
+        let seg_start = pos + 27;
+        let body_start = seg_start + seg_count;
+        if body_start > bytes.len() {
+            return None;
+        }
+        let page_len: usize = bytes[seg_start..body_start]
+            .iter()
+            .map(|&n| n as usize)
+            .sum();
+        let body_end = body_start.checked_add(page_len)?;
+        if body_end > bytes.len() {
+            return None;
+        }
+        if !continued {
+            packet.clear();
+        }
+        let mut p = body_start;
+        for &seg in &bytes[seg_start..body_start] {
+            let seg = seg as usize;
+            packet.extend_from_slice(&bytes[p..p + seg]);
+            p += seg;
+            if seg < 255 {
+                if packet.starts_with(b"\x05vorbis") {
+                    return Some(packet);
+                }
+                packet.clear();
+            }
+        }
+        pos = body_end;
+    }
+    None
+}
+
+/// Whether a Vorbis setup header's codebooks would make symphonia
+/// panic or allocate unboundedly inside `codecs.make()` (and in the
+/// Ogg mapper's own setup skip during probing):
+/// - lookup type 1 with dimensions == 0 (entries >= 1): their float
+///   root + `pow` asserts panic;
+/// - lookup type 1 whose float root fails those asserts in checked
+///   arithmetic;
+/// - total codebook allocations (the f32 VQ lookup tables at
+///   entries*dimensions*4 bytes, plus per-entry codeword/value vecs)
+///   over `max_alloc` (the decoded-sound budget) — e.g. 16.7M entries
+///   x 31 dimensions is ~2 GiB of f32 before any packet is decoded.
+///
+/// The setup parse is bounded by the reassembled packet's own bits:
+/// codeword-length walks consume at least one bit per step (sparse)
+/// or per ordered-length round (capped), and a packet that runs out
+/// of bits is simply not dangerous (symphonia errors gracefully on
+/// the truncation before reaching the allocation/assert).
+fn vorbis_setup_codebooks_dangerous(bytes: &[u8], max_alloc: u64) -> bool {
+    let start = id3_stripped_start(bytes);
+    if start >= bytes.len() {
+        return false;
+    }
+    let slice = &bytes[start..];
+    let ogg = if slice.starts_with(b"OggS") {
+        slice
+    } else {
+        match probe_window_marker(slice, PROBE_SEARCH_LIMIT) {
+            Some((offset, ProbeKind::Ogg)) => &slice[offset..],
+            _ => return false,
+        }
+    };
+    let Some(packet) = ogg_first_setup_packet(ogg) else {
+        return false;
+    };
+    let mut br = LsbBitReader {
+        data: &packet[7..],
+        pos: 0,
+    };
+    let Some(count) = br.read_bits(8).map(|v| v + 1) else {
+        return false;
+    };
+    let mut estimated: u64 = 0;
+    for _ in 0..count {
+        let Some(sync) = br.read_bits(24) else {
+            return false;
+        };
+        if sync != 0x564342 {
+            return false;
+        }
+        let (Some(dimensions), Some(entries), Some(ordered)) =
+            (br.read_bits(16), br.read_bits(24), br.read_bits(1))
+        else {
+            return false;
+        };
+        let dimensions = dimensions as u16;
+        // Skip the codeword-length list exactly as the spec packs it.
+        if ordered == 0 {
+            let Some(sparse) = br.read_bits(1) else {
+                return false;
+            };
+            if sparse == 1 {
+                for _ in 0..entries {
+                    let Some(present) = br.read_bits(1) else {
+                        return false;
+                    };
+                    if present == 1 && br.read_bits(5).is_none() {
+                        return false;
+                    }
+                }
+            } else if br.skip_bits(u64::from(entries) * 5).is_none() {
+                return false;
+            }
+        } else {
+            // Length-ordered: first length (irrelevant to skipping),
+            // then per-length entry counts until `entries` is covered.
+            if br.read_bits(5).is_none() {
+                return false;
+            }
+            let mut cur_entry = 0u32;
+            let mut rounds = 0usize;
+            loop {
+                rounds += 1;
+                if rounds > (1 << 20) {
+                    return true;
+                }
+                let num_bits = if entries > cur_entry {
+                    vorbis_ilog(entries - cur_entry)
+                } else {
+                    0
+                };
+                let Some(num) = br.read_bits(num_bits) else {
+                    return false;
+                };
+                cur_entry += num;
+                if cur_entry > entries {
+                    return false;
+                }
+                if cur_entry == entries {
+                    break;
+                }
+            }
+        }
+        // Every codebook retains per-entry vecs (codeword lengths +
+        // builder values) once constructed.
+        estimated = estimated.saturating_add(u64::from(entries).saturating_mul(5));
+        if estimated > max_alloc {
+            return true;
+        }
+        let Some(lookup_type) = br.read_bits(4) else {
+            return false;
+        };
+        match lookup_type & 0xF {
+            0 => {}
+            1 | 2 => {
+                if br.read_bits(32).is_none() || br.read_bits(32).is_none() {
+                    return false;
+                }
+                let Some(value_bits) = br.read_bits(4).map(|v| v + 1) else {
+                    return false;
+                };
+                if br.read_bits(1).is_none() {
+                    return false;
+                }
+                let lookup_values: u64 = if lookup_type == 1 {
+                    // Dimensions 0 with entries reaches symphonia's
+                    // asserting float root; any root whose asserts
+                    // fail in checked arithmetic is equally fatal.
+                    match vorbis_lookup1_values_checked(entries, dimensions) {
+                        Some(v) => u64::from(v),
+                        None => return true,
+                    }
+                } else {
+                    u64::from(entries) * u64::from(dimensions)
+                };
+                // The f32 VQ lookup table (`entries * dimensions`
+                // floats) is allocated wholesale once the
+                // multiplicands are read.
+                estimated = estimated.saturating_add(
+                    u64::from(entries)
+                        .saturating_mul(u64::from(dimensions))
+                        .saturating_mul(4),
+                );
+                if estimated > max_alloc {
+                    return true;
+                }
+                if br
+                    .skip_bits(lookup_values.saturating_mul(u64::from(value_bits)))
+                    .is_none()
+                {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
     }
     false
 }
@@ -1309,6 +1616,14 @@ fn decode_sound_capped(
     // from a declared rate of 0, so this must run before `probe.format`.
     if declared_zero_sample_rate(bytes) {
         return Err("zero sample rate".to_string());
+    }
+    // Vorbis codebook pre-validation: symphonia's setup parse (in the
+    // Ogg mapper during probing and again in `codecs.make()`) asserts
+    // on lookup-1 roots and wholesale-allocates f32 VQ tables sized
+    // by untrusted entries*dimensions — both must be refused before
+    // the probe ever reaches them.
+    if vorbis_setup_codebooks_dangerous(bytes, max_decoded_bytes) {
+        return Err("vorbis codebook setup exceeds allocation budget".to_string());
     }
     let probe = symphonia::default::get_probe();
     let codecs = symphonia::default::get_codecs();
@@ -2906,6 +3221,143 @@ mod tests {
         let ok = decode_sound_capped(&bytes, MAX_DECODED_SOUND_BYTES).unwrap();
         assert_eq!(ok.sample_rate, 8000);
         assert_eq!(ok.frames.len(), 8000);
+    }
+
+    #[test]
+    fn wav_adpcm_and_extensible_fmt_desync_is_rejected() {
+        fn wav_with_fmt(fmt_data: &[u8]) -> Vec<u8> {
+            let mut b = b"RIFF".to_vec();
+            b.extend_from_slice(&((4 + 8 + fmt_data.len() + 8) as u32).to_le_bytes());
+            b.extend_from_slice(b"WAVEfmt ");
+            b.extend_from_slice(&(fmt_data.len() as u32).to_le_bytes());
+            b.extend_from_slice(fmt_data);
+            b.extend_from_slice(b"data");
+            b.extend_from_slice(&0u32.to_le_bytes());
+            b
+        }
+        fn fmt_core(tag: u16, bits: u16, total_len: usize) -> Vec<u8> {
+            let mut f = vec![0u8; total_len];
+            f[0..2].copy_from_slice(&tag.to_le_bytes());
+            f[2..4].copy_from_slice(&1u16.to_le_bytes());
+            f[4..8].copy_from_slice(&8000u32.to_le_bytes());
+            f[8..12].copy_from_slice(&8000u32.to_le_bytes());
+            f[12..14].copy_from_slice(&1u16.to_le_bytes());
+            f[14..16].copy_from_slice(&bits.to_le_bytes());
+            f
+        }
+        // ADPCM with declared length longer than symphonia's consumed
+        // 18 + cbSize (32): the remainder would be re-parsed as a chunk.
+        let mut adpcm_long = fmt_core(0x0002, 4, 52);
+        adpcm_long[16..18].copy_from_slice(&32u16.to_le_bytes());
+        assert!(declared_zero_sample_rate(&wav_with_fmt(&adpcm_long)));
+        assert_eq!(decoded_size_bound(&wav_with_fmt(&adpcm_long)), u64::MAX);
+        // ADPCM at exactly the consumed length is fine.
+        let mut adpcm_ok = fmt_core(0x0002, 4, 50);
+        adpcm_ok[16..18].copy_from_slice(&32u16.to_le_bytes());
+        assert!(!declared_zero_sample_rate(&wav_with_fmt(&adpcm_ok)));
+        // Extensible with bits-per-coded-sample 0 reaches symphonia's
+        // unreachable!() on the PCM subtype path: refused pre-probe.
+        let ext_zero = fmt_core(0xFFFE, 0, 40);
+        assert!(declared_zero_sample_rate(&wav_with_fmt(&ext_zero)));
+        // Extensible at the consumed 40 bytes with nonzero bits is fine.
+        let ext_ok = fmt_core(0xFFFE, 16, 40);
+        assert!(!declared_zero_sample_rate(&wav_with_fmt(&ext_ok)));
+        // Extensible declared longer than its consumed 40 desyncs too.
+        let ext_long = fmt_core(0xFFFE, 16, 44);
+        assert!(declared_zero_sample_rate(&wav_with_fmt(&ext_long)));
+    }
+
+    #[test]
+    fn vorbis_setup_codebooks_are_prevalidated() {
+        struct BitWriter {
+            bytes: Vec<u8>,
+            pos: usize,
+        }
+        impl BitWriter {
+            fn write(&mut self, value: u32, n: u32) {
+                for i in 0..n {
+                    let bit = ((value >> i) & 1) as u8;
+                    let idx = self.pos / 8;
+                    if idx == self.bytes.len() {
+                        self.bytes.push(0);
+                    }
+                    self.bytes[idx] |= bit << (self.pos % 8);
+                    self.pos += 1;
+                }
+            }
+        }
+        fn ogg_page(payload: &[u8]) -> Vec<u8> {
+            let mut p = b"OggS".to_vec();
+            p.push(0);
+            p.push(2);
+            p.extend_from_slice(&0i64.to_le_bytes());
+            p.extend_from_slice(&1234u32.to_le_bytes());
+            p.extend_from_slice(&0u32.to_le_bytes());
+            p.extend_from_slice(&0u32.to_le_bytes());
+            let mut segs = Vec::new();
+            let mut rem = payload.len();
+            while rem >= 255 {
+                segs.push(255u8);
+                rem -= 255;
+            }
+            segs.push(rem as u8);
+            p.push(segs.len() as u8);
+            p.extend_from_slice(&segs);
+            p.extend_from_slice(payload);
+            p
+        }
+        fn setup_packet(dimensions: u16, entries: u32) -> Vec<u8> {
+            let mut bw = BitWriter {
+                bytes: Vec::new(),
+                pos: 0,
+            };
+            bw.write(0, 8); // one codebook
+            bw.write(0x564342, 24);
+            bw.write(u32::from(dimensions), 16);
+            bw.write(entries, 24);
+            bw.write(1, 1); // length-ordered
+            bw.write(0, 5); // first length - 1
+                            // One ordered round covering every entry.
+            let num_bits = vorbis_ilog(entries);
+            bw.write(entries, num_bits);
+            bw.write(1, 4); // lookup type 1
+            bw.write(0, 32); // min value
+            bw.write(0, 32); // delta value
+            bw.write(0, 4); // value_bits - 1
+            bw.write(0, 1); // sequence_p
+                            // Multiplicands are skipped by the validator from the
+                            // computed lookup count; pad generously so benign parses
+                            // complete (the dangerous cases return before the skip).
+            for _ in 0..64 {
+                bw.write(0, 8);
+            }
+            let mut pkt = b"\x05vorbis".to_vec();
+            pkt.extend_from_slice(&bw.bytes);
+            ogg_page(&pkt)
+        }
+        // Lookup-1 with dimensions 0 panics symphonia's float root.
+        assert!(vorbis_setup_codebooks_dangerous(
+            &setup_packet(0, 1),
+            MAX_DECODED_SOUND_BYTES
+        ));
+        // 16.7M entries x 31 dimensions is ~2 GiB of f32 VQ table:
+        // over the decoded budget before any packet decodes.
+        assert!(vorbis_setup_codebooks_dangerous(
+            &setup_packet(31, 16_777_215),
+            MAX_DECODED_SOUND_BYTES
+        ));
+        // A benign small codebook (dims 2, entries 4) passes, and is
+        // refused by a tiny allocation budget.
+        assert!(!vorbis_setup_codebooks_dangerous(
+            &setup_packet(2, 4),
+            MAX_DECODED_SOUND_BYTES
+        ));
+        assert!(vorbis_setup_codebooks_dangerous(&setup_packet(2, 4), 16));
+        // Non-Vorbis bytes are untouched by the validator.
+        assert!(!vorbis_setup_codebooks_dangerous(
+            &wav_bytes(16),
+            MAX_DECODED_SOUND_BYTES
+        ));
     }
 
     #[test]

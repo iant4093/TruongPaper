@@ -127,6 +127,22 @@ pub(crate) fn clear_startup_hotkey_failures() {
     }
 }
 
+/// Whether a `settings_update` must (re)register the stored hotkey pair.
+///
+/// Registration is attempted only when the pair changed or the patch itself
+/// carries hotkey fields (a same-value hotkey save): that is the retry a
+/// recorded startup failure / orphan needs. Routing *every* update through
+/// the stored pair instead let one unregistrable stored shortcut reject
+/// unrelated saves (and every backup-import settings attempt) forever; with
+/// this gate an unrelated update skips registration and the recorded
+/// failures persist for surface only, until a hotkey-field save retries.
+pub(crate) fn should_attempt_hotkey_registration(
+    hotkeys_changed: bool,
+    patch_has_hotkey_fields: bool,
+) -> bool {
+    hotkeys_changed || patch_has_hotkey_fields
+}
+
 /// Startup registration with failure tracking: the combined attempt first,
 /// then the same single-shortcut fallback as
 /// `controls::register_startup_hotkeys`, but every stored shortcut that
@@ -767,6 +783,17 @@ mod tests {
         );
         super::clear_startup_hotkey_failures();
         assert!(!super::has_startup_hotkey_failures());
+    }
+
+    #[test]
+    fn hotkey_registration_retries_only_for_hotkey_field_updates() {
+        // Changed pair: register. Same-value save carrying hotkey fields:
+        // retry (the recorded startup-failure path). Unrelated patch: skip,
+        // so an unregistrable stored shortcut cannot block unrelated saves.
+        assert!(super::should_attempt_hotkey_registration(true, false));
+        assert!(super::should_attempt_hotkey_registration(false, true));
+        assert!(super::should_attempt_hotkey_registration(true, true));
+        assert!(!super::should_attempt_hotkey_registration(false, false));
     }
 
     #[test]

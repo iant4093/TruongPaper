@@ -93,16 +93,6 @@ const safeSet = (fn: () => void): void => {
   try { fn(); } catch { /* state was already applied before notification */ }
 };
 
-/** A confirm/toast entry's id, or null for null/non-object entries and for entries
- *  whose `id` getter throws (skipped, never propagated). */
-const safeEntryId = (entry: unknown): number | null => {
-  try {
-    if (!entry || typeof entry !== 'object') return null;
-    const id = (entry as { id?: unknown }).id;
-    return typeof id === 'number' && Number.isFinite(id) ? id : null;
-  } catch { return null; }
-};
-
 /** Entry + id read ONCE into a local snapshot: an entry whose `id` getter
  *  returns a different value per read must be decided by the single value
  *  captured here (`safeEntry` + a second `safeEntryId` would read it twice
@@ -213,7 +203,7 @@ const safeToastWithId = (entry: unknown): { toast: Toast; id: number } | null =>
  *  getter must not pair the occupied set's first read with the kept
  *  entry's second read (which could equal `nextId` and allocate a
  *  colliding duplicate that `dismiss` then removes both of). */
-const safeToastSnapshot = (entry: unknown): { toast: Toast; id: number; shapeValid: boolean } | null => {
+const safeToastSnapshot = (entry: unknown): { toast: Toast; id: number; shapeValid: boolean; undo: boolean } | null => {
   let candidate: Toast;
   let id: number;
   try {
@@ -224,6 +214,11 @@ const safeToastSnapshot = (entry: unknown): { toast: Toast; id: number; shapeVal
     id = readId;
   } catch { return null; }
   let shapeValid = true;
+  // The undo flag from THIS read, carried alongside the snapshot so push's
+  // eviction scan never re-reads `undo` (a per-read-varying getter would
+  // otherwise evict an Undo toast as plain — or retain a plain one — based
+  // on a second read that disagrees with the snapshot's).
+  let hasUndo = false;
   try {
     const message = candidate.message;
     if (typeof message !== 'string') shapeValid = false;
@@ -231,8 +226,9 @@ const safeToastSnapshot = (entry: unknown): { toast: Toast; id: number; shapeVal
     if (tone !== 'info' && tone !== 'success' && tone !== 'error') shapeValid = false;
     const undo = candidate.undo;
     if (undo !== undefined && typeof undo !== 'function') shapeValid = false;
+    hasUndo = typeof undo === 'function';
   } catch { shapeValid = false; }
-  return { toast: candidate, id, shapeValid };
+  return { toast: candidate, id, shapeValid, undo: hasUndo };
 };
 
 /** A confirm entry snapshotted in ONE pass: id/title/message/confirmLabel are
@@ -583,6 +579,10 @@ export const useFeedback = create<FeedbackState>((set, get) => {
       safeSet(() => set((state) => {
         const versionAtUpdater = confirmStateVersion;
         const existing: Toast[] = [];
+        // Undo flags from the SAME single-read snapshots that kept each
+        // entry (never a re-read of `.undo` during eviction, which a
+        // per-read-varying getter could flip between reads).
+        const existingUndo: boolean[] = [];
         const occupiedIds = new Set<number>();
         for (const candidate of safeArraySnapshot(safeToastsOf(state))) {
           // SINGLE read per entry per attempt: the occupied id and the kept
@@ -594,25 +594,24 @@ export const useFeedback = create<FeedbackState>((set, get) => {
           const snap = safeToastSnapshot(candidate);
           if (!snap) continue;
           occupiedIds.add(snap.id);
-          if (snap.shapeValid) existing.push(snap.toast);
+          if (snap.shapeValid) { existing.push(snap.toast); existingUndo.push(snap.undo); }
         }
         while (occupiedIds.has(nextId)) nextId += 1;
         attemptEntryHolder.entry = { ...snapshot, tone, id: nextId++ };
         const toasts = [...existing, attemptEntryHolder.entry];
+        const undoFlags = [...existingUndo, typeof snapshot.undo === 'function'];
         // Evict the oldest plain toasts first, but never the toast just pushed: it is the
         // newest entry and evicting it would return a phantom id the caller cannot dismiss.
         // An Undo toast is skipped while any older plain toast is evictable; when every
         // older toast carries Undo the list may exceed MAX_TOASTS (the new toast stays),
         // up to a hard cap where the oldest toast overall is evicted, Undo or not.
         while (toasts.length > MAX_TOASTS) {
-          const at = toasts.findIndex((t, i) => {
-            if (i >= toasts.length - 1) return false;
-            try { return !t.undo; } catch { return false; }
-          });
+          const at = toasts.findIndex((_, i) => i < toasts.length - 1 && !undoFlags[i]);
           if (at === -1) break;
           toasts.splice(at, 1);
+          undoFlags.splice(at, 1);
         }
-        while (toasts.length > HARD_MAX_TOASTS) toasts.splice(0, 1);
+        while (toasts.length > HARD_MAX_TOASTS) { toasts.splice(0, 1); undoFlags.splice(0, 1); }
         if (confirmStateVersion !== versionAtUpdater) return {};
         return { toasts };
       }));
@@ -631,26 +630,44 @@ export const useFeedback = create<FeedbackState>((set, get) => {
     // pre-nested snapshot. Abort (`{}`) on a moved version and recompute; the
     // still-present verify after each attempt decides completion.
     for (let attempt = 0; attempt < 10; attempt += 1) {
+      // The kept entries' ids from THIS attempt's single-read snapshots,
+      // threaded out of the updater: the still-present verify must judge by
+      // the very reads that built the published list. Re-reading ids from
+      // the post-state (`safeEntryId`) pairs a second, possibly different
+      // read with the filter's first read — a per-read-varying `id` getter
+      // could keep reporting the target present (exhausting every retry
+      // while the entry the filter kept rides along) or report it gone.
+      const keptIdsHolder: { ids: number[] | null } = { ids: null };
       safeSet(() => set((state) => {
         const versionAtUpdater = confirmStateVersion;
         let raw: unknown;
-        try { raw = state.toasts; } catch { return confirmStateVersion !== versionAtUpdater ? {} : { toasts: [] }; }
-        if (!Array.isArray(raw)) return confirmStateVersion !== versionAtUpdater ? {} : { toasts: [] };
+        try { raw = state.toasts; } catch {
+          if (confirmStateVersion !== versionAtUpdater) return {};
+          keptIdsHolder.ids = [];
+          return { toasts: [] };
+        }
+        if (!Array.isArray(raw)) {
+          if (confirmStateVersion !== versionAtUpdater) return {};
+          keptIdsHolder.ids = [];
+          return { toasts: [] };
+        }
         const toasts: Toast[] = [];
+        const keptIds: number[] = [];
         for (const candidate of safeArraySnapshot(raw)) {
           const kept = safeToastWithId(candidate);
-          if (kept && kept.id !== id) toasts.push(kept.toast);
+          if (kept && kept.id !== id) { toasts.push(kept.toast); keptIds.push(kept.id); }
         }
         if (confirmStateVersion !== versionAtUpdater) return {};
+        keptIdsHolder.ids = keptIds;
         return { toasts };
       }));
+      // A committed attempt published exactly `keptIdsHolder.ids` (the target
+      // was filtered out by its snapshot read), so it is gone by construction.
+      if (keptIdsHolder.ids !== null) return;
       const after = safeGetState();
       if (!after) return;
-      let stillPresent = false;
-      for (const candidate of safeArraySnapshot(safeToastsOf(after))) {
-        if (safeEntryId(candidate) === id) { stillPresent = true; break; }
-      }
-      if (!stillPresent) return;
+      // Aborted attempt (version moved mid-updater, nothing published):
+      // recompute from the then-current state instead of verifying.
     }
   },
   ask: (request) => new Promise<boolean>((rawResolve) => {

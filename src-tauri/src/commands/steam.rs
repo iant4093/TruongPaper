@@ -1409,6 +1409,57 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
             None => false,
         }
     };
+    // Crash window in `install_staged`: a pre-existing backup was renamed
+    // to a `.stale-` sibling and the process died before the swap recreated
+    // `workshop-backup/<id>`. The backup loop below keys recovery on the
+    // backup path and skips `.stale-` siblings, so that sole older copy was
+    // orphaned forever (never restored, never cleaned). Before the scan,
+    // restore each stale sibling whose backup path is missing back to that
+    // path (validated as a workshop item folder; its generation marker
+    // moves with it), claimed like every other folder this pass touches.
+    // The backup loop then applies its usual user-deleted / target-exists
+    // decisions to the restored backup — including discarding it when the
+    // user deleted the item in the meantime.
+    let backup_root = sibling_dir(workshop_root, "workshop-backup");
+    for entry in entries(backup_root.clone()) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(rest) = name.strip_prefix('.') else {
+            continue;
+        };
+        if !rest.contains(".stale-") {
+            continue;
+        }
+        let Some(id) = rest.split(".stale-").next().filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        let backup = backup_root.join(id);
+        if std::fs::symlink_metadata(&backup).is_ok() {
+            // A backup of record exists: the loop below (and its stale
+            // cleanup) owns this sibling.
+            continue;
+        }
+        if truongpaper_steam::local_sync::read_item_dir(&entry.path(), id).is_none() {
+            continue;
+        }
+        let Some(token) = claim_deleting(id) else {
+            continue;
+        };
+        // Rechecked under the claim: another recovery pass may have
+        // restored a backup for this id while this one was validating.
+        if std::fs::symlink_metadata(&backup).is_err() {
+            match std::fs::rename(&entry.path(), &backup) {
+                Ok(()) => restore_stale_backup_marker(&entry.path(), &backup),
+                Err(err) => {
+                    tracing::warn!(
+                        "could not restore preserved stale backup {} to {}: {err}",
+                        entry.path().display(),
+                        backup.display()
+                    )
+                }
+            }
+        }
+        release_deleting(id, token);
+    }
     for entry in entries(sibling_dir(workshop_root, "workshop-backup")) {
         let name = entry.file_name().to_string_lossy().into_owned();
         // Preserved stale siblings (`.<id>.stale-<pid>-<n>`, see
@@ -2304,29 +2355,22 @@ pub async fn steam_download_workshop_item(
 ) -> Result<String, String> {
     let workshop_id = parse_workshop_url_or_id(&url_or_id).map_err(|e| e.to_string())?;
     let download_guard = state.steam.track_download(&workshop_id)?;
-    let username = match source.unwrap_or(WorkshopDownloadSource::Steam) {
-        WorkshopDownloadSource::Steam => Some(saved_username(&state.steam)?),
-        WorkshopDownloadSource::GgNetwork => None,
-    };
-    let title = match fetch_workshop_preview(&state.http, &workshop_id).await {
-        Ok(preview) => preview.title,
-        Err(err) if username.is_none() => return Err(err.to_string()),
-        Err(_) => workshop_id.clone(),
-    };
     let out_dir = state.workshop_dir().join(&workshop_id);
-    // Files land in a staging folder outside the library root and replace `out_dir` only once
-    // complete, so a failed or cancelled (re)download never leaves a half-written item.
-    let staging_dir = staging_dir_for(&state.workshop_dir(), &workshop_id);
-    let backup_dir = backup_dir_for(&state.workshop_dir(), &workshop_id);
     // A folder removal in flight owns the destination: refuse *before* the
-    // download (and its staging recovery) starts. Registrations landing after
-    // this check are caught at the install/sync commits below. The check,
-    // the importing registration and the delete-generation snapshot run
-    // under one DB-lock hold (a delete registers/bumps under the same
-    // lock), and the guard is held for the whole download until after the
-    // commit/rollback below: a delete completing during the download
-    // (tombstone cleared, deleting-set unregistered) still refuses the
-    // commit via the generation.
+    // username read, the workshop-preview fetch and the download (and its
+    // staging recovery) start. The importing registration and the
+    // delete-generation snapshot deliberately run right after
+    // `track_download`, before the preview fetch below: registered only
+    // after it, a delete landing during the fetch was invisible to the
+    // post-fetch snapshot (the download then installed over the delete and
+    // cleared its tombstone, resurrecting the folder). Registrations
+    // landing after this check are caught at the install/sync commits
+    // below. The check, the importing registration and the generation
+    // snapshot run under one DB-lock hold (a delete registers/bumps under
+    // the same lock), and the guard is held for the whole download until
+    // after the commit/rollback below: a delete completing during the
+    // download (tombstone cleared, deleting-set unregistered) still refuses
+    // the commit via the generation.
     let mut _import_guard: Option<crate::commands::library::WallpaperImportGuard> = None;
     let mut import_generation: u64 = 0;
     {
@@ -2357,6 +2401,19 @@ pub async fn steam_download_workshop_item(
             );
         }
     }
+    let username = match source.unwrap_or(WorkshopDownloadSource::Steam) {
+        WorkshopDownloadSource::Steam => Some(saved_username(&state.steam)?),
+        WorkshopDownloadSource::GgNetwork => None,
+    };
+    let title = match fetch_workshop_preview(&state.http, &workshop_id).await {
+        Ok(preview) => preview.title,
+        Err(err) if username.is_none() => return Err(err.to_string()),
+        Err(_) => workshop_id.clone(),
+    };
+    // Files land in a staging folder outside the library root and replace `out_dir` only once
+    // complete, so a failed or cancelled (re)download never leaves a half-written item.
+    let staging_dir = staging_dir_for(&state.workshop_dir(), &workshop_id);
+    let backup_dir = backup_dir_for(&state.workshop_dir(), &workshop_id);
     // Tidy what a crash or a locked file left behind before this download looks at the folders.
     // The recovery task re-checks the live download registry per entry (instead of a
     // snapshot taken here, before the blocking task even starts): a download that begins
@@ -3610,6 +3667,36 @@ mod tests {
             "not restored under a junk name"
         );
         assert!(!root.join("42").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn leftovers_restore_stale_sibling_when_the_backup_path_is_missing() {
+        // Crash between `install_staged`'s backup→stale rename and the
+        // recreate of `workshop-backup/<id>`: the sole older copy sits at a
+        // `.stale-` sibling with no backup of record. Recovery must put it
+        // back at the backup path (validated folder) and then recover it to
+        // the missing target — not orphan it forever.
+        let base =
+            std::env::temp_dir().join(format!("tp-leftover-stale-crash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("workshop");
+        std::fs::create_dir_all(&root).unwrap();
+        let stale = base.join("workshop-backup").join(".42.stale-99-0");
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::write(stale.join("project.json"), "{}").unwrap();
+        let stale_marker = backup_generation_marker_path(&stale);
+        std::fs::write(&stale_marker, "0\n").unwrap();
+        recover_install_leftovers(&root, |_| false, None, None, None);
+        assert!(
+            root.join("42").join("project.json").is_file(),
+            "the preserved older copy is recovered to the missing target"
+        );
+        assert!(!stale.exists(), "the stale sibling is consumed");
+        assert!(
+            !base.join("workshop-backup").join("42").exists(),
+            "the restored backup is consumed by the recovery to target"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 

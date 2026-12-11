@@ -387,7 +387,7 @@ fn wallpaper_write_targets(
 /// (see [`lock_new_wallpaper_write_targets`]): the snapshot taken here is not atomic with
 /// that later write, and an apply that registered between the two must still be waited out
 /// before the update is forwarded to the live runtimes.
-async fn lock_wallpaper_write_targets(
+pub(crate) async fn lock_wallpaper_write_targets(
     state: &AppState,
     wallpaper_id: &str,
 ) -> (
@@ -420,7 +420,7 @@ async fn lock_wallpaper_write_targets(
 /// before this caller forwards its own (older) one. Callers must therefore re-validate
 /// after a `true` return that the DB still holds *their* value before forwarding, and
 /// skip the forward when it does not (the newer writer owns it).
-async fn lock_new_wallpaper_write_targets(
+pub(crate) async fn lock_new_wallpaper_write_targets(
     state: &AppState,
     wallpaper_id: &str,
     known: std::collections::BTreeSet<String>,
@@ -1278,7 +1278,9 @@ fn is_loadable_companion_name(name: &str) -> bool {
 /// system around them — .psm1 module scripts, .psd1 module manifests (whose
 /// `RootModule` key can redirect loading to a module script/binary, so the
 /// manifest text itself is fingerprint-bound), .ps1xml type/format data and
-/// .psc1 script catalogs — .vbs/.vbe and .js/.jse Windows Script Host,
+/// .psc1 script catalogs, .cdxml command-discovery documents and .pssc
+/// session-configuration files (both can redirect a PowerShell host to
+/// script/binary entry points) — .vbs/.vbe and .js/.jse Windows Script Host,
 /// .wsf/.wsh WSH files, and .hta HTML applications).
 /// Every name classified here is both hashed into the fingerprint by the
 /// companion walk and fail-closed when found under a skipped folder by the
@@ -1294,6 +1296,8 @@ fn is_executable_companion_name(name: &str) -> bool {
         || lower.ends_with(".psd1")
         || lower.ends_with(".ps1xml")
         || lower.ends_with(".psc1")
+        || lower.ends_with(".cdxml")
+        || lower.ends_with(".pssc")
         || lower.ends_with(".vbs")
         || lower.ends_with(".vbe")
         || lower.ends_with(".js")
@@ -4710,11 +4714,14 @@ mod tests {
     #[test]
     fn forward_adjustments_preserves_each_shadowed_secondarys_transition_secs() {
         // SRC (span source) shows w1 via a crossfade playlist (2.5s); two
-        // secondaries installed their own blur-dissolve playlists (1s / 2s)
-        // before span mode made SRC the drawn entry. A global-crossfade
-        // adjustments forward must restore each secondary's own transition
-        // length/mode from the stash written by its routed fixup, and put
-        // SRC's own 9s back — never a sibling's or the source's length.
+        // secondaries installed their own playlists (blur-dissolve 1s and
+        // liquid-glass 2s — deliberately different transition types, so a
+        // stash written snapshot captured from a sibling's routed write
+        // cannot masquerade as this secondary's own) before span mode made
+        // SRC the drawn entry. A global-crossfade adjustments forward must
+        // restore each secondary's own transition length/mode from the stash
+        // written by its routed fixup, and put SRC's own 2.5s back — never a
+        // sibling's or the source's length.
         let state = AppState::new(
             crate::state::test_db(),
             std::env::temp_dir(),
@@ -4742,7 +4749,7 @@ mod tests {
         };
         save("src-pl", "crossfade", 2.5);
         save("sec-pl", "blur_dissolve", 1.0);
-        save("sec2-pl", "blur_dissolve", 2.0);
+        save("sec2-pl", "liquid_glass", 2.0);
 
         let scene = || {
             crate::host::ActiveRuntime::Scene(crate::host::SceneDescriptor {
@@ -4768,7 +4775,7 @@ mod tests {
         };
         install("SRC", "src-pl", IpcTransitionType::Crossfade, 2.5);
         install("SEC", "sec-pl", IpcTransitionType::BlurDissolve, 1.0);
-        install("SEC2", "sec2-pl", IpcTransitionType::BlurDissolve, 2.0);
+        install("SEC2", "sec2-pl", IpcTransitionType::LiquidGlass, 2.0);
         host.set_span_source(Some("SRC".into()));
 
         let adjusted = UniversalAdjustments::default();
@@ -4790,7 +4797,8 @@ mod tests {
         assert_eq!(sec2.transition_secs, Some(2.0), "SEC2 keeps its own 2s");
         assert_eq!(
             sec2.uniforms.transition_mode,
-            truongpaper_renderer::TransitionMode::BlurDissolve as u32
+            truongpaper_renderer::TransitionMode::LiquidGlass as u32,
+            "SEC2 keeps its own liquid-glass mode, not SEC's blur-dissolve"
         );
         let src = host.monitor("SRC").unwrap();
         assert_eq!(src.transition_secs, Some(2.5), "SRC keeps its own 2.5s");
@@ -5212,13 +5220,15 @@ mod tests {
         // Script-host companions (launchable via powershell/wscript/cscript/
         // mshta by the main process) are bound the same way.
         for ext in [
-            "ps1", "psm1", "psd1", "ps1xml", "psc1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta",
+            "ps1", "psm1", "psd1", "ps1xml", "psc1", "cdxml", "pssc", "vbs", "vbe", "js", "jse",
+            "wsf", "wsh", "hta",
         ] {
             std::fs::write(root.join(format!("script.{ext}")), b"script-v1").unwrap();
         }
         let with_scripts = application_fingerprint_for_exe(&file).unwrap();
         for ext in [
-            "ps1", "psm1", "psd1", "ps1xml", "psc1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta",
+            "ps1", "psm1", "psd1", "ps1xml", "psc1", "cdxml", "pssc", "vbs", "vbe", "js", "jse",
+            "wsf", "wsh", "hta",
         ] {
             assert!(
                 with_scripts.contains(&format!("script.{ext}=")),

@@ -11,12 +11,17 @@ use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Manager, State};
-use truongpaper_core::{now_ms, SavedAlbumRow, SavedAlbumUpsert};
+use truongpaper_core::{now_ms, AppSettings, SavedAlbumRow, SavedAlbumUpsert};
 
 pub const BACKUP_FORMAT: &str = "truongpaper-backup";
 pub const BACKUP_VERSION: u32 = 1;
 /// Largest backup file `backup_import` reads.
 pub const MAX_BACKUP_BYTES: u64 = 10 * 1024 * 1024;
+/// Largest playlist export `playlist_export` writes. The playlist importer
+/// (frontend-owned) rejects files over 5 MiB, so capping the backend at the
+/// old 10 MB wrote exports no importer would accept; export now stops at the
+/// importer's limit with a clear error instead.
+pub const MAX_PLAYLIST_EXPORT_BYTES: u64 = 5 * 1024 * 1024;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1233,19 +1238,47 @@ pub fn prune_backups(dir: &Path, keep: usize, preserve: Option<&Path>) {
     }
 }
 
+/// Snapshot path for `filename`: next to the live DB in `dir` normally, but
+/// `VACUUM INTO` binds the path as text, so a non-UTF-8 app-data path (which
+/// `to_string_lossy` would corrupt into a *different* path full of U+FFFD)
+/// must not be used verbatim. Fall back to an ASCII-only snapshot directory
+/// under the system temp dir (then the working directory), first whose
+/// joined path is valid UTF-8; `prune_backups` is then run on that directory
+/// too by the caller.
+fn vacuum_snapshot_path(dir: &Path, filename: &str) -> Option<PathBuf> {
+    let mut candidates = vec![dir.join(filename)];
+    if let Some(temp) = std::env::temp_dir().to_str() {
+        candidates.push(
+            PathBuf::from(temp)
+                .join("truongpaper-snapshots")
+                .join(filename),
+        );
+    }
+    candidates.push(PathBuf::from(filename));
+    candidates.into_iter().find(|path| path.to_str().is_some())
+}
+
 /// Snapshot of the live database next to it before an import rewrites it.
 fn backup_database(conn: &Connection, dir: &Path) -> Result<PathBuf, String> {
     // Unique suffix (pid + a process-wide counter): two imports in the same millisecond
     // previously collided on the bare `now_ms` name and the second `VACUUM INTO` failed.
     static SNAPSHOT_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let unique = SNAPSHOT_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let target = dir.join(format!(
+    let filename = format!(
         "{PRE_IMPORT_PREFIX}{}-{}-{unique}.bak",
         now_ms(),
         std::process::id()
-    ));
-    let _ = std::fs::create_dir_all(dir);
-    conn.execute("VACUUM INTO ?1", [target.to_string_lossy().as_ref()])
+    );
+    let target = vacuum_snapshot_path(dir, &filename).ok_or_else(|| {
+        "Could not back up the database before import: no UTF-8 snapshot path available".to_string()
+    })?;
+    if let Some(parent) = target.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    // The path is valid UTF-8 by construction (`vacuum_snapshot_path`), so
+    // the lossy conversion here is the identity. (SQLite accepts a bound
+    // parameter for `VACUUM INTO`.)
+    conn.execute("VACUUM INTO ?1", [target.to_str().unwrap_or_default()])
         .map_err(|e| format!("Could not back up the database before import: {e}"))?;
     Ok(target)
 }
@@ -1389,14 +1422,53 @@ fn check_playlist_export(path: &str, contents: &str) -> Result<(), String> {
     if path.trim().is_empty() {
         return Err("Choose a file for the playlists".into());
     }
-    if contents.len() as u64 > MAX_BACKUP_BYTES {
-        return Err("Playlist export is larger than 10 MB".into());
+    if contents.len() as u64 > MAX_PLAYLIST_EXPORT_BYTES {
+        return Err(format!(
+            "Playlist export is larger than 5 MB ({} bytes); the playlist importer accepts at most 5 MB, so it was not written",
+            contents.len()
+        ));
     }
     let value: Value = serde_json::from_str(contents).map_err(|_| "Not a playlist export")?;
     if value.get("format").and_then(Value::as_str) != Some("truongpaper-playlists") {
         return Err("Not a playlist export".into());
     }
     Ok(())
+}
+
+/// The backed-up settings fields that can actually apply, each validated on
+/// its own (mirroring startup loading's per-field fallback in `load_settings`):
+/// unknown keys are dropped, and a mistyped known-key field is dropped
+/// individually instead of rejecting the whole settings section on every
+/// `settings_update` attempt. Fields that are well-typed but semantically
+/// fragile (unregistrable hotkeys, a failing launch-at-login registration)
+/// survive this filter and are handled by the import's drop-set retries.
+fn importable_settings_fields(
+    current: &AppSettings,
+    settings: &Map<String, Value>,
+) -> Map<String, Value> {
+    let known_keys: BTreeSet<String> = serde_json::to_value(current)
+        .ok()
+        .and_then(|v| v.as_object().map(|o| o.keys().cloned().collect()))
+        .unwrap_or_default();
+    let mut fallback = current.clone();
+    let mut kept = Map::new();
+    for (key, value) in settings {
+        if !known_keys.contains(key) {
+            continue;
+        }
+        let mut single = Map::new();
+        single.insert(key.clone(), value.clone());
+        match crate::state::merge_settings_patch(&fallback, &Value::Object(single)) {
+            Ok(next) => {
+                fallback = next;
+                kept.insert(key.clone(), value.clone());
+            }
+            Err(err) => {
+                tracing::warn!("backup import: dropping mistyped settings field {key}: {err}")
+            }
+        }
+    }
+    kept
 }
 
 #[tauri::command]
@@ -1443,6 +1515,14 @@ pub async fn backup_import(
             let conn = db.lock();
             let snapshot = backup_database(&conn, &dir)?;
             prune_backups(&dir, KEEP_PRE_IMPORT_BACKUPS, Some(&snapshot));
+            // A non-UTF-8 app-data path puts the snapshot in the temp
+            // fallback directory instead (see `vacuum_snapshot_path`): prune
+            // there too, or those snapshots accumulate unbounded.
+            if let Some(snapshot_dir) = snapshot.parent() {
+                if snapshot_dir != dir.as_path() {
+                    prune_backups(snapshot_dir, KEEP_PRE_IMPORT_BACKUPS, Some(&snapshot));
+                }
+            }
             apply_backup_atomic(&conn, &backup)
         })
         .await
@@ -1458,18 +1538,13 @@ pub async fn backup_import(
     // unknown-keys-only section is a no-op and must not claim `settings = true`.
     match &backup.settings {
         Some(Value::Object(settings)) => {
-            let known_keys: BTreeSet<String> = serde_json::to_value(&*state.settings.lock())
-                .ok()
-                .and_then(|v| {
-                    v.as_object()
-                        .map(|o| o.keys().cloned().collect::<BTreeSet<_>>())
-                })
-                .unwrap_or_default();
-            let effective: Map<String, Value> = settings
-                .iter()
-                .filter(|(key, _)| known_keys.contains(*key))
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
+            // Per-field degradation first (see `importable_settings_fields`):
+            // a mistyped known-key field is dropped on its own here, so it
+            // cannot make every `settings_update` attempt below reject the
+            // whole section.
+            let current_settings = (*state.settings.lock()).clone();
+            let effective: Map<String, Value> =
+                importable_settings_fields(&current_settings, settings);
             if effective.is_empty() {
                 tracing::warn!(
                     "backup import: settings section has no known keys; nothing applied"
@@ -1836,6 +1911,24 @@ mod tests {
         assert!(parse_backup("\u{feff}{\"format\":\"truongpaper-backup\",\"version\":1}").is_ok());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_path_falls_back_when_the_app_data_dir_is_not_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+        let bad_dir = PathBuf::from(std::ffi::OsStr::from_bytes(b"/tmp/bad-\xff-dir"));
+        let path = vacuum_snapshot_path(&bad_dir, "snap.bak").expect("a fallback exists");
+        assert!(
+            path.to_str().is_some(),
+            "the VACUUM INTO path must be valid UTF-8, got {path:?}"
+        );
+        assert!(path.ends_with("snap.bak"), "{path:?}");
+        assert_ne!(
+            path.parent(),
+            Some(bad_dir.as_path()),
+            "a non-UTF-8 app-data dir must not be used verbatim"
+        );
+    }
+
     #[test]
     fn database_snapshot_is_written_before_import() {
         let conn = test_db();
@@ -1861,12 +1954,47 @@ mod tests {
     }
 
     #[test]
+    fn import_settings_drop_mistyped_fields_individually() {
+        let settings = json!({
+            "pauseOnMaximized": "yes",
+            "rotationIntervalSeconds": 600,
+            "unknownKey": 1,
+            "nextHotkey": 5,
+            "launchAtLogin": true,
+            "photoCaptionByMonitor": {"MON": {"time": true}}
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let kept = importable_settings_fields(&AppSettings::default(), &settings);
+        let mut keys: Vec<&str> = kept.keys().map(String::as_str).collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            vec![
+                "launchAtLogin",
+                "photoCaptionByMonitor",
+                "rotationIntervalSeconds"
+            ],
+            "mistyped/unknown fields drop alone; well-typed fields survive"
+        );
+    }
+
+    #[test]
     fn playlist_export_checks_path_and_format() {
         let ok = r#"{"format":"truongpaper-playlists","version":1}"#;
         assert!(check_playlist_export("/tmp/x.json", ok).is_ok());
         assert!(check_playlist_export(" ", ok).is_err());
         assert!(check_playlist_export("/tmp/x.json", "nope").is_err());
         assert!(check_playlist_export("/tmp/x.json", r#"{"format":"other"}"#).is_err());
+        // The 5 MiB export cap matches the frontend playlist importer's
+        // limit: an over-cap export is refused even when well-formed.
+        let over = format!(
+            r#"{{"format":"truongpaper-playlists","pad":"{}"}}"#,
+            "a".repeat(MAX_PLAYLIST_EXPORT_BYTES as usize)
+        );
+        let err = check_playlist_export("/tmp/x.json", &over).unwrap_err();
+        assert!(err.contains("5 MB"), "{err}");
     }
 
     #[test]

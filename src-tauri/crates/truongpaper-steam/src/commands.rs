@@ -307,13 +307,20 @@ fn subdir_files_complete(sub: &Path) -> bool {
         let Ok(read_dir) = std::fs::read_dir(&dir) else {
             return false;
         };
-        for entry in read_dir.flatten() {
+        for entry in read_dir {
+            // An entry that cannot even be read, or whose metadata
+            // fails, makes the walk incomplete: fail closed instead
+            // of skipping it (a skipped zero-filled placeholder would
+            // let an interrupted bootstrap read as complete).
+            let Ok(entry) = entry else {
+                return false;
+            };
             entries += 1;
             if entries > MAX_WALK_ENTRIES {
                 return false;
             }
             let Ok(meta) = entry.metadata() else {
-                continue;
+                return false;
             };
             if meta.is_dir() && !entry.file_type().is_ok_and(|t| t.is_symlink()) {
                 stack.push(entry.path());

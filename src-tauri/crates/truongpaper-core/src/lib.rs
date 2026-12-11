@@ -701,13 +701,23 @@ where
             mut access: A,
         ) -> Result<Self::Value, A::Error> {
             let mut map = std::collections::BTreeMap::new();
-            while let Some((key, value)) = access.next_entry::<String, PhotoCaptionParts>()? {
-                if map.len() < MAX_PHOTO_CAPTION_MONITORS
+            // Read the key first and only parse the value for keys that pass
+            // the sanitize rules: `next_entry` parses values eagerly, so a
+            // malformed part under a whitespace/control/overlong key (or past
+            // the cap) rejected the whole settings object even though that
+            // entry would have been dropped anyway. Invalid-key entries are
+            // skipped via `IgnoredAny` so one bad part cannot discard the
+            // valid monitors' captions (or, at load, every other setting).
+            while let Some(key) = access.next_key::<String>()? {
+                let valid = map.len() < MAX_PHOTO_CAPTION_MONITORS
                     && !key.trim().is_empty()
                     && key.chars().count() <= MAX_PHOTO_CAPTION_KEY_CHARS
-                    && !key.chars().any(char::is_control)
-                {
+                    && !key.chars().any(char::is_control);
+                if valid {
+                    let value = access.next_value::<PhotoCaptionParts>()?;
                     map.insert(key, value);
+                } else {
+                    let _ = access.next_value::<serde::de::IgnoredAny>()?;
                 }
             }
             Ok(map)
@@ -917,6 +927,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir.join("truongpaper.db")
+    }
+
+    #[test]
+    fn caption_deserializer_skips_malformed_values_under_invalid_keys() {
+        // Malformed parts under keys the sanitize rules drop (whitespace,
+        // control-char, overlong) must not reject the whole settings object:
+        // the value is never parsed for those entries. A malformed part
+        // under a *valid* key still rejects.
+        let overlong = "x".repeat(MAX_PHOTO_CAPTION_KEY_CHARS + 1);
+        let mut captions = serde_json::Map::new();
+        captions.insert("   ".into(), serde_json::json!({"time": "yes"}));
+        captions.insert("MON\tBAD".into(), serde_json::json!(42));
+        captions.insert(overlong, serde_json::json!("nope"));
+        captions.insert(
+            "MONITOR-1".into(),
+            serde_json::json!({"time": true, "album": false}),
+        );
+        let mut value = serde_json::to_value(AppSettings::default()).unwrap();
+        value.as_object_mut().unwrap().insert(
+            "photoCaptionByMonitor".into(),
+            serde_json::Value::Object(captions),
+        );
+        let settings: AppSettings = serde_json::from_value(value).unwrap();
+        let keys: Vec<&String> = settings.photo_caption_by_monitor.keys().collect();
+        assert_eq!(keys, vec!["MONITOR-1"]);
+        assert!(settings.photo_caption_by_monitor["MONITOR-1"].time);
+        let mut bad = serde_json::to_value(AppSettings::default()).unwrap();
+        bad.as_object_mut().unwrap().insert(
+            "photoCaptionByMonitor".into(),
+            serde_json::json!({"MONITOR-1": {"time": "yes"}}),
+        );
+        assert!(serde_json::from_value::<AppSettings>(bad).is_err());
     }
 
     fn columns(conn: &Connection, table: &str) -> Vec<String> {

@@ -26,6 +26,7 @@ import type {
   WorkshopDownloadSource,
 } from '../types/ipc';
 import { CancelledError, toast } from './feedback';
+import { rustTrim } from '../lib/format';
 import { adjustmentWriteKey, monitorVolumeWriteKey, propertyWriteKey, wallpaperWrites } from '../lib/writeQueue';
 
 export interface SteamDownloadProgress {
@@ -380,9 +381,9 @@ function canonicalizeSettingsPatchValue(key: string, value: unknown): unknown {
   switch (key) {
     case 'photoSchemeColor': {
       if (typeof value !== 'string') return value;
-      // `PhotoSchemeColor::parse().to_setting()`: trim, case-fold "auto",
+      // `PhotoSchemeColor::parse().to_setting()`: Rust-trim, case-fold "auto",
       // bare/#-prefixed 6-digit hex → lowercase `#rrggbb`, else ''.
-      const raw = value.trim();
+      const raw = rustTrim(value);
       if (/^auto$/i.test(raw)) return 'auto';
       const hex = raw.startsWith('#') ? raw.slice(1) : raw;
       return /^[0-9a-fA-F]{6}$/.test(hex) ? `#${hex.toLowerCase()}` : '';
@@ -421,13 +422,21 @@ function canonicalizeSettingsPatchValue(key: string, value: unknown): unknown {
         ? Math.min(3, Math.max(Math.fround(0.3), Math.fround(value))) : Math.fround(1.2);
     case 'nextHotkey':
     case 'pauseHotkey':
-      // Backend `trim().chars().take(64)`: code points, not UTF-16 units.
-      return typeof value === 'string' ? [...value.trim()].slice(0, 64).join('') : value;
+      // `settings_update` rejects a raw accelerator over 64 code points
+      // outright ("Shortcut is too long") BEFORE sanitize's trim/truncate
+      // ever runs, so an overlong intended value can never be what the
+      // backend stores: return it verbatim (a >64-char string matches no
+      // stored value) instead of truncate-comparing, which would falsely
+      // resolve a rejected write whose truncated form equals the old one.
+      // Within the cap, sanitize stores the Rust-trimmed accelerator.
+      return typeof value === 'string'
+        ? ([...value].length > 64 ? value : rustTrim(value))
+        : value;
     case 'renderGpu': {
       if (typeof value !== 'string') return value;
       const adapterName = value.startsWith('adapter:') ? value.slice('adapter:'.length) : null;
       const valid = value === 'auto' || value === 'integrated' || value === 'dedicated'
-        || (adapterName !== null && adapterName.trim().length > 0 && [...adapterName].length <= 200);
+        || (adapterName !== null && rustTrim(adapterName).length > 0 && [...adapterName].length <= 200);
       return valid ? value : 'auto';
     }
     case 'photoCaptionByMonitor': {
@@ -447,7 +456,7 @@ function canonicalizeSettingsPatchValue(key: string, value: unknown): unknown {
       };
       return Object.fromEntries(
         Object.entries(value as Record<string, unknown>)
-          .filter(([k]) => k.trim().length > 0 && [...k].length <= 256 && !/[\u0000-\u001f\u007f-\u009f]/.test(k))
+          .filter(([k]) => rustTrim(k).length > 0 && [...k].length <= 256 && !/[\u0000-\u001f\u007f-\u009f]/.test(k))
           .sort(([a], [b]) => compareCodePoints(a, b))
           .slice(0, 64)
           .map(([k, parts]): [string, unknown] => {
@@ -460,6 +469,16 @@ function canonicalizeSettingsPatchValue(key: string, value: unknown): unknown {
       return value;
   }
 }
+
+/** Settings fields the backend stores as Rust `f32`. Their JSON wire form is
+ *  the SHORTEST repr that round-trips the f32 (`1.2`), while
+ *  `canonicalizeSettingsPatchValue` yields the f32 widened to a JS double
+ *  (`Math.fround(1.2) === 1.2000000476837158`): compared verbatim those never
+ *  match for non-dyadic values, so the rollback intended-check falsely
+ *  rejects a landed write. Compare these fields by `fround` on BOTH sides
+ *  (never by canonicalizing the re-read, which would collapse distinct
+ *  invalid values onto one default). */
+const F32_SETTINGS_KEYS: ReadonlySet<string> = new Set(['transitionDurationSeconds']);
 
 /** Structural equality for JSON-shaped settings values (key order ignored). */
 function jsonValueEqual(a: unknown, b: unknown): boolean {
@@ -1202,7 +1221,22 @@ export const useAppStore = create<AppState>((set, get) => {
           // An album deleted upstream will never succeed, so it must not block the flag.
           // The same goes for a permanent invalid-slug rejection (defense in
           // depth if the backend parser and the local pre-check ever diverge).
-          if (!/not found/i.test(errorMessage(error)) && !/invalid album/i.test(errorMessage(error))) failed = true; // offline or budget reached: try next launch
+          // Match ONLY the backend's exact permanent shapes: `photo_add_album`
+          // maps NoPhotos/InvalidParameters to "Album '<slug>' not found or
+          // has no public photos", and both slug parsers reject with the exact
+          // "Invalid album URL or slug" / "Invalid album slug" strings. A
+          // loose /not found/i would also exempt the TRANSIENT
+          // EndpointNotFound ("endpoint not found (HTTP 404)" — the server
+          // route does not exist yet), writing MIGRATED_KEY and deleting the
+          // legacy keys: every saved album would be lost permanently instead
+          // of retrying next launch.
+          const message = errorMessage(error);
+          const canonicalSlug = parseCanonicalAlbumSlug(album.albumSlug);
+          const albumGone = canonicalSlug !== null
+            ? message === `Album '${canonicalSlug}' not found or has no public photos`
+            : /^Album '[^']+' not found or has no public photos$/.test(message);
+          const invalidSlug = message === 'Invalid album URL or slug' || message === 'Invalid album slug';
+          if (!albumGone && !invalidSlug) failed = true; // offline, budget, or transient endpoint: try next launch
         }
       }
       if (failed) return;
@@ -2204,9 +2238,15 @@ export const useAppStore = create<AppState>((set, get) => {
             // have started (or started+confirmed) since this arrival. A
             // write now in flight owns the settings — re-queue for its
             // settle consumption instead of publishing over its optimistic
-            // value; a write that already confirmed past this arrival makes
-            // the payload stale — drop it (marked published so consumption
-            // cannot resurrect it).
+            // value; a write that CONFIRMED past this arrival makes the
+            // payload stale — drop it (marked published so consumption
+            // cannot resurrect it). A write that merely STARTED (settingsSeq
+            // moved) but double-failed without ever confirming a re-read
+            // does NOT supersede: the payload is the freshest known backend
+            // value and must still land (consult
+            // `settingsWriteConfirmedSeq`, like the queued-consumption
+            // fallback in `updateSettings` — `confirmedSettingsSeq` is
+            // seeded at write start, before any confirmation).
             if (settingsInFlight > 0) {
               // Seq-compare (the deferred flush may run AFTER a newer event
               // queued directly during the write): keep the newest queued
@@ -2219,7 +2259,7 @@ export const useAppStore = create<AppState>((set, get) => {
               }
               return;
             }
-            if (settingsSeq !== seqAtArrival || confirmedSettingsSeq > seqAtArrival) {
+            if (settingsWriteConfirmedSeq > seqAtArrival) {
               publishedSettingsSeq = Math.max(publishedSettingsSeq, arrivalSeq);
               return;
             }
@@ -3598,12 +3638,21 @@ export const useAppStore = create<AppState>((set, get) => {
             // as-is. (Canonicalizing the re-read too would collapse
             // distinct invalid values onto the same default and falsely
             // resolve a write that never landed.)
-            rollbackShowsIntended = Object.entries(partial).every(([key, intended]) =>
-              intended === undefined
-              || jsonValueEqual(
-                (settings as unknown as Record<string, unknown>)[key],
-                canonicalizeSettingsPatchValue(key, intended),
-              ));
+            rollbackShowsIntended = Object.entries(partial).every(([key, intended]) => {
+              if (intended === undefined) return true;
+              const actual = (settings as unknown as Record<string, unknown>)[key];
+              const canonical = canonicalizeSettingsPatchValue(key, intended);
+              // f32-typed fields: the backend wire value is the shortest repr
+              // of the stored f32, the canonical intended is that f32 widened
+              // to a double — compare `fround` on both sides so `1.2` matches
+              // `Math.fround(1.2)` without canonicalizing the re-read (which
+              // would collapse distinct invalid values onto the default).
+              if (F32_SETTINGS_KEYS.has(key)
+                && typeof actual === 'number' && typeof canonical === 'number') {
+                return Math.fround(actual) === Math.fround(canonical);
+              }
+              return jsonValueEqual(actual, canonical);
+            });
             // Recheck AFTER the re-read resolves: a newer write that started while
             // this rollback read was in flight owns the settings now, and publishing
             // this stale rollback would overwrite its (newer) optimistic value.

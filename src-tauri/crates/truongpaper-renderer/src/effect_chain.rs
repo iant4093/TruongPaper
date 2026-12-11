@@ -840,6 +840,15 @@ impl EffectChainPlan {
                                 .or_insert_with(|| shader_default_textures(vfs, &first.shader))
                                 .clone();
                             for (slot, name) in defaults {
+                                // Slot 0 is pre-filled with the current
+                                // target in execution (`textures[0] =
+                                // current` before any defaults), so a
+                                // shader-default slot 0 never samples:
+                                // counting it here activated gated FBOs
+                                // no live pass ever reads.
+                                if slot == 0 {
+                                    continue;
+                                }
                                 effective_slots.entry(slot).or_insert(name);
                             }
                         }

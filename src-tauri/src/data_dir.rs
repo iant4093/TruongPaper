@@ -364,6 +364,55 @@ fn rewrite_dir_prefix(value: &str, olds: &[String], new: &str) -> String {
     value.to_string()
 }
 
+/// Whether lexically-normalized `value` sits at or under lexically-normalized
+/// `root` (separator boundary, Unicode case-insensitive).
+fn dir_is_under_root(value: &str, root: &str) -> bool {
+    let folded_value = fold_case(&lexical_normalize_dir(value));
+    let folded_root = fold_case(&lexical_normalize_dir(root));
+    !folded_root.is_empty()
+        && (folded_value == folded_root
+            || folded_value
+                .strip_prefix(&folded_root)
+                .is_some_and(|rest| rest.starts_with('\\')))
+}
+
+/// The marker-key suffix `rewrite_moved_paths` renames `suffix` to: the
+/// old-root rewrite when it moves, else the new-root rewrite — and, crucially,
+/// a suffix already under the new root is *lexically normalized
+/// unconditionally* (`.`/`..` resolved, duplicate separators collapsed,
+/// trailing separator dropped). A prefix-only rewrite misses those spellings
+/// (`<new>/./wallpapers//w`, `<new>/../<new>/w`, trailing `/`): the `new`
+/// prefix matches verbatim so nothing changes, the suffix keeps its junk
+/// components, and exact-key readers (which build the key from a plain join)
+/// miss the marker. Suffixes under neither root are returned untouched.
+fn marker_suffix_after_rewrite(
+    suffix: &str,
+    old_variants: &[String],
+    new_variants: &[String],
+    new_root: &str,
+) -> String {
+    let rewritten = rewrite_dir_prefix(suffix, old_variants, new_root);
+    if rewritten != suffix {
+        return lexical_normalize_dir(&rewritten);
+    }
+    let rewritten = rewrite_dir_prefix(suffix, new_variants, new_root);
+    if rewritten != suffix {
+        return lexical_normalize_dir(&rewritten);
+    }
+    // Already under the new root in a non-plain spelling: normalize the
+    // lexical junk away (only when the normalized form is under the new
+    // root under some spelling — an unrelated dir stays untouched).
+    let lexical = lexical_normalize_dir(suffix);
+    if lexical != suffix
+        && new_variants
+            .iter()
+            .any(|variant| dir_is_under_root(&lexical, variant))
+    {
+        return lexical_normalize_dir(&rewrite_dir_prefix(&lexical, new_variants, new_root));
+    }
+    suffix.to_string()
+}
+
 /// The final value when `candidate` (the value being renamed, or an
 /// already-merged accumulation) merges with an existing new-root value:
 /// truthiness for live-row markers, max for completed-delete generations,
@@ -1299,22 +1348,14 @@ pub fn rewrite_moved_paths(
                 let Some((_, suffix)) = marker_key_suffix(&key, marker) else {
                     continue;
                 };
-                let mut new_suffix = rewrite_dir_prefix(suffix, &old_variants, &new);
-                let mut under_moved_root = new_suffix != suffix;
-                if !under_moved_root {
-                    // Already under the new root (or an unrelated dir):
-                    // canonicalize the prefix spelling when it is under the
-                    // new root (supplied or canonicalized spelling), so a
-                    // verbatim/case/physical variant of the new root becomes
-                    // the readers' plain spelling.
-                    new_suffix = rewrite_dir_prefix(suffix, &new_variants, &new);
-                    under_moved_root = new_suffix != suffix;
-                }
-                if under_moved_root {
-                    // Readers build the dir from a plain join: resolve any
-                    // `.`/`..`/repeated-separator spellings lexically too.
-                    new_suffix = lexical_normalize_dir(&new_suffix);
-                }
+                // Old-root rewrites, new-root canonicalizations, and lexical
+                // normalization of already-new-root suffixes (`./../dup-sep/
+                // trailing` spellings included) in one predicate — see
+                // `marker_suffix_after_rewrite`. The rename below keys off
+                // `new_key != key`, so a suffix this returns unchanged whose
+                // head is already canonical is left in place.
+                let new_suffix =
+                    marker_suffix_after_rewrite(suffix, &old_variants, &new_variants, &new);
                 // Canonical head: readers look up markers by the canonical
                 // `{marker}:` prefix (`completed_delete_generation_key`,
                 // `live_row_override_key`, `pending_delete_owner_key`), so
@@ -1519,7 +1560,10 @@ pub fn rewrite_moved_paths(
         // suffix still rewrites counts as uncovered, so the marker is
         // kept and the (idempotent) rename is retried next launch.
         // Matched by `:marker:` suffix like the rename above, so a
-        // non-canonical-prefix key cannot slip past coverage either.
+        // non-canonical-prefix key cannot slip past coverage either. The
+        // predicate is the rename's own (`marker_suffix_after_rewrite`), so
+        // an already-new-root suffix in a `./../dup-sep/trailing` spelling
+        // counts as uncovered until normalized, not as covered.
         for marker in [
             "pending_delete_live_row",
             "pending_delete_owner",
@@ -1530,7 +1574,9 @@ pub fn rewrite_moved_paths(
             for row in mapped {
                 let key = row?;
                 if let Some((_, suffix)) = marker_key_suffix(&key, marker) {
-                    if rewrite_dir_prefix(suffix, &old_variants, &new) != suffix {
+                    if marker_suffix_after_rewrite(suffix, &old_variants, &new_variants, &new)
+                        != suffix
+                    {
                         remaining += 1;
                     }
                 }
@@ -2213,6 +2259,68 @@ mod tests {
             )
             .unwrap();
         assert_eq!(remaining, 1, "only the canonical spelling remains");
+    }
+
+    #[test]
+    fn already_new_root_marker_suffix_is_lexically_normalized() {
+        // The prefix is unchanged (already the new root), so a prefix-only
+        // rewrite never fires: `./`, `../`, duplicate separators and a
+        // trailing separator in the suffix must still normalize/merge onto
+        // the canonical key exact-key readers look up.
+        let conn = crate::state::test_db();
+        let old = r"C:\Users\me\AppData\Roaming\app";
+        let new = r"C:\Users\me\AppData\Local\app";
+        for (key, value) in [
+            (
+                format!(r"completed_delete_gen:{new}/./wallpapers//w/"),
+                "9".to_string(),
+            ),
+            (
+                format!(r"completed_delete_gen:{new}\wallpapers\..\wallpapers\w"),
+                "4".to_string(),
+            ),
+            // Unrelated dir: junk components and all, untouched.
+            (
+                r"completed_delete_gen:C:\other\.\wallpapers\w".to_string(),
+                "3".to_string(),
+            ),
+        ] {
+            conn.execute(
+                "INSERT INTO settings (key, value_json) VALUES (?1, ?2)",
+                params![key, value],
+            )
+            .unwrap();
+        }
+        rewrite_moved_paths(&conn, Path::new(old), Path::new(new)).unwrap();
+        let canonical_key = format!(r"completed_delete_gen:{new}\wallpapers\w");
+        let merged = conn.query_row(
+            "SELECT value_json FROM settings WHERE key = ?1",
+            [&canonical_key],
+            |r| r.get::<_, String>(0),
+        );
+        assert_eq!(
+            merged
+                .ok()
+                .and_then(|v| serde_json::from_str::<u64>(&v).ok()),
+            Some(9),
+            "junk-spelled new-root generations merge (max) onto the canonical key"
+        );
+        let unrelated: String = conn
+            .query_row(
+                "SELECT value_json FROM settings WHERE key = ?1",
+                [r"completed_delete_gen:C:\other\.\wallpapers\w"],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(unrelated, "3", "unrelated suffixes are not normalized");
+        let remaining: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM settings WHERE key LIKE '%completed_delete_gen%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 2, "canonical + unrelated rows only");
     }
 
     #[cfg(unix)]

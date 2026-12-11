@@ -210,9 +210,17 @@ function readingOrderOf(el: Element | null): number {
   if (!el) return 0;
   try {
     const styleAttr = (el as HTMLElement).getAttribute?.('style') ?? '';
+    // Duplicate declarations resolve like the cascade (an !important
+    // declaration wins over a later normal one), mirroring readingFlowOf.
     let chosen: string | null = null;
+    let chosenImportant = false;
     for (const match of styleAttr.matchAll(/(?:^|;)\s*reading-order\s*:\s*([^;]*)/gi)) {
-      chosen = match[1] ?? '';
+      const rawValue = match[1] ?? '';
+      const important = /!\s*important\s*$/i.test(rawValue);
+      if (chosen === null || important === chosenImportant || (important && !chosenImportant)) {
+        chosen = rawValue;
+        chosenImportant = important;
+      }
     }
     if (chosen !== null) {
       const value = stripImportantPriority(chosen);

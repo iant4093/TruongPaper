@@ -1,6 +1,6 @@
 import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { Images, Search, X } from 'lucide-react';
-import { isCancelMessage, useAppStore, type SteamDownloadProgress } from '../../store/useAppStore';
+import { compareWallpapers, isCancelMessage, useAppStore, type SteamDownloadProgress } from '../../store/useAppStore';
 import { toast } from '../../store/feedback';
 import { WALLPAPER_TYPE_LABEL, OFFLINE_NOTICE, offlinePhotosForDisplay, photoPreviewSrc, plural, wallpaperPreviewSrc } from '../../lib/format';
 import { useSlashToFocus } from '../../lib/hooks';
@@ -66,12 +66,22 @@ export function matchesLibrarySearch(w: WallpaperItem, search: string): boolean 
 /** No timestamp exists on library items, so the default order is honestly title Z–A:
  *  the backend lists titles A–Z and this reverses that order. */
 export function sortLibrary(items: WallpaperItem[], sort: LibrarySort): WallpaperItem[] {
-  const byName = (a: WallpaperItem, b: WallpaperItem) => a.title.localeCompare(b.title, undefined, { sensitivity: 'base' });
+  // Backend title order (ASCII NOCASE, wallpaperId code-unit tie-break) —
+  // NOT localeCompare, whose Unicode collation reorders titles the backend
+  // fold puts elsewhere and breaks the A–Z/Z–A exact-reverse guarantee.
+  const byName = compareWallpapers;
+  const byTypeLabel = (a: WallpaperItem, b: WallpaperItem): number => {
+    const aa = WALLPAPER_TYPE_LABEL[a.type].replace(/[A-Z]/g, (c) => c.toLowerCase());
+    const bb = WALLPAPER_TYPE_LABEL[b.type].replace(/[A-Z]/g, (c) => c.toLowerCase());
+    return aa < bb ? -1 : aa > bb ? 1 : 0;
+  };
   switch (sort) {
     case 'name': return [...items].sort(byName);
     case 'size': return [...items].sort((a, b) => b.bytes - a.bytes || byName(a, b));
-    case 'type': return [...items].sort((a, b) => WALLPAPER_TYPE_LABEL[a.type].localeCompare(WALLPAPER_TYPE_LABEL[b.type]) || byName(a, b));
-    default: return [...items].reverse();
+    case 'type': return [...items].sort((a, b) => byTypeLabel(a, b) || byName(a, b));
+    // Exact reverse of the A–Z order (negated total comparator), whatever
+    // order the caller handed the items in.
+    default: return [...items].sort((a, b) => -byName(a, b));
   }
 }
 
@@ -186,7 +196,14 @@ export const AllWallpapersView: React.FC<{
         // fallback (no card was captured for this flight).
         return favoriteCardElRef.current.get(id) == null;
       }
-      const cardEl = favoriteCardElRef.current.get(id);
+      // Stale captured element (virtualized remount replaced the node):
+      // refresh it from the live card for this id before deciding.
+      let cardEl = favoriteCardElRef.current.get(id);
+      if (cardEl && !cardEl.isConnected) {
+        const escaped = id.replace(/["\\]/g, '\\$&');
+        const live = document.querySelector(`.wallpaper-card[data-wallpaper-id="${escaped}"], .wallpaper-card[data-workshop-id="${escaped}"]`);
+        if (live) { favoriteCardElRef.current.set(id, live); cardEl = live; }
+      }
       return !!cardEl?.isConnected && cardEl.contains(target);
     };
     const onAway = (event: Event) => {
@@ -320,7 +337,14 @@ export const AllWallpapersView: React.FC<{
         if (cid === id) { downloadCardElRef.current.set(id, card); return true; }
         return downloadCardElRef.current.get(id) == null;
       }
-      const cardEl = downloadCardElRef.current.get(id);
+      // Stale captured element (virtualized remount): refresh from the
+      // live card for this id before deciding.
+      let cardEl = downloadCardElRef.current.get(id);
+      if (cardEl && !cardEl.isConnected) {
+        const escaped = id.replace(/["\\]/g, '\\$&');
+        const live = document.querySelector(`.wallpaper-card[data-workshop-id="${escaped}"], .wallpaper-card[data-wallpaper-id="${escaped}"]`);
+        if (live) { downloadCardElRef.current.set(id, live); cardEl = live; }
+      }
       return !!cardEl?.isConnected && cardEl.contains(target);
     };
     const awayIfOutside = (event: Event) => {
@@ -593,6 +617,31 @@ export const AllWallpapersView: React.FC<{
       if (document.activeElement === document.body) searchRef.current?.focus();
     });
   }, [dismissDownload]);
+  // Live card-element refresh from the event target: a virtualized remount
+  // replaces the tile DOM node mid-flight, so a captured card element goes
+  // stale (detached). Root focus/pointer capture resolves the event's own
+  // card root (data-workshop-id / data-wallpaper-id) and refreshes any
+  // in-flight favorite/download record captured for that id.
+  const refreshLiveCardEls = useCallback((event: { target: EventTarget | null }) => {
+    const card = event.target instanceof HTMLElement ? event.target.closest?.('.wallpaper-card') : null;
+    if (!card) return;
+    const id = card.getAttribute('data-workshop-id') ?? card.getAttribute('data-wallpaper-id');
+    if (!id) return;
+    if (favoriteCardElRef.current.has(id)) favoriteCardElRef.current.set(id, card);
+    if (downloadCardElRef.current.has(id)) downloadCardElRef.current.set(id, card);
+  }, []);
+  const handleRootFocusCapture = useCallback((event: React.FocusEvent) => {
+    const card = (event.target as HTMLElement).closest?.('.wallpaper-card.is-downloading');
+    downloadCardHadFocusRef.current = !!card;
+    focusedDownloadIdRef.current = card?.getAttribute?.('data-workshop-id') ?? null;
+    // Focus returning to this card clears its retained away record, and
+    // the captured element refreshes to the live (possibly remounted) card.
+    if (focusedDownloadIdRef.current) {
+      downloadAwayByIdRef.current.delete(focusedDownloadIdRef.current);
+      if (card) downloadCardElRef.current.set(focusedDownloadIdRef.current, card);
+    }
+    refreshLiveCardEls(event);
+  }, [refreshLiveCardEls]);
 
   // Offline-retry away tracking: a pointer/wheel/focus move outside the
   // offline notice DURING the retry flight cancels its search recovery
@@ -606,7 +655,10 @@ export const AllWallpapersView: React.FC<{
       target instanceof Element && !!target.closest?.('.offline-notice');
     const onAway = (event: Event) => {
       if (!offlineRetryInFlightRef.current) return;
+      // Returning INSIDE the notice clears a stale away record (the sticky
+      // flag otherwise kept the retry's settle recovery cancelled forever).
       if (!insideNotice(event.target)) offlineRetryAwayRef.current = true;
+      else offlineRetryAwayRef.current = false;
     };
     // Keyboard scroll away (focus sits on <body>) during the retry flight
     // cancels its search recovery too, like the sibling trackers above.
@@ -780,17 +832,7 @@ export const AllWallpapersView: React.FC<{
   ), [activeSource, applying, canApply, cancelling, cancelDownload, details, dismissDownloadCard, favorite, apply, photoPreview, playlistPreviews, retryDownload, retryingDownloads, handleDownloadCardUnmount]);
 
   return (
-    <div onFocusCapture={(event) => {
-      const card = (event.target as HTMLElement).closest?.('.wallpaper-card.is-downloading');
-      downloadCardHadFocusRef.current = !!card;
-      focusedDownloadIdRef.current = card?.getAttribute?.('data-workshop-id') ?? null;
-      // Focus returning to this card clears its retained away record, and
-      // the captured element refreshes to the live (possibly remounted) card.
-      if (focusedDownloadIdRef.current) {
-        downloadAwayByIdRef.current.delete(focusedDownloadIdRef.current);
-        if (card) downloadCardElRef.current.set(focusedDownloadIdRef.current, card);
-      }
-    }}>
+    <div onFocusCapture={handleRootFocusCapture} onPointerDownCapture={refreshLiveCardEls}>
       <ViewHeader title="Library" subtitle="Your wallpapers, all in one place."
         actions={<LocalImport onStatus={(m) => { if (m && !/^Copying/.test(m)) toast.info(m); }} onError={(m) => toast.error(m)} onImported={() => { setQuery(''); setFilter('all'); }} />} />
       {photoStatus?.offline && (

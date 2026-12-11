@@ -17,6 +17,15 @@ use truongpaper_core::AppSettings;
 /// effects instead recheck-and-apply *under* the lock in `settings_update`,
 /// using the live guard's values, so no concurrent update can land between
 /// the currency check and the apply.
+/// Whether a settings patch carries either hotkey field. Only the camelCase
+/// spellings `merge_settings_patch` applies count; unknown keys are ignored
+/// there, so they must not trigger registration here either.
+fn patch_has_hotkey_fields(patch: &serde_json::Value) -> bool {
+    patch
+        .as_object()
+        .is_some_and(|obj| obj.contains_key("nextHotkey") || obj.contains_key("pauseHotkey"))
+}
+
 fn settings_still_matching(
     state: &AppState,
     after: &AppSettings,
@@ -62,19 +71,30 @@ pub async fn settings_update(
         let hotkeys_changed =
             before.next_hotkey != after.next_hotkey || before.pause_hotkey != after.pause_hotkey;
         // Registered first: a shortcut that is invalid or taken rejects the whole update.
-        // Same-value saves still route through apply_hotkeys when orphaned shortcuts are
-        // pending, so their retry (apply_hotkeys' first step) isn't skipped indefinitely —
-        // and likewise when a shortcut failed to register at startup (tracked in lib.rs):
-        // a stored shortcut that is silently dead must surface on re-save and retry, not
-        // stay configured-but-dead because nothing compared changed.
+        // Registration is attempted only for a changed pair or a patch carrying
+        // hotkey fields (see `should_attempt_hotkey_registration`): a same-value
+        // hotkey save retries recorded startup failures (lib.rs) and orphaned
+        // shortcuts (apply_hotkeys' first step), surfacing instead of staying
+        // configured-but-dead — but an unrelated patch must not route through
+        // the stored pair, or one unregistrable stored shortcut would reject
+        // every save (and every backup-import settings attempt) forever. On
+        // unrelated updates the recorded failures simply persist.
         // During the updater install window registration is skipped entirely: the
         // shutdown unregistered every shortcut on purpose, and re-arming them here would
         // let a stray press respawn a host the installer is tearing down.
-        if (hotkeys_changed
-            || crate::controls::has_orphaned_hotkeys()
-            || crate::has_startup_hotkey_failures())
-            && !crate::commands::updater::updater_shutdown_requested()
-        {
+        let retry_pending =
+            crate::controls::has_orphaned_hotkeys() || crate::has_startup_hotkey_failures();
+        let attempt_hotkeys = crate::should_attempt_hotkey_registration(
+            hotkeys_changed,
+            patch_has_hotkey_fields(&settings),
+        );
+        if retry_pending && !attempt_hotkeys {
+            tracing::debug!(
+                "skipping stored-hotkey registration for an unrelated settings update; \
+                 recorded hotkey failures persist until a hotkey-field save retries"
+            );
+        }
+        if attempt_hotkeys && !crate::commands::updater::updater_shutdown_requested() {
             if let Err(err) =
                 crate::controls::apply_hotkeys(&app, &after.next_hotkey, &after.pause_hotkey)
             {
@@ -303,4 +323,27 @@ pub async fn gpu_list_adapters(
     state: State<'_, AppState>,
 ) -> Result<Vec<crate::gpu_select::GpuAdapterInfo>, String> {
     Ok(state.host.gpu_adapters())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patch_hotkey_detection_matches_the_applied_spellings() {
+        assert!(patch_has_hotkey_fields(
+            &serde_json::json!({"nextHotkey": ""})
+        ));
+        assert!(patch_has_hotkey_fields(
+            &serde_json::json!({"pauseHotkey": "Ctrl+Alt+P"})
+        ));
+        assert!(!patch_has_hotkey_fields(
+            &serde_json::json!({"transitionType": "crossfade"})
+        ));
+        // Unknown/non-object patches never trigger stored-pair registration.
+        assert!(!patch_has_hotkey_fields(
+            &serde_json::json!({"next_hotkey": ""})
+        ));
+        assert!(!patch_has_hotkey_fields(&serde_json::json!([])));
+    }
 }

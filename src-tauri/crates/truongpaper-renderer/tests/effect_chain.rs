@@ -1017,6 +1017,40 @@ fn round21_fbo_activity_counts_only_effective_slot_assignments() {
 }
 
 #[test]
+fn round24_shader_default_slot0_never_activates_gated_fbo() {
+    // Execution pre-fills texture slot 0 with the current target, so
+    // a shader-default naming a gated FBO on g_Texture0 is occupied
+    // and never sampled: it must not allocate the FBO either.
+    let t = TempDir::new("fx-default0-24");
+    let (vfs, g) = load(
+        &t,
+        r#"[ { "file": "effects/eff/effect.json", "passes": [ {} ] } ]"#,
+        None,
+    );
+    t.write(
+        "materials/fx/eff.json",
+        r#"{ "passes": [ { "shader": "effects/gated24", "combos": { "GG": 1 },
+            "textures": [null, "util/white"] } ] }"#,
+    );
+    t.write(
+        "shaders/effects/gated24.frag",
+        "uniform sampler2D g_Texture0; // {\"default\":\"_rt_G\"}\nvoid main() {}\n",
+    );
+    t.write(
+        "effects/eff/effect.json",
+        r#"{ "fbos": [ { "name": "_rt_G", "conditions": [ { "GG": 1 } ] } ],
+             "passes": [ { "material": "materials/fx/eff.json" } ] }"#,
+    );
+    let p = EffectChainPlan::build(&vfs, &g.layers[0], &g.user_props);
+    assert_eq!(p.passes().count(), 1, "{:?}", p.diagnostics);
+    assert!(
+        p.fbos.is_empty(),
+        "slot-0 shader default must not allocate: {:?}",
+        p.fbos.iter().map(|f| &f.id).collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn round16_unknown_fbo_format_and_blend_warn_in_plan() {
     let t = TempDir::new("fx-warnings16");
     setup(&t);

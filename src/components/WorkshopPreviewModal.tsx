@@ -406,7 +406,7 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
         const result = await invoke<Record<string, GuestAvailability>>('steam_guest_availability', { workshopIds: [workshopId] });
         if (isCurrentAttempt(workshopId, 'probe', probeToken)
           && useAppStore.getState().inspectedWorkshop?.workshopId === workshopId) {
-          useAppStore.setState((state) => ({ guestAvailability: { ...state.guestAvailability, ...result } }));
+          useAppStore.setState((state) => { const status = result[workshopId]; return { guestAvailability: { ...state.guestAvailability, ...(status ? { [workshopId]: status } : {}) } }; });
           const latest = latestProbeByWorkshop.get(workshopId);
           if (latest?.token === probeToken) latest.settled = true;
         } else if (latestProbeByWorkshop.get(workshopId)?.token === probeToken) {
@@ -416,7 +416,7 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
           // to show it — otherwise the badge disappears on reopen. The
           // latest-token check is the guard against overwriting a newer
           // probe's answer.
-          useAppStore.setState((state) => ({ guestAvailability: { ...state.guestAvailability, ...result } }));
+          useAppStore.setState((state) => { const status = result[workshopId]; return { guestAvailability: { ...state.guestAvailability, ...(status ? { [workshopId]: status } : {}) } }; });
           const latest = latestProbeByWorkshop.get(workshopId);
           if (latest?.token === probeToken) latest.settled = true;
         } else if (useAppStore.getState().inspectedWorkshop?.workshopId === workshopId) {

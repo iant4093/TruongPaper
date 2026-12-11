@@ -23,6 +23,19 @@ export const SteamAuthModal: React.FC = () => {
     setTab(next);
     try { useAppStore.setState({ steamAuthError: null }); } catch { /* guarded */ }
   };
+  // Error-tab scoping: the store error is global with no origin tag, so a
+  // failure that lands AFTER a tab switch (or a switch whose clear did not
+  // take) must not show on the wrong tab. Remember the error string + the
+  // tab it was first seen on; only render it while that tab is active.
+  const seenErrorRef = useRef<{ error: string; tab: 'qr' | 'password' } | null>(null);
+  if (steamAuthError) {
+    if (!seenErrorRef.current || seenErrorRef.current.error !== steamAuthError) {
+      seenErrorRef.current = { error: steamAuthError, tab };
+    }
+  } else {
+    seenErrorRef.current = null;
+  }
+  const showSteamAuthError = !!steamAuthError && seenErrorRef.current?.tab === tab;
   // Whether a QR code has actually been generated in this modal session:
   // the QR button's label keys off THIS, not any auth error (a password
   // failure must not relabel the never-generated QR button "New QR code").
@@ -299,7 +312,7 @@ export const SteamAuthModal: React.FC = () => {
           </button>
         </div>
 
-        {steamAuthError && (
+        {showSteamAuthError && (
           <div role="alert" style={{ fontSize: 12, color: 'var(--danger-text)', marginBottom: 12 }}>
             {steamAuthError}
           </div>

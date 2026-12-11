@@ -103,6 +103,35 @@ function importHash128(text: string): string {
   return H.map((x) => x.toString(16).padStart(8, '0')).join('').slice(0, 32);
 }
 
+/** Lexical stand-in for Rust `Path::canonicalize` (which `import_local`
+ *  hashes): the mock has no filesystem, so `.`/`..` segments, duplicate
+ *  separators and trailing separators are resolved lexically and both
+ *  `/` and `\` count as separators, with a Windows drive prefix kept.
+ *  Symlink resolution cannot be mirrored without a real filesystem —
+ *  documented divergence — but spelling variants of one path
+ *  (`/a/b/`, `/a//b`, `/a/x/../b`) hash identically, exactly like the
+ *  canonicalized backend identity. */
+function canonicalMockPathForHash(path: string): string {
+  const unified = path.replace(/\\/g, '/');
+  const drive = /^[A-Za-z]:\//.test(unified) ? unified.slice(0, 2) : '';
+  const rest = drive ? unified.slice(2) : unified;
+  const absolute = rest.startsWith('/') || !!drive;
+  const parts: string[] = [];
+  for (const seg of rest.split('/')) {
+    if (seg === '' || seg === '.') continue;
+    if (seg === '..') {
+      if (parts.length > 0 && parts[parts.length - 1] !== '..') parts.pop();
+      else if (!absolute) parts.push('..');
+      continue;
+    }
+    parts.push(seg);
+  }
+  const joined = parts.join('/');
+  if (drive) return joined ? `${drive}/${joined}` : `${drive}/`;
+  if (absolute) return joined ? `/${joined}` : '/';
+  return joined || '.';
+}
+
 /** JSON wire semantics for a plain-object command argument: only OWN
  *  enumerable properties ever reach the backend, and function/symbol (and
  *  undefined) values are dropped by serialization instead of failing type
@@ -582,6 +611,12 @@ export function createMockBackend(
 
   /** In-flight Workshop downloads by workshop id; cancelling stops their scheduled steps. */
   const activeDownloads = new Map<string, { cancelled: boolean }>();
+  /** Wallpaper ids deleted while a download of that id was in flight (registered by
+   *  `library_delete_wallpaper`): a completion landing while the id is in this set
+   *  must not resurrect the deleted row (Rust refuses the commit while the folder
+   *  is in the deleting set). A download STARTED after the delete clears the id —
+   *  that fresh re-download may legitimately re-add it. */
+  const deletingWallpaperIds = new Set<string>();
   let steamAccount: string | null = null;
   /** Rejecter for an in-flight QR sign-in (the backend rejects a cancelled/closed
    *  sign-in with "Steam sign-in was cancelled.", it does not resolve it). */
@@ -711,20 +746,21 @@ export function createMockBackend(
     if (!source || source.monitorId === monitorId) return monitorId;
     return isNativePinnedMonitor(source) ? monitorId : source.monitorId;
   };
-  /** `monitors_list` read (Rust `monitors_list`, commands/monitor.rs):
-   *  `activeSource`/`activeWallpaperId` come from the monitor's OWN entry
-   *  (its runtime source, else its persisted source) — never the span
-   *  source's. ONLY the volume is routed: a spanned secondary sounds via
-   *  the span-source entry, so it reports that entry's volume. (Routed
-   *  applies still land on the source entry and also record the applied
-   *  source on the requested entry, so the secondary's own reported
-   *  source is the persisted one Rust would report.) */
+  /** `monitors_list` read (Rust `monitors_list` +
+   *  `reported_drawn_source_wallpaper`, commands/monitor.rs): a spanned
+   *  secondary reports the DRAWN (routed span-source) entry's
+   *  `activeSource`/`activeWallpaperId` AND volume — exactly like the
+   *  routed volume — because its own entry/persisted source are stale
+   *  leftovers its display never draws. (Routed applies still record the
+   *  applied source on the requested entry internally; that persisted
+   *  source is only for restore after un-spanning, never reported while
+   *  routed.) */
   const monitorsForRead = (): MonitorInfo[] => monitors.map((m) => {
     const routedId = routedDrawId(m.monitorId);
     if (routedId === m.monitorId) return m;
     const source = monitors.find((x) => x.monitorId === routedId);
     if (!source) return m;
-    return { ...m, volume: source.volume };
+    return { ...m, activeSource: source.activeSource, activeWallpaperId: source.activeWallpaperId, volume: source.volume };
   });
 
   /** Whether a photo matches the active featured/albums filter (backend
@@ -1087,6 +1123,18 @@ export function createMockBackend(
     // keep the requested `monitorId` (Rust `show_prepared` emits the
     // logical/carrier id, never the routed source).
     const landedId = routedApplyId(monitorId, true);
+    // Pinned-target guard (Rust `rotate_photo_next` target filter +
+    // `rotate_photo_for_locked_monitor`): a monitor pinned to its own
+    // per-display Web/Video/Application runtime whose draw would land on
+    // the ROUTED span source is refused — the draw would clobber the span
+    // source while the pinned display never changes. (A direct workshop-
+    // source display already threw above; this covers the playlist/other
+    // source showing a pinned item. When routing lands on the monitor
+    // itself — no span, or the source is pinned/ineligible — the draw
+    // replaces its own runtime and proceeds.)
+    if (landedId !== monitorId && monitor && isNativePinnedMonitor(monitor)) {
+      throw new Error(`display ${monitorId} is showing a Web, video or application wallpaper; photo rotation would land on the span source instead`);
+    }
     if (monitor && monitor.activeSource.kind === 'playlist' && !fromPlaylistAdvance) {
       // Backend `photo_rotation_allowed`: explicit + Photo runtime (path Some
       // OR None) allows. An empty Photo{None} runtime (e.g. after a blacklist
@@ -1156,9 +1204,9 @@ export function createMockBackend(
       // the current photo, or a filter mismatch. Nothing reusable left is an
       // error, not a silent re-show.
       const reusable = [...shownPool.values()].find(
-        (p) => matchesPhotoFilter(p) && !displayedIds.has(p.id) && p.id !== currentByMonitor[landedId]?.id,
+        (p) => matchesPhotoFilter(p) && !displayedIds.has(p.id) && p.id !== currentByMonitor[monitorId]?.id,
       ) ?? [...favorites.values()].find(
-        (p) => matchesPhotoFilter(p) && !displayedIds.has(p.id) && p.id !== currentByMonitor[landedId]?.id,
+        (p) => matchesPhotoFilter(p) && !displayedIds.has(p.id) && p.id !== currentByMonitor[monitorId]?.id,
       );
       // This display IS a Photos-API (or photo-runtime playlist) target — the
       // no-monitor error is reserved for the source checks above; with no
@@ -1166,10 +1214,16 @@ export function createMockBackend(
       if (!reusable) throw new Error('No photo for this display yet. Try another photo source.');
       next = reusable;
     }
-    // The photo the LANDED entry was showing is rotated away into the
-    // previously-shown pool (still cached/favoritable); the new one leaves
-    // the pool by showing — on the routed entry, not the requested shadow.
-    const previousCurrent = currentByMonitor[landedId] ?? null;
+    // The photo the CARRIER assignment was showing is rotated away into
+    // the previously-shown pool (still cached/favoritable); the new one
+    // leaves the pool by showing. The assignment keys on the REQUESTED
+    // (carrier) monitor — Rust `assign_photo_to_monitor(mid)` records
+    // under the logical target `mid` of the draw, and
+    // `current_photo_by_monitor` reports that row verbatim — never on the
+    // routed span-source entry the runtime installs on. Keying the landed
+    // entry left a secondary-targeted span draw invisible to the
+    // secondary's own status row (stale until the source itself rotated).
+    const previousCurrent = currentByMonitor[monitorId] ?? null;
     if (previousCurrent && previousCurrent.id !== next.id) rememberShownPhoto(previousCurrent);
     shownPool.delete(next.id);
     const shown = { ...next, lastShownAt: Date.now() };
@@ -1177,7 +1231,7 @@ export function createMockBackend(
     // favorites copy too (single photo record): the backend writes it back
     // to the cache row, and `list_favorite_photos` order derives from it.
     if (favorites.has(shown.id)) favorites.set(shown.id, shown);
-    currentByMonitor = { ...currentByMonitor, [landedId]: shown };
+    currentByMonitor = { ...currentByMonitor, [monitorId]: shown };
     recordShownInHistory(shown);
     const source = monitors.find((m) => m.monitorId === monitorId)?.activeSource ?? { kind: 'photo_api' };
     emitEvent('wallpaper://changed', { monitorId, source, currentItem: shown, transitionUsed: settings.transitionType });
@@ -1340,30 +1394,72 @@ export function createMockBackend(
     return !monitor || (photo.height > photo.width) === monitor.isPortrait;
   };
 
+  /** The previous non-Photo runtime `show_photo`'s rollback selects when a
+   *  draw fails (Rust `previous_before_rotate`, captured BEFORE the rotate
+   *  attempt): a pinned runtime on the target itself wins (its own
+   *  Web/Video/Application is this display's previous wallpaper); otherwise
+   *  the routed entry's non-Photo/None runtime, then the target's own.
+   *  `null` when every relevant entry is Photo/None (no rollback — an empty
+   *  Photo{None} change succeeds instead). */
+  const previousNonPhotoRuntime = (monitorId: string, landedId: string): MonitorInfo | null => {
+    const requested = monitors.find((m) => m.monitorId === monitorId);
+    if (requested && isNativePinnedMonitor(requested)) return requested;
+    const isNonPhoto = (m: MonitorInfo | undefined): m is MonitorInfo =>
+      !!m && (m.activeWallpaperId !== null || m.activeSource.kind === 'workshop');
+    const landed = monitors.find((m) => m.monitorId === landedId);
+    if (isNonPhoto(landed)) return landed;
+    if (isNonPhoto(requested)) return requested;
+    return null;
+  };
+
   /** Mirror backend `show_photo` (draw_new=false) for a display whose source is
-   *  already set: reuse a matching current photo, else draw one (which emits), and
-   *  on draw failure fall back to the previous photo (or an empty change). Always
-   *  emits `wallpaper://changed` + `wallpaper://loaded` like the apply paths do. */
+   *  already set: reuse a matching current photo, else draw one (which emits).
+   *  On draw failure Rust does NOT swallow unconditionally: with a current
+   *  photo fallback it re-shows that photo and succeeds; with a previous
+   *  Scene/pinned runtime and no current fallback it persists the rollback
+   *  source for the requested monitor and the ERROR surfaces; only with no
+   *  previous runtime does an empty Photo{None} change succeed. Always emits
+   *  `wallpaper://changed` + `wallpaper://loaded` like the apply paths do
+   *  (except on the rollback-and-throw path, which emits nothing). */
   const drawPhotoForMonitor = (monitorId: string): PhotoItem | null => {
     const source = monitors.find((m) => m.monitorId === monitorId)?.activeSource ?? ({ kind: 'photo_api' } as WallpaperSource);
-    // The on-screen photo lives on the routed entry in span mode (Rust
-    // `show_photo` checks "already on screen" there); the requested
-    // monitor's shadow entry is not what is drawn.
+    // The current-photo assignment keys on the REQUESTED monitor (Rust
+    // `current_photo_by_monitor[monitor_id]`); the drawn runtime installs
+    // on the routed entry.
     const landedId = routedApplyId(monitorId, true);
-    const current = currentByMonitor[landedId] ?? null;
+    const current = currentByMonitor[monitorId] ?? null;
     if (photoMatchesMonitorOrientation(current, monitorId)) {
       emitEvent('wallpaper://changed', { monitorId, source, currentItem: current, transitionUsed: settings.transitionType });
       emitEvent('wallpaper://loaded', { monitorId, wallpaperId: null });
       return current;
     }
+    // Captured BEFORE the rotate attempt (a failed rotate rewrites host
+    // source fields; re-reading afterwards could rollback to those).
+    const previous = previousNonPhotoRuntime(monitorId, landedId);
     try {
       // `rotate` already emits changed + loaded for the drawn photo.
       const shown = rotate(monitorId, true);
       return shown;
-    } catch {
-      emitEvent('wallpaper://changed', { monitorId, source, currentItem: current, transitionUsed: settings.transitionType });
+    } catch (error) {
+      if (current) {
+        // `current_any` fallback: re-show the previous assigned photo (any
+        // orientation) and succeed.
+        emitEvent('wallpaper://changed', { monitorId, source, currentItem: current, transitionUsed: settings.transitionType });
+        emitEvent('wallpaper://loaded', { monitorId, wallpaperId: null });
+        return current;
+      }
+      if (previous) {
+        // Rollback: persist the previous runtime's source for the REQUESTED
+        // monitor (Rust `set_monitor_source(monitor_id, previous.source)`)
+        // and surface the draw error instead of succeeding empty over a
+        // Scene/pinned wallpaper the display is still showing.
+        monitors = monitors.map((m) => (m.monitorId === monitorId
+          ? { ...m, activeSource: previous.activeSource, activeWallpaperId: previous.activeWallpaperId } : m));
+        throw error;
+      }
+      emitEvent('wallpaper://changed', { monitorId, source, currentItem: null, transitionUsed: settings.transitionType });
       emitEvent('wallpaper://loaded', { monitorId, wallpaperId: null });
-      return current;
+      return null;
     }
   };
 
@@ -1407,7 +1503,7 @@ export function createMockBackend(
         // to the previous photo (or an empty Photo{None} change) instead
         // of throwing. Mirror that here: never throw out of a photo-draw
         // advance, emit the prev/empty fallback change.
-        const prev = currentByMonitor[landedId] ?? null;
+        const prev = currentByMonitor[monitorId] ?? null;
         emitEvent('wallpaper://changed', { monitorId, source, currentItem: prev, transitionUsed: settings.transitionType });
         emitEvent('wallpaper://loaded', { monitorId, wallpaperId: null });
         return prev;
@@ -1888,10 +1984,12 @@ export function createMockBackend(
       const effectiveMonitorId = routedApplyId(monitorId, true);
       // A photo another display is already showing must not be silently stolen by
       // this apply (backend re-checks the assignment inside its transaction).
-      // The requested and routed entries are the same drawn runtime, so
-      // showing there is not "elsewhere" for this apply.
+      // Rust checks the REQUESTED monitor only (`monitor_id != ?2` with the
+      // requested id): a favorite assigned to the routed span SOURCE is
+      // "elsewhere" for a secondary's apply and rejects — exempting the
+      // routed entry too would let the secondary steal the source's photo.
       const showingElsewhere = Object.entries(currentByMonitor)
-        .find(([otherId, p]) => otherId !== monitorId && otherId !== effectiveMonitorId && p?.id === photo.id);
+        .find(([otherId, p]) => otherId !== monitorId && p?.id === photo.id);
       if (showingElsewhere) {
         throw new Error(`This favorite is already showing on another display (${showingElsewhere[0]})`);
       }
@@ -1899,7 +1997,9 @@ export function createMockBackend(
       const source: WallpaperSource = { kind: 'photo_api' };
       retireDisplayPhoto(effectiveMonitorId);
       shownPool.delete(photo.id);
-      currentByMonitor = { ...currentByMonitor, [effectiveMonitorId]: shown };
+      // Assignment records under the REQUESTED monitor (Rust
+      // `assign_photo_to_monitor(&monitor_id, …)`), like rotation's carrier.
+      currentByMonitor = { ...currentByMonitor, [monitorId]: shown };
       monitors = monitors.map((m) => m.monitorId === monitorId || m.monitorId === effectiveMonitorId
         ? { ...m, activeSource: source, activeWallpaperId: null }
         : m);
@@ -2171,13 +2271,17 @@ export function createMockBackend(
       }
       const preview = previewFor(workshopId);
       const wallpaperId = `workshop:${workshopId}`;
+      // A download started AFTER a delete is a fresh re-download: spend the
+      // deleting tombstone so its completion may re-add the row. (A download
+      // started BEFORE the delete keeps the tombstone its completion checks.)
+      deletingWallpaperIds.delete(wallpaperId);
       const record = { cancelled: false };
       activeDownloads.set(workshopId, record);
       const steps = [0, 12, 27, 42, 58, 73, 88, 100];
       steps.forEach((pct, i) => {
         schedule(() => {
           if (updaterShutdownRequested || record.cancelled || activeDownloads.get(workshopId) !== record) return;
-          if (pct === 100 && !wallpapers.some((w) => w.workshopId === workshopId)) {
+          if (pct === 100 && !deletingWallpaperIds.has(wallpaperId) && !wallpapers.some((w) => w.workshopId === workshopId)) {
             wallpapers = [
               ...wallpapers,
               {
@@ -2371,9 +2475,11 @@ export function createMockBackend(
       if (typeof args.path !== 'string') throw new Error('library_import_local: path must be a string');
       const path = args.path;
       if (!path) throw new Error('Choose a folder or a video file.');
-      // Trailing separators name the last segment, not an empty one
-      // (`/a/b/` is `b`): strip them before taking the final component.
-      const name = path.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || 'item';
+      // Canonicalize lexically first (Rust hashes the canonicalized source
+      // path): trailing separators name the last segment, not an empty one
+      // (`/a/b/` is `b`), and `.`/`..`/duplicate separators resolve away.
+      const canonicalPath = canonicalMockPathForHash(path);
+      const name = canonicalPath.split('/').pop() || 'item';
       const stem = name.replace(/\.[^.]+$/, '');
       const isVideo = /\.(mp4|webm|mov|mkv)$/i.test(name);
       // Mirror Rust `slugify` (local_import.rs) EXACTLY: map each char
@@ -2388,8 +2494,13 @@ export function createMockBackend(
       // Backend identity (`folder_name_for`): `<slug>-<hash128 of canonical
       // source path>` — a FIXED suffix would collapse same-stem imports from
       // distinct sources onto one id (presets/monitors cross-attaching).
-      const hash = importHash128(path);
+      const hash = importHash128(canonicalPath);
       const wallpaperId = `local:${slug}-${hash}`;
+      // Rust `upsert_discovered` ON CONFLICT refreshes metadata only: the
+      // stored user properties, adjustments and favorite flag survive a
+      // re-import of the same id. A fresh {} / default-adjustments /
+      // unfavorited row would silently wipe the user's edits.
+      const existing = wallpapers.find((w) => w.wallpaperId === wallpaperId);
       const item: WallpaperItem = {
         wallpaperId,
         title: stem,
@@ -2400,13 +2511,15 @@ export function createMockBackend(
         audioReactive: false,
         windowsOnly: false,
         projectJson: { title: stem, type: isVideo ? 'video' : 'scene', file: isVideo ? name : 'scene.json', general: { properties: {} } },
-        userProperties: {},
-        adjustments: { ...DEFAULT_ADJUSTMENTS },
-        isFavorite: false,
+        userProperties: existing ? { ...existing.userProperties } : {},
+        adjustments: existing ? { ...existing.adjustments } : { ...DEFAULT_ADJUSTMENTS },
+        isFavorite: existing ? existing.isFavorite : false,
       };
       wallpapers = [...wallpapers.filter((w) => w.wallpaperId !== wallpaperId), item];
-      // Stored as '{}' adjustments backend-side: fitMode resolves at read.
-      fitModeUnsetWallpaperIds.add(wallpaperId);
+      // A brand-new row stores '{}' adjustments backend-side: fitMode
+      // resolves at read. A conflict keeps the stored adjustments (and its
+      // explicit/unset fitMode state) untouched.
+      if (!existing) fitModeUnsetWallpaperIds.add(wallpaperId);
       return resolveWallpaperForRead(item);
     },
     library_delete_wallpaper: (args) => {
@@ -2415,6 +2528,9 @@ export function createMockBackend(
       if (!wallpapers.some((w) => w.wallpaperId === wallpaperId)) {
         throw new Error(`Wallpaper '${wallpaperId}' is not in the library`);
       }
+      // Register in the deleting set first: a download of this id completing
+      // after this delete must not re-add the row it just removed.
+      deletingWallpaperIds.add(wallpaperId);
       // Displays showing it *via a playlist* keep their playlist source and advance
       // to the next remaining playable item (backend `switch_monitors_off`); only
       // direct displays and dropped-playlist displays fall back to Photos.
@@ -2549,11 +2665,12 @@ export function createMockBackend(
         }
         // Span routing: a Scene (GPU) apply for a secondary INSTALLS on the
         // span-source entry, and the applied source is recorded on the
-        // requested entry too (Rust persisted/host source for the logical
-        // monitor) — `monitors_list` reports each entry's OWN source, so
-        // the secondary must carry it there. Web/Video/Application applies
-        // stay per-display. The changed payload emits the REQUESTED id
-        // (Rust emits the apply target, never the routed source).
+        // requested entry too (Rust persisted source for the logical
+        // monitor, used for restore after un-spanning) — `monitors_list`
+        // reports the DRAWN entry's source, never the secondary's own.
+        // Web/Video/Application applies stay per-display. The changed
+        // payload emits the REQUESTED id (Rust emits the apply target,
+        // never the routed source).
         const effectiveMonitorId = routedApplyId(monitorId, target.type === 'scene');
         // A direct Workshop apply replaces the photo runtime on this display.
         retireDisplayPhoto(effectiveMonitorId);
@@ -2590,6 +2707,13 @@ export function createMockBackend(
       // Span routing: a photo_api apply lands on the span source (a `none`
       // apply is not GPU and stays on the target, like Rust).
       const effectiveMonitorId = routedApplyId(monitorId, source.kind === 'photo_api');
+      // Rollback previous for a failed photo draw, captured BEFORE the
+      // source record below rewrites the requested/landed entries (Rust
+      // `previous_before_rotate`): pinned target, else routed non-Photo, else
+      // target non-Photo — from the entries this apply is replacing.
+      const previousBeforeApply = source.kind === 'photo_api'
+        ? previousNonPhotoRuntime(monitorId, effectiveMonitorId)
+        : null;
       if (source.kind === 'none') {
         retireDisplayPhoto(effectiveMonitorId);
         currentByMonitor = { ...currentByMonitor, [effectiveMonitorId]: null };
@@ -2603,15 +2727,38 @@ export function createMockBackend(
       // Backend `show_photo`: with no photo currently assigned (e.g. restored after a
       // Workshop/none apply cleared it), or with a current photo in the wrong
       // orientation (skipping on), a photo_api apply draws a matching one instead
-      // of leaving the display empty / mismatched. The photo on screen lives
-      // on the routed entry; orientation keys on the logical display.
-      if (source.kind === 'photo_api' && !photoMatchesMonitorOrientation(currentByMonitor[effectiveMonitorId] ?? null, monitorId)) {
+      // of leaving the display empty / mismatched. The assignment keys on the
+      // requested (carrier) monitor; orientation keys on the logical display.
+      if (source.kind === 'photo_api' && !photoMatchesMonitorOrientation(currentByMonitor[monitorId] ?? null, monitorId)) {
+        // The rollback previous was captured before the source record above.
+        const previous = previousBeforeApply;
+        const currentAny = currentByMonitor[monitorId] ?? null;
         try {
           rotate(monitorId, true); // lands routed; emits changed + loaded itself (requested id)
           return null;
-        } catch { /* no photo available yet: fall through to the empty change */ }
+        } catch (error) {
+          if (currentAny) {
+            // `current_any` fallback: re-show the assigned photo (any
+            // orientation) and succeed.
+            emitEvent('wallpaper://changed', { monitorId, source, currentItem: currentAny, transitionUsed: settings.transitionType });
+            emitEvent('wallpaper://loaded', { monitorId, wallpaperId: null });
+            return null;
+          }
+          if (previous) {
+            // Rollback + error (Rust `show_photo`): persist the previous
+            // source for the requested monitor and surface the draw error
+            // instead of succeeding empty over a Scene/pinned runtime.
+            monitors = monitors.map((m) => (m.monitorId === monitorId
+              ? { ...m, activeSource: previous.activeSource, activeWallpaperId: previous.activeWallpaperId } : m));
+            throw error;
+          }
+          // No fallback and no previous runtime: empty Photo{None} change, Ok.
+          emitEvent('wallpaper://changed', { monitorId, source, currentItem: null, transitionUsed: settings.transitionType });
+          emitEvent('wallpaper://loaded', { monitorId, wallpaperId: null });
+          return null;
+        }
       }
-      const item = source.kind === 'photo_api' ? currentByMonitor[effectiveMonitorId] ?? null : null;
+      const item = source.kind === 'photo_api' ? currentByMonitor[monitorId] ?? null : null;
       // Rust `show_no_wallpaper` always reports `crossfade` as the transition
       // used (it hands the display back to the system wallpaper); only the
       // photo_api fall-through uses the global setting. The changed payload

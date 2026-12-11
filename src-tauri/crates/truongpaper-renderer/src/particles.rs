@@ -675,6 +675,15 @@ impl ParticleSystemInstance {
                 Err(prev) => prev,
             };
             let steps = (granted / maxcount).min(steps);
+            // Refund the unusable remainder: a partial grant drains the
+            // budget to 0 above, but floor-granting to whole steps can
+            // leave `granted % maxcount` unspent — losing it starved
+            // every later (smaller) tree prewarm for the tree's life.
+            let unused = granted - steps.saturating_mul(maxcount);
+            if unused > 0 {
+                self.prewarm_budget
+                    .fetch_add(unused, std::sync::atomic::Ordering::AcqRel);
+            }
             if steps == 0 {
                 return;
             }
@@ -2751,5 +2760,36 @@ mod round13_tests {
         let b = ParticleSystemInstance::new_unwarmed(shared);
         assert_ne!(a.instance_seed, b.instance_seed);
         assert_ne!(a.rng_state, b.rng_state);
+    }
+
+    #[test]
+    fn round24_partial_prewarm_grant_refunds_remainder() {
+        // maxcount 10, starttime 1.0: the prewarm wants 20 steps
+        // (charge 200). A 105 budget grants 10 whole steps and the
+        // 5-unit remainder must return to the shared budget instead
+        // of draining it to 0 for every later tree prewarm.
+        let mut sys =
+            system(r#"{"maxcount":10,"starttime":1.0,"emitter":[{"name":"boxrandom","rate":1}]}"#);
+        sys.prewarm_budget
+            .store(105, std::sync::atomic::Ordering::Relaxed);
+        sys.prewarm();
+        assert_eq!(
+            sys.prewarm_budget
+                .load(std::sync::atomic::Ordering::Relaxed),
+            5,
+            "unused grant remainder must be refunded"
+        );
+        // A grant below one whole step refunds in full (steps == 0
+        // early return must not keep the drained budget).
+        let mut sys =
+            system(r#"{"maxcount":10,"starttime":1.0,"emitter":[{"name":"boxrandom","rate":1}]}"#);
+        sys.prewarm_budget
+            .store(7, std::sync::atomic::Ordering::Relaxed);
+        sys.prewarm();
+        assert_eq!(
+            sys.prewarm_budget
+                .load(std::sync::atomic::Ordering::Relaxed),
+            7
+        );
     }
 }

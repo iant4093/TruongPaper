@@ -139,7 +139,7 @@ export function contextMenuItems(
     };
     items.push(
       { label: 'Cut', icon: <Scissors size={14} />, disabled: readOnly || !some || field.type === 'password', run: () => runFieldCommand('cut') },
-      { label: 'Copy', icon: <Copy size={14} />, disabled: !some || field.type === 'password', run: () => runFieldCommand('copy') },
+      { label: 'Copy', icon: <Copy size={14} />, disabled: field.disabled || !some || field.type === 'password', run: () => runFieldCommand('copy') },
       {
         label: 'Paste', icon: <ClipboardPaste size={14} />, disabled: readOnly,
         run: async () => {
@@ -229,6 +229,11 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
   // focus behind the newer layer).
   const menuInstanceSeqRef = useRef(0);
   const [highlight, setHighlight] = useState(-1);
+  // Keyboard-active highlighting: arrow-key navigation owns the highlight
+  // until a REAL pointer move, so a hovered row (mouseenter from a cursor
+  // resting over the opened menu) cannot steal it — Enter/Arrows then act
+  // on the keyboard-highlighted row, not the hovered one.
+  const [keyboardActive, setKeyboardActive] = useState(false);
   const listRef = useRef<HTMLUListElement>(null);
   const openerRef = useRef<HTMLElement | null>(null);
   const layerRef = useRef<symbol | null>(null);
@@ -308,6 +313,7 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
         openSettings: onOpenSettings,
       });
       setHighlight(-1);
+      setKeyboardActive(false);
       menuInstanceSeqRef.current += 1;
       setMenu({ x: event.clientX, y: event.clientY, items, instance: menuInstanceSeqRef.current });
     };
@@ -392,6 +398,7 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
     }
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp' || event.key === 'Home' || event.key === 'End') {
       event.preventDefault();
+      setKeyboardActive(true);
       if (enabled.length === 0) return;
       if (event.key === 'Home') { setHighlight(enabled[0]); return; }
       if (event.key === 'End') { setHighlight(enabled[enabled.length - 1]); return; }
@@ -413,6 +420,8 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
   return (
     <ul ref={listRef} role="menu" aria-label="Context menu" tabIndex={-1} className="dropdown-menu context-menu"
       aria-activedescendant={highlight >= 0 ? `context-menu-item-${highlight}` : undefined}
+      data-keyboard-active={keyboardActive || undefined}
+      onPointerMove={() => setKeyboardActive(false)} onMouseMove={() => setKeyboardActive(false)}
       style={{ left: menu.x, top: menu.y }} onKeyDown={onKeyDown}>
       {menu.items.map((item, i) => (
         <React.Fragment key={item.label}>
@@ -420,7 +429,7 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
           {item.label === 'Next wallpaper' && i > 0 && <li role="separator" className="context-menu-separator" />}
           <li id={`context-menu-item-${i}`} role="menuitem" aria-disabled={item.disabled || undefined}
             className={`${i === highlight ? 'is-highlighted' : ''}${item.disabled ? ' is-disabled' : ''}`}
-            onMouseEnter={() => setHighlight(item.disabled ? -1 : i)}
+            onMouseEnter={() => { if (!keyboardActive) setHighlight(item.disabled ? -1 : i); }}
             onClick={() => run(item)}>
             <span className="context-menu-label">{item.icon}{item.label}</span>
           </li>

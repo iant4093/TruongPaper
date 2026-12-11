@@ -1017,8 +1017,13 @@ function markdownLinkHref(rawUrl: string): string | null {
     }
     return depth === 0;
   };
-  if (/^https?:\/\/[^\s]+$/i.test(url) && balancedParens(url)) return url;
-  if (/^www\.[^\s]+$/i.test(url) && balancedParens(url)) return `https://${url}`;
+  // Decode destination escapes in the RETURNED href: \( / \) / \\ are
+  // literal characters in the destination (balancedParens already treats
+  // them escape-aware) — returning them intact navigates to a backslash
+  // path instead of the intended URL.
+  const decodeEscaped = (s: string): string => s.replace(/\\([()\\])/g, '$1');
+  if (/^https?:\/\/[^\s]+$/i.test(url) && balancedParens(url)) return decodeEscaped(url);
+  if (/^www\.[^\s]+$/i.test(url) && balancedParens(url)) return `https://${decodeEscaped(url)}`;
   // Single recipient only, literally: no query (`?cc=`/subject headers),
   // no percent-encoded separators (`%40`/`%2C`/`%3F`… decode to a second
   // recipient or a query once opened), no separators or slashes at all.
@@ -1088,6 +1093,29 @@ export function markdownPlainText(text: string): string {
       }
       return -1;
     };
+    // Destination-scan failure cache: matching parens are precomputed ONCE
+    // per parse string (escape-aware stack, same skip rule as the old
+    // per-'[' depth scan), so a flood of '[' with unterminated destinations
+    // is O(n) total instead of rescanning the suffix at every '['. The
+    // matching ')' for a destination opener is exactly the first depth-0
+    // closer its depth-1 scan would find; -1 when there is none.
+    let destMatchCache: Map<number, number> | null = null;
+    const destEndFor = (openIdx: number): number => {
+      if (!destMatchCache) {
+        destMatchCache = new Map<number, number>();
+        const stack: number[] = [];
+        for (let p = 0; p < s.length; p += 1) {
+          const c = s[p];
+          if (c === '\\') { p += 1; continue; }
+          if (c === '(') stack.push(p);
+          else if (c === ')' && stack.length > 0) {
+            const open = stack.pop() as number;
+            destMatchCache.set(open, p);
+          }
+        }
+      }
+      return destMatchCache.get(openIdx) ?? -1;
+    };
     let out = '';
     let i = 0;
     let failedLinkClose = -1;
@@ -1107,16 +1135,7 @@ export function markdownPlainText(text: string): string {
           if (j < 0) { out += s.slice(i); i = s.length; break; }
         }
         if (s[j + 1] === '(') {
-          let linkDepth = 1;
-          let k = j + 2;
-          let end = -1;
-          while (k < s.length) {
-            const c = s[k];
-            if (c === '\\') { k += 2; continue; }
-            if (c === '(') linkDepth += 1;
-            else if (c === ')') { linkDepth -= 1; if (linkDepth === 0) { end = k; break; } }
-            k += 1;
-          }
+          const end = destEndFor(j + 1);
           if (end >= 0) { out += parse(s.slice(labelStart, j), depth + 1); i = end + 1; failedLinkClose = -1; continue; }
         }
         failedLinkClose = j;
@@ -1832,14 +1851,21 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
                 <button type="button" className="button" data-usershortcut-key={prop.key}
                   aria-label={`Assign shortcut for ${plainLabel}${capturing ? ' (press a key)' : assigned ? `: ${assigned}` : ''}`} aria-pressed={capturing}
                   onKeyDown={(e) => {
-                    // Held Enter/Space repeats of the ASSIGNING press arrive
-                    // here after capture disarmed: preventDefault kills the
-                    // native button activation (Enter on keydown, Space
-                    // scroll+keyup click) that would re-arm and overwrite.
-                    if (e.repeat && (e.key === 'Enter' || e.key === ' ')) {
-                      assignKeyHeldRef.current = e.key;
-                      e.preventDefault();
+                    if (e.key !== 'Enter' && e.key !== ' ') return;
+                    if (e.repeat) {
+                      // Repeats only SUPPRESS when the assigning press armed
+                      // the ref (capture handler, genuine first keydown):
+                      // they must never ARM it — marking on any repeat made
+                      // a held Space on the idle button suppress its own
+                      // keyup activation, so the button could never fire.
+                      if (assignKeyHeldRef.current === e.key) e.preventDefault();
+                      return;
                     }
+                    // A genuine first press reaching the button was NOT the
+                    // assigning press (capture stopPropagation swallows
+                    // that one before it arrives here): clear any stale
+                    // ref so this press can activate the button normally.
+                    assignKeyHeldRef.current = null;
                   }}
                   onKeyUp={(e) => {
                     if (assignKeyHeldRef.current === e.key) {

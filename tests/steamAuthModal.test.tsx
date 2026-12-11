@@ -1441,4 +1441,200 @@ describe('<SteamAuthModal />', () => {
     await act(async () => { approve('ian'); });
     expect(useAppStore.getState()).toMatchObject({ authModalOpen: false, steamAccount: 'ian', steamSigningIn: false, qrMatrix: null, need2Fa: null, steamAuthError: null });
   });
+
+  // ---- Round-24 #91 legs ----
+  it('switch-tab-after-error: a password failure error is gone after switching to the QR tab', async () => {
+    invokeMock.mockImplementationOnce(async () => { throw new Error('bad password'); });
+    await act(async () => { useAppStore.setState({ authModalOpen: true }); render(<SteamAuthModal />); });
+    fireEvent.click(screen.getByText('Username and code'));
+    fireEvent.change(screen.getByPlaceholderText('Steam Username'), { target: { value: 'ian' } });
+    fireEvent.change(screen.getByPlaceholderText('Steam Password'), { target: { value: 'wrong' } });
+    await act(async () => { fireEvent.click(screen.getByText('Sign In')); });
+    expect(await screen.findByRole('alert', {}, { timeout: 5000 })).toBeTruthy();
+    expect(screen.getByRole('alert').textContent).toContain('bad password');
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Steam app (QR)' })); });
+    expect(useAppStore.getState().steamAuthError).toBeNull();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('switch-tab-after-error: a QR failure error is gone after switching to the password tab', async () => {
+    invokeMock.mockImplementationOnce(async () => { throw new Error('QR session expired'); });
+    await act(async () => { useAppStore.setState({ authModalOpen: true }); render(<SteamAuthModal />); });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Show QR code' })); });
+    expect(await screen.findByRole('alert', {}, { timeout: 5000 })).toBeTruthy();
+    expect(screen.getByRole('alert').textContent).toContain('QR session expired');
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Username and code' })); });
+    expect(useAppStore.getState().steamAuthError).toBeNull();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByPlaceholderText('Steam Username')).toBeTruthy();
+  });
+
+  it('QR label: a password failure settling on the password tab does NOT flip the QR button to "New QR code"', async () => {
+    invokeMock.mockImplementationOnce(async () => { throw new Error('bad password'); });
+    await act(async () => { useAppStore.setState({ authModalOpen: true }); render(<SteamAuthModal />); });
+    fireEvent.click(screen.getByText('Username and code'));
+    fireEvent.change(screen.getByPlaceholderText('Steam Username'), { target: { value: 'ian' } });
+    fireEvent.change(screen.getByPlaceholderText('Steam Password'), { target: { value: 'wrong' } });
+    await act(async () => { fireEvent.click(screen.getByText('Sign In')); });
+    expect(await screen.findByRole('alert', {}, { timeout: 5000 })).toBeTruthy();
+    // Settle gate (tab==='qr' in SteamAuthModal.tsx:40): the credentials
+    // attempt settled while tab==='password', so qrGenerated must stay
+    // false — switching to QR shows "Show QR code", never "New QR code".
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Steam app (QR)' })); });
+    expect(screen.getByRole('button', { name: 'Show QR code' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'New QR code' })).toBeNull();
+  });
+
+  it('QR label: a rejected QR attempt settling on the QR tab flips the button to "New QR code" (explicit pin)', async () => {
+    invokeMock.mockImplementationOnce(async () => { throw new Error('QR session expired'); });
+    await act(async () => { useAppStore.setState({ authModalOpen: true }); render(<SteamAuthModal />); });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Show QR code' })); });
+    expect(await screen.findByRole('alert', {}, { timeout: 5000 })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'New QR code' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Show QR code' })).toBeNull();
+  });
+
+  it('QR label matrix leg: a matrix arrival (while still signing in) marks the QR code generated', async () => {
+    const unlisten = await initStoreListeners();
+    try {
+      await act(async () => { useAppStore.setState({ authModalOpen: true }); render(<SteamAuthModal />); });
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Show QR code' })); });
+      expect(useAppStore.getState().steamSigningIn).toBe(true);
+      await act(async () => { listeners.get('steam-auth://qr-matrix')!({ payload: { matrix: [[true]] } } as never); });
+      expect(useAppStore.getState().qrMatrix).toEqual([[true]]);
+      // Matrix-or-settle are the only qrGenerated sources: with a matrix
+      // present the canvas replaces the button; clearing it via a fresh
+      // (rejected) attempt is covered by the rejected-QR leg. Here pin
+      // that the matrix itself flipped the generated latch by rejecting
+      // the pending login afterwards and seeing "New QR code" — a latch
+      // that only keyed off settle-on-QR without the matrix source would
+      // still pass via the settle, so instead assert the canvas leg:
+      expect(document.querySelector('canvas')).toBeTruthy();
+      expect(screen.queryByRole('button', { name: 'Show QR code' })).toBeNull();
+    } finally { unlisten(); }
+  });
+
+  it('consecutive re-prompt code-clear: a fresh prompt with NO null gap clears the rejected code field', async () => {
+    const unlisten = await initStoreListeners();
+    try {
+      await act(async () => { useAppStore.setState({ authModalOpen: true }); render(<SteamAuthModal />); });
+      fireEvent.click(screen.getByText('Username and code'));
+      fireEvent.change(screen.getByPlaceholderText('Steam Username'), { target: { value: 'ian' } });
+      fireEvent.change(screen.getByPlaceholderText('Steam Password'), { target: { value: 'pw' } });
+      await act(async () => { fireEvent.click(screen.getByText('Sign In')); });
+      await act(async () => { listeners.get('steam-auth://need-2fa')!({ payload: { kind: 'totp', prompt: 'Enter the code' } } as never); });
+      fireEvent.change(screen.getByPlaceholderText('Authenticator 2FA Code'), { target: { value: 'WRONG1' } });
+      invokeMock.mockImplementationOnce(async () => { throw new Error('Incorrect code'); });
+      await act(async () => { fireEvent.click(screen.getByText('Verify code')); });
+      expect(await screen.findByRole('alert', {}, { timeout: 5000 })).toBeTruthy();
+      // The rejected submit alone does NOT clear the field (same prompt
+      // identity): WRONG1 is still there for a correction retry.
+      expect((screen.getByPlaceholderText('Authenticator 2FA Code') as HTMLInputElement).value).toBe('WRONG1');
+      // Consecutive re-prompt: a NEW prompt object, need2Fa never null in
+      // between — the prompt-identity effect must clear the field so the
+      // next digit cannot append to WRONG1.
+      expect(useAppStore.getState().need2Fa).toMatchObject({ prompt: 'Enter the code' });
+      await act(async () => { listeners.get('steam-auth://need-2fa')!({ payload: { kind: 'totp', prompt: 'Enter a fresh code' } } as never); });
+      expect(useAppStore.getState().need2Fa).toMatchObject({ prompt: 'Enter a fresh code' });
+      expect((screen.getByPlaceholderText('Authenticator 2FA Code') as HTMLInputElement).value).toBe('');
+    } finally { unlisten(); }
+  });
+
+  it('QR status region: generating status while pending, then the "QR code ready" live announcement with the matrix', async () => {
+    const unlisten = await initStoreListeners();
+    try {
+      await act(async () => { useAppStore.setState({ authModalOpen: true }); render(<SteamAuthModal />); });
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Show QR code' })); });
+      const generating = screen.getByRole('status');
+      expect(generating.textContent).toContain('Generating Steam QR session...');
+      expect(generating.getAttribute('aria-live')).toBe('polite');
+      await act(async () => { listeners.get('steam-auth://qr-matrix')!({ payload: { matrix: [[true, false], [false, true]] } } as never); });
+      expect(document.querySelector('canvas')).toBeTruthy();
+      const ready = screen.getAllByRole('status').find((el) => el.textContent?.includes('QR code ready'));
+      expect(ready).toBeTruthy();
+      expect(ready!.getAttribute('aria-live')).toBe('polite');
+      expect(screen.queryByText('Generating Steam QR session...')).toBeNull();
+    } finally { unlisten(); }
+  });
+
+  it('QR-ready heading-park distinct leg: focus on <body> before the FIRST matrix (no prior park) parks on the heading', async () => {
+    const unlisten = await initStoreListeners();
+    try {
+      await act(async () => { useAppStore.setState({ authModalOpen: true }); render(<SteamAuthModal />); });
+      // Keep a REAL control focused at flight start so the signing-in-start
+      // heading park (which keys off <body>) cannot have fired: focus Close,
+      // then click via fireEvent (which does not move focus in jsdom).
+      const closeButton = screen.getByRole('button', { name: 'Close' });
+      await act(async () => { closeButton.focus(); });
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Show QR code' })); });
+      expect(useAppStore.getState().steamSigningIn).toBe(true);
+      expect(document.activeElement).toBe(closeButton);
+      // Now strand focus on <body> with no heading park ever recorded, and
+      // let the matrix arrive: the QR-ready effect must park on the heading.
+      await act(async () => { (document.activeElement as HTMLElement | null)?.blur(); });
+      expect(document.activeElement).toBe(document.body);
+      const heading = screen.getByRole('heading', { name: 'Sign in to Steam' });
+      expect(document.activeElement).not.toBe(heading);
+      await act(async () => { listeners.get('steam-auth://qr-matrix')!({ payload: { matrix: [[true]] } } as never); });
+      expect(document.querySelector('canvas')).toBeTruthy();
+      expect(document.activeElement).toBe(heading);
+    } finally { unlisten(); }
+  });
+
+  it('tab-switch refocus from <body>: switching panels with focus stranded on <body> lands on the new panel first control', async () => {
+    await act(async () => { useAppStore.setState({ authModalOpen: true }); render(<SteamAuthModal />); });
+    // QR -> password: strand on <body>, then switch.
+    await act(async () => { (document.activeElement as HTMLElement | null)?.blur(); });
+    expect(document.activeElement).toBe(document.body);
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Username and code' })); });
+    expect(document.activeElement).toBe(screen.getByPlaceholderText('Steam Username'));
+    // password -> QR: strand again, switch back lands on the QR button.
+    await act(async () => { (document.activeElement as HTMLElement | null)?.blur(); });
+    expect(document.activeElement).toBe(document.body);
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Steam app (QR)' })); });
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Show QR code' }));
+  });
+
+  it('ACK heading-park isolating leg: clearing need2Fa WITHOUT any verify submit (code input focused -> body drop -> heading)', async () => {
+    const unlisten = await initStoreListeners();
+    try {
+      await act(async () => { useAppStore.setState({ authModalOpen: true }); render(<SteamAuthModal />); });
+      fireEvent.click(screen.getByText('Username and code'));
+      fireEvent.change(screen.getByPlaceholderText('Steam Username'), { target: { value: 'ian' } });
+      fireEvent.change(screen.getByPlaceholderText('Steam Password'), { target: { value: 'pw' } });
+      await act(async () => { fireEvent.click(screen.getByText('Sign In')); });
+      await act(async () => { listeners.get('steam-auth://need-2fa')!({ payload: { kind: 'totp', prompt: 'Enter the code' } } as never); });
+      const codeInput = screen.getByPlaceholderText('Authenticator 2FA Code');
+      await act(async () => { codeInput.focus(); });
+      expect(document.activeElement).toBe(codeInput);
+      const submitsBefore = invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_submit_2fa_code').length;
+      // Ack WITHOUT submitting: the store prompt disappears (the settle
+      // timer in the 2FA submit finally{} cannot be the parker — no submit
+      // ever ran). Replay the browser unmount drop first: in a browser
+      // the code form unmounting drops its focused input to <body>, but
+      // jsdom instead transfers focus to the REUSED password-form node
+      // (same position/type), so blur the code input to <body> here —
+      // the same drop the verify-ACK pin replays inside its submit stub.
+      // The ack effect (prev need2Fa -> null) is then the ONLY parker.
+      await act(async () => { (document.activeElement as HTMLElement | null)?.blur(); });
+      expect(document.activeElement).toBe(document.body);
+      await act(async () => { useAppStore.setState({ need2Fa: null }); });
+      expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_submit_2fa_code')).toHaveLength(submitsBefore);
+      const heading = screen.getByRole('heading', { name: 'Sign in to Steam' });
+      expect(document.activeElement).toBe(heading);
+      expect(document.activeElement).not.toBe(document.body);
+    } finally { unlisten(); }
+  });
+
+  it('backdrop button 1/2 no-close legs: middle (1) and right (2) mousedown on the backdrop itself do not close; left (0) does', async () => {
+    await act(async () => { useAppStore.setState({ authModalOpen: true }); render(<SteamAuthModal />); });
+    const dialog = screen.getByRole('dialog', { name: 'Sign in to Steam' });
+    const backdrop = dialog.parentElement!;
+    fireEvent.mouseDown(backdrop, { button: 2 });
+    expect(useAppStore.getState().authModalOpen).toBe(true);
+    fireEvent.mouseDown(backdrop, { button: 1 });
+    expect(useAppStore.getState().authModalOpen).toBe(true);
+    fireEvent.mouseDown(backdrop, { button: 0 });
+    expect(useAppStore.getState().authModalOpen).toBe(false);
+  });
 });

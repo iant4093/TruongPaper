@@ -16,7 +16,7 @@ import {
   Trash2,
   Monitor as MonitorIcon,
 } from 'lucide-react';
-import { useAppStore } from '../../store/useAppStore';
+import { compareSavedAlbums, useAppStore } from '../../store/useAppStore';
 import { confirmAction, toast } from '../../store/feedback';
 import { parseImportLink } from '../../lib/importLinks';
 import { ALL_DISPLAYS, captionFor, captionOverrides, captionPatch, followDefaultCaptionPatch, hasOwnCaption } from '../../lib/photoCaption';
@@ -356,7 +356,12 @@ export const PhotosApiView: React.FC = () => {
         // removed during this flight) are added from it.
         useAppStore.setState((state) => {
           const have = new Set(state.savedAlbums.map((a) => a.albumSlug));
-          return { savedAlbums: [...state.savedAlbums, ...list.filter((a) => !have.has(a.albumSlug) && !tombstonedAlbumsRef.current.has(a.albumSlug))] };
+          // Merge result in BACKEND order (addedAt, slug code-unit): newly
+          // appended albums must slot into place and existing entries
+          // reorder accordingly, not sit after them until the next reload.
+          const merged = [...state.savedAlbums, ...list.filter((a) => !have.has(a.albumSlug) && !tombstonedAlbumsRef.current.has(a.albumSlug))];
+          merged.sort(compareSavedAlbums);
+          return { savedAlbums: merged };
         });
         setAlbumsLoadState('ready');
       })
@@ -687,8 +692,11 @@ export const PhotosApiView: React.FC = () => {
   return (
     <div ref={photosRootRef}
       onFocusCapture={(event) => {
+        // Only RECORD a keyed control's focus: never null a click-recorded
+        // key when focus lands on an unkeyed element (the away listeners
+        // below still cancel the record on a genuine move during a flight).
         const key = (event.target as HTMLElement).closest?.('[data-settle-key]')?.getAttribute('data-settle-key') ?? null;
-        settleFocusKeyRef.current = key;
+        if (key) settleFocusKeyRef.current = key;
       }}>
       <ViewHeader
         title="Ian Truong Photography"
@@ -707,7 +715,7 @@ export const PhotosApiView: React.FC = () => {
       {photoStatus?.offline && (
         <div role="status" className="offline-notice">
           <span>{OFFLINE_NOTICE}</span>
-          <button type="button" className="button" disabled={photoStatus?.isRefilling || photoActionPending} onClick={() => void runPhotoAction(retryPhotoNow)}>Retry now</button>
+          <button type="button" className="button" data-settle-key="retry-now" disabled={photoStatus?.isRefilling || photoActionPending} onClick={() => { settleFocusKeyRef.current = 'retry-now'; void runPhotoAction(retryPhotoNow); }}>Retry now</button>
         </div>
       )}
 
@@ -717,7 +725,7 @@ export const PhotosApiView: React.FC = () => {
         <div className="card photo-use-here">
           <MonitorIcon size={16} aria-hidden="true" />
           <span>{activeMonitor?.name} is not showing photos.</span>
-          <button type="button" className="button button-primary" disabled={photoActionPending} onClick={useHere}>Use photos here</button>
+          <button type="button" className="button button-primary" data-settle-key="use-photos" disabled={photoActionPending} onClick={() => { settleFocusKeyRef.current = 'use-photos'; useHere(); }}>Use photos here</button>
         </div>
       )}
       {currentPhoto ? (
@@ -737,8 +745,9 @@ export const PhotosApiView: React.FC = () => {
                 type="button"
                 className="button"
                 aria-pressed={currentPhoto.isFavorite}
+                data-settle-key="favorite-current"
                 disabled={photoActionPending}
-                onClick={() => void runPhotoAction(() => setPhotoFavorite(currentPhoto.id, !currentPhoto.isFavorite))}
+                onClick={() => { settleFocusKeyRef.current = 'favorite-current'; void runPhotoAction(() => setPhotoFavorite(currentPhoto.id, !currentPhoto.isFavorite)); }}
               >
                 <Heart size={14} fill={currentPhoto.isFavorite ? 'currentColor' : 'none'} />
                 {currentPhoto.isFavorite ? 'Favorited' : 'Add to favorites'}
@@ -874,9 +883,11 @@ export const PhotosApiView: React.FC = () => {
                     type="button"
                     className="button button-primary"
                     style={{ width: '100%', marginTop: 10, fontSize: 12 }}
+                    data-settle-key={`catalog-add:${album.slug}`}
                     disabled={savedSlugs.has(album.slug) || photoActionPending || photoStatus?.isRefilling}
                     onClick={() => {
                       if (photoStatus?.isRefilling || pendingActionsRef.current > 0) return;
+                      settleFocusKeyRef.current = `catalog-add:${album.slug}`;
                       void runPhotoAction(async () => {
                       const loadDiscarded = albumsLoadInFlightRef.current;
                       albumsSeq.current += 1;
@@ -910,12 +921,13 @@ export const PhotosApiView: React.FC = () => {
           type="text"
           aria-label="Ian Truong Photography album link or slug"
           value={albumInput}
+          data-settle-key="album-input"
           disabled={albumSubmitting || photoActionPending || photoStatus?.isRefilling}
           onChange={(e) => setAlbumInput(e.target.value)}
           placeholder="Paste an album link or slug"
           className="button"
         />
-        <button type="submit" className="button" disabled={albumSubmitting || photoActionPending || photoStatus?.isRefilling}>
+        <button type="submit" className="button" data-settle-key="album-add" disabled={albumSubmitting || photoActionPending || photoStatus?.isRefilling} onClick={() => { settleFocusKeyRef.current = 'album-add'; }}>
           <Plus size={14} /> {albumSubmitting ? 'Adding…' : 'Add'}
         </button>
       </form>
@@ -951,8 +963,8 @@ export const PhotosApiView: React.FC = () => {
                 onClick={() => void openExternal(safeAlbumUrl(album)).catch((err) => toast.error(err, 'Could not open the album page'))}>
                 <ExternalLink size={14} />
               </button>
-              <button type="button" className="button button-quiet" aria-label={`Remove ${album.displayName}`} disabled={photoActionPending || photoStatus?.isRefilling}
-                onClick={() => void removeSavedAlbum(album.albumSlug, album.displayName)}>
+              <button type="button" className="button button-quiet" aria-label={`Remove ${album.displayName}`} data-settle-key={`remove-album:${album.albumSlug}`} disabled={photoActionPending || photoStatus?.isRefilling}
+                onClick={() => { settleFocusKeyRef.current = `remove-album:${album.albumSlug}`; void removeSavedAlbum(album.albumSlug, album.displayName); }}>
                 <Trash2 size={13} /> Remove…
               </button>
             </div>
@@ -972,15 +984,19 @@ export const PhotosApiView: React.FC = () => {
             {favorites.slice(0, favoritesShown).map((photo) => (
               <PhotoTile key={photo.id} photo={photo}>
                 <button type="button" className="button button-primary"
+                  data-settle-key={`favorite-apply:${photo.id}`}
+                  aria-label={`Apply favorite photo ${photoAlbumName(photo)} (${photo.id})`}
                   disabled={!activeMonitorId || photoActionPending || currentPhoto?.id === photo.id}
                   onClick={() => {
+                    settleFocusKeyRef.current = `favorite-apply:${photo.id}`;
                     if (activeMonitorId) void runPhotoAction(() => applyFavoritePhoto(activeMonitorId, photo.id));
                   }}>
                   {currentPhoto?.id === photo.id ? 'Current' : 'Apply'}
                 </button>
                 <button type="button" className="icon-button" disabled={photoActionPending}
-                  aria-label={`Remove ${photoAlbumName(photo)} from favorites`}
-                  onClick={() => void runPhotoAction(() => setPhotoFavorite(photo.id, false))}>
+                  data-settle-key={`favorite-remove:${photo.id}`}
+                  aria-label={`Remove ${photoAlbumName(photo)} (${photo.id}) from favorites`}
+                  onClick={() => { settleFocusKeyRef.current = `favorite-remove:${photo.id}`; void runPhotoAction(() => setPhotoFavorite(photo.id, false)); }}>
                   <Heart size={14} fill="currentColor" />
                 </button>
               </PhotoTile>
@@ -1192,7 +1208,7 @@ export const PhotosApiView: React.FC = () => {
           })}}>
             <RefreshCw size={14} /> {photoStatus?.isRefilling ? 'Downloading…' : 'Get new photos'}
           </button>
-          <button type="button" className="button" disabled={storageLoading || photoStatus?.isRefilling || photoActionPending} onClick={() => void clearCache()}>
+          <button type="button" className="button" data-settle-key="clear-cache" disabled={storageLoading || photoStatus?.isRefilling || photoActionPending} onClick={() => { settleFocusKeyRef.current = 'clear-cache'; void clearCache(); }}>
             <Trash2 size={14} /> Clear cache
           </button>
           <button type="button" className="button" disabled={photoStatus?.isRefilling || photoActionPending} onClick={() => void runPhotoAction(() => resetPhotoHistory(), 'History cleared — photos you have seen can show again. Hidden photos stay hidden.')}>

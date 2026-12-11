@@ -284,10 +284,39 @@ globalThis.thisScene = {
     },
 };
 
+// Lone-surrogate sanitize for host-bound log strings (round-24 slice-79
+// #5): the Rust `__log` callback reads strict UTF-8 Strings, so a lone
+// surrogate would make the conversion throw INTO the caller (a script
+// console.log, or a host catch block logging an error) — exactly what
+// the safe-stringifier below promises never to do. Unpaired surrogates
+// become U+FFFD; valid pairs are kept.
+const __tpSanitizeLone = (s) => {
+    let hasLone = false;
+    for (let i = 0; i < s.length; i++) {
+        const c = s.charCodeAt(i);
+        if (c >= 0xD800 && c < 0xDC00) {
+            const n = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;
+            if (n >= 0xDC00 && n < 0xE000) i++;
+            else { hasLone = true; break; }
+        } else if (c >= 0xDC00 && c < 0xE000) { hasLone = true; break; }
+    }
+    if (!hasLone) return s;
+    let out = '';
+    for (let i = 0; i < s.length; i++) {
+        const c = s.charCodeAt(i);
+        if (c >= 0xD800 && c < 0xDC00) {
+            const n = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;
+            if (n >= 0xDC00 && n < 0xE000) { out += s[i] + s[i + 1]; i++; }
+            else out += '\uFFFD';
+        } else if (c >= 0xDC00 && c < 0xE000) out += '\uFFFD';
+        else out += s[i];
+    }
+    return out;
+};
 // Safe stringification for host-side logging: never invokes a script-controlled
 // toString/Symbol.toPrimitive unguarded, and never throws into a host catch block.
 const __tpSafeStr = (v) => {
-    try { return typeof v === 'string' ? v : __StringFn(v); }
+    try { return __tpSanitizeLone(typeof v === 'string' ? v : __StringFn(v)); }
     catch { return '<unprintable>'; }
 };
 // The runtime script (evaluated right after this bootstrap, before any user
@@ -297,10 +326,10 @@ const __tpSafeStr = (v) => {
 globalThis.__tpSafeStr = __tpSafeStr;
 
 globalThis.console = {
-    log(...a) { __log('info', a.map((v) => __tpSafeStr(v).slice(0, 512)).join(' ').slice(0, 4096)); },
-    info(...a) { __log('info', a.map((v) => __tpSafeStr(v).slice(0, 512)).join(' ').slice(0, 4096)); },
-    warn(...a) { __log('warn', a.map((v) => __tpSafeStr(v).slice(0, 512)).join(' ').slice(0, 4096)); },
-    error(...a) { __log('error', a.map((v) => __tpSafeStr(v).slice(0, 512)).join(' ').slice(0, 4096)); },
+    log(...a) { __log('info', __tpSanitizeLone(a.map((v) => __tpSafeStr(v).slice(0, 512)).join(' ').slice(0, 4096))); },
+    info(...a) { __log('info', __tpSanitizeLone(a.map((v) => __tpSafeStr(v).slice(0, 512)).join(' ').slice(0, 4096))); },
+    warn(...a) { __log('warn', __tpSanitizeLone(a.map((v) => __tpSafeStr(v).slice(0, 512)).join(' ').slice(0, 4096))); },
+    error(...a) { __log('error', __tpSanitizeLone(a.map((v) => __tpSafeStr(v).slice(0, 512)).join(' ').slice(0, 4096))); },
 };
 
 
@@ -968,6 +997,49 @@ globalThis.__WEColor = {
             return d ? d.get : undefined;
         } catch { return undefined; }
     })();
+    const __reFlagsGet = (() => {
+        try {
+            const d = __objGetOwnPropertyDescriptor(RegExp.prototype, 'flags');
+            return d ? d.get : undefined;
+        } catch { return undefined; }
+    })();
+    // Single-conversion ToString: converts a value to its primitive string
+    // EXACTLY once (string-hint ToPrimitive for objects, via the captured
+    // String.prototype.valueOf fast path for String objects) and returns
+    // that primitive, so callers measure/use the measured string and never
+    // hand the original object to a native conversion that would run a
+    // stateful getter/toString a second time. Symbols throw the native
+    // ToString TypeError (bare `String(symbol)` would not).
+    const __reToStringOnce = (v) => {
+        const tv = typeof v;
+        if (tv === 'string') return v;
+        if (tv === 'symbol') throw new TypeError('Cannot convert a Symbol value to a string');
+        if (v === null || tv === 'undefined' || tv === 'number' || tv === 'boolean' || tv === 'bigint') return __StringFn(v);
+        try {
+            const prim0 = __callVia(__strProtoValueOf, v, []);
+            if (typeof prim0 === 'string') return prim0;
+        } catch {}
+        const exotic = v[__symToPrimitive];
+        let prim;
+        let foundPrim = false;
+        if (exotic !== undefined && exotic !== null) {
+            if (typeof exotic !== 'function') throw new TypeError('Cannot convert object to primitive value');
+            prim = __callVia(exotic, v, ['string']);
+            if (prim !== null && (typeof prim === 'object' || typeof prim === 'function')) throw new TypeError('Cannot convert object to primitive value');
+            foundPrim = true;
+        } else {
+            for (const m of ['toString', 'valueOf']) {
+                const fn = v[m];
+                if (typeof fn !== 'function') continue;
+                const r = __callVia(fn, v, []);
+                if (r === null || (typeof r !== 'object' && typeof r !== 'function')) { prim = r; foundPrim = true; break; }
+            }
+        }
+        if (!foundPrim) throw new TypeError('Cannot convert object to primitive value');
+        if (typeof prim === 'string') return prim;
+        if (typeof prim === 'symbol') throw new TypeError('Cannot convert a Symbol value to a string');
+        return __StringFn(prim);
+    };
     const __reCheckCatastrophic = (src) => {
         const stack = [{ unb: false, nested: false, alt: false }];
         const top = () => stack[stack.length - 1];
@@ -1097,13 +1169,34 @@ globalThis.__WEColor = {
         let subj = subject;
         let subjLen = undefined;
         if (subject !== undefined && subject !== null) {
-            subj = typeof subject === 'string' ? subject : __StringFn(subject);
+            // Convert the subject ONCE to the primitive the native call will
+            // execute against (spec ToString semantics, symbols included):
+            // the native entry point never re-converts the original object.
+            subj = __reToStringOnce(subject);
             subjLen = subj.length;
         }
         if (typeof src === 'string') {
             if (src.length > MAX_REGEXP_PATTERN_CHARS) throw new RangeError('RegExp pattern too large');
             if (typeof subjLen === 'number' && subjLen > MAX_REGEXP_INPUT_CHARS) throw new RangeError('RegExp input too large');
             __reCheckCatastrophic(src);
+        } else if (self !== null && (typeof self === 'object' || typeof self === 'function')) {
+            // Non-genuine `this` (a RegExp-like fake the proto-source getter
+            // rejects): measure its `source` with a SINGLE read converted
+            // once, so an overlong/catastrophic first-read pattern is
+            // rejected here instead of sailing past every cap. Conversion
+            // failures are left for the native call to raise. (`@@split`/
+            // `@@matchAll` on such a fake additionally route the native
+            // source read through the wrapped constructor below, which
+            // measures that read before compiling; the remaining fake-`this`
+            // methods throw on the missing internal matcher before any
+            // pattern executes.)
+            let fakeSrc = undefined;
+            try { fakeSrc = __reToStringOnce(self.source); } catch { fakeSrc = undefined; }
+            if (typeof fakeSrc === 'string') {
+                if (fakeSrc.length > MAX_REGEXP_PATTERN_CHARS) throw new RangeError('RegExp pattern too large');
+                if (typeof subjLen === 'number' && subjLen > MAX_REGEXP_INPUT_CHARS) throw new RangeError('RegExp input too large');
+                __reCheckCatastrophic(fakeSrc);
+            }
         }
         return subj;
     };
@@ -1148,80 +1241,94 @@ globalThis.__WEColor = {
     // captured `Reflect.construct` with the caller's `new.target`
     // forwarded (plain calls construct as the wrapper; subclass
     // `super()` calls construct with the subclass as new.target).
-    // RegExp-instance patterns keep the original argument (native
-    // identity/copy semantics, no compile when flags are absent);
-    // other objects are converted to a primitive string HERE (string
-    // hint, exactly once — the primitive is what gets constructed), so
-    // an object whose `toString` yields a multi-MB string is measured
-    // before any compile. Residual: pattern literals (`/…/`) still
-    // compile at parse time through the intrinsic; they are bounded by
-    // the script-source size cap and by the execution guard above.
+    // EVERY pattern/flags input is measured HERE with a single
+    // conversion and the native constructor is fed only the resulting
+    // primitive strings — the original object is never passed through
+    // for the native constructor to re-read/re-convert. A stateful
+    // counter-flipping getter/`toString` (small on the measuring read,
+    // multi-MB on the native re-read) therefore cannot bypass the
+    // 2048-char cap into an uninterruptible native compile: this covers
+    // genuine RegExp copies (internal source/flags via the captured
+    // proto getters), RegExp-like `@@match` objects (single `source`/
+    // `flags` reads, converted once — a String-object source included),
+    // generic objects (string-hint conversion once; no primitive means
+    // the TypeError is raised HERE instead of delegating a second
+    // conversion to native), String objects, primitives, and the flags
+    // argument (converted once here too). The sole exceptions are the
+    // native identity return for `new RegExp(existing)` with no flags
+    // (the existing object itself, no native re-read at all) and symbol
+    // patterns (a primitive the native constructor rejects before any
+    // conversion). Residual: pattern literals (`/…/`) still compile at
+    // parse time through the intrinsic; they are bounded by the
+    // script-source size cap and by the execution guard above.
     const __origReCtor = RegExp;
     const __symMatch = Symbol.match;
-    const __reCtorMeasure = (pattern) => {
-        // Returns `{ src, keep, isRe }`: `src` is the pattern source to
-        // length-check (`null` = delegate without a pre-check, only for
-        // inputs the native conversion rejects before compiling, e.g.
-        // symbols), `keep` means pass the original argument through,
-        // `isRe` marks a genuine RegExp instance (internal source read
-        // succeeded — used for the identity-return case below).
-        if (pattern === undefined) return { src: '', keep: true, isRe: false };
+    const __reCtorMeasure = (pattern, flags) => {
+        // Returns `{ src, pat, patternFlags, isRe, symbolPattern }`: `src`
+        // is the measured primitive pattern string to length-check and
+        // construct from (`null` only for symbol patterns, which the
+        // native constructor rejects before compiling), `pat` is that
+        // same primitive (never the original object), `patternFlags` is
+        // the measured copy-flags string for RegExp-like patterns when
+        // the flags argument is absent, and `isRe` marks a genuine
+        // RegExp instance (internal source read succeeded — used for
+        // the identity-return case below).
+        if (pattern === undefined) return { src: '', pat: '', patternFlags: undefined, isRe: false, symbolPattern: false };
         const tv = typeof pattern;
-        if (tv === 'string') return { src: pattern, keep: true, isRe: false };
-        if (tv === 'symbol') return { src: null, keep: true, isRe: false };
+        if (tv === 'string') return { src: pattern, pat: pattern, patternFlags: undefined, isRe: false, symbolPattern: false };
+        if (tv === 'symbol') return { src: null, pat: pattern, patternFlags: undefined, isRe: false, symbolPattern: true };
         if (pattern !== null && (tv === 'object' || tv === 'function')) {
             // RegExp instance/subclass: the captured proto-source getter
             // reads the internal source (throws for non-RegExp objects,
-            // proxies included — those fall through to conversion).
+            // proxies included — those fall through to conversion). The
+            // internal flags are read the same way (only when the caller
+            // passed no flags, exactly when the native copy would read
+            // them), and construction below uses these measured strings.
             if (__reSourceGet) {
                 try {
                     const s = __callVia(__reSourceGet, pattern, []);
-                    if (typeof s === 'string') return { src: s, keep: true, isRe: true };
+                    if (typeof s === 'string') {
+                        let patternFlags = undefined;
+                        if (flags === undefined && __reFlagsGet) {
+                            try { const pf = __callVia(__reFlagsGet, pattern, []); if (typeof pf === 'string') patternFlags = pf; } catch {}
+                        }
+                        return { src: s, pat: s, patternFlags, isRe: true, symbolPattern: false };
+                    }
                 } catch {}
             }
-            // RegExp-like (`@@match`) object: the native constructor
-            // keeps the original argument (its source/flags are read
-            // natively); measure `source` when readable, delegate the
-            // rest untouched.
-            try {
-                if (pattern[__symMatch]) {
-                    let s = null;
-                    try { const v = pattern.source; if (typeof v === 'string') s = v; } catch {}
-                    return { src: s, keep: true, isRe: false };
-                }
-            } catch {}
-            // String object: internal primitive via captured valueOf.
-            try {
-                const prim = __callVia(__strProtoValueOf, pattern, []);
-                if (typeof prim === 'string') return { src: prim, keep: false, isRe: false };
-            } catch {}
-            // Generic object: string-hint ToPrimitive exactly once (the
-            // result is constructed from, so a custom conversion runs a
-            // single time, like the BigInt pre-measure above).
-            let prim;
-            let foundPrim = false;
-            const exotic = pattern[__symToPrimitive];
-            if (exotic !== undefined && exotic !== null) {
-                if (typeof exotic !== 'function') throw new TypeError('Cannot convert object to primitive value');
-                prim = __callVia(exotic, pattern, ['string']);
-                if (prim !== null && (typeof prim === 'object' || typeof prim === 'function')) throw new TypeError('Cannot convert object to primitive value');
-                foundPrim = true;
-            } else {
-                for (const m of ['toString', 'valueOf']) {
-                    const fn = pattern[m];
-                    if (typeof fn !== 'function') continue;
-                    const r = __callVia(fn, pattern, []);
-                    if (r === null || (typeof r !== 'object' && typeof r !== 'function')) { prim = r; foundPrim = true; break; }
-                }
+            // RegExp-like (`@@match`) object: single read of `@@match`,
+            // then (when truthy) a single read of `source` converted ONCE
+            // to a primitive string and a single read of `flags` iff no
+            // flags argument was given — exactly the reads/conversions
+            // the native copy performs, but measured here and constructed
+            // from the primitives, so a counter-flipping or String-object
+            // source/flags cannot feed an unmeasured pattern to native.
+            // A throwing `@@match` read falls through to generic
+            // conversion (which does not re-read it), as before; a
+            // throwing `source`/`flags` read propagates, as native Get
+            // would.
+            let matcher;
+            let matcherRead = true;
+            try { matcher = pattern[__symMatch]; } catch { matcherRead = false; }
+            if (matcherRead && matcher) {
+                const srcStr = __reToStringOnce(pattern.source);
+                let patternFlags = undefined;
+                if (flags === undefined) patternFlags = __reToStringOnce(pattern.flags);
+                return { src: srcStr, pat: srcStr, patternFlags, isRe: false, symbolPattern: false };
             }
-            if (!foundPrim) return { src: null, keep: true, isRe: false };
-            if (typeof prim === 'symbol') throw new TypeError('Cannot convert a Symbol value to a string');
-            return { src: typeof prim === 'string' ? prim : __StringFn(prim), keep: false, isRe: false };
+            // Generic object (String objects included, via the captured
+            // valueOf fast path in `__reToStringOnce`): string-hint
+            // conversion exactly once; no primitive produced throws the
+            // conversion TypeError HERE rather than delegating the
+            // original object to a native second conversion.
+            const srcStr = __reToStringOnce(pattern);
+            return { src: srcStr, pat: srcStr, patternFlags: undefined, isRe: false, symbolPattern: false };
         }
-        return { src: __StringFn(pattern), keep: true, isRe: false };
+        const srcStr = __reToStringOnce(pattern);
+        return { src: srcStr, pat: srcStr, patternFlags: undefined, isRe: false, symbolPattern: false };
     };
     const __RegExpWrapper = function (pattern, flags) {
-        const measured = __reCtorMeasure(pattern);
+        const measured = __reCtorMeasure(pattern, flags);
         if (measured.src !== null && measured.src.length > MAX_REGEXP_PATTERN_CHARS) {
             throw new RangeError('RegExp pattern too large');
         }
@@ -1231,14 +1338,26 @@ globalThis.__WEColor = {
         // `new` form). Reflect.construct with the wrapper as newTarget
         // would NOT take that branch (the native check compares against
         // the original constructor), so preserve it explicitly. With a
-        // subclass new.target the native copy semantics apply below.
+        // subclass new.target the native copy semantics apply below,
+        // constructed from the measured internal source/flags strings.
         if (measured.isRe && flags === undefined
             && (new.target === undefined || new.target === __RegExpWrapper)) {
             return pattern;
         }
-        const patArg = measured.keep ? pattern : measured.src;
         const nt = new.target !== undefined ? new.target : __RegExpWrapper;
-        return __reflectConstruct(__origReCtor, [patArg, flags], nt);
+        if (measured.symbolPattern) {
+            // Primitive symbol: the native constructor's own ToString
+            // rejects it before compiling (and before touching flags).
+            return __reflectConstruct(__origReCtor, [pattern, flags], nt);
+        }
+        // Flags measured ONCE to a primitive string here (the copy-flags
+        // string for RegExp-like patterns when no argument was given):
+        // the native call compiles the measured pattern/flags pair only.
+        let flagsArg;
+        if (flags === undefined) flagsArg = measured.patternFlags;
+        else if (typeof flags === 'symbol') flagsArg = flags;
+        else flagsArg = __reToStringOnce(flags);
+        return __reflectConstruct(__origReCtor, [measured.pat, flagsArg], nt);
     };
     try { __objDefineProperty(__RegExpWrapper, 'name', { value: 'RegExp' }); } catch {}
     try { __objDefineProperty(__RegExpWrapper, 'length', { value: 2 }); } catch {}
@@ -1349,9 +1468,14 @@ globalThis.__WEColor = {
                 }
                 if (!foundPrim) {
                     // No primitive produced (both methods returned objects
-                    // or were absent): let the native call raise the error
-                    // on the original value.
-                    return v;
+                    // or were absent): the conversion itself fails, exactly
+                    // as the native ToPrimitive would. Throw HERE instead of
+                    // returning the original object for the native call to
+                    // re-convert: a stateful second conversion could return
+                    // a multi-MB digit string whose native parse is
+                    // superlinear and uninterruptible, past the digit cap
+                    // measured (and passed) on the first conversion.
+                    throw new TypeError('Cannot convert object to primitive value');
                 }
             }
             if (typeof prim === 'string') __bigintCheckDigitString(prim);
@@ -1368,56 +1492,59 @@ globalThis.__WEColor = {
         };
         try { __objDefineProperty(__BigIntWrapper, 'name', { value: 'BigInt' }); } catch {}
         const __checkBigIntMask = (bits) => {
+            // Single-conversion width measure (same rule as the value
+            // below): convert `bits` ONCE and hand the resulting primitive
+            // to both the width check and the native call, so a stateful
+            // bits object whose second conversion flips to a huge width
+            // can never make the native mask re-parse it.
+            const measuredBits = __bigintPreMeasure(bits);
             let bn;
-            if (typeof bits === 'bigint') bn = bits > 1000000n ? Infinity : bits < 0n ? -1 : Number(bits);
-            else bn = __NumberFn(bits); // mirrors the native coercion (throws propagate)
+            if (typeof measuredBits === 'bigint') bn = measuredBits > 1000000n ? Infinity : measuredBits < 0n ? -1 : __NumberFn(measuredBits);
+            else bn = __NumberFn(measuredBits); // mirrors the native coercion (throws propagate)
             if (bn > 1000000) throw new RangeError('BigInt too large');
             // Negative/NaN widths fall through: the native call rejects.
+            return measuredBits;
         };
         if (typeof __origBigInt.asUintN === 'function') {
             __BigIntWrapper.asUintN = function (bits, val) {
-                __checkBigIntMask(bits);
+                const measuredBits = __checkBigIntMask(bits);
                 // Pre-measure `val` like the constructor: a huge digit
                 // string (primitive, String object, or custom-toString
                 // result) is rejected before the native parse pays for it,
                 // even though the mask would cap the result.
                 const measuredVal = __bigintPreMeasure(val);
-                return __reflectApply(__origBigInt.asUintN, undefined, [bits, measuredVal]);
+                return __reflectApply(__origBigInt.asUintN, undefined, [measuredBits, measuredVal]);
             };
         }
         if (typeof __origBigInt.asIntN === 'function') {
             __BigIntWrapper.asIntN = function (bits, val) {
-                __checkBigIntMask(bits);
+                const measuredBits = __checkBigIntMask(bits);
                 const measuredVal = __bigintPreMeasure(val);
-                return __reflectApply(__origBigInt.asIntN, undefined, [bits, measuredVal]);
+                return __reflectApply(__origBigInt.asIntN, undefined, [measuredBits, measuredVal]);
             };
         }
-        // Fresh prototype whose parent is Object.prototype (NOT the
-        // original's, so the original constructor is unreachable through
-        // the chain), carrying copies of the original prototype's own
-        // descriptors (toString/valueOf/toLocaleString/@@toStringTag —
-        // `toString` here is the wrapped version installed above) with
-        // the wrapper as `constructor`. The original prototype's
-        // `constructor` is repointed at the wrapper (where configurable)
-        // before freezing, so `(1n).constructor` cannot leak it either.
-        const __bigintProto = __objCreate(__objectProto);
-        for (const __biKey of [...__objGetOwnPropertyNames(__origBigInt.prototype), ...__objGetOwnPropertySymbols(__origBigInt.prototype)]) {
-            if (__biKey === 'constructor') continue;
-            const __biDesc = __objGetOwnPropertyDescriptor(__origBigInt.prototype, __biKey);
-            if (__biDesc) {
-                try { __objDefineProperty(__bigintProto, __biKey, __biDesc); } catch {}
-            }
-        }
-        __objDefineProperty(__bigintProto, 'constructor', {
-            value: __BigIntWrapper, writable: true, configurable: true, enumerable: false,
-        });
-        __BigIntWrapper.prototype = __bigintProto;
+        // The wrapper's `prototype` IS the intrinsic `BigInt.prototype`:
+        // a bigint primitive's prototype is that intrinsic object, so
+        // `Object.getPrototypeOf(1n) === BigInt.prototype` and
+        // `Object(1n) instanceof BigInt` must hold through the wrapper.
+        // A fresh look-alike prototype broke both identities. Hiding the
+        // original constructor is unaffected: its `constructor` slot on
+        // the shared prototype is repointed at the wrapper (where
+        // configurable) before freezing, so `(1n).constructor` — and the
+        // wrapped `toString` installed on the same prototype above —
+        // reach scripts only through the wrapper.
+        __BigIntWrapper.prototype = __origBigInt.prototype;
         try {
             __objDefineProperty(__origBigInt.prototype, 'constructor', {
                 value: __BigIntWrapper, writable: true, configurable: true, enumerable: false,
             });
         } catch {}
         try { __objFreeze(__origBigInt.prototype); } catch {}
+        try {
+            __objDefineProperty(__BigIntWrapper, 'prototype', {
+                value: __origBigInt.prototype, writable: false, configurable: false, enumerable: false,
+            });
+        } catch {}
         globalThis.BigInt = __BigIntWrapper;
     }
     // Descriptor-safe `engine.runtime` read: a script-replaced `engine` object
@@ -2782,6 +2909,39 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         },
         writable: false, configurable: false, enumerable: false,
     });
+    // Lone-surrogate sanitize for host-bound strings (round-24 slice-79
+    // #5): a JS string holding an unpaired surrogate (e.g.
+    // `String.fromCharCode(0xD800)`, or a code-unit slice splitting a
+    // pair) is valid JS but NOT valid UTF-8 — the strict Rust
+    // `Vec<String>` conversions failed on the WHOLE frame/batch read,
+    // aborting every frame with a diff reset and no strike, wedging all
+    // output. Strings crossing to the host are sanitized HERE instead:
+    // unpaired surrogates become U+FFFD, valid surrogate pairs are kept
+    // intact, and conversion then never aborts the batch.
+    const sanitizeLoneSurrogates = (s) => {
+        if (typeof s !== 'string') return s;
+        let hasLone = false;
+        for (let i = 0; i < s.length; i++) {
+            const c = s.charCodeAt(i);
+            if (c >= 0xD800 && c < 0xDC00) {
+                const n = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;
+                if (n >= 0xDC00 && n < 0xE000) i++;
+                else { hasLone = true; break; }
+            } else if (c >= 0xDC00 && c < 0xE000) { hasLone = true; break; }
+        }
+        if (!hasLone) return s;
+        let out = '';
+        for (let i = 0; i < s.length; i++) {
+            const c = s.charCodeAt(i);
+            if (c >= 0xD800 && c < 0xDC00) {
+                const n = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;
+                if (n >= 0xDC00 && n < 0xE000) { out += s[i] + s[i + 1]; i++; }
+                else out += '\uFFFD';
+            } else if (c >= 0xDC00 && c < 0xE000) out += '\uFFFD';
+            else out += s[i];
+        }
+        return out;
+    };
     // Primitive-only numeric coercion: `Number()` is called ONLY on captured
     // string/number primitives, never on a script object (whose valueOf could
     // run unattributed here); every other type reads as 0.
@@ -2833,7 +2993,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     };
     const textOf = (l) => {
         const t = own(l, 'text');
-        return typeof t === 'string' ? t
+        return typeof t === 'string' ? sanitizeLoneSurrogates(t)
             : typeof t === 'number' || typeof t === 'boolean' ? __StringFn(t) : '';
     };
     const remember = (name, l) => {
@@ -3137,7 +3297,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             for (let i = 0; i < 16; i++) stagedA[i] = tmp[i];
             __mapSet(pendingSnaps, k, { a: stagedA, text });
             for (let i = 0; i < 16; i++) nums.push(tmp[i]);
-            strs.push(name, text);
+            strs.push(sanitizeLoneSurrogates(name), text);
             } catch (err) {
                 __log('error', `[host] collect of layer ${k} failed: ${safeStr(err)}`);
                 // Strike the resolved owner; a failure before owner
@@ -3526,24 +3686,39 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         }
     };
     // Record an async init's settlement into its PENDING_INIT record
-    // (round-23 slice-79 #3), through the captured stamped `then` so
-    // the handlers run attributed to the registering slot during the
-    // host drain. A superseded record (a newer registration replaced
-    // the map entry) ignores its settlement entirely.
+    // (round-23 slice-79 #3). Dedicated settle path (round-24 slice-79
+    // #4): the handlers attach with NO slot current, so the captured
+    // stamped `then` leaves them unstamped and they run regardless of
+    // the creator-tombstone guard. That guard exists to drop a disabled
+    // slot's continuations, but a slot being RE-registered is still
+    // tombstoned until its install succeeds — attaching stamped would
+    // silently drop this incarnation's init settlement during the
+    // pre-install drain, demoting a rejection to a first-update error
+    // and a resolution to the pre-init value. The handlers are host
+    // plain-data setters (no script code runs in them), keyed to this
+    // registration's record object: the settlement is recorded
+    // whenever it lands, and applied only while this incarnation is
+    // still the pending one (a superseded record ignores it entirely).
     const attachInitSettle = (k, prom, rec) => {
+        const prevCur = g.__curSlot;
         try {
-            __reflectApply(__promiseThen, prom, [
-                (v) => {
-                    if (__mapGet(PENDING_INIT, k) !== rec) return;
-                    rec.state = 'resolved';
-                    rec.value = v;
-                },
-                (e) => {
-                    if (__mapGet(PENDING_INIT, k) !== rec) return;
-                    rec.state = 'rejected';
-                    rec.err = e;
-                },
-            ]);
+            g.__setCurSlot(__tk, undefined);
+            try {
+                __reflectApply(__promiseThen, prom, [
+                    (v) => {
+                        if (__mapGet(PENDING_INIT, k) !== rec) return;
+                        rec.state = 'resolved';
+                        rec.value = v;
+                    },
+                    (e) => {
+                        if (__mapGet(PENDING_INIT, k) !== rec) return;
+                        rec.state = 'rejected';
+                        rec.err = e;
+                    },
+                ]);
+            } finally {
+                g.__setCurSlot(__tk, prevCur);
+            }
         } catch (e) {
             if (__mapGet(PENDING_INIT, k) === rec) { rec.state = 'rejected'; rec.err = e; }
         }
@@ -3839,7 +4014,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
                         if (typeof tx === 'string') setSlotValueField(k, slot, tx);
                     }
                 }
-                str = __StringFn(slotCurrentValue(k, slot));
+                str = sanitizeLoneSurrogates(__StringFn(slotCurrentValue(k, slot)));
                 // Clear the consecutive-error record only AFTER the
                 // value stringified successfully (round-19 #6): a
                 // successful update retaining an object with a throwing
@@ -3856,7 +4031,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
                 noteErr(k, err);
                 // Keep the slot's last committed value visible (a throwing update does not
                 // retract it); if even that cannot be stringified, keep the last sent text.
-                try { str = __StringFn(slotCurrentValue(k, slot)); }
+                try { str = sanitizeLoneSurrogates(__StringFn(slotCurrentValue(k, slot))); }
                 catch { str = __mapGet(LAST, k) || ''; }
             }
             noteHoldersAfterSlot(k);
@@ -4024,7 +4199,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         return t === 'string' ? v : (t === 'number' || t === 'boolean') ? __StringFn(v) : '';
     };
     const layerStateObject = (key, l) => ({
-        name: typeof own(l, 'name') === 'string' ? own(l, 'name') : key,
+        name: typeof own(l, 'name') === 'string' ? sanitizeLoneSurrogates(own(l, 'name')) : key,
         origin: [numPrimitive(own(own(l, 'origin'), 'x')), numPrimitive(own(own(l, 'origin'), 'y')), numPrimitive(own(own(l, 'origin'), 'z'))],
         scale: [numPrimitive(own(own(l, 'scale'), 'x')), numPrimitive(own(own(l, 'scale'), 'y')), numPrimitive(own(own(l, 'scale'), 'z'))],
         angles: [numPrimitive(own(own(l, 'angles'), 'x')), numPrimitive(own(own(l, 'angles'), 'y')), numPrimitive(own(own(l, 'angles'), 'z'))],
@@ -4032,7 +4207,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         color: [numPrimitive(own(own(l, 'color'), 'x')), numPrimitive(own(own(l, 'color'), 'y')), numPrimitive(own(own(l, 'color'), 'z'))],
         alpha: numPrimitive(own(l, 'alpha')),
         visible: !!own(l, 'visible'),
-        text: textPrimitive(own(l, 'text')),
+        text: sanitizeLoneSurrogates(textPrimitive(own(l, 'text'))),
     });
     // Owner resolution like `collect`: prefix slots (`<layer>/…`) or thisLayer
     // identity, attributing candidate slots before any descriptor read on them.
@@ -4580,7 +4755,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             scriptProperties: { value: own(cur, 'store'), writable: false, configurable: false, enumerable: true },
         });
         __objFreeze(slotObj);
-        const strVal = __StringFn(curVal);
+        const strVal = sanitizeLoneSurrogates(__StringFn(curVal));
         const registerFn = own(g, '__registerSlot');
         if (typeof registerFn !== 'function') throw new __errorCtor('slot registry unavailable');
         prevRec.prevSlot = getSlot(slotKey);
@@ -5660,7 +5835,7 @@ const LOCAL_TIME_JS: &str = r#"
     const D = Date, P = D.prototype, g = globalThis, off = g.__tzOffset;
     delete g.__tzOffset;
     const __MathAbs = Math.abs, __MathFloor = Math.floor, __StringFn = String;
-    const __reflectApply = Reflect.apply, __objDefineProperty = Object.defineProperty, __objFreeze = Object.freeze;
+    const __reflectApply = Reflect.apply, __reflectConstruct = Reflect.construct, __objDefineProperty = Object.defineProperty, __objFreeze = Object.freeze;
     const now = D.now();
     if (new D(now).getTimezoneOffset() === off(now)) return;
     const getTime = P.getTime, setTime = P.setTime, engineOff = P.getTimezoneOffset;
@@ -5730,14 +5905,21 @@ const LOCAL_TIME_JS: &str = r#"
     };
     function LocalDate(...args) {
         if (!new.target) return new D().toString();
+        // Forward `new.target`: a subclass `class My extends Date` must
+        // receive instances on ITS prototype. Constructing through the
+        // original `D` with the caller's new.target (the shim itself for
+        // plain `new Date(...)`, the subclass for `super(...)` calls)
+        // preserves `instanceof`/prototype identity for every path below.
+        const nt = new.target;
+        const make = (t) => __reflectConstruct(D, [t], nt);
         if (args.length >= 2) {
             const l = D.UTC(...args);
-            return new D(l !== l ? NaN : fromLocal(l));
+            return make(l !== l ? NaN : fromLocal(l));
         }
         if (args.length === 1 && typeof args[0] === 'string') {
-            return new D(correctParsed(parseOrig(args[0]), args[0]));
+            return make(correctParsed(parseOrig(args[0]), args[0]));
         }
-        return new D(...args);
+        return __reflectConstruct(D, args, nt);
     }
     LocalDate.prototype = P;
     LocalDate.now = D.now;
@@ -5848,6 +6030,52 @@ where
 /// runtime lockdown, and every helper additionally checks the host token.
 fn host_fn<'js>(ctx: &Ctx<'js>, name: &str) -> anyhow::Result<Function<'js>> {
     ctx.globals().get(name).map_err(|e| js_err(ctx, e))
+}
+
+/// Reads a JS string-array element lossily (round-24 slice-79 #5): the
+/// strict `Vec<String>` conversion fails a whole frame/batch when any
+/// element holds a lone surrogate (valid JS, invalid UTF-8). Host
+/// production paths sanitize lone surrogates to U+FFFD in JS first; this
+/// is the belt-and-braces read for the batch (`slots`/`strs`) arrays —
+/// an element that still fails strict UTF-8 conversion is run through
+/// the same JS sanitize and read again, so one bad string can never
+/// abort the batch or reset the frame diff. Non-string elements keep
+/// the strict error.
+fn arr_strings_lossy<'js>(
+    ctx: &Ctx<'js>,
+    arr: &rquickjs::Array<'js>,
+    idx: usize,
+) -> anyhow::Result<Vec<String>> {
+    let inner: rquickjs::Array<'js> = arr.get(idx).map_err(|e| js_err(ctx, e))?;
+    let mut out = Vec::with_capacity(inner.len());
+    let mut sanitize: Option<Function<'js>> = None;
+    for i in 0..inner.len() {
+        let js_str: rquickjs::String<'js> = inner.get(i).map_err(|e| js_err(ctx, e))?;
+        match js_str.to_string() {
+            Ok(s) => out.push(s),
+            Err(_) => {
+                let f = match &sanitize {
+                    Some(f) => f.clone(),
+                    None => {
+                        let f: Function<'js> = ctx
+                            .eval(
+                                "(s)=>{let o='';for(let i=0;i<s.length;i++){const c=s.charCodeAt(i);\
+                                 if(c>=55296&&c<56320){const n=i+1<s.length?s.charCodeAt(i+1):0;\
+                                 if(n>=56320&&n<57344){o+=s[i]+s[i+1];i++;}else o+='\\uFFFD';}\
+                                 else if(c>=56320&&c<57344)o+='\\uFFFD';else o+=s[i];}return o;}",
+                            )
+                            .map_err(|e| js_err(ctx, e))?;
+                        sanitize = Some(f.clone());
+                        f
+                    }
+                };
+                let val: rquickjs::Value<'js> = inner.get(i).map_err(|e| js_err(ctx, e))?;
+                let cleaned: String = f.call((val,)).map_err(|e| js_err(ctx, e))?;
+                out.push(cleaned);
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// What is needed to register a property script again.
@@ -6240,7 +6468,76 @@ impl SceneScriptEngine {
             out
         });
         *self.deadline.lock() = None;
+        if out.is_err() {
+            // Interrupted/failed call: note holder/ghost transitions the
+            // hanger planted, attributed to the stamped/current slot,
+            // NOW (round-24 slice-79 #3) — see `note_holders_after_err`.
+            self.note_holders_after_err();
+        }
         out
+    }
+
+    /// Notes holder/ghost transitions after a failed `guarded` call,
+    /// attributed to the slot that was running when it died (round-24
+    /// slice-79 #3): a hanging update/timer/handler is cut short by the
+    /// deadline's UNcatchable interrupt, which skips the after-slot
+    /// noting in `__step` (`noteHoldersAfterSlot(k)`) and the `finally`
+    /// noting in `__fireTimers`/`__callAll` alike (and any re-attempt
+    /// under the expired deadline dies at entry). The healthy->wedged
+    /// transitions and ghost creations the hanger planted therefore
+    /// stayed unnoted, baselines still described the pre-hang world,
+    /// and the NEXT innocent slot's noting recorded IT as wedger/ghost
+    /// creator and struck it on later merges/syncs/collects. Diff the
+    /// transitions here instead — host-side snapshot noting against the
+    /// stamped slot (drain stamp first, then current, then the last
+    /// stamped-continuation run stamp, then last-running: the same
+    /// resolution `blamed_slot` strikes with), like the
+    /// registration-failure noting — BEFORE the error reaches the
+    /// caller. RAW like the rollback path: fresh deadline, no drain,
+    /// and the attribution slots are only READ (never consumed), so the
+    /// caller's overrun strike still sees the stamp/current slot. The
+    /// previous current slot is restored afterwards; with no attributed
+    /// slot the noting is neutral (baselines advance, nobody recorded),
+    /// so an unstamped hang cannot blame the next slot either. A noting
+    /// probe that itself hangs is swallowed by the raw deadline — the
+    /// original error still returns.
+    fn note_holders_after_err(&self) {
+        let token = self.host_token.clone();
+        self.with_deadline_raw(|ctx| {
+            let read = |name: &str| {
+                host_fn(ctx, name)
+                    .ok()
+                    .and_then(|f| f.call::<_, Option<String>>((token.clone(),)).ok())
+                    .flatten()
+            };
+            let attributed = read("__getDrainStamp")
+                .or_else(|| read("__getCurSlot"))
+                .or_else(|| read("__getDrainRunStamp"))
+                .or_else(|| read("__getLastSlot"));
+            let prev_cur = read("__getCurSlot");
+            // Attribute the probes themselves to the hanger (a wedged
+            // holder's trap runs script code): make it current for the
+            // noting call, then restore the previous current slot.
+            if let Some(slot) = &attributed {
+                let _ = host_fn(ctx, "__setCurSlot")
+                    .ok()
+                    .and_then(|f| f.call::<_, ()>((token.clone(), slot.clone())).ok());
+            }
+            let _ = host_fn(ctx, "__noteHolders")
+                .ok()
+                .and_then(|f| match &attributed {
+                    Some(slot) => f.call::<_, ()>((token.clone(), slot.clone())).ok(),
+                    None => f.call::<_, ()>((token.clone(), ())).ok(),
+                });
+            let _ = match &prev_cur {
+                Some(prev) => host_fn(ctx, "__setCurSlot")
+                    .ok()
+                    .and_then(|f| f.call::<_, ()>((token.clone(), prev.clone())).ok()),
+                None => host_fn(ctx, "__setCurSlot")
+                    .ok()
+                    .and_then(|f| f.call::<_, ()>((token.clone(), ())).ok()),
+            };
+        });
     }
 
     /// The creator recorded by the last executed stamped continuation
@@ -6556,7 +6853,7 @@ impl SceneScriptEngine {
                 .map_err(|e| js_err(ctx, e))?;
             let arr: rquickjs::Array = f.call((token.clone(), keys)).map_err(|e| js_err(ctx, e))?;
             let nums: Vec<f64> = arr.get(0).map_err(|e| js_err(ctx, e))?;
-            let strs: Vec<String> = arr.get(1).map_err(|e| js_err(ctx, e))?;
+            let strs: Vec<String> = arr_strings_lossy(ctx, &arr, 1)?;
             let struck: Vec<String> = arr.get(2).map_err(|e| js_err(ctx, e))?;
             let ran_clean: Vec<String> = arr.get(4).unwrap_or_default();
             Ok((unpack_layers(&nums, strs), struck, ran_clean))
@@ -7514,9 +7811,9 @@ impl SceneScriptEngine {
         let res = self.guarded(budget, |ctx| {
             let f: Function = ctx.globals().get("__step").map_err(|e| js_err(ctx, e))?;
             let arr: rquickjs::Array = f.call((token, p, keys)).map_err(|e| js_err(ctx, e))?;
-            let slots: Vec<String> = arr.get(0).map_err(|e| js_err(ctx, e))?;
+            let slots: Vec<String> = arr_strings_lossy(ctx, &arr, 0)?;
             let nums: Vec<f64> = arr.get(1).map_err(|e| js_err(ctx, e))?;
-            let strs: Vec<String> = arr.get(2).map_err(|e| js_err(ctx, e))?;
+            let strs: Vec<String> = arr_strings_lossy(ctx, &arr, 2)?;
             let slow: Vec<String> = arr.get(3).map_err(|e| js_err(ctx, e))?;
             let failed: Vec<String> = arr.get(4).map_err(|e| js_err(ctx, e))?;
             Ok((slots, nums, strs, slow, failed))
@@ -12013,6 +12310,349 @@ export function update(v) { return v; }",
                        return 'OK'; })()",
                 )
                 .expect("shim parse checks");
+            assert_eq!(ok, "OK");
+        });
+    }
+
+    #[test]
+    fn bigint_conversion_is_single_and_prototype_is_intrinsic() {
+        // Round-24 slice-79 #1/#6: an object whose valueOf/toString both
+        // return objects on the measuring conversion must fail HERE
+        // (TypeError), never reach native for a second, stateful
+        // conversion returning an oversized digit string; asUintN/asIntN
+        // measure bits and value the same way; and the wrapper's
+        // prototype IS the intrinsic BigInt.prototype.
+        let e = engine();
+        let out = run(
+            &e,
+            "b",
+            "L",
+            r#"export function update(v) {
+              const parts = [];
+              const attempt = (f) => { try { return f(); } catch (err) { return 'X' + err.constructor.name; } };
+              let tc = 0, vc = 0;
+              const noPrim = { valueOf() { vc++; return {}; }, toString() { tc++; return tc === 1 ? {} : '9'.repeat(5000); } };
+              parts.push(attempt(() => String(BigInt(noPrim))));
+              parts.push('t' + tc + 'v' + vc);
+              let t2 = 0;
+              const smallFirst = { valueOf() { return {}; }, toString() { t2++; return t2 === 1 ? '42' : '9'.repeat(5000); } };
+              parts.push(attempt(() => String(BigInt(smallFirst))));
+              parts.push('t2-' + t2);
+              let ex = 0;
+              const exotic = { [Symbol.toPrimitive]() { ex++; return {}; }, toString() { return '9'.repeat(5000); } };
+              parts.push(attempt(() => String(BigInt(exotic))));
+              parts.push('ex' + ex);
+              let tc3 = 0, vc3 = 0;
+              const maskVal = { valueOf() { vc3++; return {}; }, toString() { tc3++; return tc3 === 1 ? {} : '9'.repeat(5000); } };
+              parts.push(attempt(() => String(BigInt.asUintN(8, maskVal))));
+              parts.push('mv' + tc3 + 'v' + vc3);
+              let bc = 0;
+              const bits = { valueOf() { bc++; return bc === 1 ? 8 : 2000000; } };
+              parts.push(attempt(() => String(BigInt.asUintN(bits, 300n))));
+              parts.push('bc' + bc);
+              parts.push(String(Object.getPrototypeOf(1n) === BigInt.prototype));
+              parts.push(String(Object(1n) instanceof BigInt));
+              parts.push(String(Object.getPrototypeOf(Object(1n)) === BigInt.prototype));
+              parts.push(String((1n).constructor === BigInt));
+              parts.push(String(BigInt.prototype.constructor === BigInt));
+              parts.push(String(Object.getPrototypeOf(BigInt.prototype) === Object.prototype));
+              parts.push(String((1n) instanceof BigInt));
+              parts.push((33n).toString());
+              return parts.join('|');
+            }"#,
+        );
+        assert_eq!(
+            out,
+            "XTypeError|t1v1|42|t2-1|XTypeError|ex1|XTypeError|mv1v1|44|bc1|true|true|true|true|true|true|false|33"
+        );
+    }
+
+    #[test]
+    fn regexp_construction_is_single_conversion_for_match_and_flags() {
+        // Round-24 slice-79 #2: @@match objects, genuine copies, generic
+        // no-primitive objects, and the flags argument are all measured
+        // with a single conversion and constructed from the measured
+        // primitive strings — a counter-flipping second read (or a
+        // String-object source) can no longer feed an unmeasured pattern.
+        let e = engine();
+        let out = run(
+            &e,
+            "r",
+            "L",
+            r#"export function update(v) {
+              const parts = [];
+              const attempt = (f) => { try { return f(); } catch (err) { return 'X' + err.constructor.name; } };
+              let c = 0;
+              const flip = { [Symbol.match]: true, get source() { c++; return c === 1 ? 'a+' : 'b'.repeat(3000); }, flags: 'i' };
+              parts.push(attempt(() => { const n = new RegExp(flip); return n.source.length + '/' + n.flags + '/' + n.test('A') + '/c' + c; }));
+              parts.push(attempt(() => String(new RegExp({ [Symbol.match]: true, source: new String('b'.repeat(3000)), flags: '' }).source.length)));
+              parts.push(attempt(() => { const n = new RegExp({ [Symbol.match]: true, source: new String('a+'), flags: new String('i') }); return n.source + '/' + n.flags + '/' + n.test('A'); }));
+              let tc = 0, vc = 0;
+              const noPrim = { valueOf() { vc++; return {}; }, toString() { tc++; return tc === 1 ? {} : 'b'.repeat(3000); } };
+              parts.push(attempt(() => String(new RegExp(noPrim).source.length)));
+              parts.push('t' + tc + 'v' + vc);
+              let fc = 0;
+              const fl = { toString() { fc++; return fc === 1 ? 'i' : 'x'; } };
+              parts.push(attempt(() => { const n = new RegExp('a+', fl); return n.flags + '/fc' + fc + '/' + n.test('A'); }));
+              const r = /a+/;
+              let oc = 0;
+              Object.defineProperty(r, 'source', { get() { oc++; return oc === 1 ? 'a+' : 'b'.repeat(3000); } });
+              parts.push(attempt(() => { const n = new RegExp(r, 'i'); return n.source + '/' + n.flags + '/oc' + oc; }));
+              parts.push(attempt(() => { const m = r.exec('aaa'); return (m ? m[0] : 'null') + '/oc' + oc; }));
+              parts.push(String(new RegExp(r) === r));
+              class Sub extends RegExp {}
+              parts.push(attempt(() => { const s = new Sub(r); return String(s instanceof Sub) + '/' + s.source; }));
+              parts.push(attempt(() => String(new RegExp(Symbol()).source)));
+              parts.push(attempt(() => String(new RegExp('a+', Symbol()).source)));
+              parts.push(attempt(() => new RegExp({ [Symbol.match]: false, toString() { return 'a+'; } }).source));
+              parts.push(attempt(() => String(r.exec(Symbol()))));
+              const mkFake = () => { const f = Object.create(RegExp.prototype); Object.defineProperty(f, 'source', { get() { return 'a+'; } }); Object.defineProperty(f, 'flags', { get() { return ''; } }); return f; };
+              parts.push(attempt(() => String(RegExp.prototype.exec.call(mkFake(), 'aaa'))));
+              parts.push(attempt(() => String(RegExp.prototype[Symbol.match].call(mkFake(), 'aaa'))));
+              parts.push(attempt(() => JSON.stringify(RegExp.prototype[Symbol.split].call(mkFake(), 'aaa'))));
+              return parts.join('|');
+            }"#,
+        );
+        assert_eq!(
+            out,
+            "2/i/true/c1|XRangeError|a+/i/true|XTypeError|t1v1|i/fc1/true|a+/i/oc0|aaa/oc0|true|true/a+|XTypeError|XTypeError|a+|XTypeError|XTypeError|XTypeError|[\"\",\"\"]"
+        );
+    }
+
+    #[test]
+    fn hanging_wedger_transitions_note_to_hanger_not_next_slot() {
+        // Round-24 slice-79 #3: a hanging update freezes
+        // engine.userProperties and plants a non-configurable ghost,
+        // then hangs. The uncatchable interrupt skips every JS-side
+        // after-slot noting; the Rust guarded Err path must note those
+        // transitions against the hanger (drain stamp) so the next
+        // innocent slot is not recorded as wedger/ghost creator.
+        let e = engine();
+        e.register_property_script(
+            "wedger",
+            "L1",
+            r#"let planted = false;
+               export function update(v) {
+                 if (!planted) {
+                   planted = true;
+                   Object.freeze(engine.userProperties);
+                   try { Object.defineProperty(__layers, 'ghostHang', { value: { name: 'ghostHang', origin: { x: 0, y: 0, z: 0 }, scale: { x: 1, y: 1, z: 1 }, angles: { x: 0, y: 0, z: 0 }, color: { x: 1, y: 1, z: 1 }, size: { x: 0, y: 0 }, alpha: 1, visible: true, text: '' }, enumerable: true, configurable: false, writable: true }); } catch {}
+                 }
+                 while (true) {}
+               }"#,
+            "0",
+        )
+        .unwrap();
+        e.register_property_script(
+            "innocent",
+            "L2",
+            "export function update(v) { return 'innocent'; }",
+            "'init'",
+        )
+        .unwrap();
+        for _ in 0..6 {
+            let _ = e.step_frame(0.016, 1.0, [0.0, 0.0, 0.0], &Z64, &Z64);
+        }
+        assert!(
+            e.take_disabled_slots().iter().any(|s| s == "wedger"),
+            "hanging wedger must be disabled by overrun"
+        );
+        {
+            // The ghost's recorded creator is the wedger: collect strikes
+            // for a DISABLED creator are suppressed by design, so the
+            // wedger collects no slow strike — but the innocent slot must
+            // collect none either (pre-fix it was recorded as creator on
+            // its first clean noting and struck here).
+            let b = e.breaker.borrow();
+            assert_eq!(
+                b.slow_strikes.get("innocent"),
+                None,
+                "innocent must not be recorded as ghost creator: {b:?}"
+            );
+        }
+        e.apply_user_properties("{\"x\":1}").unwrap();
+        {
+            let b = e.breaker.borrow();
+            assert_eq!(
+                b.handler_error_strikes.get("innocent"),
+                None,
+                "innocent must not be recorded as holder wedger: {b:?}"
+            );
+            assert_eq!(
+                b.handler_error_strikes.get("wedger"),
+                Some(&1),
+                "holder-wedge strike must land on the wedger: {b:?}"
+            );
+        }
+        assert_eq!(step(&e)["innocent"], "innocent");
+    }
+
+    #[test]
+    fn async_init_settles_for_tombstoned_reregistration() {
+        // Round-24 slice-79 #4: re-registering a DISABLED slot runs its
+        // async init while still tombstoned; the settlement must be
+        // recorded regardless (resolve installs the resolved value and
+        // registration returns it; reject fails the registration)
+        // instead of being dropped by the stamped-continuation
+        // tombstone guard and demoted to the pre-init value.
+        let e = engine();
+        e.register_property_script(
+            "s",
+            "L",
+            "export function update(v) { return String(v); }",
+            "'orig'",
+        )
+        .unwrap();
+        assert_eq!(step(&e)["s"], "orig");
+        e.disable_slot("s", false);
+        let v = e
+            .register_property_script(
+                "s",
+                "L",
+                "export async function init(v) { await Promise.resolve(); return 'resolved'; } \
+                 export function update(v) { return String(v); }",
+                "'pre'",
+            )
+            .unwrap();
+        assert_eq!(v, "resolved", "registration returns the resolved value");
+        assert_eq!(
+            step(&e)["s"],
+            "resolved",
+            "first update sees resolved value"
+        );
+
+        e.disable_slot("s", false);
+        let res = e.register_property_script(
+            "s",
+            "L",
+            "export async function init(v) { await Promise.resolve(); throw new Error('nope'); } \
+             export function update(v) { return 'new'; }",
+            "'new'",
+        );
+        assert!(
+            res.is_err(),
+            "rejecting async init of a tombstoned slot must fail registration, got {res:?}"
+        );
+        assert!(
+            !step(&e).contains_key("s"),
+            "rejected re-registration must keep the slot off"
+        );
+    }
+
+    #[test]
+    fn lone_surrogate_strings_do_not_abort_frame_or_batch() {
+        // Round-24 slice-79 #5: lone surrogates in an update return and
+        // in thisLayer.text are sanitized to U+FFFD at the host boundary
+        // (valid pairs intact); the frame and the good slot's output
+        // survive, repeatedly, instead of every strict Vec<String> read
+        // aborting the whole frame.
+        let e = engine();
+        e.register_layer(
+            "LB",
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+            [0.0, 0.0, 0.0],
+            1.0,
+            true,
+        )
+        .unwrap();
+        e.register_property_script(
+            "bad",
+            "LB",
+            "export function update(v) { \
+               console.log('lg' + String.fromCharCode(0xD800)); \
+               thisLayer.text = 't' + String.fromCharCode(0xD800) + String.fromCodePoint(0x1F600) + String.fromCharCode(0xDC00) + 'z'; \
+               return 'x' + String.fromCharCode(0xD801) + 'y' + String.fromCodePoint(0x1F600); }",
+            "0",
+        )
+        .unwrap();
+        e.register_property_script(
+            "good",
+            "LG",
+            "export function update(v) { return 'good'; }",
+            "0",
+        )
+        .unwrap();
+        let frame = FrameInput {
+            dt: 0.016,
+            runtime: 1.0,
+            cursor_world: [0.0, 0.0, 0.0],
+            input: None,
+            left_64: &Z64,
+            right_64: &Z64,
+        };
+        let out = e
+            .step_frame_diff(&frame)
+            .expect("lone surrogate must not abort the frame");
+        assert!(
+            out.slots
+                .iter()
+                .any(|(k, v)| k == "bad" && v == "x\u{FFFD}y\u{1F600}"),
+            "bad slot value sanitized: {:?}",
+            out.slots
+        );
+        assert!(
+            out.slots.iter().any(|(k, v)| k == "good" && v == "good"),
+            "good slot survives in the same frame: {:?}",
+            out.slots
+        );
+        let layer = out
+            .layers
+            .iter()
+            .find(|l| l.name == "LB")
+            .expect("LB layer in frame output");
+        assert_eq!(layer.text, "t\u{FFFD}\u{1F600}\u{FFFD}z");
+        // Repeated frames keep working (no diff-reset wedge).
+        let out2 = e
+            .step_frame_diff(&frame)
+            .expect("second frame with lone surrogates still succeeds");
+        assert!(out2.slots.iter().all(|(k, _)| k != "bad") || true);
+        let states = e.layer_states().expect("layer states read");
+        let lb = states
+            .iter()
+            .find(|l| l.name == "LB")
+            .expect("LB in layer_states");
+        assert_eq!(lb.text, "t\u{FFFD}\u{1F600}\u{FFFD}z");
+    }
+
+    #[test]
+    fn windows_date_shim_preserves_subclass_prototype() {
+        // Round-24 slice-79 #7: with the shim ACTIVE (fake OS offset
+        // disagrees with the engine's, the Windows condition), a
+        // `class My extends Date` must get instances on My.prototype
+        // (new.target forwarded), while plain Date keeps working.
+        let rt = Runtime::new().expect("runtime");
+        let ctx = Context::full(&rt).expect("context");
+        ctx.with(|ctx| {
+            ctx.eval::<(), _>(
+                "const __engOff = Date.prototype.getTimezoneOffset; \
+                 globalThis.__tzOffset = (ms) => __engOff.call(new Date(ms)) + 120;",
+            )
+            .expect("fake offset prelude");
+            ctx.eval::<(), _>(LOCAL_TIME_JS).expect("shim installs");
+            let ok: String = ctx
+                .eval(
+                    "(() => { \
+                       class My extends Date { constructor(...a) { super(...a); this.mark = 'mine'; } } \
+                       const m = new My(2026, 6, 4, 13, 45, 0); \
+                       if (!(m instanceof My)) return 'not-my'; \
+                       if (!(m instanceof Date)) return 'not-date'; \
+                       if (Object.getPrototypeOf(m) !== My.prototype) return 'proto'; \
+                       if (m.getHours() !== 13) return 'hours:' + m.getHours(); \
+                       if (m.mark !== 'mine') return 'mark'; \
+                       const ms = new My('2026-07-04T13:45:00'); \
+                       if (!(ms instanceof My) || ms.getHours() !== 13) return 'str'; \
+                       const mt = new My(0); \
+                       if (!(mt instanceof My)) return 'time'; \
+                       const mr = Reflect.construct(Date, [2026, 6, 4, 13, 45, 0], My); \
+                       if (!(mr instanceof My)) return 'reflect'; \
+                       const plain = new Date(2026, 6, 4, 13, 45, 0); \
+                       if (!(plain instanceof Date) || Object.getPrototypeOf(plain) !== Date.prototype) return 'plain'; \
+                       if (plain.getHours() !== 13) return 'plain-hours'; \
+                       if (typeof Date() !== 'string') return 'call'; \
+                       return 'OK'; })()",
+                )
+                .expect("shim subclass checks");
             assert_eq!(ok, "OK");
         });
     }

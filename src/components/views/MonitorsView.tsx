@@ -130,9 +130,25 @@ const VolumeSlider: React.FC<{ monitor: MonitorInfo; onError: (message: string) 
     // Spanned displays share one routed runtime (and its volume): update
     // the partner entries in the optimistic cache too, or switching to the
     // partner display shows its stale pre-span volume until a reload lands.
-    const spanned = useAppStore.getState().settings?.multiMonitorMode === 'span';
+    // ONLY the target + its routed partner (the span source, when this
+    // display actually draws via span): the backend persists exactly those
+    // two (monitor_set_volume resolves routed_entry_id), so rewriting every
+    // monitor diverged every other display's optimistic volume from disk.
+    const stateAtChange = useAppStore.getState();
+    let routedPartnerId: string | null = null;
+    if (stateAtChange.settings?.multiMonitorMode === 'span') {
+      const spanSource = stateAtChange.monitors.find((m) => m.isPrimary) ?? stateAtChange.monitors[0];
+      const target = stateAtChange.monitors.find((m) => m.monitorId === monitorId) ?? monitor;
+      if (spanSource && spanSource.monitorId !== monitorId) {
+        const targetItem = currentWallpaperForMonitor(target, stateAtChange.wallpapers, stateAtChange.photoStatus).wallpaper;
+        const pinnedNative = !!targetItem && (targetItem.type === 'video' || targetItem.type === 'web' || targetItem.type === 'application');
+        if (!pinnedNative && isSpanEligibleMonitor(spanSource, stateAtChange.monitors, stateAtChange.wallpapers, stateAtChange.photoStatus)) {
+          routedPartnerId = spanSource.monitorId;
+        }
+      }
+    }
     useAppStore.setState((state) => ({
-      monitors: state.monitors.map((m) => (spanned || m.monitorId === monitorId ? { ...m, volume } : m)),
+      monitors: state.monitors.map((m) => (m.monitorId === monitorId || m.monitorId === routedPartnerId ? { ...m, volume } : m)),
     }));
     wallpaperWrites
       .schedule(key, () => invoke('monitor_set_volume', { monitorId, volume }))
@@ -424,6 +440,8 @@ export const MonitorsView: React.FC = () => {
     // not race it on the same displays from a stale snapshot.
     const seq = ++showsSeq.current;
     let stopSlotTracker: (() => void) | null = null;
+    // Confirm-replay window timers (hoisted for the finally cleanup below).
+    const confirmReplayTimers = new Map<string, ReturnType<typeof setTimeout>>();
     try {
       // Wait ALL picker flights (not only the latest ref): loop until the
       // flight set quiesces, so flights started while waiting are waited too.
@@ -616,39 +634,89 @@ export const MonitorsView: React.FC = () => {
       // counted failed though it landed after the toast, and a
       // dismissed/failed exact park with an empty or unrelated slot
       // counted parked though no prompt remained for it.
-      // In-flight confirm-replay tracking (subscription below): an exact
-      // occupant whose slot cleared to empty/a jump-ahead occupant while
-      // its confirm replay is still running (occupant settled, replay seq
-      // pending — during the store's hash/set_trusted flight the slot is
-      // already cleared and trust may not be recorded yet). Closed when
-      // the NEXT queued display is promoted into the slot (the occupant
-      // settled: dismissed, or its replay finished) — proof is the
-      // occupant/queue identity for THAT display, never trust recorded
-      // (a dismissed park whose wallpaper got trusted later would
-      // otherwise masquerade as still-parked forever).
+      // In-flight confirm-replay tracking (subscription below), keyed BY
+      // MONITOR: an exact occupant whose slot cleared while its confirm
+      // replay is still running (during the store's hash/set_trusted
+      // flight the slot is already cleared and trust may not be recorded
+      // yet) stays pending until the replay LANDS on that monitor or a
+      // bounded timeout settles it — never judged by trust recorded, and
+      // never closed by a bare slot transition. The window ALSO closes
+      // (settled: parked ids purged, counted failed at verify) when an
+      // ALREADY-QUEUED successor is promoted into the slot: dismiss
+      // promotes immediately after clearing to null, and a confirm
+      // promotes queued displays only from its replay FINALly (after the
+      // landing, which closes the window first) — a jump-ahead park that
+      // merely takes the empty slot during the replay is not queued yet
+      // and must not close it. Proof is occupant/queue identity for THAT
+      // display, never trust recorded (a dismissed park whose wallpaper
+      // got trusted later would otherwise masquerade as still-parked).
       const confirmReplayWindows = new Set<string>();
       const dismissedExactIds = new Set<string>();
+      const closeConfirmReplayWindow = (id: string, settled: boolean): void => {
+        const timer = confirmReplayTimers.get(id);
+        if (timer !== undefined) { clearTimeout(timer); confirmReplayTimers.delete(id); }
+        confirmReplayWindows.delete(id);
+        if (settled) {
+          dismissedExactIds.add(id);
+          parkedIds.delete(id);
+          exactParkedIds.delete(id);
+        }
+      };
+      const openConfirmReplayWindow = (id: string): void => {
+        if (confirmReplayWindows.has(id)) return;
+        confirmReplayWindows.add(id);
+        const timer = setTimeout(() => {
+          confirmReplayTimers.delete(id);
+          closeConfirmReplayWindow(id, true);
+        }, 3000);
+        confirmReplayTimers.set(id, timer);
+      };
       let prevSlotForTracker = useAppStore.getState().pendingUntrustedApplication;
       stopSlotTracker = useAppStore.subscribe((state) => {
         const slot = state.pendingUntrustedApplication;
         const prevSlot = prevSlotForTracker;
         prevSlotForTracker = slot;
-        if (!prevSlot || !sourceMatchesSlot(prevSlot)) return;
+        // Landing closes a window: the replay landed on that monitor.
+        for (const id of [...confirmReplayWindows]) {
+          if (matchesExpected(id, activeSource)) closeConfirmReplayWindow(id, false);
+        }
+        if (!prevSlot) {
+          // Promotion FROM null (dismiss clears to null, then promotes the
+          // queue head): closes windows for monitors queued ahead of the
+          // successor. A jump-ahead park (successor not in park order yet)
+          // is a new park taking the empty slot during a replay — it does
+          // not close the replaying monitor's window.
+          if (slot && sourceMatchesSlot(slot)) {
+            const succPos = parkedOrder.indexOf(slot.monitorId);
+            if (succPos >= 0) {
+              for (const id of [...confirmReplayWindows]) {
+                const pos = parkedOrder.indexOf(id);
+                if (pos >= 0 && pos < succPos) closeConfirmReplayWindow(id, true);
+              }
+            }
+          }
+          return;
+        }
+        if (!sourceMatchesSlot(prevSlot)) return;
         const clearedId = prevSlot.monitorId;
         if (slot && slot.monitorId === clearedId && sourceMatchesSlot(slot)) {
-          confirmReplayWindows.delete(clearedId);
+          closeConfirmReplayWindow(clearedId, false);
           return;
         }
         const clearedPos = parkedOrder.indexOf(clearedId);
         if (clearedPos === -1 && !exactParkedIds.has(clearedId)) return;
+        // Direct occupant→already-queued successor: the previous occupant
+        // settled (promotion never happens over a live replay).
         if (slot && slot.monitorId !== clearedId && parkedOrder.indexOf(slot.monitorId) > clearedPos) {
-          dismissedExactIds.add(clearedId);
-          confirmReplayWindows.delete(clearedId);
-          parkedIds.delete(clearedId);
-          exactParkedIds.delete(clearedId);
+          closeConfirmReplayWindow(clearedId, true);
           return;
         }
-        if (!slot || sourceMatchesSlot(slot)) confirmReplayWindows.add(clearedId);
+        // Any other clear — to null (a confirm flight just starting, or a
+        // dismiss with nothing queued behind it), to a jump-ahead occupant
+        // not yet in park order, or to a non-matching prompt: open the
+        // by-monitor window and let landing / queued-successor promotion /
+        // timeout close it.
+        openConfirmReplayWindow(clearedId);
       });
       const exactReplayStillPending = (monitorId: string): boolean => {
         if (dismissedExactIds.has(monitorId)) return false;
@@ -808,6 +876,8 @@ export const MonitorsView: React.FC = () => {
     } catch (err) {
       if (!(err instanceof CancelledError)) toast.error(err, 'Could not show it on every display');
     } finally {
+      for (const timer of confirmReplayTimers.values()) clearTimeout(timer);
+      confirmReplayTimers.clear();
       try { stopSlotTracker?.(); } catch { /* already gone */ }
       setCloning(false);
     }

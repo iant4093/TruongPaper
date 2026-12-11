@@ -3366,13 +3366,51 @@ pub async fn wallpaper_apply_preset(
     preset_id: String,
 ) -> Result<(), String> {
     let fit = default_fit(&state);
+    // Serialize with in-flight applies and property/adjustment writes for this
+    // wallpaper (the `monitor_update_property`/`monitor_update_adjustments`
+    // pattern): committing the preset unlocked and forwarding afterwards let
+    // a concurrent apply install a stale snapshot, or a concurrent write land
+    // between the commit and the forwards, leaving the live wallpaper showing
+    // values the DB no longer holds.
+    let (known_targets, mut _locks) =
+        crate::commands::monitor::lock_wallpaper_write_targets(&state, &wallpaper_id).await;
     let (before, row) = {
         let conn = state.db.lock();
         let before = db::get_wallpaper(&conn, &wallpaper_id)?;
         db::apply_preset(&conn, &wallpaper_id, &preset_id)?;
         (before, db::get_wallpaper(&conn, &wallpaper_id)?)
     };
+    // Re-snapshot after the DB commit, as in the monitor write commands: an
+    // apply that registered during the commit is locked now, before any
+    // forward below, so its install cannot land after the forwards with the
+    // pre-preset snapshot.
+    let (locks, _reacquired) = crate::commands::monitor::lock_new_wallpaper_write_targets(
+        &state,
+        &wallpaper_id,
+        known_targets,
+        _locks,
+    )
+    .await;
+    _locks = locks;
     if let Some(row) = row {
+        // Still-ours recheck (mirroring the monitor write commands' reacquired
+        // guard, applied before *each* forward): the row snapshot taken at
+        // commit time is this apply's generation. If the DB no longer holds
+        // exactly those adjustments+properties (a concurrent preset/write
+        // committed during lock reacquisition or between the forwards), the
+        // newer writer owns the live wallpaper and this stale forward aborts.
+        let preset_snapshot_still_current = |state: &AppState| -> Result<bool, String> {
+            let conn = state.db.lock();
+            Ok(
+                db::get_wallpaper(&conn, &wallpaper_id)?.is_some_and(|current| {
+                    current.adjustments(fit) == row.adjustments(fit)
+                        && current.user_properties() == row.user_properties()
+                }),
+            )
+        };
+        if !preset_snapshot_still_current(&state)? {
+            return Ok(());
+        }
         let transition = IpcTransitionType::from_setting(&state.settings.lock().transition_type);
         // Live wallpapers pick up the preset's adjustments and properties.
         crate::commands::monitor::forward_adjustments(
@@ -3381,6 +3419,9 @@ pub async fn wallpaper_apply_preset(
             &row.adjustments(fit),
             transition,
         );
+        if !preset_snapshot_still_current(&state)? {
+            return Ok(());
+        }
         // A preset stores only the values it overrides; properties it does not mention go back
         // to their defaults. Send every property whose effective value changes, including
         // those, so the wallpaper on screen matches the inspector.

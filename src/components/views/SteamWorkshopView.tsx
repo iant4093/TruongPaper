@@ -135,7 +135,21 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
     const insideCard = (target: EventTarget | null) =>
       target instanceof Element && !!target.closest?.('.download-card');
     const clearIfOutside = (event: Event) => {
-      if (!insideCard(event.target)) { downloadHadFocusRef.current = false; focusedDownloadIdRef.current = null; }
+      if (!insideCard(event.target)) { downloadHadFocusRef.current = false; focusedDownloadIdRef.current = null; return; }
+      // Pointer/wheel RETURN to a card (no focusin may follow: a press on a
+      // non-focusable part, or a wheel back over the card): re-establish the
+      // had-focus/focused-id records and clear that card's stale away entry
+      // (the Library twin's pointerdown-inside return).
+      if (event.type === 'pointerdown' || event.type === 'wheel' || event.type === 'touchmove') {
+        const card = (event.target as Element).closest?.('.download-card');
+        const id = card?.getAttribute('data-workshop-id');
+        if (card && id) {
+          downloadHadFocusRef.current = true;
+          focusedDownloadIdRef.current = id;
+          downloadCardElRef.current.set(id, card);
+          downloadAwayByIdRef.current.delete(id);
+        }
+      }
     };
     const insideCardFor = (id: string, target: EventTarget | null): boolean => {
       if (!(target instanceof Element)) return false;
@@ -145,7 +159,10 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
     };
     const awayIfOutside = (event: Event) => {
       for (const id of downloadInFlightRef.current) {
-        if (!insideCardFor(id, event.target)) downloadAwayByIdRef.current.set(id, true);
+        // An event inside this flight's card is a RETURN: clear its stale
+        // away record instead of leaving it set from an earlier move away.
+        if (insideCardFor(id, event.target)) downloadAwayByIdRef.current.delete(id);
+        else downloadAwayByIdRef.current.set(id, true);
       }
     };
     const onFocusIn = (event: Event) => {
@@ -209,6 +226,25 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
     if (hadFocusAtInitiation !== undefined && !hadFocusAtInitiation) return;
     requestAnimationFrame(() => {
       if (workshopId !== undefined && downloadAwayByIdRef.current.get(workshopId)) return;
+      // Consult the focused-id / other-in-flight records like the settle
+      // effect below: this flight's late recovery must not yank focus to
+      // search out from under ANOTHER download the user is still with
+      // (its own settle owns that recovery). A focused id whose card is
+      // no longer mounted is stale and does not block.
+      if (workshopId !== undefined) {
+        let focusedId = focusedDownloadIdRef.current;
+        if (focusedId && focusedId !== workshopId) {
+          const escaped = focusedId.replace(/["\\]/g, '\\$&');
+          if (!document.querySelector(`.download-card[data-workshop-id="${escaped}"]`)) {
+            focusedDownloadIdRef.current = null;
+            focusedId = null;
+          }
+        }
+        if (focusedId && focusedId !== workshopId) return;
+        for (const other of downloadInFlightRef.current) {
+          if (other !== workshopId && !downloadAwayByIdRef.current.get(other)) return;
+        }
+      }
       if (document.activeElement === document.body) {
         if (recoverRef.current) recoverRef.current();
         else document.querySelector<HTMLInputElement>('[aria-label="Search Workshop library"]')?.focus();
@@ -503,15 +539,26 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
   // reclaim to search once, and CLEAR the stale had-focus either way so a
   // later unrelated transition never pairs with it.
   const prevLoadRetryBlocksRef = useRef('');
+  const prevRetryKindRef = useRef<string | null | undefined>(undefined);
   useEffect(() => {
     const banner = loadFailed && workshopCount > 0;
     const emptyBlock = items.length === 0 && (loaded || loadFailed);
     const key = `${banner ? 1 : 0}:${emptyBlock ? 1 : 0}`;
+    // Which Retry button is actually rendered: the banner's, or the empty
+    // state's (only while workshopCount is 0). The empty BLOCK can persist
+    // across a workshopCount 0→>0 swap (filtered items still empty) while
+    // its Retry unmounts for the banner's — presence of the specific Retry
+    // the focus record belongs to, not just of a block.
+    const retryKind = banner ? 'banner' : (loadFailed && workshopCount === 0 && emptyBlock) ? 'empty' : null;
     const prevKey = prevLoadRetryBlocksRef.current;
+    const prevRetryKind = prevRetryKindRef.current;
     prevLoadRetryBlocksRef.current = key;
-    if (prevKey === key || !prevKey) return;
+    prevRetryKindRef.current = retryKind;
+    if (!prevKey) return;
+    if (prevKey === key && prevRetryKind === retryKind) return;
     const blockGone = (prevKey[0] === '1' && !banner) || (prevKey[2] === '1' && !emptyBlock);
-    if (!blockGone || !loadRetryHadFocusRef.current) return;
+    const retrySwapped = !!prevRetryKind && prevRetryKind !== retryKind;
+    if ((!blockGone && !retrySwapped) || !loadRetryHadFocusRef.current) return;
     loadRetryHadFocusRef.current = false;
     if (active && document.activeElement === document.body) searchRef.current?.focus();
   }, [loadFailed, workshopCount, items.length, loaded, active]);

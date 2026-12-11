@@ -1130,6 +1130,119 @@ describe('<PropertyInspector />', () => {
     expect(second.container.querySelectorAll('input[type="checkbox"]')).toHaveLength(3);
   });
 
+  it('markdown "[a](" flood label (80k): component renders bounded-degraded, no anchors from the flood, dependent judges correctly', async () => {
+    // Round-24 #97 component twin of the unit '[a](' timing leg: the
+    // crafted label floods BOTH the renderer (length-capped to literal
+    // text) and markdownPlainText (aria label for every prop). The
+    // inspector must still render its controls, produce no <a> from the
+    // unterminated link fragments, and judge a dependent of a normal
+    // gate correctly.
+    const floodLabel = '[a]('.repeat(20000);
+    const linkFloodProject = {
+      title: 'LinkFlood', type: 'scene', file: 'scene.json',
+      general: {
+        properties: {
+          big_link: { type: 'bool', text: floodLabel, order: 0, value: true },
+          gate: { type: 'bool', text: 'Gate', order: 1, value: true },
+          dep: { type: 'textinput', text: 'Dependent', order: 2, value: 'x', condition: 'gate.value == true' },
+        },
+      },
+    } as unknown as ProjectJsonSchema;
+    const { container } = renderInspector({ gate: true }, linkFloodProject);
+    expect(container.querySelectorAll('input[type="checkbox"]')).toHaveLength(2);
+    expect(container.querySelector('a')).toBeNull();
+    expect(screen.getByRole('textbox', { name: 'Dependent' })).toBeTruthy();
+    expect(container.textContent).toContain('[a]([a]([a](');
+    cleanup();
+    renderInspector({ gate: false }, linkFloodProject);
+    expect(screen.queryByRole('textbox', { name: 'Dependent' })).toBeNull();
+  });
+
+  it('usershortcut held Space: repeats of the assigning press never re-arm; release is swallowed; a short tap still assigns', async () => {
+    // Round-24 #97: holding Space through an assignment machine-guns
+    // re-arm/overwrite without the held-key guard (assignKeyHeldRef +
+    // the button's repeat/keyup handlers). Sequence: arm, Space assigns
+    // 'space' and records the held key; held repeats dispatched on the
+    // (focused) button are swallowed (preventDefault, no re-arm, no
+    // second write); the release keyup is swallowed too (kills the
+    // native keyup-click that would re-arm); capture stays disarmed.
+    // A subsequent deliberate click + short tap assigns normally.
+    const shortcutProject: ProjectJsonSchema = {
+      title: 'Shortcuts', type: 'scene', file: 'scene.json',
+      general: { properties: { toggle: { type: 'usershortcut', text: 'Toggle Effect', order: 0, value: 'ctrl+alt+t' } } },
+    };
+    const { onPropertyChange } = renderInspector({}, shortcutProject);
+    const toggleButton = screen.getByRole('button', { name: /Assign shortcut for Toggle Effect/ }) as HTMLButtonElement;
+    fireEvent.click(toggleButton);
+    expect(toggleButton.getAttribute('aria-pressed')).toBe('true');
+    toggleButton.focus();
+    await act(async () => { fireEvent.keyDown(document, { key: ' ' }); });
+    expect(onPropertyChange).toHaveBeenCalledTimes(1);
+    expect(onPropertyChange).toHaveBeenCalledWith('toggle', 'space');
+    expect(toggleButton.getAttribute('aria-pressed')).toBe('false');
+    onPropertyChange.mockClear();
+    await act(async () => {});
+    // Held repeats on the focused button: swallowed, no re-arm, no write.
+    for (let i = 0; i < 2; i += 1) {
+      const held = new KeyboardEvent('keydown', { key: ' ', repeat: true, bubbles: true, cancelable: true });
+      await act(async () => { toggleButton.dispatchEvent(held); });
+      expect(held.defaultPrevented).toBe(true);
+    }
+    expect(onPropertyChange).not.toHaveBeenCalled();
+    expect(toggleButton.getAttribute('aria-pressed')).toBe('false');
+    // Release: keyup swallowed (no native re-arm click follows a
+    // prevented keyup), capture remains disarmed.
+    const heldUp = new KeyboardEvent('keyup', { key: ' ', bubbles: true, cancelable: true });
+    await act(async () => { toggleButton.dispatchEvent(heldUp); });
+    expect(heldUp.defaultPrevented).toBe(true);
+    expect(toggleButton.getAttribute('aria-pressed')).toBe('false');
+    expect(onPropertyChange).not.toHaveBeenCalled();
+    // Short tap still works afterwards: click re-arms, a brief 'k' assigns.
+    fireEvent.click(toggleButton);
+    expect(toggleButton.getAttribute('aria-pressed')).toBe('true');
+    await act(async () => { fireEvent.keyDown(document, { key: 'k' }); });
+    expect(onPropertyChange).toHaveBeenCalledWith('toggle', 'k');
+    expect(toggleButton.getAttribute('aria-pressed')).toBe('false');
+  });
+
+  it('usershortcut STALE held-ref: a missed keyup must not eat the NEXT deliberate Space tap on the button', async () => {
+    // Round-24 #97 desired leg: assign via Space, then LOSE the keyup
+    // (focus moves before release — dispatched elsewhere, never reaching
+    // the button handler), leaving assignKeyHeldRef stale at ' '. A
+    // later DELIBERATE Space tap on the focused button (fresh keydown +
+    // keyup) must still activate it: the fresh press supersedes the
+    // stale ref, so its keyup is NOT prevented and the native click can
+    // arm capture. A stale ref that eats the tap strands keyboard users
+    // unable to re-arm without a mouse click.
+    const shortcutProject: ProjectJsonSchema = {
+      title: 'Shortcuts', type: 'scene', file: 'scene.json',
+      general: { properties: { toggle: { type: 'usershortcut', text: 'Toggle Effect', order: 0, value: 'ctrl+alt+t' } } },
+    };
+    const { onPropertyChange } = renderInspector({}, shortcutProject);
+    const toggleButton = screen.getByRole('button', { name: /Assign shortcut for Toggle Effect/ }) as HTMLButtonElement;
+    fireEvent.click(toggleButton);
+    toggleButton.focus();
+    await act(async () => { fireEvent.keyDown(document, { key: ' ' }); });
+    expect(onPropertyChange).toHaveBeenCalledWith('toggle', 'space');
+    expect(toggleButton.getAttribute('aria-pressed')).toBe('false');
+    // Keyup lost: delivered to <body>, never through the button handler.
+    await act(async () => { fireEvent.keyUp(document.body, { key: ' ' }); });
+    onPropertyChange.mockClear();
+    // Deliberate fresh tap on the focused button: fresh (non-repeat)
+    // keydown, then keyup. The keyup must NOT be prevented by the stale
+    // held ref, and the click it activates re-arms capture.
+    toggleButton.focus();
+    const freshDown = new KeyboardEvent('keydown', { key: ' ', repeat: false, bubbles: true, cancelable: true });
+    await act(async () => { toggleButton.dispatchEvent(freshDown); });
+    const freshUp = new KeyboardEvent('keyup', { key: ' ', bubbles: true, cancelable: true });
+    await act(async () => { toggleButton.dispatchEvent(freshUp); });
+    expect(freshUp.defaultPrevented).toBe(false);
+    await act(async () => { fireEvent.click(toggleButton); });
+    expect(toggleButton.getAttribute('aria-pressed')).toBe('true');
+    await act(async () => { fireEvent.keyDown(document, { key: 'k' }); });
+    expect(onPropertyChange).toHaveBeenCalledWith('toggle', 'k');
+  });
+
   it('markdown escaped single star renders inside emphasis (renderer leg): *em \\* literal* shows an em containing the literal star', () => {
     const starProject = {
       title: 'Star', type: 'scene', file: 'scene.json',

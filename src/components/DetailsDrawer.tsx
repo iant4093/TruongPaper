@@ -178,6 +178,14 @@ export const DetailsDrawer: React.FC<{
   useEffect(() => {
     const prev = prevApplyFocusContextRef.current;
     prevApplyFocusContextRef.current = { key: selectionKey, monitorId: monitor.id };
+    // Defer the clear while a settle is pending consumption: a settle
+    // under an open modal records applyModalSuppressed (and an external
+    // flip records externalCurrent) and the settle effect above returns
+    // WITHOUT consuming applyHadFocusRef — wiping it here on a monitor
+    // change would strand the deferred recovery when the modal closes.
+    // The settle effect clears the record itself when it finally runs
+    // (its key/monitor context check rejects cross-selection pairing).
+    if (applyModalSuppressedRef.current || externalCurrentRef.current) return;
     if (prev.key !== selectionKey || prev.monitorId !== monitor.id) applyHadFocusRef.current = false;
   }, [selectionKey, monitor.id]);
   // Favorite toggle: guarded by the shared pending registry (a card star

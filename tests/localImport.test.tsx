@@ -240,6 +240,7 @@ it('disables every instance while an import is pending, then re-enables them', a
   // The menu survived the focus return (still open for activation)…
   expect(screen.getAllByRole('menuitem', { name: 'Video file' })[0]).toBeTruthy();
   await act(async () => { fireEvent.click(screen.getAllByRole('menuitem', { name: 'Video file' })[0]); });
+  try {
   // Busy is shared: both instances are inert and say so while the import hangs.
   await vi.waitFor(() => expect(triggers().every((b) => b.disabled)).toBe(true));
   expect(triggers()[0].textContent).toContain('Importing…');
@@ -276,7 +277,12 @@ it('disables every instance while an import is pending, then re-enables them', a
   // import settles, instead of being stranded on <body> after the
   // disabled-while-busy render dropped it.
   await vi.waitFor(() => expect(document.activeElement).toBe(triggers()[0]));
-  document.body.removeAttribute('tabindex');
+  } finally {
+    // Release the gated import even if an assertion above threw, so a
+    // failed leg cannot leak a pending import into later tests (round-24).
+    releaseImport?.(item);
+    document.body.removeAttribute('tabindex');
+  }
 });
 
 it('reports failures through onError when the caller provides one', async () => {
@@ -555,6 +561,7 @@ it('does not steal focus on settle when the user moved to a real control during 
   trigger.focus();
   expect(document.activeElement).toBe(trigger);
   await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Video file' })); });
+  try {
   await vi.waitFor(() => expect(trigger.disabled).toBe(true));
   // Mid-flight, focus moves to the real outside control and stays there.
   await act(async () => { outside.focus(); });
@@ -565,6 +572,9 @@ it('does not steal focus on settle when the user moved to a real control during 
   await act(async () => { await new Promise((r) => setTimeout(r, 50)); });
   expect(document.activeElement).toBe(outside);
   expect(document.activeElement).not.toBe(trigger);
+  } finally {
+    releaseImport?.(item);
+  }
 });
 
 it.each([
@@ -584,6 +594,7 @@ it.each([
   openMock.mockResolvedValue('/Users/me/clip.mp4');
   let releaseImport!: (v: typeof item) => void;
   invokeMock.mockImplementation(() => new Promise((resolve) => { releaseImport = resolve; }));
+  try {
   render(<><LocalImport /><div data-testid="away-zone">Outside zone</div></>);
   const trigger = screen.getByRole('button', { name: /Import from computer/ }) as HTMLButtonElement;
   const awayEl = screen.getByTestId('away-zone');
@@ -615,6 +626,10 @@ it.each([
     expect(document.activeElement).not.toBe(trigger);
   } finally {
     document.body.removeAttribute('tabindex');
+  }
+  } finally {
+    // Release the gated import even if an assertion above threw (round-24).
+    releaseImport?.(item);
   }
 });
 
@@ -813,4 +828,75 @@ it('held-Escape failsafe timeout: held repeats refresh the 5s bound, then a REPE
   } finally {
     vi.useRealTimers();
   }
+});
+
+it('item-origin rect branch with REAL PointerEvents: release ON the pressed item but OUTSIDE its rect closes; inside stays and the click lands', async () => {
+  // Round-24 #94: legs 1-2 of the drag-off test above dispatch the release
+  // with fireEvent.pointerUp, which this jsdom drops the clientX/Y init
+  // from (see the legs 6-9 comment) — so the item-origin RECT branch
+  // (LocalImport.tsx pointerUp, `releaseItem !== pressedItem ||
+  // !withinRect`) only ever saw its no-coords fallback. Here a REAL
+  // `new PointerEvent` carries clientX/Y + pointerId through dispatch.
+  // jsdom has no PointerEvent constructor, so install a MouseEvent
+  // subclass polyfill (clientX/Y come from the native MouseEvent init;
+  // pointerId/pointerType are carried on the instance) — the event still
+  // goes through `new PointerEvent(...)` + dispatchEvent, never fireEvent.
+  const hadNativePointerEvent = typeof (globalThis as { PointerEvent?: unknown }).PointerEvent === 'function';
+  if (!hadNativePointerEvent) {
+    class PointerEventPolyfill extends MouseEvent {
+      pointerId: number;
+      pointerType: string;
+      isPrimary = false;
+      width = 0;
+      height = 0;
+      pressure = 0;
+      constructor(type: string, init: PointerEventInit = {}) {
+        super(type, init);
+        this.pointerId = init.pointerId ?? 0;
+        this.pointerType = init.pointerType ?? '';
+      }
+    }
+    (globalThis as { PointerEvent?: unknown }).PointerEvent = PointerEventPolyfill;
+  }
+  expect(typeof PointerEvent).toBe('function');
+  const dispatchReal = (type: string, target: Element, init: { pointerId: number; button?: number; clientX: number; clientY: number }) => {
+    const ev = new PointerEvent(type, {
+      bubbles: true, cancelable: true, composed: true,
+      pointerId: init.pointerId, pointerType: 'mouse', button: init.button ?? 0,
+      clientX: init.clientX, clientY: init.clientY,
+    });
+    // The real constructor must actually carry the init (the whole point):
+    expect(ev.clientX).toBe(init.clientX);
+    expect(ev.pointerId).toBe(init.pointerId);
+    act(() => { target.dispatchEvent(ev); });
+  };
+  render(<LocalImport />);
+  const trigger = screen.getByRole('button', { name: /Import from computer/ }) as HTMLButtonElement;
+  const openMenu = () => {
+    fireEvent.click(trigger);
+    expect(screen.queryByRole('menu')).toBeTruthy();
+    return screen.getAllByRole('menuitem');
+  };
+  // Outside-rect leg: press Video, release ON Video itself (the target
+  // branch passes: releaseItem === pressedItem) at 9999,9999 — far
+  // outside its jsdom rect (0x0 at the origin) — so ONLY the rect branch
+  // can close. Nocoords-fallback would keep the menu (old fireEvent leg).
+  let items = openMenu();
+  dispatchReal('pointerdown', items[1], { pointerId: 41, clientX: 0, clientY: 0 });
+  dispatchReal('pointerup', items[1], { pointerId: 41, clientX: 9999, clientY: 9999 });
+  expect(screen.queryByRole('menu')).toBeNull();
+  expect(trigger.getAttribute('aria-expanded')).toBe('false');
+  expect(invokeMock).not.toHaveBeenCalled();
+  // Inside-rect leg: press Video, release ON Video at 0,0 (inside the
+  // 0x0 rect: left<=0<=right) — menu stays and the click lands the pick.
+  items = openMenu();
+  dispatchReal('pointerdown', items[1], { pointerId: 42, clientX: 0, clientY: 0 });
+  dispatchReal('pointerup', items[1], { pointerId: 42, clientX: 0, clientY: 0 });
+  expect(screen.queryByRole('menu')).toBeTruthy();
+  expect(trigger.getAttribute('aria-expanded')).toBe('true');
+  openMock.mockResolvedValue('/Users/me/clip.mp4');
+  await act(async () => { fireEvent.click(items[1]); });
+  expect(invokeMock).toHaveBeenCalledWith('library_import_local', { path: '/Users/me/clip.mp4' });
+  expect(screen.queryByRole('menu')).toBeNull();
+  if (!hadNativePointerEvent) delete (globalThis as { PointerEvent?: unknown }).PointerEvent;
 });

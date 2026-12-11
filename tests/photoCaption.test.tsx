@@ -158,6 +158,37 @@ describe('caption settings', () => {
       photoCaptionByMonitor: { C: { time: false, album: false, exif: true } },
     });
   });
+
+  it('__proto__ mint VALUE + followDefaultCaptionPatch("__proto__") removes only that entry, prototype intact (round-24 #96)', () => {
+    const bare = settings(); // default {time:true, album:false, exif:false}
+    // Minted value: captionPatch copies the DEFAULT then applies the part.
+    const minted = captionPatch(bare, '__proto__', 'album', true);
+    const mintedMap = minted.photoCaptionByMonitor!;
+    expect(Object.hasOwn(mintedMap, '__proto__')).toBe(true);
+    expect(mintedMap['__proto__']).toEqual({ time: true, album: true, exif: false });
+    expect(Object.getPrototypeOf(mintedMap)).toBe(Object.prototype);
+    // followDefault on a map holding an own __proto__ entry PLUS a normal
+    // sibling: removes ONLY __proto__ (destructuring rest must DEFINE the
+    // survivor and DROP the proto key without setting the prototype),
+    // sibling intact, result prototype normal, no pollution.
+    const withBoth = settings({
+      photoCaptionByMonitor: {
+        ...Object.fromEntries([['__proto__', { time: false, album: true, exif: true }]]),
+        B: { time: false, album: true, exif: false },
+      } as never,
+    });
+    expect(hasOwnCaption(withBoth, '__proto__')).toBe(true);
+    const followed = followDefaultCaptionPatch(withBoth, '__proto__');
+    const followedMap = followed.photoCaptionByMonitor!;
+    expect(Object.hasOwn(followedMap, '__proto__')).toBe(false);
+    expect(followedMap).toEqual({ B: { time: false, album: true, exif: false } });
+    expect(Object.getPrototypeOf(followedMap)).toBe(Object.prototype);
+    expect(({} as Record<string, unknown>).album).toBeUndefined();
+    // And after following, '__proto__' reads the default again.
+    const afterFollow = settings({ photoCaptionByMonitor: followedMap });
+    expect(hasOwnCaption(afterFollow, '__proto__')).toBe(false);
+    expect(captionFor(afterFollow, '__proto__')).toEqual({ time: true, album: false, exif: false });
+  });
 });
 
 describe('CaptionControls', () => {

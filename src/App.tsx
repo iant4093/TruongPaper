@@ -381,6 +381,12 @@ export const App: React.FC = () => {
 
   const canInspect = photoSourceSelected || wallpaperSelected || playlistSelected;
   const showInspector = detailsOpen && canInspect;
+  // Clear the detailsOpen latch the moment nothing is inspectable: leaving
+  // it set let the NEXT selection resurrect the drawer (and steal focus to
+  // its Close button) long after the selection it was opened for was gone.
+  useEffect(() => {
+    if (!canInspect && detailsOpen) setDetailsOpen(false);
+  }, [canInspect, detailsOpen]);
   const wasInspectorOpen = useRef(false);
   const pendingNavFocusRef = useRef(false);
   useEffect(() => {

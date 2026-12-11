@@ -919,7 +919,16 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
                 };
                 if has_candidates {
                     skipped_ids.extend(held_rejections(app_data_dir));
-                    did_reset = true;
+                    // NOT `did_reset`: the reset requeued nothing
+                    // on-disk (`requeued == 0` above), so the
+                    // `FilterExhaustedAndReset` verdict mapping —
+                    // which is reserved for a reset that actually
+                    // requeued on-disk photos — must not fire when
+                    // this peeked candidate window later exhausts.
+                    // Those verdicts then report the deferred
+                    // DailyLimit/RetryCap/SmallPool outcomes instead
+                    // of a spurious reset verdict the caller would
+                    // sweep-and-rerun on every rotation.
                     continue;
                 }
                 // A deferred throttled/offline/over-budget outcome outranks
@@ -936,6 +945,9 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
                         RefillOutcome::Offline => RefillOutcome::Offline,
                         _ => RefillOutcome::RateLimitedOrBackedOff,
                     });
+                }
+                if pending_retry_cap {
+                    return Ok(RefillOutcome::RetryCapReached { unused_count: 0 });
                 }
                 return Ok(RefillOutcome::SmallPoolFullyQueued { unused_count: 0 });
             }

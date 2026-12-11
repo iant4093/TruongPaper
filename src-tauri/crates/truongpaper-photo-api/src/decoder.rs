@@ -137,6 +137,12 @@ struct WebpPrescan {
     /// images do the same. `0` when the header is not a plausible TGA
     /// header that takes one of those paths (or for non-TGA inputs).
     tga_expansion_bytes: u64,
+    /// Whether the header parses as a plausible TGA header the
+    /// vendored decoder would accept (any supported image type, not
+    /// only the expansion-copy paths): TGA has no magic bytes, so
+    /// format guessing never selects it and valid TGAs need the
+    /// explicit `ImageFormat::Tga` hint at decode time.
+    tga_plausible: bool,
 }
 
 /// Whether the seekable input is a WebP whose `EXIF` RIFF chunk exceeds
@@ -428,7 +434,12 @@ fn gif_subframe_retained_bytes<R: BufRead + Seek>(
     let mut budget = 1usize << 20;
     loop {
         if budget == 0 {
-            return (MAX_DECODE_BYTES, 0);
+            // Exhaustion fails the subframe bound closed at the cap
+            // AND still returns the extension bytes counted so far:
+            // discarding them (0) bypassed the inspect path's
+            // pre-construction GIF gate, letting `GifDecoder::new`
+            // grow the XMP/ICC Vecs before any post-check.
+            return (MAX_DECODE_BYTES, extension_total(xmp_peak, icc_peak));
         }
         budget -= 1;
         let mut sep = [0u8; 1];
@@ -462,7 +473,7 @@ fn gif_subframe_retained_bytes<R: BufRead + Seek>(
                 let mut first_sub_block = true;
                 loop {
                     if budget == 0 {
-                        return (MAX_DECODE_BYTES, 0);
+                        return (MAX_DECODE_BYTES, extension_total(xmp_peak, icc_peak));
                     }
                     budget -= 1;
                     let mut sz = [0u8; 1];
@@ -548,15 +559,32 @@ fn gif_subframe_retained_bytes<R: BufRead + Seek>(
 /// for 15-bit true-colour (Rgb5x1) images; every other header — including
 /// anything that is not a plausible/supported TGA header at all — charges
 /// 0. `num_raw_bytes = width * height * ceil(pixel_depth/8)`.
-fn tga_expansion_bound<R: BufRead + Seek>(reader: &mut R, start: u64) -> u64 {
+/// A TGA header the vendored decoder accepts, parsed the way its
+/// `TgaDecoder::new` validates it (supported image types, colour-map
+/// constraints, and the exhaustive colour-type match). `None` for
+/// anything else.
+struct TgaHeaderInfo {
+    width: u64,
+    height: u64,
+    pixel_depth: u64,
+    map_entry_size: u64,
+    map_type: u8,
+    map_length: u64,
+    color_mapped: bool,
+    is_color: bool,
+    attrib_bits: u64,
+    other_bits: u64,
+}
+
+fn parse_tga_header<R: BufRead + Seek>(reader: &mut R, start: u64) -> Option<TgaHeaderInfo> {
     let mut h = [0u8; 18];
     if reader.seek(SeekFrom::Start(start)).is_err() || reader.read_exact(&mut h).is_err() {
-        return 0;
+        return None;
     }
     let map_type = h[1];
     let image_type = h[2];
     if ![1u8, 2, 3, 9, 10, 11].contains(&image_type) {
-        return 0;
+        return None;
     }
     let map_entry_size = u64::from(h[7]);
     let width = u64::from(u16::from_le_bytes([h[12], h[13]]));
@@ -564,14 +592,14 @@ fn tga_expansion_bound<R: BufRead + Seek>(reader: &mut R, start: u64) -> u64 {
     let pixel_depth = u64::from(h[16]);
     let attrib_bits = u64::from(h[17] & 0x0F);
     if width == 0 || height == 0 {
-        return 0;
+        return None;
     }
     let color_mapped = matches!(image_type, 1 | 9);
     let is_color = matches!(image_type, 1 | 2 | 9 | 10);
     if color_mapped
         && (map_type != 1 || ![8, 16].contains(&pixel_depth) || pixel_depth > map_entry_size)
     {
-        return 0;
+        return None;
     }
     // Colour type the vendored decoder would select (mirrors its match).
     let total_bits = if color_mapped {
@@ -579,9 +607,7 @@ fn tga_expansion_bound<R: BufRead + Seek>(reader: &mut R, start: u64) -> u64 {
     } else {
         pixel_depth
     };
-    let Some(other_bits) = total_bits.checked_sub(attrib_bits) else {
-        return 0;
-    };
+    let other_bits = total_bits.checked_sub(attrib_bits)?;
     let supported = matches!(
         (attrib_bits, other_bits, is_color),
         (0, 32, true)
@@ -595,13 +621,35 @@ fn tga_expansion_bound<R: BufRead + Seek>(reader: &mut R, start: u64) -> u64 {
             | (8, 0, false)
     );
     if !supported {
-        return 0;
+        return None;
     }
     if map_type == 1 && ![15, 16, 24, 32].contains(&map_entry_size) {
-        return 0;
+        return None;
     }
-    let rgb5x1 = is_color && matches!((attrib_bits, other_bits), (1, 15) | (0, 15) | (0, 16));
-    let color_map_present = color_mapped && map_type == 1;
+    Some(TgaHeaderInfo {
+        width,
+        height,
+        pixel_depth,
+        map_entry_size,
+        map_type,
+        map_length: u64::from(u16::from_le_bytes([h[5], h[6]])),
+        color_mapped,
+        is_color,
+        attrib_bits,
+        other_bits,
+    })
+}
+
+fn tga_expansion_bound<R: BufRead + Seek>(reader: &mut R, start: u64) -> u64 {
+    let Some(info) = parse_tga_header(reader, start) else {
+        return 0;
+    };
+    let rgb5x1 = info.is_color
+        && matches!(
+            (info.attrib_bits, info.other_bits),
+            (1, 15) | (0, 15) | (0, 16)
+        );
+    let color_map_present = info.color_mapped && info.map_type == 1;
     if !color_map_present && !rgb5x1 {
         return 0;
     }
@@ -610,15 +658,15 @@ fn tga_expansion_bound<R: BufRead + Seek>(reader: &mut R, start: u64) -> u64 {
     // bytes each — up to ~256 KiB): charge it alongside the expansion
     // copy whenever a map is present (`map_type == 1`), including on the
     // Rgb5x1 path.
-    let color_map_bytes = if map_type == 1 {
-        let map_length = u64::from(u16::from_le_bytes([h[5], h[6]]));
-        map_length.saturating_mul(map_entry_size.div_ceil(8))
+    let color_map_bytes = if info.map_type == 1 {
+        info.map_length
+            .saturating_mul(info.map_entry_size.div_ceil(8))
     } else {
         0
     };
-    width
-        .saturating_mul(height)
-        .saturating_mul(pixel_depth.div_ceil(8))
+    info.width
+        .saturating_mul(info.height)
+        .saturating_mul(info.pixel_depth.div_ceil(8))
         .saturating_add(color_map_bytes)
         .min(MAX_DECODE_BYTES)
 }
@@ -682,7 +730,11 @@ fn webp_prescan<R: BufRead + Seek>(reader: &mut R) -> WebpPrescan {
             out.jpeg_header_metadata_bytes = jpeg.header_metadata_bytes;
         } else {
             // No magic for TGA: a strict header parse decides whether the
-            // vendored decoder's expansion copy applies (0 otherwise).
+            // vendored decoder's expansion copy applies (0 otherwise),
+            // and — separately — whether the header is a plausible TGA
+            // at all, so decode entry points can hand the decoder the
+            // explicit format hint guessing can never produce.
+            out.tga_plausible = parse_tga_header(reader, start).is_some();
             out.tga_expansion_bytes = tga_expansion_bound(reader, start);
         }
         restore(reader);
@@ -1957,6 +2009,25 @@ fn swaps_axes(orientation: Orientation) -> bool {
     )
 }
 
+/// An `ImageReader` over `inner` with the format guessed from magic
+/// bytes — plus the explicit TGA hint when guessing found nothing and
+/// the prescan's strict header parse accepted the input as a TGA.
+/// TGA has no magic bytes, so `with_guessed_format` alone left every
+/// valid TGA `Unsupported` at all entry points (the expansion bound
+/// was unreachable). A guessed format (e.g. BMP) always wins over the
+/// hint, so a non-TGA that coincidentally parses as a TGA header is
+/// never misrouted.
+fn guessed_reader<R: BufRead + Seek>(
+    inner: R,
+    prescan: &WebpPrescan,
+) -> std::io::Result<ImageReader<R>> {
+    let mut reader = ImageReader::new(inner).with_guessed_format()?;
+    if reader.format().is_none() && prescan.tga_plausible {
+        reader.set_format(image::ImageFormat::Tga);
+    }
+    Ok(reader)
+}
+
 /// [`inspect_display_dimensions_from_reader`] body once the size/SOF prescans
 /// have passed: build the decoder under the inspect allocation budget.
 fn inspect_with_decoder<R: BufRead + Seek>(reader: R, prescan: &WebpPrescan) -> Option<(u32, u32)> {
@@ -1973,7 +2044,7 @@ fn inspect_with_decoder<R: BufRead + Seek>(reader: R, prescan: &WebpPrescan) -> 
     {
         return None;
     }
-    let mut reader = ImageReader::new(reader).with_guessed_format().ok()?;
+    let mut reader = guessed_reader(reader, prescan).ok()?;
     reader.limits(decoder_limits(INSPECT_MAX_ALLOC_BYTES));
     let mut decoder = reader.into_decoder().ok()?;
     // Limits BEFORE orientation(): asking a WebP decoder for its orientation materializes
@@ -2085,9 +2156,8 @@ fn decode_raw<R: BufRead + Seek>(
             "image decodes to over {MAX_DECODE_BYTES} retained bytes, over the {MAX_DECODE_BYTES}-byte limit"
         )));
     }
-    let mut reader = ImageReader::new(reader.take(MAX_DECODE_BYTES))
-        .with_guessed_format()
-        .map_err(PhotoApiError::Io)?;
+    let mut reader =
+        guessed_reader(reader.take(MAX_DECODE_BYTES), &prescan).map_err(PhotoApiError::Io)?;
     reader.limits(decoder_limits(MAX_DECODE_BYTES));
     let mut decoder = reader
         .into_decoder()
@@ -2163,9 +2233,8 @@ pub fn decode_photo_for_wgpu_fitted(
             "image decodes to over {MAX_DECODE_BYTES} retained bytes, over the {MAX_DECODE_BYTES}-byte limit"
         )));
     }
-    let mut reader = ImageReader::new(buf_reader.take(MAX_DECODE_BYTES))
-        .with_guessed_format()
-        .map_err(PhotoApiError::Io)?;
+    let mut reader =
+        guessed_reader(buf_reader.take(MAX_DECODE_BYTES), &prescan).map_err(PhotoApiError::Io)?;
     reader.limits(decoder_limits(MAX_DECODE_BYTES));
     let mut decoder = reader
         .into_decoder()
@@ -2243,9 +2312,8 @@ pub fn encode_photo_preview(path: &Path) -> PhotoApiResult<Vec<u8>> {
             "image decodes to over {MAX_DECODE_BYTES} retained bytes, over the {MAX_DECODE_BYTES}-byte limit"
         )));
     }
-    let mut reader = ImageReader::new(buf_reader.take(MAX_DECODE_BYTES))
-        .with_guessed_format()
-        .map_err(PhotoApiError::Io)?;
+    let mut reader =
+        guessed_reader(buf_reader.take(MAX_DECODE_BYTES), &prescan).map_err(PhotoApiError::Io)?;
     reader.limits(decoder_limits(MAX_DECODE_BYTES));
     let mut decoder = reader
         .into_decoder()
@@ -2555,6 +2623,28 @@ mod tests {
         // 24-bit true-colour reads straight into the output: no copy.
         let hdr = tga_header(2, 0, 0, 100, 50, 24);
         assert_eq!(tga_expansion_bound(&mut Cursor::new(&hdr), 0), 0);
+    }
+
+    #[test]
+    fn valid_tga_inspects_and_decodes_via_format_hint() {
+        // TGA has no magic bytes: guessing alone left every valid TGA
+        // Unsupported. A minimal uncompressed true-colour 24-bit TGA
+        // (2x2, BGR rows bottom-up) must inspect and decode through
+        // the explicit hint.
+        let mut tga = vec![0u8; 18];
+        tga[2] = 2; // uncompressed true-colour
+        tga[12..14].copy_from_slice(&2u16.to_le_bytes());
+        tga[14..16].copy_from_slice(&2u16.to_le_bytes());
+        tga[16] = 24;
+        tga.extend_from_slice(&[10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120]);
+        assert_eq!(inspect_display_dimensions_from_bytes(&tga), Some((2, 2)));
+        let decoded = decode_photo_bytes_for_wgpu(&tga, 8192).unwrap();
+        assert_eq!((decoded.width, decoded.height), (2, 2));
+        // A header that does not parse as TGA stays undecodable.
+        let mut bogus = tga.clone();
+        bogus[2] = 99;
+        assert_eq!(inspect_display_dimensions_from_bytes(&bogus), None);
+        assert!(decode_photo_bytes_for_wgpu(&bogus, 8192).is_err());
     }
 
     #[test]

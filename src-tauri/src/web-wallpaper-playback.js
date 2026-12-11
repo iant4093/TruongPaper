@@ -412,9 +412,42 @@
       }
     } catch {}
   }
+  // NamedNodeMap mutation forms (`attributes.setNamedItem(...)` etc.) are
+  // the remaining attribute-reset spelling: wrap them on the element's own
+  // map instance at track time (best-effort — platform objects may refuse
+  // own properties, in which case the prototype legs above still cover the
+  // string/node forms). The map's methods take the Attr node / local name.
+  const attrMapWrapped = new WeakSet();
+  function wrapAttrMap(element) {
+    try {
+      const map = element?.attributes;
+      if (!map || attrMapWrapped.has(map) || typeof map.setNamedItem !== 'function') return;
+      attrMapWrapped.add(map);
+      const wrapMapMethod = (name, resets) => {
+        try {
+          const native = map[name];
+          if (typeof native !== 'function') return;
+          Object.defineProperty(map, name, {
+            configurable: true, writable: true,
+            value: function (...args) {
+              if (resets(...args)) clearDeferredPlay(element);
+              return native.apply(this, args);
+            },
+          });
+        } catch {}
+      };
+      const nodeResets = (attr) => ['src', 'srcobject'].includes(String(attr?.name ?? '').toLowerCase().split(':').pop());
+      const nameResets = (name) => ['src', 'srcobject'].includes(String(name ?? '').toLowerCase().split(':').pop());
+      wrapMapMethod('setNamedItem', (attr) => nodeResets(attr));
+      wrapMapMethod('removeNamedItem', (name) => nameResets(name));
+      wrapMapMethod('setNamedItemNS', (_ns, attr) => nodeResets(attr));
+      wrapMapMethod('removeNamedItemNS', (_ns, name) => nameResets(name));
+    } catch {}
+  }
   function trackMedia(element) {
     noteMediaConnected(element);
     ensureMediaEventListeners(element);
+    wrapAttrMap(element);
     activeMedia.add(element);
     syncMedia(element);
   }
@@ -699,6 +732,14 @@
         return nativeSetAttributeNS.apply(this, arguments);
       };
     }
+    if (typeof media.toggleAttribute === 'function') {
+      const nativeToggleAttribute = media.toggleAttribute;
+      media.toggleAttribute = function (name, force) {
+        const attr = String(name).toLowerCase();
+        if (attr === 'src' || attr === 'srcobject') clearDeferredPlay(this);
+        return nativeToggleAttribute.apply(this, arguments);
+      };
+    }
   } catch {}
   // The same deferred-intent clear for the remaining resource-reset paths:
   // `setAttributeNode`/`removeAttributeNode` (node form of the above), an
@@ -854,6 +895,13 @@
         sourceProto.removeAttributeNS = function (namespace, name) {
           if (sourceNsResets(name)) clearParentMedia(this);
           return nativeSourceRemoveAttributeNS.apply(this, arguments);
+        };
+      }
+      if (typeof sourceProto.toggleAttribute === 'function') {
+        const nativeSourceToggleAttribute = sourceProto.toggleAttribute;
+        sourceProto.toggleAttribute = function (name, force) {
+          if (String(name).toLowerCase() === 'src') clearParentMedia(this);
+          return nativeSourceToggleAttribute.apply(this, arguments);
         };
       }
       if (typeof sourceProto.setAttributeNodeNS === 'function') {
@@ -1319,6 +1367,15 @@
         }
       } catch {}
     }
+    // Detached parked media subtrees: their WAAPI animations keep
+    // advancing off-DOM and document.getAnimations() may miss them, so
+    // collect from the parked elements themselves (pause sweep reach).
+    try {
+      for (const el of [...liveDetachedPlaying(), ...liveDetachedResumes()]) {
+        try { for (const a of el.getAnimations?.() ?? []) all.add(a); } catch {}
+        try { el.querySelectorAll?.('*').forEach?.((n) => { try { for (const a of n.getAnimations?.() ?? []) all.add(a); } catch {} }); } catch {}
+      }
+    } catch {}
     return [...all];
   }
 
@@ -1451,6 +1508,12 @@
     for (const root of [...wiredShadowRoots]) {
       try { root.querySelectorAll?.('svg')?.forEach?.((svg) => { if (usable(svg)) svgs.push(svg); }); } catch {}
     }
+    try {
+      for (const el of [...liveDetachedPlaying(), ...liveDetachedResumes()]) {
+        if (usable(el) && el.localName === 'svg') svgs.push(el);
+        el.querySelectorAll?.('svg')?.forEach?.((svg) => { if (usable(svg)) svgs.push(svg); });
+      }
+    } catch {}
     return svgs;
   }
   function pauseSmilAnimations() {
@@ -2056,7 +2119,7 @@
       // paused must be paused here, and one inserted at a host rate != 1
       // must join the `setCurrentTime` stepper.
       try {
-        if (paused) pauseSmilAnimations();
+        if (paused) { pauseSmilAnimations(); pauseAnimations(); }
         else syncSmilRateStepper();
       } catch {}
     });
@@ -2170,6 +2233,25 @@
           },
         });
       }
+    }
+  } catch {}
+  // `document.timeline.currentTime` rides the same timeline as
+  // performance.now(): remap reads through the page clock so direct
+  // readers see frozen/scaled time while paused or rate-modified
+  // (native animations themselves are paused/rate-synced separately).
+  try {
+    const tl = document.timeline;
+    const tlProto = tl && Object.getPrototypeOf(tl);
+    const tlDesc = tlProto && Object.getOwnPropertyDescriptor(tlProto, 'currentTime');
+    if (tlDesc && typeof tlDesc.get === 'function' && tlDesc.configurable) {
+      const realTlCurrentTime = tlDesc.get;
+      Object.defineProperty(tlProto, 'currentTime', {
+        configurable: true, enumerable: tlDesc.enumerable,
+        get() {
+          const v = realTlCurrentTime.call(this);
+          return v === null || v === undefined ? v : pageClock(v);
+        },
+      });
     }
   } catch {}
   // Timers run on the page clock and freeze with it: each entry tracks its due time in page

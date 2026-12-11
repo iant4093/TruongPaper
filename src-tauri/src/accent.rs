@@ -462,11 +462,17 @@ mod imp {
         // otherwise return without bumping and a `refresh` stable pair
         // captured across the install could land over the new photo. The
         // post-install `photo_installed` bump re-drives/supersedes again.
-        PHOTO_SEQ.fetch_add(1, Ordering::AcqRel);
+        // Allocate the sequence at entry and thread it through the routed
+        // check below: allocating it only inside `photo_color` (after the
+        // `enabled`/on-primary verification) let a concurrent primary apply
+        // complete in between, after which this stale thread allocated the
+        // newest sequence and broadcast over the newer apply's color. A
+        // later allocation supersedes this claim at its tracked checks.
+        let seq = PHOTO_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
         // Pre-install: the photo has not landed yet, so routing is the
         // apply-time decision for a span-eligible (photo) runtime.
         let routed = state.host.route_apply(monitor_id, true);
-        photo_shown_routed(app, &state, monitor_id, &routed, path, decoded);
+        photo_shown_routed(app, &state, monitor_id, &routed, path, decoded, seq);
     }
 
     fn photo_shown_routed(
@@ -476,6 +482,7 @@ mod imp {
         routed: &str,
         path: &Path,
         decoded: Option<&RgbaImageData>,
+        seq: u64,
     ) -> bool {
         // Photos are span-eligible: a photo shown via a secondary display
         // draws from the span source, so the routed entry counts for the
@@ -493,7 +500,7 @@ mod imp {
         if !enabled(state) || !on_primary {
             return false;
         }
-        photo_color(app, state, path, decoded);
+        photo_color_tracked(app, state, path, decoded, seq);
         true
     }
 
@@ -567,7 +574,7 @@ mod imp {
                 routed = monitor_id.to_string();
             }
         }
-        if !photo_shown_routed(app, &state, monitor_id, &routed, path, decoded) {
+        if !photo_shown_routed(app, &state, monitor_id, &routed, path, decoded, bumped_seq) {
             // Not driven for this photo (not primary, or accent disabled):
             // the bump above still superseded any claim that landed between
             // `set_photo` and here — including one for whatever the primary
@@ -587,17 +594,7 @@ mod imp {
         }
     }
 
-    fn photo_color(
-        app: &AppHandle,
-        state: &AppState,
-        path: &Path,
-        decoded: Option<&RgbaImageData>,
-    ) {
-        let seq = PHOTO_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
-        photo_color_tracked(app, state, path, decoded, seq);
-    }
-
-    /// [`photo_color`] against an already-allocated sequence (the caller bumped
+    /// Against an already-allocated sequence (the caller bumped
     /// `PHOTO_SEQ` to `seq` and read its runtime snapshot after that bump): aborts
     /// at once when a newer claim has since bumped the sequence, and revalidates
     /// `adjust_windows_color` after the bump (the caller's check may predate a

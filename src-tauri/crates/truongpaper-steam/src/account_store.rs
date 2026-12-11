@@ -110,15 +110,53 @@ fn read_store_bounded(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
 /// mapping — Kelvin sign U+212A → `k`, long s U+017F → `s`, micro sign
 /// U+00B5 → Greek mu U+03BC, final sigma U+03C2 → sigma U+03C3,
 /// combining ypogegrammeni U+0345 → U+03B9, long-s-with-dot U+1E9B →
-/// `s`. Chars whose full lowercase expands (U+0130 İ → i + combining
-/// dot) have NO simple fold and fold to themselves.
+/// U+1E61 (ṡ, NOT `s`), Greek prosgegrammeni U+1FBE → U+03B9, the
+/// Greek symbol letters (U+03D0 ϐ → U+03B2, U+03D1 ϑ → U+03B8,
+/// U+03D5 ϕ → U+03C6, U+03D6 ϖ → U+03C0, U+03F0 ϰ → U+03BA,
+/// U+03F1 ϱ → U+03C1, U+03F5 ϵ → U+03B5), and the Cyrillic variant
+/// small letters U+1C80–U+1C88 (whose lowercase is themselves, so the
+/// lowercase fallback below would never equate them with the standard
+/// letters U+0432/0434/043E/0441/0442/044A/0463/A64B they fold to).
+/// Cherokee is the one range where the simple fold differs from the
+/// lowercase mapping in the OTHER direction (U+13A0–13F5 fold to
+/// themselves, U+AB70–ABBF fold up to U+13A0–13EF, U+13F8–13FD fold to
+/// U+13F0–13F5); mapping both ranges explicitly keeps the same
+/// equivalences the lowercase fallback coincidentally produced, at
+/// the canonical fold targets. Chars whose full lowercase expands
+/// (U+0130 İ → i + combining dot) have NO simple fold and fold to
+/// themselves. Multi-char full folds (U+1FB3 Greek ypogegrammeni
+/// letters → alpha+iota, ß → ss) have no single-char simple fold for
+/// the lowercase letter itself, so it folds to itself — its capital
+/// counterpart still reaches it through the single-char lowercase
+/// mapping (U+1FBC → U+1FB3).
 fn fold_key_char(c: char) -> char {
     match c {
         '\u{212A}' => 'k',
-        '\u{017F}' | '\u{1E9B}' => 's',
+        '\u{017F}' => 's',
+        '\u{1E9B}' => '\u{1E61}',
         '\u{00B5}' => '\u{03BC}',
         '\u{03C2}' => '\u{03C3}',
-        '\u{0345}' => '\u{03B9}',
+        '\u{0345}' | '\u{1FBE}' => '\u{03B9}',
+        '\u{03D0}' => '\u{03B2}',
+        '\u{03D1}' => '\u{03B8}',
+        '\u{03D5}' => '\u{03C6}',
+        '\u{03D6}' => '\u{03C0}',
+        '\u{03F0}' => '\u{03BA}',
+        '\u{03F1}' => '\u{03C1}',
+        '\u{03F5}' => '\u{03B5}',
+        '\u{1C80}' => '\u{0432}',
+        '\u{1C81}' => '\u{0434}',
+        '\u{1C82}' => '\u{043E}',
+        '\u{1C83}' => '\u{0441}',
+        '\u{1C84}' | '\u{1C85}' => '\u{0442}',
+        '\u{1C86}' => '\u{044A}',
+        '\u{1C87}' => '\u{0463}',
+        '\u{1C88}' => '\u{A64B}',
+        // Cherokee capitals fold to themselves (not to their
+        // lowercase U+AB70… forms); the small letters fold up to them.
+        '\u{13A0}'..='\u{13F5}' => c,
+        '\u{13F8}'..='\u{13FD}' => char::from_u32(0x13F0 + (c as u32 - 0x13F8)).unwrap_or(c),
+        '\u{AB70}'..='\u{ABBF}' => char::from_u32(0x13A0 + (c as u32 - 0xAB70)).unwrap_or(c),
         _ => {
             let mut lower = c.to_lowercase();
             match (lower.next(), lower.next()) {
@@ -1005,6 +1043,32 @@ mod tests {
         assert!(ordinal_ignore_case_eq("\u{017F}team", "STEAM"));
         assert!(ordinal_ignore_case_eq("\u{00B5}", "\u{039C}"));
         assert!(ordinal_ignore_case_eq("\u{03C2}", "\u{03A3}"));
+        // Long-s-with-dot folds to s-with-dot (U+1E61), never plain `s`.
+        assert!(ordinal_ignore_case_eq("\u{1E9B}", "\u{1E61}"));
+        assert!(ordinal_ignore_case_eq("\u{1E9B}", "\u{1E60}"));
+        assert!(!ordinal_ignore_case_eq("\u{1E9B}", "s"));
+        // Greek symbol letters fold to the standard small letters.
+        assert!(ordinal_ignore_case_eq("\u{03D0}", "\u{0392}"));
+        assert!(ordinal_ignore_case_eq("\u{03D1}", "\u{0398}"));
+        assert!(ordinal_ignore_case_eq("\u{03D5}", "\u{03A6}"));
+        assert!(ordinal_ignore_case_eq("\u{03D6}", "\u{03A0}"));
+        assert!(ordinal_ignore_case_eq("\u{03F0}", "\u{039A}"));
+        assert!(ordinal_ignore_case_eq("\u{03F1}", "\u{03A1}"));
+        assert!(ordinal_ignore_case_eq("\u{03F5}", "\u{0395}"));
+        // Cyrillic variant small letters fold to the standard letters.
+        assert!(ordinal_ignore_case_eq("\u{1C80}", "\u{0412}"));
+        assert!(ordinal_ignore_case_eq("\u{1C81}", "\u{0414}"));
+        assert!(ordinal_ignore_case_eq("\u{1C82}", "\u{041E}"));
+        assert!(ordinal_ignore_case_eq("\u{1C84}", "\u{0422}"));
+        assert!(ordinal_ignore_case_eq("\u{1C85}", "\u{0422}"));
+        assert!(ordinal_ignore_case_eq("\u{1C86}", "\u{042A}"));
+        assert!(ordinal_ignore_case_eq("\u{1C87}", "\u{0462}"));
+        assert!(ordinal_ignore_case_eq("\u{1C88}", "\u{A64A}"));
+        // Greek prosgegrammeni folds to iota.
+        assert!(ordinal_ignore_case_eq("\u{1FBE}", "\u{0399}"));
+        // Cherokee capitals/small letters fold together.
+        assert!(ordinal_ignore_case_eq("\u{13A0}", "\u{AB70}"));
+        assert!(ordinal_ignore_case_eq("\u{13F0}", "\u{13F8}"));
         assert!(ordinal_ignore_case_eq("ian_t", "IAN_T"));
         assert!(!ordinal_ignore_case_eq("ian_t", "ian_u"));
         assert!(!ordinal_ignore_case_eq("ian", "ian_t"));

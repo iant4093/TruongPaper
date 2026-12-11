@@ -207,7 +207,9 @@ fn prepare_shader_stage(
 
     // Rule 3: Replace #require LightingV1 and gl_FragColor -> out_FragColor
     for line in expanded_body.lines() {
-        if line.trim().starts_with("#require LightingV1") {
+        if directive_rest(line.trim(), "require")
+            .is_some_and(|rest| rest.split_whitespace().next() == Some("LightingV1"))
+        {
             out.push_str(LIGHTING_V1_STUB);
             out.push('\n');
         } else if stage == WeShaderStage::Fragment {
@@ -226,7 +228,10 @@ fn prepare_shader_stage(
 /// `#include`. Include headers (e.g. the blur helpers) sample `g_Texture0` themselves, but stock
 /// shaders declare their samplers after the `#include` line, which GLSL would reject.
 fn hoist_sampler_declarations(source: &str) -> String {
-    if !source.contains("#include") {
+    if !source
+        .lines()
+        .any(|l| directive_rest(l.trim(), "include").is_some())
+    {
         return source.to_string();
     }
     let mut depth = 0i32;
@@ -236,9 +241,9 @@ fn hoist_sampler_declarations(source: &str) -> String {
     while idx < lines.len() {
         let line = lines[idx];
         let t = line.trim();
-        if t.starts_with("#if") {
+        if matches!(directive_keyword(t), Some("if" | "ifdef" | "ifndef")) {
             depth += 1;
-        } else if t.starts_with("#endif") {
+        } else if directive_keyword(t) == Some("endif") {
             depth -= 1;
         }
         let code = t.split("//").next().unwrap_or(t).trim();
@@ -358,7 +363,7 @@ fn expand_includes_recursive(
             ));
         }
         let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("#include") {
+        if let Some(rest) = directive_rest(trimmed, "include") {
             // Parse the quoted token itself: trimming quotes from the whole remainder glued a
             // trailing comment (or a second token) onto the path and the include never resolved.
             let inc_path = parse_include_path(rest).unwrap_or_default();
@@ -6751,10 +6756,40 @@ fn matrix_columns(ty: &str) -> u32 {
 /// Shared by the sampler hoisting, the `attribute`/`varying` conversion in
 /// the GLSL 450 upgrade and the uniform scans, so no call site can drift
 /// back to a literal single-space prefix.
+/// Text after an `attribute`/`in` attribute keyword (vertex stage:
+/// `in` declarations are attributes there).
+fn attribute_keyword_rest<'a>(s: &'a str) -> Option<&'a str> {
+    decl_keyword_rest(s, "attribute").or_else(|| decl_keyword_rest(s, "in"))
+}
+
 fn decl_keyword_rest<'a>(trimmed: &'a str, keyword: &str) -> Option<&'a str> {
     let rest = trimmed.strip_prefix(keyword)?;
     rest.starts_with(char::is_whitespace)
         .then(|| rest.trim_start())
+}
+
+/// Text after a `#keyword` directive on a trimmed line, allowing
+/// optional whitespace between `#` and the keyword (`# define`,
+/// `#include`, `# require`): literal `#define`/`#include` prefixes
+/// silently missed those spellings at every site that used one.
+fn directive_rest<'a>(trimmed: &'a str, keyword: &str) -> Option<&'a str> {
+    let rest = trimmed.strip_prefix('#')?.trim_start();
+    let after = rest.strip_prefix(keyword)?;
+    if after.is_empty() || !after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+        Some(after)
+    } else {
+        None
+    }
+}
+
+/// The directive keyword word of a trimmed `#...` line (`#if`,
+/// `# define` -> `"define"`), if any.
+fn directive_keyword(trimmed: &str) -> Option<&str> {
+    let rest = trimmed.strip_prefix('#')?.trim_start();
+    let end = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(rest.len());
+    (!rest[..end].is_empty()).then_some(&rest[..end])
 }
 
 /// `(type, declarator names)` of a uniform sampler-family declaration
@@ -6826,8 +6861,22 @@ pub fn sampler2d_declarator_names(line: &str) -> Option<Vec<String>> {
 /// reflection in `scene_renderer`, whose old single-declaration
 /// ordinal scan missed/wrongly located `a_Position`/`a_TexCoord`
 /// whenever precision, grouping, or a matrix/array preceded them.
+/// Modern vertex `in` declarations are attributes too (the rewrite
+/// assigns them locations the same way), so both keywords are
+/// accepted here — this scan only ever runs on vertex sources.
 pub(crate) fn attribute_declarations(src: &str) -> Vec<(u32, String, String)> {
-    let int_defines = collect_int_defines(&[src]);
+    // Array lengths resolve through the same per-stage environment
+    // the rewrite sizes with: `#define`s plus clean global
+    // `const int`s (a `const int N` sized attribute advanced the
+    // rewrite's locations by N but reflected 1 here).
+    let mut int_defines = collect_int_defines(&[src]);
+    let (const_ints, _) = collect_global_const_ints(&[src], &int_defines);
+    for (name, value) in const_ints {
+        if value >= 0 {
+            int_defines.entry(name).or_insert(value as usize);
+        }
+    }
+    let attr_keyword_rest = attribute_keyword_rest;
     let mut out: Vec<(u32, String, String)> = Vec::new();
     let mut attr_loc = 0u32;
     let mut pending: std::collections::VecDeque<String> = std::collections::VecDeque::new();
@@ -6841,8 +6890,20 @@ pub(crate) fn attribute_declarations(src: &str) -> Vec<(u32, String, String)> {
             // instead of being missed by reflection.
             let mut joined_text = text.trim().to_string();
             {
-                let base = strip_qualifier_words(&joined_text, &["highp", "mediump", "lowp"]);
-                if decl_keyword_rest(base, "attribute").is_some() && !joined_text.contains(';') {
+                let base = strip_qualifier_words(
+                    &joined_text,
+                    &[
+                        "highp",
+                        "mediump",
+                        "lowp",
+                        "flat",
+                        "smooth",
+                        "centroid",
+                        "noperspective",
+                        "sample",
+                    ],
+                );
+                if attr_keyword_rest(base).is_some() && !joined_text.contains(';') {
                     while !joined_text.contains(';') {
                         match lines.next() {
                             Some(cont) => {
@@ -6861,13 +6922,24 @@ pub(crate) fn attribute_declarations(src: &str) -> Vec<(u32, String, String)> {
             let mut r = t;
             loop {
                 let first = r.split_whitespace().next().unwrap_or("");
-                if matches!(first, "highp" | "mediump" | "lowp") && r.len() > first.len() {
+                if matches!(
+                    first,
+                    "highp"
+                        | "mediump"
+                        | "lowp"
+                        | "flat"
+                        | "smooth"
+                        | "centroid"
+                        | "noperspective"
+                        | "sample"
+                ) && r.len() > first.len()
+                {
                     r = r[first.len()..].trim_start();
                 } else {
                     break;
                 }
             }
-            let Some(rest) = decl_keyword_rest(r, "attribute") else {
+            let Some(rest) = attr_keyword_rest(r) else {
                 continue;
             };
             let (decl_rest, remainder) = match rest.find(';') {
@@ -6882,8 +6954,17 @@ pub(crate) fn attribute_declarations(src: &str) -> Vec<(u32, String, String)> {
             let mut attr_rest = decl_rest;
             loop {
                 let first = attr_rest.split_whitespace().next().unwrap_or("");
-                if matches!(first, "highp" | "mediump" | "lowp" | "flat" | "smooth")
-                    && attr_rest.len() > first.len()
+                if matches!(
+                    first,
+                    "highp"
+                        | "mediump"
+                        | "lowp"
+                        | "flat"
+                        | "smooth"
+                        | "centroid"
+                        | "noperspective"
+                        | "sample"
+                ) && attr_rest.len() > first.len()
                 {
                     attr_rest = attr_rest[first.len()..].trim_start();
                 } else {
@@ -6965,7 +7046,7 @@ fn collect_int_defines(sources: &[&str]) -> HashMap<String, usize> {
     let mut raw: HashMap<String, String> = HashMap::new();
     for src in sources {
         for line in src.lines() {
-            let Some(rest) = line.trim().strip_prefix("#define") else {
+            let Some(rest) = directive_rest(line.trim(), "define") else {
                 continue;
             };
             let trimmed = rest.trim_start();
@@ -7807,9 +7888,10 @@ fn upgrade_to_naga_glsl450(
         // A lone `void` at end of line may be `main` split onto the
         // next line (`void\nmain() {`): remembered for one line.
         let mut main_void_pending = false;
-        // Byte index just past the `(` of a `void main(` head in `s`
-        // (whitespace-flexible), if any.
-        let main_head_end = |s: &str| -> Option<usize> {
+        // `(start, end)` byte range of a `void main(` head in `s`
+        // (whitespace-flexible): `start` is the `void` token, `end`
+        // is just past the `(`.
+        let main_head_bounds = |s: &str| -> Option<(usize, usize)> {
             let mut from = 0usize;
             while let Some(at) = s[from..].find("void") {
                 let start = from + at;
@@ -7830,13 +7912,14 @@ fn upgrade_to_naga_glsl450(
                 {
                     let after_main = after_ws[4..].trim_start();
                     if after_main.starts_with('(') {
-                        return Some(s.len() - after_main.len() + 1);
+                        return Some((start, s.len() - after_main.len() + 1));
                     }
                 }
                 from = start + 4;
             }
             None
         };
+        let main_head_end = |s: &str| main_head_bounds(s).map(|(_, e)| e);
         // Whether trimmed `s` ends with `word` as a whole word.
         let ends_with_word = |s: &str, word: &str| -> bool {
             s.strip_suffix(word).is_some_and(|pre| {
@@ -7869,8 +7952,17 @@ fn upgrade_to_naga_glsl450(
         // (statement split, like the uniform branch): the rest of the
         // physical line re-enters the loop as its own logical line
         // instead of being truncated/leaked by the declaration branch.
-        let mut pending_lines: std::collections::VecDeque<(String, usize)> =
+        // The bool marks a chunk requeued by the uniform branch
+        // itself: it must not re-enter that branch (a chunk like
+        // `void main() { uniform …;` would loop with no progress),
+        // while declaration chunks requeued there still convert.
+        let mut pending_lines: std::collections::VecDeque<(String, usize, bool)> =
             std::collections::VecDeque::new();
+        // `main` remainder split off by the injection prefix handling
+        // below: processed only when the pending queue is empty, so
+        // every declaration chunk requeued from the prefix (uniform
+        // branch remainders) converts ahead of it.
+        let mut deferred_main: Option<(String, usize)> = None;
         // Simple `#if` activity frames `(parent_active, active, taken)`:
         // locations are allocated only for active branches (see the
         // varying branch).
@@ -7883,16 +7975,22 @@ fn upgrade_to_naga_glsl450(
         // decide `#ifdef`/`#ifndef`/`#if defined(...)` activity.
         let mut seq_int_defines: HashMap<String, i64> = HashMap::new();
         let mut line_idx = 0usize;
-        while line_idx < src_lines.len() || !pending_lines.is_empty() {
+        while line_idx < src_lines.len() || !pending_lines.is_empty() || deferred_main.is_some() {
             let mut logical_start = line_idx;
-            let first_text: String = if let Some((pend, ls)) = pending_lines.pop_front() {
-                logical_start = ls;
-                pend
-            } else {
-                let text = src_lines[line_idx].to_string();
-                line_idx += 1;
-                text
-            };
+            let mut from_uniform_requeue = false;
+            let first_text: String =
+                if let Some((pend, ls, skip_uniform)) = pending_lines.pop_front() {
+                    logical_start = ls;
+                    from_uniform_requeue = skip_uniform;
+                    pend
+                } else if let Some((pend, ls)) = deferred_main.take() {
+                    logical_start = ls;
+                    pend
+                } else {
+                    let text = src_lines[line_idx].to_string();
+                    line_idx += 1;
+                    text
+                };
             // Grouped varying declarations split after a comma across
             // lines (`varying vec4 a,\n b;`): accumulate the continuation
             // lines (comments stripped per line) until the terminating
@@ -8058,7 +8156,7 @@ fn upgrade_to_naga_glsl450(
                 }
                 inactive_branch = cond_frames.iter().any(|f| !f.1);
             }
-            if t.starts_with("#version")
+            if directive_rest(t, "version").is_some()
                 || t == "#define attribute in"
                 || t == "#define varying out"
                 || t == "#define varying in"
@@ -8066,7 +8164,7 @@ fn upgrade_to_naga_glsl450(
                 continue;
             }
             if !stage_needed_define_names.is_empty() {
-                if let Some(rest) = t.strip_prefix("#define") {
+                if let Some(rest) = directive_rest(t, "define") {
                     if rest.starts_with(char::is_whitespace) {
                         let name = rest
                             .trim_start()
@@ -8153,7 +8251,23 @@ fn upgrade_to_naga_glsl450(
                 let mut r = t;
                 loop {
                     let first = r.split_whitespace().next().unwrap_or("");
-                    if matches!(first, "highp" | "mediump" | "lowp") && r.len() > first.len() {
+                    // Interpolation qualifiers may precede the keyword
+                    // too (`flat in vec3 …` is a vertex attribute):
+                    // stripping precision only let those fall through
+                    // to the varying filter (vertex `in` excluded)
+                    // and leak without a location.
+                    if matches!(
+                        first,
+                        "highp"
+                            | "mediump"
+                            | "lowp"
+                            | "flat"
+                            | "smooth"
+                            | "centroid"
+                            | "noperspective"
+                            | "sample"
+                    ) && r.len() > first.len()
+                    {
                         r = r[first.len()..].trim_start();
                     } else {
                         break;
@@ -8190,8 +8304,17 @@ fn upgrade_to_naga_glsl450(
                 let mut attr_rest = decl_rest;
                 loop {
                     let first = attr_rest.split_whitespace().next().unwrap_or("");
-                    if matches!(first, "highp" | "mediump" | "lowp" | "flat" | "smooth")
-                        && attr_rest.len() > first.len()
+                    if matches!(
+                        first,
+                        "highp"
+                            | "mediump"
+                            | "lowp"
+                            | "flat"
+                            | "smooth"
+                            | "centroid"
+                            | "noperspective"
+                            | "sample"
+                    ) && attr_rest.len() > first.len()
                     {
                         attr_rest = attr_rest[first.len()..].trim_start();
                     } else {
@@ -8217,7 +8340,7 @@ fn upgrade_to_naga_glsl450(
                     }
                 }
                 if !remainder.is_empty() {
-                    pending_lines.push_back((remainder.to_string(), logical_start));
+                    pending_lines.push_back((remainder.to_string(), logical_start, false));
                 }
                 continue;
             }
@@ -8244,6 +8367,29 @@ fn upgrade_to_naga_glsl450(
                 main_void_pending = true;
             }
             if main_pending && (in_main_signature || is_main_start) {
+                // A same-line prefix of completed statements before
+                // `main` (`uniform float g_X[2]; void main() {`,
+                // `varying …; void main() {`) must go through the
+                // declaration branches first: emitting the whole
+                // line verbatim injected the array-init after an
+                // unconverted (duplicate/leaked) declaration.
+                // Requeue the prefix ahead of the `main` remainder;
+                // the remainder has no prefix, so injection fires
+                // on it next round with `main_pending` still set.
+                if let Some((head_start, _)) = main_head_bounds(line) {
+                    let prefix = &line[..head_start];
+                    if prefix.contains(';') {
+                        // The remainder is NOT queued behind the
+                        // prefix: the prefix's own requeued chunks
+                        // (a varying after a uniform) would land
+                        // behind it and convert after `main` again.
+                        // It waits in `deferred_main`, taken only
+                        // once the pending queue has drained.
+                        deferred_main = Some((line[head_start..].to_string(), logical_start));
+                        pending_lines.push_back((prefix.to_string(), logical_start, false));
+                        continue;
+                    }
+                }
                 in_main_signature = true;
                 main_void_pending = false;
                 let brace_at = match main_head_end(line) {
@@ -8425,7 +8571,7 @@ fn upgrade_to_naga_glsl450(
                 if let Some(p) = t.find(';') {
                     let remainder = t[p + 1..].trim();
                     if !remainder.is_empty() {
-                        pending_lines.push_back((remainder.to_string(), logical_start));
+                        pending_lines.push_back((remainder.to_string(), logical_start, false));
                     }
                 }
                 continue;
@@ -8436,7 +8582,7 @@ fn upgrade_to_naga_glsl450(
             let uniform_somewhere = t
                 .split([';', '{', '}'])
                 .any(|seg| uniform_decl_rest(seg.trim()).is_some());
-            if uniform_somewhere {
+            if uniform_somewhere && !from_uniform_requeue {
                 // Split at statement boundaries: several statements can
                 // share the line (`uniform float g_A; void main() {}`),
                 // and dropping the whole line for its uniform statement
@@ -8449,14 +8595,19 @@ fn upgrade_to_naga_glsl450(
                 for chunk in line.split_inclusive(';') {
                     let ct = chunk.trim();
                     if uniform_decl_rest(ct).is_none() {
-                        // Requeue only declaration-start chunks the
-                        // attribute/varying branches convert (so a
-                        // same-line `varying` doesn't leak verbatim);
-                        // other chunks (`void main() {}`, plain
-                        // globals) emit verbatim in place — requeueing
-                        // them could re-enter this branch with no
-                        // progress on a chunk like
-                        // `void main() { uniform …;`.
+                        // Requeue EVERY non-uniform chunk in line
+                        // order: emitting a following chunk (above
+                        // all `void main() {…}`) verbatim in place
+                        // put it in the output before a requeued
+                        // `varying`/`attribute` chunk from the same
+                        // line was converted — use before declaration.
+                        // Declaration-start chunks re-enter the
+                        // converting branches; other chunks carry
+                        // the skip flag so a chunk like
+                        // `void main() { uniform …;` cannot loop
+                        // back into this branch without progress
+                        // (it emits verbatim on re-entry, and the
+                        // main-injection check above still runs).
                         let mut decl_start = ct;
                         loop {
                             let first = decl_start.split_whitespace().next().unwrap_or("");
@@ -8478,11 +8629,8 @@ fn upgrade_to_naga_glsl450(
                             }
                         }
                         let first = decl_start.split_whitespace().next().unwrap_or("");
-                        if matches!(first, "varying" | "in" | "out" | "attribute") {
-                            pending_lines.push_back((chunk.to_string(), logical_start));
-                        } else {
-                            out.push_str(chunk);
-                        }
+                        let converts = matches!(first, "varying" | "in" | "out" | "attribute");
+                        pending_lines.push_back((chunk.to_string(), logical_start, !converts));
                         continue;
                     }
                     if let Some((sampler_ty, declared)) = uniform_sampler_declarators(ct) {
@@ -10261,5 +10409,160 @@ mod compat_tests {
         );
         let g_b = fields.iter().find(|f| f.name.starts_with("g_B")).unwrap();
         assert_eq!(g_b.byte_size, 64, "{fields:?}");
+    }
+
+    #[test]
+    fn round24_attribute_in_directives_and_same_line_order() {
+        // (20) The shared reflection parser accepts vertex `in` like
+        // the rewrite: matrix/array locations advance identically.
+        let decls = attribute_declarations(
+            "in vec3 a_Position;\nin mat4 a_M;\nattribute vec4 a_P;\nflat in vec2 a_T;\n",
+        );
+        assert_eq!(
+            decls,
+            vec![
+                (0, "vec3".to_string(), "a_Position".to_string()),
+                (1, "mat4".to_string(), "a_M".to_string()),
+                (5, "vec4".to_string(), "a_P".to_string()),
+                (6, "vec2".to_string(), "a_T".to_string()),
+            ]
+        );
+        // `const int` array lengths size attributes in reflection
+        // exactly like the rewrite's stage environment.
+        let decls = attribute_declarations(
+            "const int N = 4;\nattribute vec4 a_X[N];\nattribute vec4 a_Y;\n",
+        );
+        assert_eq!(
+            decls.last().map(|d| d.0),
+            Some(4),
+            "const-int sized attribute must advance 4 slots: {decls:?}"
+        );
+        // (30) `flat in` converts with a location in the rewrite.
+        let (v450, _, _, _) = upgrade_to_naga_glsl450(
+            "flat in vec3 a_Position;\nvoid main() { }\n",
+            "void main() { }\n",
+        );
+        assert!(
+            v450.contains("layout(location = 0) in vec3 a_Position;"),
+            "{v450}"
+        );
+        // (21) Scalar-array main injection processes the same-line
+        // prefix declarations first instead of emitting them verbatim.
+        let frag = "layout(location = 0) out vec4 out_FragColor;\nuniform float g_X[2]; void main() { out_FragColor = vec4(g_X[0]); }\n";
+        let (_, f450, _, _) = upgrade_to_naga_glsl450("", frag);
+        assert!(
+            f450.contains("g_X[we_i] = g_X_WeArr[we_i].x;"),
+            "same-line prefix injection -> {f450}"
+        );
+        assert!(
+            !f450.contains("uniform float g_X[2]; void main"),
+            "prefix leaked verbatim -> {f450}"
+        );
+        let init_at = f450.find("g_X[we_i]").expect("init");
+        let main_at = f450.rfind("void main").expect("main");
+        assert!(init_at > main_at, "init must land inside main: {f450}");
+        // (22) The uniform branch requeues a same-line `main` chunk
+        // after the varying chunk that precedes it, so the layout
+        // declaration precedes its use in `main`.
+        let frag = "layout(location = 0) out vec4 out_FragColor;\nuniform float g_U; varying vec2 v_A; void main() { out_FragColor = vec4(v_A, 0.0, 1.0); }\n";
+        let (_, f450, _, _) = upgrade_to_naga_glsl450("varying vec2 v_A;\nvoid main() { }\n", frag);
+        let loc_at = f450
+            .find("layout(location = 0) in vec2 v_A;")
+            .expect("varying");
+        let main_at = f450.find("void main").expect("main");
+        assert!(loc_at < main_at, "varying must precede main: {f450}");
+        // (23) Whitespace after `#` in directives.
+        assert_eq!(directive_rest("# define N 4", "define"), Some(" N 4"));
+        assert_eq!(
+            directive_rest("#include \"h.h\"", "include"),
+            Some(" \"h.h\"")
+        );
+        assert_eq!(directive_rest("# version 450", "version"), Some(" 450"));
+        assert_eq!(
+            directive_rest("# require LightingV1", "require"),
+            Some(" LightingV1")
+        );
+        assert_eq!(directive_keyword("# ifdef X"), Some("ifdef"));
+        // `# define` sizes a fragment array through the folded
+        // per-stage environment.
+        let (_, _, fields, _) = upgrade_to_naga_glsl450(
+            "void main() { }\n",
+            "# define N 4\nuniform float g_B[N];\nvoid main() { }\n",
+        );
+        let g_b = fields.iter().find(|f| f.name.starts_with("g_B")).unwrap();
+        assert_eq!(g_b.byte_size, 64, "{fields:?}");
+        // `# version` lines are stripped by the rewrite (no second
+        // version directive leaks into the 450 output).
+        let (_, f450, _, _) = upgrade_to_naga_glsl450(
+            "void main() { }\n",
+            "# version 330\nlayout(location = 0) out vec4 out_FragColor;\nvoid main() { out_FragColor = vec4(1.0); }\n",
+        );
+        assert_eq!(
+            f450.matches("#version").count(),
+            1,
+            "duplicate version leaked: {f450}"
+        );
+        // `#require` with whitespace after `#` still gets the stub.
+        let vfs = truongpaper_we_formats::vfs::WeVirtualFileSystem::mount(
+            std::env::temp_dir(),
+            std::env::temp_dir().join("truongpaper-test-core"),
+        );
+        let out = prepare_shader_stage(
+            &vfs,
+            "# require LightingV1\nvoid main() {}\n",
+            WeShaderStage::Fragment,
+            &HashMap::new(),
+        )
+        .expect("stage prepare");
+        assert!(out.contains("PerformLighting_V1"), "{out}");
+        assert!(!out.contains("# require"), "{out}");
+        // (24) Every interpolation qualifier strips in every
+        // declared-* scan (statement and parameter positions).
+        for q in ["flat", "smooth", "centroid", "noperspective", "sample"] {
+            let src = format!("{q} varying float v_F;\n{q} varying vec4 v_A[2];\n");
+            assert_eq!(
+                declared_scalar_types(&src).get("v_F").map(|s| s.as_str()),
+                Some("float"),
+                "{q}"
+            );
+            assert!(declared_array_names(&src).contains_key("v_A"), "{q}");
+            let psrc = format!("float f({q} vec3 v_P) {{ return v_P.x; }}\n");
+            assert_eq!(declared_vector_widths(&psrc).get("v_P"), Some(&3), "{q}");
+            let isrc = format!("float f({q} int g_I) {{ return 1.0; }}\n");
+            assert!(declared_integer_names(&isrc).contains("g_I"), "{q}");
+        }
+        // (25) Shifts are unsupported (fail closed, no panic) and
+        // div/rem by zero plus negating MIN fail closed.
+        let empty: HashMap<String, usize> = HashMap::new();
+        assert_eq!(eval_int_expr("1 << 4", &empty), None);
+        assert_eq!(eval_int_expr("5 / 0", &empty), None);
+        assert_eq!(eval_int_expr("5 % 0", &empty), None);
+        assert_eq!(eval_int_expr("-(-9223372036854775807 - 1)", &empty), None);
+        assert_eq!(eval_int_expr("-5", &empty), Some(-5));
+        // (27) Per-stage re-emitted define values stay scoped: the
+        // vertex stage re-emits its own N, the fragment its own.
+        let (v450, f450, _, _) = upgrade_to_naga_glsl450(
+            "#define N 2\nvoid main() { }\n",
+            "#define N 4\nuniform float g_B[N];\nvoid main() { }\n",
+        );
+        assert!(v450.contains("#define N 2"), "{v450}");
+        assert!(f450.contains("#define N 4"), "{f450}");
+        // Combined: scalar-array uniform, varying and main share
+        // one line — prefix converts in order, init lands in main.
+        let frag = "layout(location = 0) out vec4 out_FragColor;\nuniform float g_X[2]; varying vec2 v_A; void main() { out_FragColor = vec4(v_A, g_X[0], 1.0); }\n";
+        let (_, f450, _, _) = upgrade_to_naga_glsl450("varying vec2 v_A;\nvoid main() { }\n", frag);
+        let loc_at = f450
+            .find("layout(location = 0) in vec2 v_A;")
+            .expect("varying");
+        let main_at = f450.find("void main").expect("main");
+        let init_at = f450.find("g_X[we_i]").expect("init");
+        assert!(loc_at < main_at && init_at > main_at, "{f450}");
+        // (29) The arithmetic texcoord path is identifier-boundary
+        // aware too: `my_v_TexCoord` is never truncated.
+        let out = apply_fragment_texcoord_compatibility(
+            "varying vec4 v_TexCoord;\nvoid main() { x = my_v_TexCoord * 2.0; z = v_TexCoord * 2.0; }\n",
+        );
+        assert!(!out.contains("my_v_TexCoord.xy"), "{out}");
+        assert!(out.contains("v_TexCoord.xy * 2.0"), "{out}");
     }
 }

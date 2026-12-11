@@ -228,4 +228,23 @@ describe('PhotoSchemeColorControls', () => {
     expect(picker.textContent).toContain('#1E90FF');
     expect(picker.disabled).toBe(false);
   });
+
+  it('turned-off PICK change: an option pick while adjustWindowsColor is off still emits onChange (mode retained, flag untouched)', async () => {
+    // Round-24 #96: the turned-off state must not eat the change. Picking
+    // a new mode while off emits ONLY the photoSchemeColor patch — the
+    // adjustWindowsColor flag itself is NOT flipped on by the pick (the
+    // stored mode is retained/recorded for when the user re-enables).
+    const onChange = vi.fn();
+    const { rerender } = render(<PhotoSchemeColorControls settings={settings({ adjustWindowsColor: false, photoSchemeColor: '#1e90ff' })} onChange={onChange} />);
+    expect(screen.getByRole('combobox', { name: 'Windows color for photos' }).textContent).toContain('Custom color');
+    await pick('Match each photo');
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(onChange).toHaveBeenCalledWith({ photoSchemeColor: 'auto' });
+    // And the reverse direction while still off: Don't-change from 'auto'.
+    onChange.mockClear();
+    rerender(<PhotoSchemeColorControls settings={settings({ adjustWindowsColor: false, photoSchemeColor: 'auto' })} onChange={onChange} />);
+    expect(screen.getByRole('combobox', { name: 'Windows color for photos' }).textContent).toContain('Match each photo');
+    await pick('Don’t change');
+    expect(onChange).toHaveBeenCalledWith({ photoSchemeColor: '' });
+  });
 });

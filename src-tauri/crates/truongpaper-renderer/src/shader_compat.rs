@@ -928,7 +928,12 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                 let semi_at = after.find(';');
                 let opens_body = brace_at.is_some_and(|b| semi_at.is_none_or(|s| b < s));
                 if opens_body {
-                    let before = line[..h.get(0).map(|m| m.start()).unwrap_or(0)]
+                    // Depth at the return-type token (not the match
+                    // start): a second header after `}` on the same
+                    // line matched starting at that `}`, and excluding
+                    // it put the entry one deep, popping the function
+                    // at the end of its opening line.
+                    let before = line[..h.get(1).map(|m| m.start()).unwrap_or(0)]
                         .split("//")
                         .next()
                         .unwrap_or("");
@@ -1436,14 +1441,23 @@ pub fn fixup_hlsl_source(body: &str) -> String {
             }
         }
         if !l.trim_start().starts_with('#') {
+            let fn_headers = fn_header_types(&l);
             l = bool_rvalue_conversion(
                 &l,
                 &bools,
                 &decl_types,
                 current_fn_is_bool.unwrap_or(false),
                 current_fn_ret_conv,
+                &fn_headers,
             );
-            l = negate_non_bool(&l, &bools, current_fn_is_bool, current_fn_ret_conv, &decl_types);
+            l = negate_non_bool(
+                &l,
+                &bools,
+                current_fn_is_bool,
+                current_fn_ret_conv,
+                &fn_headers,
+                &decl_types,
+            );
             l = ternary_condition_bool(&l, &bools);
             l = for_loop_int_bounds_typed(&l, &decl_types);
             l = convert_vector_statement(&l, &widths, &decl_types);
@@ -2232,12 +2246,35 @@ fn fix_mixed_ternary_for_bool(
 /// for bool-producing rvalues (`bool b = flag && ok;` is valid GLSL
 /// as-is), while a numeric rvalue to a bool target wraps `bool(...)`
 /// (`bool b = strength;`, `return strength;` in a bool function).
+/// `(type-token byte position, is-bool return, conversion family)`
+/// for every function header on a line, in order. Two compact
+/// functions sharing a line (`float f() { … } bool g() { … }`) type
+/// each `return` by the last header *before* it, not by the line's
+/// last header overall.
+fn fn_header_types(line: &str) -> Vec<(usize, bool, &'static str)> {
+    re!(r"(?:^|[;{}])\s*(?:(?:static|const|highp|mediump|lowp|flat|smooth|inline|extern)\s+)*(bool|float|int|uint|vec[234]|ivec[234]|uvec[234]|bvec[234]|float[234]|int[234]|uint[234]|mat[234]|void)\s+\w+\s*\(")
+        .captures_iter(line)
+        .map(|h| {
+            let ty = h.get(1).map(|m| m.as_str()).unwrap_or("");
+            let conv = if ty.starts_with("ivec") || ty.starts_with("int") {
+                "int"
+            } else if ty.starts_with("uvec") || ty.starts_with("uint") {
+                "uint"
+            } else {
+                "float"
+            };
+            (h.get(1).map(|m| m.start()).unwrap_or(0), ty == "bool", conv)
+        })
+        .collect()
+}
+
 fn bool_rvalue_conversion(
     line: &str,
     bools: &HashSet<String>,
     decl_types: &HashMap<String, &'static str>,
     fn_is_bool: bool,
     fn_ret_conv: &'static str,
+    fn_headers: &[(usize, bool, &'static str)],
 ) -> String {
     // Runs even with zero declared bool variables: a comparison/logical
     // rvalue needs conversion on its own (`float x = a > b;` ->
@@ -2494,13 +2531,22 @@ fn bool_rvalue_conversion(
                 k += 1;
             }
             if rhs_start < rhs_end && !code[rhs_start..rhs_end].trim().is_empty() {
+                // Typed by the last header before this `return` on
+                // the line (two compact functions sharing a line),
+                // else the enclosing function's type from the stack.
+                let (ret_bool, ret_conv) = fn_headers
+                    .iter()
+                    .rev()
+                    .find(|(pos, _, _)| *pos <= j)
+                    .map(|&(_, b, c)| (b, c))
+                    .unwrap_or((fn_is_bool, fn_ret_conv));
                 assigns.push(Assign {
                     rhs_start,
                     rhs_end,
                     compound: false,
                     bitwise_compound: false,
-                    bool_target: fn_is_bool,
-                    conv: fn_ret_conv,
+                    bool_target: ret_bool,
+                    conv: ret_conv,
                 });
             }
             j = rhs_end.max(j + 6);
@@ -3929,6 +3975,7 @@ fn negate_non_bool(
     bools: &HashSet<String>,
     fn_return_is_bool: Option<bool>,
     fn_return_conv: &'static str,
+    fn_headers: &[(usize, bool, &'static str)],
     decl_types: &HashMap<String, &'static str>,
 ) -> String {
     // Capture the whole run of `!`s: `!!x` is a double negation (bool(x) in a condition,
@@ -4065,6 +4112,7 @@ fn negate_non_bool(
                     bools,
                     None,
                     "float",
+                    &[],
                     decl_types,
                 );
                 &operand_owned
@@ -4329,9 +4377,18 @@ fn negate_non_bool(
                     .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
                 && direct_or_ternary_branch(&trimmed[6..])
             {
-                match fn_return_is_bool {
+                // Typed by the last header before this `return` on
+                // the line, else the enclosing function's type.
+                let ret_pos = stmt_start + stmt_prefix.find("return").unwrap_or(0);
+                let (ret_is_bool, ret_conv) = fn_headers
+                    .iter()
+                    .rev()
+                    .find(|(pos, _, _)| *pos <= ret_pos)
+                    .map(|&(_, b, c)| (Some(b), c))
+                    .unwrap_or((fn_return_is_bool, fn_return_conv));
+                match ret_is_bool {
                     Some(true) => (true, false, "float"),
-                    Some(false) => (false, true, fn_return_conv),
+                    Some(false) => (false, true, ret_conv),
                     None => (false, false, "float"),
                 }
             } else {
@@ -4853,9 +4910,13 @@ fn convert_vector_statement(
             }
             // Prototype-shaped: never convert the type token.
         } else if declarators
-            .first()
-            .is_some_and(|d| first_init_is_float_builtin(d.trim()))
+            .iter()
+            .any(|d| first_init_is_float_builtin(d.trim()))
         {
+            // Any declarator (not only the first) initialising from
+            // a float builtin flips its own group; siblings keep
+            // the declared int/uint type (`int b = 2, a = step(…);`
+            // -> `int b = 2; float a = step(…);`).
             let ty = &c[2];
             let mut pieces: Vec<String> = Vec::new();
             let mut group: Vec<String> = Vec::new();
@@ -6748,7 +6809,7 @@ mod tests {
             ("x = (flag) == !h;", "== !bool(h)"),
             ("x = (flag) != !h;", "!= !bool(h)"),
         ] {
-            let out = negate_non_bool(line, &bools, None, "float", &HashMap::new());
+            let out = negate_non_bool(line, &bools, None, "float", &[], &HashMap::new());
             assert!(out.contains(expect_sub), "{line} -> {out}");
             assert!(!out.contains("float(!bool(h))"), "{line} -> {out}");
         }
@@ -6757,15 +6818,22 @@ mod tests {
         let decl_types: HashMap<String, &'static str> =
             [("mask".to_string(), "int")].into_iter().collect();
         assert_eq!(
-            bool_rvalue_conversion("mask &= flag;", &bools, &decl_types, false, "float"),
+            bool_rvalue_conversion("mask &= flag;", &bools, &decl_types, false, "float", &[]),
             "mask &= int(flag);"
         );
         assert_eq!(
-            bool_rvalue_conversion("mask <<= (a < b);", &bools, &decl_types, false, "float"),
+            bool_rvalue_conversion(
+                "mask <<= (a < b);",
+                &bools,
+                &decl_types,
+                false,
+                "float",
+                &[]
+            ),
             "mask <<= int(a < b);"
         );
         assert_eq!(
-            bool_rvalue_conversion("mask |= flag;", &bools, &decl_types, false, "float"),
+            bool_rvalue_conversion("mask |= flag;", &bools, &decl_types, false, "float", &[]),
             "mask |= int(flag);"
         );
     }
@@ -7600,6 +7668,7 @@ mod tests {
             &HashSet::new(),
             None,
             "float",
+            &[],
             &HashMap::new(),
         );
         assert!(!out.contains("f(!h)"), "{out}");
@@ -7608,6 +7677,7 @@ mod tests {
             &HashSet::new(),
             None,
             "float",
+            &[],
             &HashMap::new(),
         );
         assert!(!out.contains("[!i]"), "{out}");
@@ -7804,15 +7874,29 @@ mod tests {
         let decl_types: HashMap<String, &'static str> =
             [("strength".to_string(), "float")].into_iter().collect();
         assert_eq!(
-            bool_rvalue_conversion("bool b = strength;", &bools, &decl_types, false, "float"),
+            bool_rvalue_conversion(
+                "bool b = strength;",
+                &bools,
+                &decl_types,
+                false,
+                "float",
+                &[]
+            ),
             "bool b = bool(strength);"
         );
         assert_eq!(
-            bool_rvalue_conversion("b = strength;", &bools, &decl_types, false, "float"),
+            bool_rvalue_conversion("b = strength;", &bools, &decl_types, false, "float", &[]),
             "b = bool(strength);"
         );
         assert_eq!(
-            bool_rvalue_conversion("bool b = flag && ok;", &bools, &decl_types, false, "float"),
+            bool_rvalue_conversion(
+                "bool b = flag && ok;",
+                &bools,
+                &decl_types,
+                false,
+                "float",
+                &[]
+            ),
             "bool b = flag && ok;"
         );
         assert_eq!(
@@ -7821,7 +7905,8 @@ mod tests {
                 &bools,
                 &decl_types,
                 true,
-                "float"
+                "float",
+                &[]
             ),
             "bool f() { return bool(strength); }"
         );
@@ -7831,7 +7916,8 @@ mod tests {
                 &bools,
                 &decl_types,
                 true,
-                "float"
+                "float",
+                &[]
             ),
             "bool f() { return flag; }"
         );
@@ -8069,5 +8155,103 @@ mod tests {
             "uniform float g_U; varying vec2 v_M;\nvoid main() { v_M = x; }\n",
         );
         assert!(out.contains("tp_local_v_M"), "{out}");
+    }
+
+    #[test]
+    fn round24_compat_headers_ternary_and_splat_probes() {
+        // (7) int->float conversion must never flip a same-line
+        // function header's return type, with or without spaces.
+        let out = fixup_hlsl_source("int f(){int a=step(0.5,1.0);return a;}\n");
+        assert!(out.contains("int f()"), "{out}");
+        assert!(
+            out.contains("float a=step(0.5,1.0);") || out.contains("float a = step(0.5,1.0);"),
+            "{out}"
+        );
+        // A generic-decl function header keeps its type and body
+        // declarations on the same line still convert (splat).
+        let out = fixup_hlsl_source("float f(float b) { vec2 d = 0.0; return d.x; }\n");
+        assert!(out.contains("float f(float b)"), "{out}");
+        assert!(out.contains("vec2(0.0)"), "{out}");
+        // (12) Two compact functions on one line: each return is
+        // typed by its own header, not the last header on the line.
+        let out = fixup_hlsl_source(
+            "bool flag;\nfloat getf() { return 1.0; } bool getb() { return flag; }\n",
+        );
+        assert!(out.contains("return 1.0;"), "{out}");
+        assert!(!out.contains("bool(1.0)"), "{out}");
+        assert!(out.contains("return flag;"), "{out}");
+        // Second header's body continuing on following lines keeps
+        // the second function's return typing.
+        let out = fixup_hlsl_source(
+            "bool flag;\nfloat getf() { return 1.0; } bool getb() {\n return flag;\n}\n",
+        );
+        assert!(out.contains("return flag;"), "{out}");
+        assert!(!out.contains("float(flag)"), "{out}");
+        // (9) Assignment inside a ternary branch nested in a call
+        // is not the statement assignment.
+        let out = fixup_hlsl_source(
+            "bool flag;\nbool c;\nfloat x;\nfloat a;\nvoid main() { c ? x = flag * 2.0 : a; }\n",
+        );
+        assert!(!out.contains("(float(flag) * 2.0 :"), "{out}");
+        let out = fixup_hlsl_source(
+            "bool flag;\nbool c;\nfloat x;\nfloat a;\nfloat g2(float t) { return t; }\nvoid main() { c ? x = g2(flag * 2.0) : a; }\n",
+        );
+        assert!(!out.contains(": a)"), "{out}");
+        // (11) Grouped `main` continuator without a following space.
+        let out = fixup_hlsl_source("vec2 a,main;\nvoid main() { main = a; }\n");
+        assert!(out.contains("tp_main_var"), "{out}");
+        // (16) `^=` alone converts through the integral target.
+        let out = fixup_hlsl_source("bool flag;\nint mask;\nvoid main() { mask ^= flag; }\n");
+        assert!(out.contains("int(flag)"), "{out}");
+        // (17) Scalar-var splat forms: bare scalar var and swizzle.
+        let out = fixup_hlsl_source(
+            "uniform float g_S;\nuniform vec4 g_V;\nvoid main() { vec2 d = g_S; vec2 e = g_V.y; }\n",
+        );
+        assert!(out.contains("vec2(g_S)"), "{out}");
+        assert!(out.contains("vec2(g_V.y)"), "{out}");
+        // (18) Grouped int split with the float declarator second.
+        let out = fixup_hlsl_source("void main() { int b = 2, a = step(0.5, 1.0); }\n");
+        assert!(out.contains("int b = 2;"), "{out}");
+        assert!(out.contains("float a = step(0.5, 1.0);"), "{out}");
+    }
+
+    #[test]
+    fn round24_compat_varying_join_and_labels_probes() {
+        // (8) Vertex-side wrapped varying join strips the line
+        // comment too (wider vertex type for the second declarator).
+        let out = localize_fragment_varyings(
+            "varying vec4 v_A, //note\n v_B;\n",
+            "varying vec2 v_A, v_B;\nvoid main() { v_B = y; }\n",
+        );
+        assert!(out.contains("tp_local_v_B"), "{out}");
+        assert!(out.contains("vec4 v_B;"), "{out}");
+        // (13) `>>=` written varying localizes like the other compounds.
+        let out = localize_fragment_varyings(
+            "varying vec4 v_P;\n",
+            "varying vec4 v_P;\nvoid main() { v_P >>= 1; }\n",
+        );
+        assert!(out.contains("tp_local_v_P"), "{out}");
+        // (14) Mid-line varying after `}` (and after `{`) is seen.
+        let out = localize_fragment_varyings(
+            "varying vec4 v_M;\n",
+            "void m() {} varying vec2 v_M;\nvoid main() { v_M = x; }\n",
+        );
+        assert!(out.contains("tp_local_v_M"), "{out}");
+        // (15) A declaration after a `default:` label records its
+        // width (vec4 uniform truncates into the vec2 local).
+        let out = fixup_hlsl_source(
+            "uniform vec4 g_C;\nuniform int g_I;\nvoid m() { switch (g_I) { default: vec2 d = g_C; } }\n",
+        );
+        assert!(out.contains("g_C.xy"), "{out}");
+        // (19) `#undef` for preamble-name definitions behind other
+        // qualifier spellings.
+        for src in [
+            "inline float log10(float x) { return x; }\n",
+            "float log10(float x) { return x; }\n",
+            "static const float saturate(float x) { return x; }\n",
+        ] {
+            let out = fixup_hlsl_source(src);
+            assert!(out.contains("#undef"), "{src} -> {out}");
+        }
     }
 }

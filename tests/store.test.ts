@@ -21,7 +21,7 @@ vi.mock('@tauri-apps/api/event', () => ({
   emit: vi.fn(async () => undefined),
 }));
 
-import { legacyAlbumsToMigrate, mergeNewWallpapers, useAppStore } from '../src/store/useAppStore';
+import { compareSavedAlbums, legacyAlbumsToMigrate, mergeNewWallpapers, useAppStore } from '../src/store/useAppStore';
 import { useFeedback } from '../src/store/feedback';
 import { IPC_COMMANDS } from '../src/types/ipc';
 
@@ -3056,5 +3056,215 @@ describe('round-9 landing/tombstone race pins', () => {
     rejectReread(new Error('re-read down'));
     await write;
     expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 60, qualityPreset: 'newer-write' });
+  });
+
+  // ---- Round-24 #92 legs ----
+  it('rollback-resolve canonical: landed update + failing verify read + rollback read showing the CANONICAL (lowercase) scheme resolves, not rejects', async () => {
+    useAppStore.setState({ settings: { fpsCap: 30, photoSchemeColor: '' } as never });
+    let reads = 0;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'settings_update') return null; // the write LANDS backend-side
+      if (cmd === 'settings_get') {
+        reads += 1;
+        if (reads === 1) throw new Error('verify read transiently down');
+        // Rollback re-read: backend stores the canonical lowercase form of
+        // the uppercase patch '#38BDF8' the ColorPicker emits.
+        return { fpsCap: 30, photoSchemeColor: '#38bdf8' };
+      }
+      return null;
+    });
+    // A verbatim intended-compare ('#38BDF8' !== '#38bdf8') would falsely
+    // reject this landed write; the canonical compare must resolve it and
+    // publish the backend (canonical) settings.
+    await expect(useAppStore.getState().updateSettings({ photoSchemeColor: '#38BDF8' } as never)).resolves.toBeUndefined();
+    expect(reads).toBe(2);
+    expect(useAppStore.getState().settings).toMatchObject({ photoSchemeColor: '#38bdf8' });
+  });
+
+  it('rollback-resolve canonical SUPERSEDED-but-landed variant: a superseded write whose update landed still resolves via its canonical rollback read, without publishing over the newer optimistic value', async () => {
+    useAppStore.setState({ settings: { fpsCap: 30, photoSchemeColor: '' } as never });
+    let updates = 0;
+    let reads = 0;
+    let rejectFirstRead!: (error: Error) => void;
+    const firstReadGate = new Promise<unknown>((_resolve, reject) => { rejectFirstRead = reject; });
+    let releaseSecondRead!: (settings: unknown) => void;
+    const secondReadGate = new Promise<unknown>((resolve) => { releaseSecondRead = resolve; });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'settings_update') { updates += 1; return null; }
+      if (cmd === 'settings_get') {
+        reads += 1;
+        if (reads === 1) return firstReadGate; // write1 verify read, held then rejected
+        if (reads === 2) return secondReadGate; // write2 verify read, held
+        // read3 = write1's rollback re-read: canonical intended of write1.
+        return { fpsCap: 30, photoSchemeColor: '#38bdf8' };
+      }
+      return null;
+    });
+    const first = useAppStore.getState().updateSettings({ photoSchemeColor: '#38BDF8' } as never);
+    const firstAssert = expect(first).resolves.toBeUndefined();
+    await vi.waitFor(() => expect(reads).toBe(1));
+    // A NEWER write starts while write1's verify read is in flight: write1
+    // is superseded, but its settings_update already LANDED.
+    const second = useAppStore.getState().updateSettings({ photoSchemeColor: '#112233' } as never);
+    expect(useAppStore.getState().settings).toMatchObject({ photoSchemeColor: '#112233' });
+    await vi.waitFor(() => expect(reads).toBe(2));
+    expect(updates).toBe(2);
+    // Write1's verify fails NOW (superseded): the updateLanded branch must
+    // still run the canonical rollback re-read (read3) and RESOLVE write1 —
+    // a seq-only gate would falsely reject the landed write — while its
+    // publish stays gated behind the newer write's optimistic value.
+    rejectFirstRead(new Error('verify read transiently down'));
+    await firstAssert;
+    expect(useAppStore.getState().settings).toMatchObject({ photoSchemeColor: '#112233' });
+    // Write2's verify read lands: it publishes its own canonical value.
+    releaseSecondRead({ fpsCap: 30, photoSchemeColor: '#112233' });
+    await second;
+    expect(useAppStore.getState().settings).toMatchObject({ photoSchemeColor: '#112233' });
+    expect(reads).toBe(3);
+  });
+
+  it('migration invalid-slug skip + "Invalid album" wording: flag written, legacy keys removed, no retry next launch', async () => {
+    // One locally-unparseable slug (pre-check skip: parseCanonicalAlbumSlug
+    // null, the backend invoke must never fire for it) and one parseable
+    // slug the backend rejects with the permanent "Invalid album ..."
+    // wording (defense-in-depth). Neither may set `failed`.
+    localStorage.setItem('truongpaper.savedAlbums', JSON.stringify([
+      { albumSlug: 'Bad Slug!', displayName: 'Bad', albumUrl: '', isEnabled: true, addedAt: 1 },
+      { albumSlug: 'valid-looking-slug', displayName: 'Valid Looking', albumUrl: '', isEnabled: true, addedAt: 2 },
+    ]));
+    localStorage.setItem('truongpaper.presets', JSON.stringify([{ presetId: 'legacy-p1' }]));
+    responses.photo_list_albums = [];
+    invokeMock.mockImplementation(async (cmd: string, args?: { urlOrSlug?: string }) => {
+      if (cmd === 'photo_add_album') {
+        if (args?.urlOrSlug === 'valid-looking-slug') throw new Error('Invalid album URL or slug');
+        return responses.photo_add_album;
+      }
+      return responses[cmd] ?? null;
+    });
+    try {
+      await useAppStore.getState().refreshAll();
+      await vi.waitFor(() => expect(localStorage.getItem('truongpaper.backendListsMigrated')).not.toBeNull());
+      // The unparseable slug never reached the backend; the parseable one
+      // was attempted exactly once and its permanent rejection did not
+      // block the flag.
+      expect(calls().filter(([cmd]) => cmd === 'photo_add_album')).toEqual([
+        ['photo_add_album', { urlOrSlug: 'valid-looking-slug', displayName: 'Valid Looking' }],
+      ]);
+      expect(localStorage.getItem('truongpaper.savedAlbums')).toBeNull();
+      expect(localStorage.getItem('truongpaper.presets')).toBeNull();
+      // Next launch: flag written + keys gone -> no retry of either slug.
+      invokeMock.mockClear();
+      await useAppStore.getState().refreshAll();
+      expect(calls().some(([cmd]) => cmd === 'photo_add_album')).toBe(false);
+    } finally {
+      delete responses.photo_list_albums;
+    }
+  });
+
+  it('park-time existence gate: monitor gone during the fingerprint await QUEUES (not occupies); replug + occupant settle promotes it', async () => {
+    const appA = 'workshop:trust-park-gate-92k-a';
+    const appB = 'workshop:trust-park-gate-92k-b';
+    const monA = 'MP1-92k';
+    const monB = 'MP2-92k';
+    useAppStore.setState({
+      monitors: [
+        { monitorId: monA, userPaused: false, activeSource: { kind: 'photo_api' } } as never,
+        { monitorId: monB, userPaused: false, activeSource: { kind: 'photo_api' } } as never,
+      ],
+      wallpapers: [
+        { wallpaperId: appA, title: 'Park Gate App A', type: 'application', userProperties: {}, adjustments: {} } as never,
+        { wallpaperId: appB, title: 'Park Gate App B', type: 'application', userProperties: {}, adjustments: {} } as never,
+      ],
+    });
+    const trusted = new Set<string>();
+    let releaseFpB!: () => void;
+    const fpBGate = new Promise<void>((resolve) => { releaseFpB = resolve; });
+    let fpBStarted = false;
+    invokeMock.mockImplementation(async (cmd: string, args?: never) => {
+      const a = (args ?? {}) as { wallpaperId?: string };
+      if (cmd === 'application_is_trusted') return trusted.has(a.wallpaperId ?? '');
+      if (cmd === 'application_fingerprint') {
+        if (a.wallpaperId === appB) { fpBStarted = true; await fpBGate; return 'fp-park-gate-b-92k'; }
+        return 'fp-park-gate-a-92k';
+      }
+      if (cmd === 'application_set_trusted') { trusted.add(a.wallpaperId ?? ''); return null; }
+      if (cmd === 'monitors_list') return [
+        { monitorId: monA, userPaused: false, activeSource: { kind: 'workshop', wallpaperId: appA }, activeWallpaperId: appA },
+        { monitorId: monB, userPaused: false, activeSource: { kind: 'workshop', wallpaperId: appB }, activeWallpaperId: appB },
+      ];
+      return responses[cmd] ?? null;
+    });
+    // A occupies the prompt slot on monA.
+    await expect(useAppStore.getState().applyMonitorSource(monA, { kind: 'workshop', wallpaperId: appA }))
+      .rejects.toMatchObject({ name: 'CancelledError' });
+    expect(useAppStore.getState().pendingUntrustedApplication).toMatchObject({ wallpaperId: appA, monitorId: monA });
+    // B's apply starts and hangs in the fingerprint await.
+    const bApply = useAppStore.getState().applyMonitorSource(monB, { kind: 'workshop', wallpaperId: appB });
+    const bAssert = expect(bApply).rejects.toMatchObject({ name: 'CancelledError' });
+    await vi.waitFor(() => expect(fpBStarted).toBe(true));
+    // monB is unplugged DURING the await, then the fingerprint lands: the
+    // park-time existence gate must QUEUE B behind A instead of letting it
+    // occupy the slot for a gone display.
+    useAppStore.setState({ monitors: [{ monitorId: monA, userPaused: false, activeSource: { kind: 'photo_api' } } as never] });
+    releaseFpB();
+    await bAssert;
+    expect(useAppStore.getState().pendingUntrustedApplication).toMatchObject({ wallpaperId: appA, monitorId: monA });
+    // Replug monB, then settle occupant A: promotion must surface the
+    // QUEUED B (proof it was queued, not discarded at park time).
+    useAppStore.setState({
+      monitors: [
+        { monitorId: monA, userPaused: false, activeSource: { kind: 'photo_api' } } as never,
+        { monitorId: monB, userPaused: false, activeSource: { kind: 'photo_api' } } as never,
+      ],
+    });
+    await useAppStore.getState().confirmApplicationTrust(appA);
+    expect(useAppStore.getState().pendingUntrustedApplication).toMatchObject({
+      wallpaperId: appB, monitorId: monB, fingerprint: 'fp-park-gate-b-92k',
+    });
+  });
+
+  it('importLocalWallpaper pending-write merge: re-importing a PRESENT wallpaper preserves a debounced edit in flight', async () => {
+    const id = 'local:reimport-pending-92k';
+    const importedAdjustments = { volume: 0.5, muted: false, audioSensitivity: 1, playbackSpeed: 1, fitMode: 'fill', zoom: 1, offsetX: 0, offsetY: 0, brightness: 0, contrast: 1, saturation: 1, hueShift: 0 };
+    useAppStore.setState({
+      wallpapers: [{ wallpaperId: id, title: 'clip', userProperties: { rain_speed: 0.1, other: 'keep' }, adjustments: { volume: 1 } } as never],
+    });
+    let releaseImport!: (item: unknown) => void;
+    const importGate = new Promise<unknown>((resolve) => { releaseImport = resolve; });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'library_import_local') return importGate;
+      return responses[cmd] ?? null;
+    });
+    const importing = useAppStore.getState().importLocalWallpaper('/walls/clip.mp4');
+    await vi.waitFor(() => expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'library_import_local')).toBe(true));
+    // A debounced property + adjustments edit lands locally while the
+    // re-import flight is pending (its optimistic values are not yet sent).
+    const localAdjustments = { ...importedAdjustments, volume: 0.11, brightness: 0.9 };
+    const propWrite = useAppStore.getState().updateWallpaperProperty(id, 'rain_speed', 9.9);
+    const adjWrite = useAppStore.getState().updateWallpaperAdjustments(id, localAdjustments as never);
+    // The re-import snapshot carries stale values for BOTH touched fields:
+    // the pending local edits must win the merge, untouched fields take
+    // the imported snapshot's.
+    releaseImport({ wallpaperId: id, title: 'clip', userProperties: { rain_speed: 2.5, other: 'imported-other' }, adjustments: importedAdjustments });
+    await importing;
+    const wallpaper = useAppStore.getState().wallpapers.find((w) => w.wallpaperId === id)!;
+    expect(wallpaper.userProperties).toEqual({ rain_speed: 9.9, other: 'imported-other' });
+    expect(wallpaper.adjustments).toEqual(localAdjustments);
+    // Let the debounced writes fire and settle so nothing leaks onward.
+    await Promise.all([propWrite, adjWrite]);
+  });
+
+  it('compareSavedAlbums BINARY tie-break: equal addedAt orders slugs by code unit, not locale collation', () => {
+    const album = (albumSlug: string, addedAt: number): Parameters<typeof compareSavedAlbums>[0] =>
+      ({ albumSlug, addedAt, displayName: albumSlug, albumUrl: '', isEnabled: true } as never);
+    // Code-unit (SQLite BINARY) order: 'B'(66) < 'Z'(90) < 'a'(97) < 'b'(98)
+    // < 'Ä'(196). localeCompare would interleave cases/accents differently
+    // (apple/Banana/banana/Zebra/...), reordering on every refresh.
+    const shuffled = [album('banana', 5), album('Ära', 5), album('apple', 5), album('Zebra', 5), album('Banana', 5)];
+    expect([...shuffled].sort(compareSavedAlbums).map((a) => a.albumSlug)).toEqual(['Banana', 'Zebra', 'apple', 'banana', 'Ära']);
+    // addedAt is still the primary key: an older 'zzz' beats a newer 'AAA'.
+    expect(compareSavedAlbums(album('zzz', 1), album('AAA', 2))).toBeLessThan(0);
+    expect(compareSavedAlbums(album('AAA', 2), album('zzz', 1))).toBeGreaterThan(0);
+    expect(compareSavedAlbums(album('same', 5), album('same', 5))).toBe(0);
   });
 });

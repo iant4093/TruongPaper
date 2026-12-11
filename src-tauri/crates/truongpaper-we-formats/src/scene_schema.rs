@@ -94,16 +94,83 @@ fn is_nonfinite_poison<T: Serialize>(value: &T, original: &serde_json::Value) ->
             .unwrap_or(false)
 }
 
+/// The authored `value` of a binding-shaped object (`user`/`script`
+/// plus `value`), if any. A nested binding in a binding's `value`
+/// (`{"user":"a","value":{"user":"b","value":50}}`) resolves its
+/// authored default by walking this chain — collapsing the inner
+/// object straight to the field fallback (the old behaviour) lost
+/// the authored 50.
+fn binding_authored_value(value: &serde_json::Value) -> Option<&serde_json::Value> {
+    let obj = value.as_object()?;
+    if obj.contains_key("user") || obj.contains_key("script") {
+        obj.get("value")
+    } else {
+        None
+    }
+}
+
+fn bound_value_or_depth<T, F>(value: &serde_json::Value, fallback: F, depth: usize) -> T
+where
+    T: DeserializeOwned + Default + Serialize,
+    F: FnOnce() -> T,
+{
+    // A nested binding object resolves through its authored chain
+    // first (bounded: the authored JSON tree is finite, but a depth
+    // cap keeps a pathological nesting from recursing unboundedly).
+    if depth < 32 {
+        if let Some(inner) = binding_authored_value(value) {
+            return bound_value_or_depth(inner, fallback, depth + 1);
+        }
+    }
+    match serde_json::from_value::<T>(value.clone()) {
+        Ok(v) if !is_nonfinite_poison(&v, value) => v,
+        _ => {
+            // A wrapper narrower than a full binding (`{"value": …}`)
+            // still unwraps one authored layer before the fallback.
+            if depth < 32 {
+                if let Some(inner) = value.as_object().and_then(|o| o.get("value")) {
+                    return bound_value_or_depth(inner, fallback, depth + 1);
+                }
+            }
+            fallback()
+        }
+    }
+}
+
 /// Converts a plain/bound `value` into `T`, falling back to `fallback()` on a
-/// wrong-typed or non-finite-poisoned input.
+/// wrong-typed or non-finite-poisoned input. Nested bindings in the
+/// value resolve recursively through their authored default chain.
 fn bound_value_or<T, F>(value: &serde_json::Value, fallback: F) -> T
 where
     T: DeserializeOwned + Default + Serialize,
     F: FnOnce() -> T,
 {
+    bound_value_or_depth(value, fallback, 0)
+}
+
+/// Whether `value` converts to `T` through its authored binding
+/// chain (no fallback): used by `bound_option`, where a nested
+/// binding whose authored default converts must yield `Some`
+/// instead of being dropped to `None`.
+fn authored_convertible<T>(value: &serde_json::Value, depth: usize) -> Option<T>
+where
+    T: DeserializeOwned + Default + Serialize,
+{
+    if depth < 32 {
+        if let Some(inner) = binding_authored_value(value) {
+            return authored_convertible(inner, depth + 1);
+        }
+    }
     match serde_json::from_value::<T>(value.clone()) {
-        Ok(v) if !is_nonfinite_poison(&v, value) => v,
-        _ => fallback(),
+        Ok(v) if !is_nonfinite_poison(&v, value) => Some(v),
+        _ => {
+            if depth < 32 {
+                if let Some(inner) = value.as_object().and_then(|o| o.get("value")) {
+                    return authored_convertible(inner, depth + 1);
+                }
+            }
+            None
+        }
     }
 }
 
@@ -202,10 +269,11 @@ where
             // callers apply their own defaults for absent fields (alpha 1.0, visible
             // true, …), and `T::default()` (0.0/false/"") would silently replace them.
             match obj.get("value") {
-                Some(v) if !v.is_null() => match serde_json::from_value::<T>(v.clone()) {
-                    Ok(converted) if !is_nonfinite_poison(&converted, v) => {
-                        Some(parse_bound(value, T::default))
-                    }
+                // A nested binding authored default that converts
+                // counts (through its authored chain) instead of
+                // dropping the whole field to `None`.
+                Some(v) if !v.is_null() => match authored_convertible::<T>(v, 0) {
+                    Some(_) => Some(parse_bound(value, T::default)),
                     _ => None,
                 },
                 _ => None,
@@ -334,6 +402,14 @@ pub fn resolve_json_binding(
     raw: &serde_json::Value,
     user_props: &UserPropertyMap,
 ) -> serde_json::Value {
+    resolve_json_binding_depth(raw, user_props, 0)
+}
+
+fn resolve_json_binding_depth(
+    raw: &serde_json::Value,
+    user_props: &UserPropertyMap,
+    depth: usize,
+) -> serde_json::Value {
     let Some(obj) = raw.as_object().filter(|o| o.contains_key("user")) else {
         return raw.clone();
     };
@@ -346,6 +422,15 @@ pub fn resolve_json_binding(
         .filter(|v| !v.is_null())
         .cloned()
         .unwrap_or(serde_json::Value::Null);
+    // A nested binding in the authored default resolves recursively
+    // (its own user property wins over ITS authored default, and so
+    // on down the finite authored tree) instead of returning the
+    // inner binding object verbatim to a scalar conversion.
+    let default = if depth < 32 && default.as_object().is_some_and(|o| o.contains_key("user")) {
+        resolve_json_binding_depth(&default, user_props, depth + 1)
+    } else {
+        default
+    };
     let spec: Option<UserConditionSpec> = serde_json::from_value(obj["user"].clone()).ok();
     match spec {
         Some(UserConditionSpec::PropertyName(key))
@@ -833,6 +918,21 @@ pub fn parse_user_properties(json: &str) -> serde_json::Result<UserPropertyMap> 
     parse_value_first(json)
 }
 
+/// Unwraps binding `value` layers repeatedly (`{"value":{"value":…}}`,
+/// nested `{"user":…,"value":{"user":…,"value":…}}`) down to the
+/// innermost authored value. The old single unwrap left a nested
+/// binding object behind, which then failed conversion to `None`.
+fn unwrap_authored_value(mut v: serde_json::Value) -> serde_json::Value {
+    loop {
+        let inner = match v.as_object_mut().and_then(|o| o.remove("value")) {
+            Some(inner) => inner,
+            None => break,
+        };
+        v = inner;
+    }
+    v
+}
+
 /// Treats an explicit JSON `null` like a missing field.
 /// Plain optional field that Wallpaper Engine may also write as a user-property binding
 /// (`{ "user": "...", "value": ... }`, e.g. `parallaxDepth` in 3233141951): takes the binding's
@@ -842,10 +942,7 @@ where
     D: Deserializer<'de>,
     T: serde::de::DeserializeOwned,
 {
-    let mut v = serde_json::Value::deserialize(deserializer)?;
-    if let Some(inner) = v.as_object_mut().and_then(|o| o.remove("value")) {
-        v = inner;
-    }
+    let v = unwrap_authored_value(serde_json::Value::deserialize(deserializer)?);
     if v.is_null() {
         return Ok(None);
     }
@@ -873,10 +970,7 @@ fn de_model_dim<'de, D>(deserializer: D) -> Result<Option<i32>, D::Error>
 where
     D: Deserializer<'de>,
 {
-    let mut v = serde_json::Value::deserialize(deserializer)?;
-    if let Some(inner) = v.as_object_mut().and_then(|o| o.remove("value")) {
-        v = inner;
-    }
+    let v = unwrap_authored_value(serde_json::Value::deserialize(deserializer)?);
     if v.is_null() {
         return Ok(None);
     }
@@ -891,10 +985,7 @@ fn de_unbound_i32<'de, D>(deserializer: D) -> Result<Option<i32>, D::Error>
 where
     D: Deserializer<'de>,
 {
-    let mut v = serde_json::Value::deserialize(deserializer)?;
-    if let Some(inner) = v.as_object_mut().and_then(|o| o.remove("value")) {
-        v = inner;
-    }
+    let v = unwrap_authored_value(serde_json::Value::deserialize(deserializer)?);
     if v.is_null() {
         return Ok(None);
     }
@@ -2046,6 +2137,61 @@ mod tests {
             resolve_bound_value(&raw, &scalar_props),
             serde_json::Value::Number(7.into())
         );
+    }
+
+    #[test]
+    fn nested_bindings_resolve_through_authored_default_chain() {
+        // Typed bound value: a nested binding in `value` resolves to
+        // its authored default (not the field/T default) when no user
+        // property supplies a live value.
+        let bound: UserBoundValue<f32> = serde_json::from_value(
+            json!({ "user": "missing_outer", "value": { "user": "missing_inner", "value": 0.25 } }),
+        )
+        .unwrap();
+        assert_eq!(*bound.default_value(), 0.25);
+        let empty = UserPropertyMap::new();
+        assert_eq!(resolve_bound_value(&bound, &empty), 0.25);
+        // The outer live property still wins over the authored chain.
+        let props = parse_user_properties(r#"{ "missing_outer": 0.75 }"#).unwrap();
+        assert_eq!(resolve_bound_value(&bound, &props), 0.75);
+        // Raw resolver: the inner binding resolves against live props
+        // when the outer property is absent.
+        let mut props2 = UserPropertyMap::new();
+        props2.insert("camfov".to_string(), json!(60));
+        assert_eq!(
+            resolve_json_binding(
+                &json!({ "user": "missing", "value": { "user": "camfov", "value": 50 } }),
+                &props2,
+            ),
+            json!(60)
+        );
+        assert_eq!(
+            resolve_json_binding(
+                &json!({ "user": "missing", "value": { "user": "also_missing", "value": 50 } }),
+                &props2,
+            ),
+            json!(50)
+        );
+        // bound_option: a nested authored default that converts is
+        // `Some`, not dropped to `None`.
+        #[derive(serde::Deserialize)]
+        struct Holder {
+            #[serde(default, deserialize_with = "bound_option")]
+            level: Option<UserBoundValue<f32>>,
+            #[serde(default, deserialize_with = "unbound")]
+            depth: Option<f32>,
+            #[serde(default, deserialize_with = "de_model_dim")]
+            width: Option<i32>,
+        }
+        let holder: Holder = serde_json::from_value(json!({
+            "level": { "user": "x", "value": { "user": "y", "value": 2.5 } },
+            "depth": { "user": "x", "value": { "value": 3.5 } },
+            "width": { "value": { "user": "w", "value": 960 } }
+        }))
+        .unwrap();
+        assert_eq!(holder.level.as_ref().unwrap().default_value(), &2.5);
+        assert_eq!(holder.depth, Some(3.5));
+        assert_eq!(holder.width, Some(960));
     }
 
     #[test]

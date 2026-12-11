@@ -163,14 +163,21 @@ fn initial_prop_for_slot(property: &str, prop: Option<ScriptProperty>) -> Option
 /// Whether a slot disabled by the re-strike syncs of layer `name` is that
 /// layer's wedger: the candidates are recorded per victim layer from its
 /// single-layer syncs only (see `push_layers`), and the wedger is a
-/// *non-owner* slot among them. A disable recorded for a different layer,
-/// or the victim's own owner (a self-freeze), never counts.
-fn wedger_disabled_for(candidates: &HashMap<String, Vec<String>>, name: &str) -> bool {
-    candidates.get(name).is_some_and(|slots| {
-        slots
-            .iter()
-            .any(|slot| slot != name && !slot.starts_with(&format!("{name}/")))
-    })
+/// *non-owner* slot among them. The exclusion is the victim's owner slot
+/// only (`owner_slot`, captured before the strikes drained anything): a
+/// slot on the *same* layer but a different property can be the freezer of
+/// a multi-slot layer — excluding every same-layer slot meant such a
+/// freeze was never attributed and the layer bailed every frame. A
+/// disable recorded for a different layer, or the victim's own owner (a
+/// self-freeze, accepted via the no-enabled-owner branch), never counts.
+fn wedger_disabled_for(
+    candidates: &HashMap<String, Vec<String>>,
+    name: &str,
+    owner_slot: Option<&str>,
+) -> bool {
+    candidates
+        .get(name)
+        .is_some_and(|slots| slots.iter().any(|slot| Some(slot.as_str()) != owner_slot))
 }
 
 /// JS expression for a slot's initial value: `register_property_script` evaluates it as code.
@@ -1624,6 +1631,27 @@ impl SceneRuntime {
         })
     }
 
+    /// The engine's owner slot for `name`: the first enabled prefix
+    /// (`name/prop`) slot in registration order, else the identity slot.
+    /// Captured before a re-strike loop drains anything, so the wedger
+    /// attribution can exclude exactly this slot (see
+    /// `wedger_disabled_for`).
+    fn layer_owner_slot(&self, name: &str) -> Option<String> {
+        self.registered_slots
+            .iter()
+            .find(|slot| {
+                slot.strip_prefix(name)
+                    .is_some_and(|rest| rest.starts_with('/'))
+            })
+            .cloned()
+            .or_else(|| {
+                self.registered_slots
+                    .iter()
+                    .find(|slot| slot.as_str() == name)
+                    .cloned()
+            })
+    }
+
     /// True when the graph layer behind `script_layers[i]` still matches `st` (no allocation).
     fn layer_matches(&self, i: usize, st: &LayerState) -> bool {
         let Some(l) = self.layer_idx[i].map(|li| &self.graph.layers[li]) else {
@@ -1785,6 +1813,17 @@ impl SceneRuntime {
                 .cloned()
                 .collect();
             let mut wedger_candidates: HashMap<String, Vec<String>> = HashMap::new();
+            // Owner slots captured before any re-strike drains a slot: the
+            // wedger check below excludes exactly these, not every slot of
+            // the victim layer (a same-layer different-property freezer is
+            // a legitimate wedger on a multi-slot layer).
+            let owner_slots: HashMap<String, String> = failed_states
+                .iter()
+                .filter_map(|s| {
+                    self.layer_owner_slot(&s.name)
+                        .map(|owner| (s.name.clone(), owner))
+                })
+                .collect();
             if !failed_states.is_empty() {
                 let mut trapped_layers: HashSet<String> = HashSet::new();
                 for _ in 0..HANDLER_ERROR_STRIKES {
@@ -1849,7 +1888,11 @@ impl SceneRuntime {
             let mut still_failed: Vec<String> = Vec::new();
             for name in &failed {
                 let owner_enabled = self.layer_has_enabled_owner(name);
-                let wedger_disabled = wedger_disabled_for(&wedger_candidates, name);
+                let wedger_disabled = wedger_disabled_for(
+                    &wedger_candidates,
+                    name,
+                    owner_slots.get(name).map(|s| s.as_str()),
+                );
                 if owner_enabled && !wedger_disabled && !self.wedged_layers.contains(name) {
                     still_failed.push(name.clone());
                 } else if let Some(s) = changed.iter().find(|s| &s.name == name) {
@@ -2264,23 +2307,37 @@ mod tests {
         // wedger — crediting it tombstoned the victim while the real
         // freezer stayed enabled and unstruck.
         let mut candidates: HashMap<String, Vec<String>> = HashMap::new();
-        assert!(!wedger_disabled_for(&candidates, "Victim"));
+        assert!(!wedger_disabled_for(
+            &candidates,
+            "Victim",
+            Some("Victim/scale")
+        ));
         candidates.insert("Other".into(), vec!["Unrelated/scale".into()]);
         assert!(
-            !wedger_disabled_for(&candidates, "Victim"),
+            !wedger_disabled_for(&candidates, "Victim", Some("Victim/scale")),
             "another layer's drained slot must not wedge the victim"
         );
         candidates.insert("Victim".into(), vec!["Victim/scale".into()]);
         assert!(
-            !wedger_disabled_for(&candidates, "Victim"),
+            !wedger_disabled_for(&candidates, "Victim", Some("Victim/scale")),
             "the victim's own owner is a self-freeze, not a wedger"
+        );
+        // A same-layer slot on a different property can be the freezer of a
+        // multi-slot layer: only the owner slot is excluded, so it counts.
+        candidates
+            .get_mut("Victim")
+            .unwrap()
+            .push("Victim/alpha".into());
+        assert!(
+            wedger_disabled_for(&candidates, "Victim", Some("Victim/scale")),
+            "a same-layer non-owner slot drained by the syncs is its wedger"
         );
         candidates
             .get_mut("Victim")
             .unwrap()
             .push("Bad/alpha".into());
         assert!(
-            wedger_disabled_for(&candidates, "Victim"),
+            wedger_disabled_for(&candidates, "Victim", Some("Victim/scale")),
             "a non-owner drained by the victim's own syncs is its wedger"
         );
     }

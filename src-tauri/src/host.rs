@@ -1252,7 +1252,7 @@ impl WallpaperHost {
     /// apply on the span source (or a cascade restore) re-materializes that stale
     /// `written` onto a target, landing the old fit/zoom/grading next to the
     /// target's live-updated adjustments: a hybrid snapshot inconsistent with
-    /// either. Refresh the updated fields on every snapshot of the affected source
+    /// either. Refresh the updated fields on every snapshot on any source
     /// that references this wallpaper (`wallpaper_id` match, like
     /// `merge_scene_properties`' same-scene identity refresh), `written` and
     /// `previous` alike, so guards down the chain compare the updated fields and
@@ -1272,20 +1272,32 @@ impl WallpaperHost {
         if affected.is_empty() {
             return;
         }
-        for (source_id, pre, post) in affected {
-            for (key, entry) in stash.iter_mut() {
-                if key.0 != *source_id {
-                    continue;
-                }
+        for (_source_id, pre, post) in affected {
+            // Every snapshot referencing the updated wallpaper, on *any*
+            // source — not only entries keyed by an affected (still-showing)
+            // source. A landed-deferred entry under a source that has since
+            // diverged to another wallpaper re-materializes its `written`
+            // onto its target later; keying the refresh by the affected
+            // source left that snapshot carrying the pre-update fields.
+            // Each snapshot keeps its own `transition_mode`: chain snapshots
+            // taken at different routed writes carry divergent per-entry
+            // transition modes (e.g. a playlist transition installed on one
+            // routed write), and copying the live entry's whole uniforms
+            // clobbered them with the source's mode.
+            for entry in stash.values_mut() {
                 if entry.written.wallpaper_id == pre.wallpaper_id {
+                    let own_mode = entry.written.uniforms.transition_mode;
                     entry.written.uniforms = post.uniforms;
+                    entry.written.uniforms.transition_mode = own_mode;
                     if update_adjustments {
                         entry.written.adjustments = post.adjustments;
                     }
                 }
                 if let Some(previous) = &mut entry.previous {
                     if previous.wallpaper_id == pre.wallpaper_id {
+                        let own_mode = previous.uniforms.transition_mode;
                         previous.uniforms = post.uniforms;
+                        previous.uniforms.transition_mode = own_mode;
                         if update_adjustments {
                             previous.adjustments = post.adjustments;
                         }
@@ -1836,7 +1848,10 @@ impl WallpaperHost {
             // here, instead of leaving the interleaved write's fields under it.
             rt.source = fields.source.clone();
             rt.wallpaper_id = fields.wallpaper_id.clone();
-            rt.runtime_wallpaper_id = fields.runtime_wallpaper_id.clone();
+            // No stamp copy here: the install below restamps from the
+            // (reinstalled) `wallpaper_id`, and carrying the snapshot's
+            // stamp onto this entry would pair the new active runtime
+            // with the old snapshot's landed wallpaper until then.
             rt.uniforms = fields.uniforms;
             rt.transition_secs = fields.transition_secs;
         }
@@ -2658,27 +2673,50 @@ impl WallpaperHost {
         // `refresh_clobbered_written_locked`).
         let mut stash = self.clobbered_span_source.lock();
         // Pending-photo dependencies: span sources of still-pending stash
-        // entries whose written source is the Photo API. Their paired
-        // `set_photo` has not landed yet, so their `active` is still `None`
-        // (first photo) or the previous runtime (scene -> photo), while
-        // `set_source` already installed the photo fields on them.
+        // entries whose written snapshot is a pending photo — a Photo API
+        // source, or a Playlist source whose pending item is a photo draw
+        // (identified by the photo fields `set_source` installed for it:
+        // `wallpaper_id` is `None`, where a workshop item's is `Some`).
+        // Their paired photo landing has not happened yet, so their
+        // `active` is still `None` (first photo) or the previous runtime
+        // (scene -> photo), while `set_source` already installed the photo
+        // fields on them.
         let pending_photo_sources: std::collections::HashSet<String> = stash
             .iter()
-            .filter(|(_, entry)| !entry.landed && entry.written.source == WallpaperSource::PhotoApi)
+            .filter(|(_, entry)| {
+                !entry.landed
+                    && (entry.written.source == WallpaperSource::PhotoApi
+                        || (matches!(entry.written.source, WallpaperSource::Playlist { .. })
+                            && entry.written.wallpaper_id.is_none()))
+            })
             .map(|(key, _)| key.0.clone())
             .collect();
         let mut monitors = self.monitors.lock();
         let mut affected = Vec::new();
         for (id, rt) in monitors.iter_mut() {
             let is_photo = matches!(rt.active, ActiveRuntime::Photo { .. });
-            // A pending first photo (source installed by `set_source`, runtime
-            // not yet landed: `active` still `None`), or a pending span-source
+            // A pending photo whose landing has not happened yet: a pending
+            // first photo (`active` still `None`), a pending span-source
             // photo (a pending stash entry above, `active` still the previous
-            // runtime). Without these the defaults change landing between
-            // `set_source` and `set_photo` was missed and the photo landed at
-            // the previous fit/transition until the next defaults change.
-            let pending_photo = rt.source == WallpaperSource::PhotoApi
-                && (matches!(rt.active, ActiveRuntime::None) || pending_photo_sources.contains(id));
+            // runtime), a direct (non-span) PhotoApi apply in flight
+            // (`set_source` installed the photo fields — `wallpaper_id`
+            // cleared to `None` — while `active` is still the previous
+            // scene/web runtime, whose landed stamp `runtime_wallpaper_id`
+            // still names it), or a playlist photo draw in flight (Playlist
+            // source with the same cleared `wallpaper_id` photo fields; a
+            // workshop item installs `Some`). The stamp/shape pairing keeps
+            // a stable bare scene entry (never paired, stamp `None`) out.
+            // Without these the defaults change landing between
+            // `set_source` and the photo landing was missed and the photo
+            // landed at the previous fit/transition until the next change.
+            let pending_photo = pending_photo_sources.contains(id)
+                || (rt.source == WallpaperSource::PhotoApi
+                    && (matches!(rt.active, ActiveRuntime::None)
+                        || (rt.wallpaper_id.is_none() && rt.runtime_wallpaper_id.is_some())))
+                || (matches!(rt.source, WallpaperSource::Playlist { .. })
+                    && rt.wallpaper_id.is_none()
+                    && (matches!(rt.active, ActiveRuntime::None)
+                        || rt.runtime_wallpaper_id.is_some()));
             if is_photo {
                 let pre = SpanSourceSnapshot::of(rt);
                 rt.adjustments.fit_mode = fit;
@@ -2716,20 +2754,25 @@ impl WallpaperHost {
                 fit,
             ),
         );
-        // Pending entries whose written source is the Photo API but whose span
-        // source was not itself updated above (no live entry, or its fields
-        // already moved on): their `written` is materialized onto the target
-        // (or installed by the pending photo's landing) with no guard, so the
-        // fit/transition globals must refresh there too, or the pending photo
-        // lands at the previous defaults. `previous` snapshots of a Photo API
-        // source carry the same globals; a restore must not revert them.
+        // Pending entries whose written snapshot is a pending photo (Photo
+        // API, or a playlist photo draw) but whose span source was not itself
+        // updated above (no live entry, or its fields already moved on):
+        // their `written` is materialized onto the target (or installed by
+        // the pending photo's landing) with no guard, so the fit/transition
+        // globals must refresh there too, or the pending photo lands at the
+        // previous defaults. `previous` snapshots that are themselves photo
+        // snapshots (Photo API source, playlist photo draw, or a live Photo
+        // runtime) carry the same globals; a restore must not revert them.
         let (from_fit, to_fit, transition_mode) = (
             fit.to_renderer() as u32,
             fit.to_renderer() as u32,
             transition.to_renderer() as u32,
         );
         for (_, entry) in stash.iter_mut() {
-            if entry.landed || entry.written.source != WallpaperSource::PhotoApi {
+            let written_is_pending_photo = entry.written.source == WallpaperSource::PhotoApi
+                || (matches!(entry.written.source, WallpaperSource::Playlist { .. })
+                    && entry.written.wallpaper_id.is_none());
+            if entry.landed || !written_is_pending_photo {
                 continue;
             }
             entry.written.uniforms.from_fit_mode = from_fit;
@@ -2737,7 +2780,11 @@ impl WallpaperHost {
             entry.written.uniforms.transition_mode = transition_mode;
             entry.written.adjustments.fit_mode = fit;
             if let Some(previous) = &mut entry.previous {
-                if previous.source == WallpaperSource::PhotoApi {
+                let previous_is_photo = previous.source == WallpaperSource::PhotoApi
+                    || (matches!(previous.source, WallpaperSource::Playlist { .. })
+                        && previous.wallpaper_id.is_none())
+                    || matches!(previous.active, ActiveRuntime::Photo { .. });
+                if previous_is_photo {
                     previous.uniforms.from_fit_mode = from_fit;
                     previous.uniforms.to_fit_mode = to_fit;
                     previous.uniforms.transition_mode = transition_mode;
@@ -4386,6 +4433,25 @@ mod tests {
                     seq: 3,
                 },
             );
+            // A landed-deferred entry under a *different* (diverged) source
+            // referencing the same wallpaper, with divergent per-entry
+            // transition modes: the chain refresh must still reach its
+            // written/previous and preserve each snapshot's own mode.
+            let mut t4_written = pre.clone();
+            t4_written.uniforms.zoom = 9.0;
+            t4_written.uniforms.transition_mode = 7;
+            let mut t4_previous = pre.clone();
+            t4_previous.uniforms.zoom = 8.0;
+            t4_previous.uniforms.transition_mode = 3;
+            stash.insert(
+                ("B".to_string(), "T4".to_string()),
+                ClobberedSpanSource {
+                    previous: Some(t4_previous),
+                    written: t4_written,
+                    landed: true,
+                    seq: 1,
+                },
+            );
         }
         let u = CompositorUniforms {
             zoom: 2.0,
@@ -4412,6 +4478,21 @@ mod tests {
                 .zoom,
             9.0,
             "a different wallpaper's snapshot keeps its own fields"
+        );
+        let t4 = &stash[&("B".to_string(), "T4".to_string())];
+        assert_eq!(
+            t4.written.uniforms.zoom, 2.0,
+            "landed-deferred entry under a diverged source still refreshes"
+        );
+        assert_eq!(
+            t4.written.uniforms.transition_mode, 7,
+            "per-snapshot transition_mode survives the chain copy"
+        );
+        let t4_previous = t4.previous.as_ref().unwrap();
+        assert_eq!(t4_previous.uniforms.zoom, 2.0);
+        assert_eq!(
+            t4_previous.uniforms.transition_mode, 3,
+            "previous snapshot keeps its own transition_mode"
         );
     }
 
@@ -4470,6 +4551,93 @@ mod tests {
             host.monitor("S").unwrap().uniforms.to_fit_mode,
             truongpaper_renderer::FitMode::Fill as u32,
             "the span-source photo lands at the new defaults"
+        );
+    }
+
+    #[test]
+    fn photo_defaults_reach_pending_playlist_and_direct_photo_applies() {
+        use crate::models::{IpcFitMode, IpcTransitionType};
+        // Direct scene -> photo in flight (no span, no stash entry):
+        // `set_source` installed the PhotoApi fields over a landed scene.
+        let host = WallpaperHost::new();
+        host.set_source(
+            "A",
+            WallpaperSource::Workshop {
+                wallpaper_id: "scene-id".to_string(),
+            },
+            Some("scene-id".to_string()),
+            CompositorUniforms::default(),
+        );
+        host.set_runtime("A", scene(), UniversalAdjustments::default(), false);
+        host.set_source(
+            "A",
+            WallpaperSource::PhotoApi,
+            None,
+            CompositorUniforms::default(),
+        );
+        // Playlist first photo draw in flight: Playlist source with the
+        // photo fields installed (`wallpaper_id` None), active still None.
+        host.set_source(
+            "B",
+            WallpaperSource::Playlist {
+                playlist_id: "p1".to_string(),
+            },
+            None,
+            CompositorUniforms::default(),
+        );
+        // A pending playlist *workshop* item: same Playlist source and None
+        // active, but its `wallpaper_id` is Some — not a photo draw.
+        host.set_source(
+            "C",
+            WallpaperSource::Playlist {
+                playlist_id: "p1".to_string(),
+            },
+            Some("ws-id".to_string()),
+            CompositorUniforms::default(),
+        );
+        host.update_photo_defaults(IpcFitMode::Fill, IpcTransitionType::Crossfade);
+        assert_eq!(
+            host.monitor("A").unwrap().uniforms.to_fit_mode,
+            truongpaper_renderer::FitMode::Fill as u32,
+            "direct in-flight photo takes the new defaults over the old scene"
+        );
+        assert_eq!(
+            host.monitor("B").unwrap().uniforms.to_fit_mode,
+            truongpaper_renderer::FitMode::Fill as u32,
+            "pending playlist photo draw takes the new defaults"
+        );
+        assert_eq!(
+            host.monitor("C").unwrap().uniforms.to_fit_mode,
+            CompositorUniforms::default().to_fit_mode,
+            "a pending workshop item is not a photo draw"
+        );
+
+        // Playlist photo draw routed onto a span source: the pending stash
+        // entry's written (Playlist + photo fields) and the source entry
+        // take the new defaults while the source still shows its scene.
+        let host = WallpaperHost::new();
+        host.set_span_source(Some("S".to_string()));
+        host.set_runtime("S", scene(), UniversalAdjustments::default(), false);
+        host.set_source(
+            "T",
+            WallpaperSource::Playlist {
+                playlist_id: "p1".to_string(),
+            },
+            None,
+            CompositorUniforms::default(),
+        );
+        host.update_photo_defaults(IpcFitMode::Fill, IpcTransitionType::Crossfade);
+        assert_eq!(
+            host.monitor("S").unwrap().uniforms.to_fit_mode,
+            truongpaper_renderer::FitMode::Fill as u32,
+            "span-source playlist photo takes the new defaults"
+        );
+        let stash = host.clobbered_span_source.lock();
+        let entry = &stash[&("S".to_string(), "T".to_string())];
+        assert_eq!(
+            entry.written.uniforms.to_fit_mode,
+            truongpaper_renderer::FitMode::Fill as u32,
+            "the pending playlist-photo written takes the new defaults"
         );
     }
 

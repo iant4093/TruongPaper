@@ -3421,4 +3421,208 @@ describe('createMockBackend (browser preview)', () => {
       .toThrow(/Preset name must be 1-128 characters/);
     expect(presetCount()).toBe(countBeforeAstral129);
   });
+
+  // ---- Round-24 #92 mock legs: span routing (Rust monitor.rs semantics) ----
+  it('span: monitors_list reports the DRAWN source entry (source+wallpaper+volume) for a secondary; a spanned apply installs on the source entry; set_volume persists BOTH entries', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    const monitors = () => backend.handle('monitors_list') as Array<Record<string, unknown>>;
+    const monitor = (id: string) => monitors().find((m) => m.monitorId === id)!;
+    const status = () => backend.handle('photo_get_status') as { currentPhotoByMonitor: Record<string, { id: string } | null> };
+    const photoId = (id: string) => status().currentPhotoByMonitor[id]?.id ?? null;
+    const setSpan = (mode: string) => backend.handle('settings_update', { settings: { multiMonitorMode: mode } });
+    const scene = 'workshop:2841928371';
+    // Pre-span setup (independent): DISPLAY-1 (the future span SOURCE)
+    // shows a Scene at volume 0.4; DISPLAY-2 shows Photos at volume 0.6.
+    backend.handle('monitor_apply_wallpaper', { monitorId: 'DISPLAY-1', source: { kind: 'workshop', wallpaperId: scene } });
+    backend.handle('monitor_set_volume', { monitorId: 'DISPLAY-1', volume: 0.4 });
+    backend.handle('monitor_apply_wallpaper', { monitorId: 'DISPLAY-2', source: { kind: 'photo_api' } });
+    expect(monitor('DISPLAY-2').activeSource).toEqual({ kind: 'photo_api' });
+    expect(monitor('DISPLAY-2').volume).toBe(0.6);
+    // Span read routing (Rust monitors_list + reported drawn source): the
+    // secondary reports the SOURCE entry's activeSource/activeWallpaperId
+    // AND volume — DISPLAY-2's own persisted photo source is NOT what it
+    // draws while spanned.
+    setSpan('span');
+    expect(monitor('DISPLAY-2').activeSource).toEqual({ kind: 'workshop', wallpaperId: scene });
+    expect(monitor('DISPLAY-2').activeWallpaperId).toBe(scene);
+    expect(monitor('DISPLAY-2').volume).toBe(Math.fround(0.4));
+    expect(monitor('DISPLAY-1').activeSource).toEqual({ kind: 'workshop', wallpaperId: scene });
+    // A volume write on the source is what the secondary then reports.
+    backend.handle('monitor_set_volume', { monitorId: 'DISPLAY-1', volume: 0.7 });
+    expect(monitor('DISPLAY-2').volume).toBe(Math.fround(0.7));
+    // Un-span: DISPLAY-2's OWN persisted source/volume resurface untouched.
+    setSpan('independent');
+    expect(monitor('DISPLAY-2').activeSource).toEqual({ kind: 'photo_api' });
+    expect(monitor('DISPLAY-2').activeWallpaperId).toBeNull();
+    expect(monitor('DISPLAY-2').volume).toBe(0.6);
+    expect(monitor('DISPLAY-1').volume).toBe(Math.fround(0.7));
+    // Set-volume on a spanned secondary persists BOTH entries (Rust), so
+    // after un-spanning both agree at the new value.
+    setSpan('span');
+    backend.handle('monitor_set_volume', { monitorId: 'DISPLAY-2', volume: 0.25 });
+    setSpan('independent');
+    expect(monitor('DISPLAY-1').volume).toBe(0.25);
+    expect(monitor('DISPLAY-2').volume).toBe(0.25);
+    // Apply routing: a spanned photo_api apply for the secondary INSTALLS
+    // on the source entry — DISPLAY-1's own source flips workshop->photo
+    // (an unrouted apply would leave it on the Scene) — while the photo
+    // ASSIGNMENT stays under the requested carrier (DISPLAY-2, Rust
+    // `assign_photo_to_monitor(&monitor_id, …)`): the carrier already
+    // shows a matching portrait photo, so the spanned re-apply reuses it
+    // (no redraw), and DISPLAY-1's carrier assignment (null, retired by
+    // its Scene) stays untouched.
+    backend.handle('monitor_apply_wallpaper', { monitorId: 'DISPLAY-1', source: { kind: 'workshop', wallpaperId: scene } });
+    setSpan('span');
+    const carrierBefore = photoId('DISPLAY-2');
+    expect(carrierBefore).not.toBeNull();
+    backend.handle('monitor_apply_wallpaper', { monitorId: 'DISPLAY-2', source: { kind: 'photo_api' } });
+    expect(monitor('DISPLAY-1').activeSource).toEqual({ kind: 'photo_api' });
+    expect(photoId('DISPLAY-2')).toBe(carrierBefore);
+    expect(photoId('DISPLAY-1')).toBeNull();
+  });
+
+  it('span: photo_apply_favorite for a secondary installs on the span source entry but ASSIGNS under the requested carrier', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    const status = () => backend.handle('photo_get_status') as { currentPhotoByMonitor: Record<string, { id: string } | null>; favoritePhotos: Array<{ id: string }> };
+    const photoId = (id: string) => status().currentPhotoByMonitor[id]?.id ?? null;
+    const monitors = () => backend.handle('monitors_list') as Array<Record<string, unknown>>;
+    const monitor = (id: string) => monitors().find((m) => m.monitorId === id)!;
+    const favId = status().favoritePhotos[0].id;
+    const scene = 'workshop:2841928371';
+    // Displace the favorite from DISPLAY-1, then put DISPLAY-1 (the future
+    // span source) on a Scene so the favorite's INSTALL on the source
+    // entry is observable as its source flipping workshop->photo_api.
+    backend.handle('photo_rotate_next', { monitorId: 'DISPLAY-1' });
+    backend.handle('monitor_apply_wallpaper', { monitorId: 'DISPLAY-1', source: { kind: 'workshop', wallpaperId: scene } });
+    expect(photoId('DISPLAY-1')).toBeNull();
+    expect(monitor('DISPLAY-1').activeSource).toEqual({ kind: 'workshop', wallpaperId: scene });
+    backend.handle('settings_update', { settings: { multiMonitorMode: 'span' } });
+    backend.handle('photo_apply_favorite', { monitorId: 'DISPLAY-2', photoId: favId });
+    // Install routed: the SOURCE entry's runtime/source became the favorite's.
+    expect(monitor('DISPLAY-1').activeSource).toEqual({ kind: 'photo_api' });
+    expect(monitor('DISPLAY-2').activeSource).toEqual({ kind: 'photo_api' });
+    // Assignment carrier (Rust `assign_photo_to_monitor(&monitor_id, …)`
+    // with the REQUESTED id): status records the favorite under
+    // DISPLAY-2, and DISPLAY-1's carrier assignment stays untouched.
+    expect(photoId('DISPLAY-2')).toBe(favId);
+    expect(photoId('DISPLAY-1')).toBeNull();
+  });
+
+  it('span: playback_next/rotate for a secondary keys on its OWN source (not the span source) and assigns under the requested carrier', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    const status = () => backend.handle('photo_get_status') as { currentPhotoByMonitor: Record<string, { id: string } | null> };
+    const photoId = (id: string) => status().currentPhotoByMonitor[id]?.id ?? null;
+    const monitors = () => backend.handle('monitors_list') as Array<Record<string, unknown>>;
+    const scene = 'workshop:2841928371';
+    // Pre-span setup: DISPLAY-1 (the future span source) shows a single
+    // Scene; DISPLAY-2 shows Photos. If playback_next keyed on the SOURCE
+    // entry (the drawn runtime) it would refuse ("single wallpaper");
+    // Rust `next_on_monitor` reads the REQUESTED monitor's own persisted
+    // source, so it must advance.
+    backend.handle('monitor_apply_wallpaper', { monitorId: 'DISPLAY-1', source: { kind: 'workshop', wallpaperId: scene } });
+    backend.handle('monitor_apply_wallpaper', { monitorId: 'DISPLAY-2', source: { kind: 'photo_api' } });
+    expect(photoId('DISPLAY-1')).toBeNull();
+    const carrierBefore = photoId('DISPLAY-2');
+    expect(carrierBefore).not.toBeNull();
+    backend.handle('settings_update', { settings: { multiMonitorMode: 'span' } });
+    // playback_next on the secondary advances by its OWN photo source; the
+    // assignment records under the REQUESTED carrier (Rust
+    // `assign_photo_to_monitor(&monitor_id, …)`), the span source's
+    // carrier row stays untouched, and the secondary still REPORTS the
+    // drawn (source) Scene while spanned.
+    expect(backend.handle('playback_next', { monitorId: 'DISPLAY-2' })).toBeNull();
+    expect(photoId('DISPLAY-2')).not.toBe(carrierBefore);
+    expect(photoId('DISPLAY-2')).not.toBeNull();
+    expect(photoId('DISPLAY-1')).toBeNull();
+    expect(monitors().find((m) => m.monitorId === 'DISPLAY-2')!.activeSource).toEqual({ kind: 'workshop', wallpaperId: scene });
+    // Explicit rotate_next on the secondary likewise keys eligibility on
+    // the requested monitor and assigns under it.
+    const beforeRotate = photoId('DISPLAY-2');
+    const shown = backend.handle('photo_rotate_next', { monitorId: 'DISPLAY-2' }) as { id: string };
+    expect(photoId('DISPLAY-2')).toBe(shown.id);
+    expect(photoId('DISPLAY-2')).not.toBe(beforeRotate);
+    expect(photoId('DISPLAY-1')).toBeNull();
+  });
+
+  it('span: wallpaper_set_lock_screen captures the still from the span SOURCE entry for a secondary with no still of its own', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    // Clear DISPLAY-2's own entry (no source, no still) BEFORE spanning.
+    backend.handle('monitor_apply_wallpaper', { monitorId: 'DISPLAY-2', source: { kind: 'none' } });
+    backend.handle('settings_update', { settings: { multiMonitorMode: 'span' } });
+    // DISPLAY-1 (source) shows a photo with a filePath still: capture
+    // routes there, so the secondary's lock-screen succeeds despite its
+    // own empty entry. An unrouted capture would throw "no preview image".
+    expect(backend.handle('wallpaper_set_lock_screen', { monitorId: 'DISPLAY-2' })).toBeNull();
+    // Negative control: clear the SOURCE too — now neither entry has a
+    // still and the capture must throw again.
+    backend.handle('monitor_apply_wallpaper', { monitorId: 'DISPLAY-1', source: { kind: 'none' } });
+    expect(() => backend.handle('wallpaper_set_lock_screen', { monitorId: 'DISPLAY-2' })).toThrow(/no preview image/);
+  });
+
+  it('refill-commit eviction: pooled candidates evicted by a refill DOWNLOAD commit under a lowered limit (not only by the limit change itself)', () => {
+    const MBYTES = 1024 * 1024;
+    const queued: Array<() => void> = [];
+    const backend = createMockBackend(() => {}, (fn) => { queued.push(fn); });
+    const status = () => backend.handle('photo_get_status') as {
+      cachedBytes: number; unusedQueue: Array<{ id: string }>; favoritePhotos: Array<{ id: string }>;
+      currentPhotoByMonitor: Record<string, { id: string } | null>;
+    };
+    const flushRefills = () => { for (const step of queued.splice(0)) step(); };
+    // Top the queue up (cached over the 100MB floor), then rotate ONCE so
+    // the pool holds only the (protected) favorite.
+    backend.handle('photo_trigger_refill');
+    flushRefills();
+    const queueBefore = status().unusedQueue.map((p) => p.id);
+    backend.handle('photo_rotate_next', { monitorId: 'DISPLAY-1' });
+    const firstShown = status().currentPhotoByMonitor['DISPLAY-1']!.id;
+    expect(firstShown).toBe(queueBefore[0]);
+    // Lower the limit: over budget, but NO eviction may happen yet — the
+    // only pooled photo is the favorite, displayed/queued are protected.
+    const cachedOver = status().cachedBytes;
+    expect(cachedOver).toBeGreaterThan(100 * MBYTES);
+    backend.handle('photo_set_cache_limit', { maxBytes: 100 * MBYTES });
+    expect(status().cachedBytes).toBe(cachedOver);
+    // Rotate again: the previously-shown photo becomes a pooled,
+    // non-favorite candidate while the total stays over the lowered limit.
+    // Rotation itself does not evict.
+    backend.handle('photo_rotate_next', { monitorId: 'DISPLAY-1' });
+    const secondShown = status().currentPhotoByMonitor['DISPLAY-1']!.id;
+    expect(secondShown).not.toBe(firstShown);
+    expect(status().cachedBytes).toBe(cachedOver);
+    const queueIdsBeforeRefill = new Set(status().unusedQueue.map((p) => p.id));
+    // A refill DOWNLOAD commits new rows; each commit evicts the pooled
+    // candidate. Proof a download committed: a brand-new queued id.
+    backend.handle('photo_trigger_refill');
+    flushRefills();
+    const queueAfter = status().unusedQueue.map((p) => p.id);
+    expect(queueAfter.some((id) => !queueIdsBeforeRefill.has(id))).toBe(true);
+    // The pooled candidate is now KNOWN but not downloaded (evicted):
+    // favoriting it fails, while the displayed photo and the favorite
+    // survive untouched.
+    expect(() => backend.handle('photo_set_favorite', { photoId: firstShown, favorite: true })).toThrow(/not downloaded/);
+    expect(status().currentPhotoByMonitor['DISPLAY-1']!.id).toBe(secondShown);
+    expect(status().favoritePhotos.map((p) => p.id)).toContain(status().favoritePhotos[0].id);
+    expect(backend.handle('photo_set_favorite', { photoId: secondShown, favorite: true })).toBeNull();
+  });
+
+  it('preset ordering: same-millisecond saves list by created_at,preset_id BINARY order (…-10 before …-9)', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    const scene = 'workshop:2841928371';
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(1700000000000);
+    try {
+      const saved: Array<{ presetId: string; name: string }> = [];
+      for (let i = 0; i <= 10; i += 1) {
+        saved.push(backend.handle('wallpaper_save_preset', { wallpaperId: scene, presetName: `p${i}` }) as { presetId: string; name: string });
+      }
+      // All eleven share one created_at ms in this fresh backend, with ids
+      // …-0 … …-10: binary id order places …-10 before …-2 (and before …-9),
+      // the reverse of insertion order.
+      expect(saved.map((p) => p.presetId.split('-').pop())).toEqual(['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '10']);
+      const listed = (backend.handle('wallpaper_list_presets') as Record<string, Array<{ presetId: string; name: string }>>)[scene];
+      expect(listed.map((p) => p.name)).toEqual(['p0', 'p1', 'p10', 'p2', 'p3', 'p4', 'p5', 'p6', 'p7', 'p8', 'p9']);
+      expect(listed.map((p) => p.presetId)).toEqual([...listed.map((p) => p.presetId)].sort());
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
 });

@@ -347,9 +347,9 @@ describe('Main studio window', () => {
     const expectedAlt = expectedAltBySlug[before.albumSlug];
     const preview = within(favorites).getByRole('img', { name: expectedAlt });
     const tile = within(preview.closest('article')!);
-    await act(async () => { fireEvent.click(tile.getByRole('button', { name: 'Apply' })); });
+    await act(async () => { fireEvent.click(tile.getByRole('button', { name: /Apply favorite photo/ })); });
     expect(useAppStore.getState().photoStatus!.currentPhotoByMonitor['DISPLAY-1']?.id).toBe(before.id);
-    expect(tile.getByRole('button', { name: 'Current' })).toBeTruthy();
+    expect(tile.getByRole('button', { name: /Apply favorite photo/ })).toBeTruthy();
     await act(async () => { fireEvent.click(within(document.querySelector('.view-content') as HTMLElement).getByRole('button', { name: 'Next photo' })); });
     expect(useAppStore.getState().photoStatus!.currentPhotoByMonitor['DISPLAY-1']?.id).not.toBe(before.id);
     } finally {

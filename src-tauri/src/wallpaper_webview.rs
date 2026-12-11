@@ -105,10 +105,24 @@ pub fn pause_script(kind: WebviewKind, paused: bool, token: &str) -> String {
 /// iframes (`WKWebView`; `WebView2` only reports top-level navigations): ordinary web, `data:`
 /// and `blob:` documents stay allowed there so embedded players keep working, while every other
 /// scheme (`file:`, `tel:`, app-launching schemes) is refused.
+/// `true` when `url` is on `host` at the *expected origin including port*:
+/// the host must match and carry no non-default port. The JS guard
+/// ([`WALLPAPER_ORIGIN_JS`]) compares `location.host`, which includes a
+/// non-default port, so a host-only Rust check passed pages on
+/// `wpe.localhost:<port>` that the in-page guard then no-opped — eval
+/// still succeeded, and the foreign page was recorded loaded. `Url::port`
+/// is `None` for an absent or scheme-default port (mirroring
+/// `location.host`/`location.port` normalization), so this rejects
+/// exactly the origins the JS guard rejects; the expected origins have
+/// no port at all.
+fn origin_host_allowed(url: &tauri::Url, host: &str) -> bool {
+    url.host_str() == Some(host) && url.port().is_none()
+}
+
 fn wallpaper_navigation_allowed(url: &tauri::Url, subframes_possible: bool) -> bool {
     match url.scheme() {
-        "wpe" => url.host_str() == Some("localhost"),
-        "http" | "https" => subframes_possible || url.host_str() == Some("wpe.localhost"),
+        "wpe" => origin_host_allowed(url, "localhost"),
+        "http" | "https" => subframes_possible || origin_host_allowed(url, "wpe.localhost"),
         "about" => url.as_str() == "about:blank",
         "data" | "blob" => subframes_possible,
         _ => false,
@@ -122,16 +136,20 @@ fn wallpaper_navigation_allowed(url: &tauri::Url, subframes_possible: bool) -> b
 /// must never receive property/audio dispatches meant for the wallpaper page.
 fn wallpaper_origin_allowed(url: &tauri::Url) -> bool {
     match url.scheme() {
-        "wpe" => url.host_str() == Some("localhost"),
-        "http" | "https" => url.host_str() == Some("wpe.localhost"),
+        "wpe" => origin_host_allowed(url, "localhost"),
+        "http" | "https" => origin_host_allowed(url, "wpe.localhost"),
         _ => false,
     }
 }
 
-/// JS condition mirroring [`wallpaper_origin_allowed`] at the page itself. Checked via
-/// `location.protocol`/`host` rather than `location.origin`, which is opaque (`null`) for
-/// custom schemes in some engines.
-const WALLPAPER_ORIGIN_JS: &str = "((location.protocol === 'wpe:' && location.host === 'localhost') || ((location.protocol === 'http:' || location.protocol === 'https:') && location.host === 'wpe.localhost'))";
+/// JS condition mirroring [`wallpaper_origin_allowed`] (including its port
+/// check) at the page itself. Checked via `location.protocol`/`host`
+/// rather than `location.origin`, which is opaque (`null`) for custom
+/// schemes in some engines. `location.host` already carries a
+/// non-default port where the engine exposes one; the explicit
+/// `!location.port` keeps the expected-origin-including-port rule aligned
+/// with the Rust side on engines whose custom-scheme `host` drops it.
+const WALLPAPER_ORIGIN_JS: &str = "((location.protocol === 'wpe:' && location.host === 'localhost' && !location.port) || ((location.protocol === 'http:' || location.protocol === 'https:') && location.host === 'wpe.localhost' && !location.port))";
 
 /// Wraps a backend script so it executes only on a wallpaper origin. This is the
 /// enforcement point that travels with the script itself: even if a stale/foreign document
@@ -224,14 +242,14 @@ fn wallpaper_data_key_hex(wallpaper_id: &str) -> String {
 /// [`is_ready_signal`] additionally completes the handshake.
 fn is_ready_path(url: &tauri::Url) -> bool {
     url.scheme() == "wpe"
-        && url.host_str() == Some("localhost")
+        && origin_host_allowed(url, "localhost")
         && url.path() == "/__truongpaper_ready__"
 }
 
 /// `true` when `url` is this build's ready signal: our ready path carrying `token`.
 fn is_ready_signal(url: &tauri::Url, token: &str) -> bool {
     url.scheme() == "wpe"
-        && url.host_str() == Some("localhost")
+        && origin_host_allowed(url, "localhost")
         && url.path() == "/__truongpaper_ready__"
         && url.query_pairs().any(|(k, v)| k == "t" && v == token)
 }
@@ -661,6 +679,17 @@ fn set_os_suspended(app: &AppHandle, label: &str, suspend: bool) {
     let outcome_flag = Arc::clone(&gate_outcome);
     let name = label.to_string();
     let result = window.with_webview(move |webview| unsafe {
+        // Currency recheck at execution time, before touching the
+        // controller: this closure sat in the main-thread queue while a
+        // load-finish `clear_suspend_backoff` (or a newer request)
+        // superseded its sequence. Executing anyway would hide/suspend
+        // (or resume/show) the *fresh* page while the stale completion
+        // checks below refuse to record it — `os_suspended` stays false
+        // for a page that is actually suspended until the reassert
+        // safety net replans it. A superseded request does nothing.
+        if !is_latest_suspend(&name, seq) {
+            return;
+        }
         let record = |ok: bool| {
             if is_latest_suspend(&name, seq) {
                 gate_outcome.store(
@@ -724,7 +753,14 @@ fn set_os_suspended(app: &AppHandle, label: &str, suspend: bool) {
     });
     if let Err(err) = result {
         tracing::debug!("webview suspend on {label} failed: {err}");
-        outcome_flag.store(SUSPEND_FAILED, Ordering::Release);
+        // Same currency rule as the closure: never record a failure for a
+        // request a load-finish reset or a newer request superseded (the
+        // outcome atomic may still be the gate's current one when only the
+        // sequence moved is impossible — both move together — but the
+        // stale store must not arm a retry against the fresh page).
+        if is_latest_suspend(label, seq) {
+            outcome_flag.store(SUSPEND_FAILED, Ordering::Release);
+        }
         wake_bridge();
     }
 }
@@ -3221,6 +3257,11 @@ mod tests {
         for bad in [
             "https://example.com/",
             "http://wpe.localhost.evil.example/",
+            // A non-default port is a different origin: the JS guard's
+            // `location.host` includes it, so Rust must reject it too.
+            "http://wpe.localhost:9090/index.html",
+            "https://wpe.localhost:9090/a/b.html",
+            "wpe://localhost:9090/index.html",
             "wpe://evil/index.html",
             "file:///etc/passwd",
             "data:text/html,hi",
@@ -3262,6 +3303,13 @@ mod tests {
         for bad in [
             "https://example.com/",
             "http://wpe.localhost.evil.example/",
+            // Port-bearing hosts: `location.host` in the page includes a
+            // non-default port, so the guarded scripts no-op there — the
+            // Rust gate must refuse the same origins instead of passing
+            // the page and recording it loaded on eval success.
+            "http://wpe.localhost:9090/index.html",
+            "https://wpe.localhost:8443/a/b.html",
+            "wpe://localhost:9090/index.html",
             "wpe://evil/index.html",
             "wpe://localhost@evil/x",
             "file:///etc/passwd",
@@ -3295,6 +3343,10 @@ mod tests {
         // Guarded scripts keep the payload verbatim inside the origin block.
         let guarded = guarded_script("window.__x?.(1);");
         assert!(guarded.starts_with("if (((location.protocol === 'wpe:'"));
+        assert!(
+            guarded.contains("!location.port"),
+            "JS guard must carry the same port rule as the Rust origin check: {guarded}"
+        );
         assert!(guarded.contains("window.__x?.(1);"));
         assert!(guarded.trim_end().ends_with('}'));
         // The ready-token script carries no literal token: the backend hands it over

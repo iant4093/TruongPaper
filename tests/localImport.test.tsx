@@ -636,3 +636,83 @@ it('held Escape: auto-repeats are swallowed until keyup (the drawer beneath stay
     sentinel.removeEventListener('keydown', drawerEscapes);
   }
 });
+
+it('held-Escape failsafes: window blur and visibilitychange-to-hidden each clear the suppression so the next FRESH Escape passes', async () => {
+  // The keyup leg above covers the normal disarm. A MISSED keyup (key
+  // released in another app, a native dialog/iframe swallowing it) would
+  // leave the guard armed forever, swallowing the next fresh Escape —
+  // unless blur/page-hide clear it (LocalImport mount effect). Each cycle
+  // re-arms the guard with a genuine menu-closing Escape, proves repeats
+  // are swallowed, trips ONE failsafe, and proves a fresh Escape lands.
+  render(<><LocalImport /><div data-testid="drawer-sentinel">Drawer</div></>);
+  const sentinel = screen.getByTestId('drawer-sentinel');
+  const drawerEscapes = vi.fn();
+  sentinel.addEventListener('keydown', drawerEscapes);
+  const armGuardByClosingMenu = async () => {
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Import from computer/ })); });
+    const firstItem = screen.getAllByRole('menuitem')[0];
+    firstItem.focus();
+    await act(async () => { fireEvent.keyDown(firstItem, { key: 'Escape' }); });
+    expect(screen.queryByRole('menu')).toBeNull();
+    await act(async () => { fireEvent.keyDown(sentinel, { key: 'Escape', repeat: true }); });
+  };
+  try {
+    // Cycle 1 — window blur clears the guard.
+    await armGuardByClosingMenu();
+    expect(drawerEscapes).not.toHaveBeenCalled();
+    await act(async () => { window.dispatchEvent(new Event('blur')); });
+    await act(async () => { fireEvent.keyDown(sentinel, { key: 'Escape' }); });
+    expect(drawerEscapes).toHaveBeenCalledTimes(1);
+    // Cycle 2 — visibilitychange to hidden clears the guard.
+    await armGuardByClosingMenu();
+    expect(drawerEscapes).toHaveBeenCalledTimes(1);
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
+    try {
+      await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+    } finally {
+      delete (document as unknown as Record<string, unknown>).visibilityState;
+    }
+    await act(async () => { fireEvent.keyDown(sentinel, { key: 'Escape' }); });
+    expect(drawerEscapes).toHaveBeenCalledTimes(2);
+  } finally {
+    sentinel.removeEventListener('keydown', drawerEscapes);
+  }
+});
+
+it('held-Escape failsafe timeout: repeats still swallowed just before 5s; after the timeout (+keyup) a fresh Escape passes', async () => {
+  // The last failsafe bounds a missed keyup even when neither blur nor
+  // page-hide fires: the choosing effect arms a 5000ms timer that clears
+  // the suppression. Fake timers are installed BEFORE render so the
+  // timer is the fake clock's; the guard must still swallow at 4999ms
+  // (not cleared early) and release at 5000ms.
+  vi.useFakeTimers();
+  try {
+    render(<><LocalImport /><div data-testid="drawer-sentinel">Drawer</div></>);
+    const sentinel = screen.getByTestId('drawer-sentinel');
+    const drawerEscapes = vi.fn();
+    sentinel.addEventListener('keydown', drawerEscapes);
+    try {
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Import from computer/ })); });
+      const firstItem = screen.getAllByRole('menuitem')[0];
+      firstItem.focus();
+      await act(async () => { fireEvent.keyDown(firstItem, { key: 'Escape' }); });
+      expect(screen.queryByRole('menu')).toBeNull();
+      // Guard armed (repeat swallowed), and STILL armed 1ms before the
+      // 5000ms failsafe fires.
+      await act(async () => { fireEvent.keyDown(sentinel, { key: 'Escape', repeat: true }); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(4999); });
+      await act(async () => { fireEvent.keyDown(sentinel, { key: 'Escape', repeat: true }); });
+      expect(drawerEscapes).not.toHaveBeenCalled();
+      // Cross the 5000ms bound: the failsafe timer clears the guard, and
+      // the (late) keyup is harmless. A FRESH Escape now reaches beneath.
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      await act(async () => { fireEvent.keyUp(document, { key: 'Escape' }); });
+      await act(async () => { fireEvent.keyDown(sentinel, { key: 'Escape' }); });
+      expect(drawerEscapes).toHaveBeenCalledTimes(1);
+    } finally {
+      sentinel.removeEventListener('keydown', drawerEscapes);
+    }
+  } finally {
+    vi.useRealTimers();
+  }
+});

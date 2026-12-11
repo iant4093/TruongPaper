@@ -174,6 +174,39 @@ pub fn layer_quad_vertices(size: Vec2, uv_scale: [f32; 2]) -> [LayerVertex; 4] {
     ]
 }
 
+/// Base quad sampling one sprite-sheet frame (frame 0) instead of the
+/// whole atlas: used when the base shader is absent/failed and the
+/// plain-copy fallback draws the layer (the shader path's per-frame
+/// `g_Texture0Rotation`/`Translation` uniforms do not exist there, so
+/// the frame rect is baked into the quad UVs via the sheet's affine
+/// frame mapping).
+pub fn sprite_frame_quad(
+    size: Vec2,
+    sheet: &crate::sprite::SpriteSheet,
+    frame: usize,
+) -> [LayerVertex; 4] {
+    let (hw, hh) = (size.x * 0.5, size.y * 0.5);
+    let uv = |u: f32, v: f32| sheet.map_uv(frame, [u, v]);
+    [
+        LayerVertex {
+            position: [-hw, -hh, 0.0],
+            texcoord: uv(0.0, 1.0),
+        },
+        LayerVertex {
+            position: [hw, -hh, 0.0],
+            texcoord: uv(1.0, 1.0),
+        },
+        LayerVertex {
+            position: [-hw, hh, 0.0],
+            texcoord: uv(0.0, 0.0),
+        },
+        LayerVertex {
+            position: [hw, hh, 0.0],
+            texcoord: uv(1.0, 0.0),
+        },
+    ]
+}
+
 /// Whether a translated vertex shader copies `a_Position` into a varying and also transforms it by
 /// `g_ModelViewProjectionMatrix` (custom effects such as the editor's "my first shader").
 pub fn vertex_wants_pixel_positions(vert: &str) -> bool {
@@ -556,6 +589,33 @@ pub fn parse_layer_composite(name: &str) -> Option<i32> {
     name.strip_prefix("_rt_imageLayerComposite_")
         .and_then(|n| n.strip_suffix("_a").or_else(|| n.strip_suffix("_b")))
         .and_then(|id| id.parse().ok())
+}
+
+/// Render-target slot a `_rt_` texture name refers to (see
+/// `parse_layer_composite`): classified from the name alone so the
+/// view can be resolved after any `&mut self` texture ensures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RtSlotKind {
+    FullFrame,
+    /// The layer's own composite: no finished image yet, binds white
+    /// (the image base path's rule).
+    White,
+    LayerOutput(i32),
+}
+
+fn rt_slot_kind(raw: &str, own_layer: Option<i32>) -> Option<RtSlotKind> {
+    let n = raw.trim();
+    if n == RT_FULL_FRAME_BUFFER {
+        Some(RtSlotKind::FullFrame)
+    } else if let Some(id) = parse_layer_composite(n) {
+        Some(if Some(id) == own_layer {
+            RtSlotKind::White
+        } else {
+            RtSlotKind::LayerOutput(id)
+        })
+    } else {
+        None
+    }
 }
 
 /// Texture paths a model layer ensures at load (slots 0 and 2 of its material's
@@ -2281,7 +2341,9 @@ fn mp4_structural_dims(buf: &[u8]) -> Option<(i32, i32)> {
         return Some((16384, 16384));
     }
     if moov_overflow {
-        moov_ranges.clear();
+        // Same worst-case charging as the other caps: clearing the
+        // ranges silently fell through to partial/fallback results.
+        return Some((16384, 16384));
     }
     let (mut best, mut area) = ((0i32, 0i32), 0u64);
     let mut visited = 0usize;
@@ -2526,7 +2588,10 @@ fn mp4_track_dims(data: &[u8]) -> (i32, i32) {
         }
     }
     if moov_overflow {
-        moov_ranges.clear();
+        // Same worst-case charging as the walk caps: abandoning the
+        // ranges to the byte-scan fallback returned a partial
+        // first-plausible dims for a crafted multi-moov head.
+        return (16384, 16384);
     }
     let mut visited = 0usize;
     let mut stack: Vec<(usize, usize, bool, usize)> = moov_ranges
@@ -2599,7 +2664,13 @@ fn mp4_track_dims(data: &[u8]) -> (i32, i32) {
     // Fallback byte scan: first plausible `tkhd` (box size sane against the
     // scanned length, dimensions within the container caps), never the
     // largest-area fabrication an `mdat` pattern could produce.
+    // Occurrence-capped like the walks: a crafted head repeating `tkhd`
+    // every 4 bytes otherwise iterates tens of millions of implausible
+    // candidates on the render/loader thread. The unseen remainder
+    // could hold any track size, so the cap charges worst-case dims.
+    const MAX_FALLBACK_OCCURRENCES: usize = 100_000;
     let mut from = 0usize;
+    let mut occurrences = 0usize;
     while from + 4 <= scan.len() {
         let Some(rel) = scan[from..]
             .windows(4)
@@ -2607,6 +2678,10 @@ fn mp4_track_dims(data: &[u8]) -> (i32, i32) {
         else {
             break;
         };
+        occurrences += 1;
+        if occurrences > MAX_FALLBACK_OCCURRENCES {
+            return (16384, 16384);
+        }
         let idx = from + rel;
         from = idx + 4;
         if idx < 4 {
@@ -2636,6 +2711,7 @@ fn mp4_track_dims(data: &[u8]) -> (i32, i32) {
                 .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
         };
         let mut from = 0usize;
+        let mut occurrences = 0usize;
         while from + 4 <= tail.len() {
             let Some(rel) = tail[from..]
                 .windows(4)
@@ -2643,6 +2719,10 @@ fn mp4_track_dims(data: &[u8]) -> (i32, i32) {
             else {
                 break;
             };
+            occurrences += 1;
+            if occurrences > MAX_FALLBACK_OCCURRENCES {
+                return (16384, 16384);
+            }
             let idx = from + rel;
             from = idx + 4;
             if idx < 4 {
@@ -4528,6 +4608,18 @@ impl SceneRenderer {
         }
     }
 
+    /// Resolves a classified `_rt_` slot (see `rt_slot_kind`) to its
+    /// current view: the full-frame copy, white for the layer's own
+    /// composite, or another layer's finished composite (allocated by
+    /// the load-time referenced scan; unallocated stays unbound).
+    fn rt_slot_view(&self, kind: RtSlotKind) -> Option<&wgpu::TextureView> {
+        match kind {
+            RtSlotKind::FullFrame => Some(&self.full_frame.view),
+            RtSlotKind::White => Some(&self.white.view),
+            RtSlotKind::LayerOutput(id) => self.layer_outputs.get(&id).map(|t| &t.view),
+        }
+    }
+
     fn target_binding<'a>(
         &'a self,
         id: &RenderTargetId,
@@ -4876,6 +4968,33 @@ impl SceneRenderer {
                 }
             }
         }
+        // Particle material slots may sample another layer's composite
+        // too (colour slot 0 / refract normal slot 1): without this
+        // scan the referenced output is never allocated and the
+        // particle path binds transparent black instead.
+        for layer in &graph.layers {
+            if let SceneLayerKind::Particle { spec, .. } = &layer.kind {
+                for entry in plan_draw_sets(spec) {
+                    let first = vfs
+                        .read_string(&entry.material)
+                        .ok()
+                        .and_then(|s| MaterialFile::from_json_str(&s).ok())
+                        .and_then(|m| m.passes.into_iter().next());
+                    if let Some(first) = first {
+                        for id in first
+                            .textures
+                            .iter()
+                            .flatten()
+                            .filter_map(|p| parse_layer_composite(p))
+                        {
+                            if Some(id) != layer.id {
+                                referenced.insert(id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         for (layer, plan) in graph.layers.iter().zip(&plans) {
             if let (Some(id), Some(plan)) = (layer.id, plan) {
                 if referenced.contains(&id) {
@@ -5027,20 +5146,34 @@ impl SceneRenderer {
                             .as_ref()
                             .filter(|p| p.combos.get("REFRACT").copied().unwrap_or(0) != 0)
                             .map(|p| {
+                                // Empty/whitespace slot names take no
+                                // texture (the model-path filter): they
+                                // must not become a bogus "materials/.tex"
+                                // asset path. `_rt_` slot names are render
+                                // targets, not assets: keep the raw name
+                                // for `rt_slot_view` resolution below
+                                // instead of mangling it to a `.tex` path.
+                                let raw = p
+                                    .textures
+                                    .get(1)
+                                    .cloned()
+                                    .flatten()
+                                    .filter(|t| !t.trim().is_empty());
                                 (
-                                    p.textures
-                                        .get(1)
-                                        .cloned()
-                                        .flatten()
-                                        // Empty/whitespace slot names take no
-                                        // texture (the model-path filter):
-                                        // they must not become a bogus
-                                        // "materials/.tex" asset path.
-                                        .filter(|t| !t.trim().is_empty())
+                                    raw.clone()
+                                        .filter(|t| !t.trim().starts_with("_rt_"))
                                         .map(|t| material_texture_path(&t)),
                                     refract_amount(&p.constantshadervalues),
+                                    raw,
                                 )
                             });
+                        // `_rt_` colour slots bind render targets (see
+                        // `rt_slot_view`), never a mangled asset path.
+                        let slot0_rt_kind = first_pass
+                            .as_ref()
+                            .and_then(|p| p.textures.first().cloned().flatten())
+                            .filter(|t| !t.trim().is_empty())
+                            .and_then(|t| rt_slot_kind(&t, layer.id));
                         let tex_path = first_pass.map(|p| {
                             (
                                 p.textures
@@ -5052,8 +5185,11 @@ impl SceneRenderer {
                                     // texture either): no texture slot →
                                     // `None` below → the soft-dot fallback
                                     // instead of a missing asset bound as
-                                    // transparent black.
-                                    .filter(|t| !t.trim().is_empty())
+                                    // transparent black. `_rt_` names are
+                                    // render targets handled above.
+                                    .filter(|t| {
+                                        !t.trim().is_empty() && !t.trim().starts_with("_rt_")
+                                    })
                                     .map(|t| material_texture_path(&t)),
                                 BlendMode::parse(&p.blending),
                             )
@@ -5070,10 +5206,13 @@ impl SceneRenderer {
                         if let Some(p) = &tex_path {
                             self.ensure_texture(device, queue, vfs, p, &mut warnings);
                         }
-                        let refract = refract_info.map(|(normal_path, amount)| {
+                        let refract = refract_info.map(|(normal_path, amount, normal_raw)| {
                             if let Some(p) = &normal_path {
                                 self.ensure_texture(device, queue, vfs, p, &mut warnings);
                             }
+                            let normal_rt_kind = normal_raw
+                                .as_deref()
+                                .and_then(|n| rt_slot_kind(n, layer.id));
                             self.ensure_refract_pipeline(device);
                             // 32-byte `RefractParams` (amount vec4 +
                             // dest_dims vec2 padded): dest dims are
@@ -5090,7 +5229,8 @@ impl SceneRenderer {
                             let normal_view = normal_path
                                 .as_ref()
                                 .and_then(|p| self.textures.get(p))
-                                .map(|t| &t.view);
+                                .map(|t| &t.view)
+                                .or_else(|| normal_rt_kind.and_then(|k| self.rt_slot_view(k)));
                             let group = match (&self.particle_refract, normal_view) {
                                 (Some((layout, _)), Some(normal_view)) => {
                                     Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -5129,13 +5269,18 @@ impl SceneRenderer {
                             sheets[pi] = self.textures.get(p).and_then(|t| t.sprite.clone());
                         }
                         // Missing sprite texture -> nothing drawn; no texture named -> soft dot.
+                        // A `_rt_` colour slot binds its render target
+                        // (full-frame copy / another layer's composite)
+                        // instead of the transparent fallback.
                         let view = match tex_path.as_deref() {
                             Some(p) => self
                                 .textures
                                 .get(p)
                                 .map(|t| &t.view)
                                 .unwrap_or(&self.transparent.view),
-                            None => &self.soft_particle,
+                            None => slot0_rt_kind
+                                .and_then(|k| self.rt_slot_view(k))
+                                .unwrap_or(&self.soft_particle),
                         };
                         let draw = Self::make_simple_draw_raw(
                             device,
@@ -5710,6 +5855,7 @@ impl SceneRenderer {
         let base_uses_full_frame = matches!(&layer.kind, SceneLayerKind::Image { texture_paths, .. }
             if texture_paths.iter().flatten().any(|p| p == RT_FULL_FRAME_BUFFER));
         let (mut base, mut base_copy, mut base_uv) = (None, None, [1.0f32, 1.0]);
+        let mut fallback_sprite_quad: Option<[LayerVertex; 4]> = None;
         if samples_scene {
             base_copy = Some(self.make_simple_draw(device, &self.full_frame.view));
         } else if let SceneLayerKind::Image {
@@ -5831,6 +5977,13 @@ impl SceneRenderer {
             }
             if base.is_none() {
                 base_copy = Some(self.make_simple_draw(device, tex0_view));
+                // Plain-copy fallback for a sprite-sheet layer: bake
+                // frame 0's rect into the quad UVs (below) so the copy
+                // samples that frame instead of squeezing the whole
+                // atlas into the quad.
+                if let Some(sheet) = tex0.and_then(|t| t.sprite.clone()) {
+                    fallback_sprite_quad = Some(sprite_frame_quad(layer_size, &sheet, 0));
+                }
             }
         }
 
@@ -6096,9 +6249,11 @@ impl SceneRenderer {
             }
         }
 
+        let base_quad_vertices =
+            fallback_sprite_quad.unwrap_or_else(|| layer_quad_vertices(layer_size, base_uv));
         let base_quad = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("scene_layer_base_quad"),
-            contents: bytemuck::cast_slice(&layer_quad_vertices(layer_size, base_uv)),
+            contents: bytemuck::cast_slice(&base_quad_vertices),
             usage: wgpu::BufferUsages::VERTEX,
         });
         let effect_quad = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -7871,6 +8026,33 @@ mod refract_tests {
     }
 
     #[test]
+    fn round22_sprite_frame_quad_bakes_frame_rect_for_plain_copy() {
+        // (36) The plain-copy fallback quad samples frame 0's rect
+        // (the top-left quadrant of a 64x64 sheet), not the whole
+        // atlas squeezed into [0,1]^2.
+        let frame = |x: f32, y: f32| truongpaper_we_formats::TexFrameInfo {
+            image_id: 0,
+            frametime: 0.1,
+            x,
+            y,
+            width: 32.0,
+            width_y: 0.0,
+            height_x: 0.0,
+            height: 32.0,
+        };
+        let sheet = crate::sprite::SpriteSheet::new(&[frame(0.0, 0.0), frame(32.0, 0.0)], 64, 64)
+            .expect("sheet");
+        let quad = sprite_frame_quad(Vec2::new(100.0, 50.0), &sheet, 0);
+        // Order: bottom-left, bottom-right, top-left, top-right.
+        assert_eq!(quad[0].texcoord, [0.0, 0.5]);
+        assert_eq!(quad[1].texcoord, [0.5, 0.5]);
+        assert_eq!(quad[2].texcoord, [0.0, 0.0]);
+        assert_eq!(quad[3].texcoord, [0.5, 0.0]);
+        assert_eq!(quad[0].position, [-50.0, -25.0, 0.0]);
+        assert_eq!(quad[3].position, [50.0, 25.0, 0.0]);
+    }
+
+    #[test]
     fn refract_amount_reads_constant_or_defaults() {
         let mut c: HashMap<String, Value> = HashMap::new();
         assert!((refract_amount(&c) - 0.05).abs() < 1e-6);
@@ -8036,6 +8218,33 @@ mod hostile_size_tests {
         }
         let mut data = bx(b"ftyp", b"isom\0\0\0\0");
         data.extend(bx(b"moov", &moov_payload));
+        assert_eq!(mp4_track_dims(&data), (16384, 16384));
+    }
+
+    #[test]
+    fn round22_mp4_overflow_and_fallback_occurrence_caps_charge_worst_case() {
+        // (33) More top-level moov boxes than the collection cap:
+        // worst-case dims, not a partial/fallback result.
+        let bx = |ty: &[u8; 4], payload: &[u8]| -> Vec<u8> {
+            let mut v = ((8 + payload.len()) as u32).to_be_bytes().to_vec();
+            v.extend(ty.iter().copied());
+            v.extend(payload.iter().copied());
+            v
+        };
+        let mut data = Vec::new();
+        for _ in 0..40 {
+            data.extend(bx(b"moov", &[]));
+        }
+        assert_eq!(mp4_track_dims(&data), (16384, 16384));
+        assert_eq!(mp4_structural_dims(&data), Some((16384, 16384)));
+        // (34) Fallback byte scan: `tkhd` repeating every 4 bytes with
+        // implausible sizes hits the occurrence cap and charges
+        // worst-case dims instead of iterating unboundedly.
+        let mut data = Vec::with_capacity(8 * 100_002);
+        for _ in 0..100_002 {
+            data.extend_from_slice(&0u32.to_be_bytes());
+            data.extend_from_slice(b"tkhd");
+        }
         assert_eq!(mp4_track_dims(&data), (16384, 16384));
     }
 

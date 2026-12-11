@@ -66,6 +66,20 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
   const [applyPending, setApplyPending] = useState(0);
   const setName = (value: string) => { nameRef.current = value; setNameState(value); };
   const setSelected = (value: string) => { selectedRef.current = value; setSelectedState(value); };
+  // Reconcile the selection (and the applied rollback target) against the
+  // CURRENT preset list: a wholesale replacement (e.g. a backup restore
+  // into an inert drawer) can delete the selected/applied id, and keeping
+  // it leaves a phantom Dropdown value whose apply always fails and rolls
+  // back to the same dead id.
+  const prevPresetIdsRef = useRef<string | null>(null);
+  useEffect(() => {
+    const sig = presets.map((p) => p.presetId).join('\u0000');
+    if (prevPresetIdsRef.current === sig) return;
+    prevPresetIdsRef.current = sig;
+    const ids = new Set(presets.map((p) => p.presetId));
+    if (selectedRef.current && !ids.has(selectedRef.current)) setSelected('');
+    if (appliedIdRef.current && !ids.has(appliedIdRef.current)) appliedIdRef.current = '';
+  }, [presets]);
   // Applies are serialized through this chain (see onApply below).
   const applyChainRef = useRef<Promise<unknown>>(Promise.resolve());
   // Focus recovery: saving/applying disables the name input + save button,

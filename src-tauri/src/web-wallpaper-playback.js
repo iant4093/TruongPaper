@@ -389,12 +389,16 @@
       for (const event of ['pause', 'ended', 'emptied']) {
         element.addEventListener(event, (ev) => {
           if (element.paused || element.ended) activeMedia.delete(element);
-          // A load()/src reset while paused discards the deferred play:
-          // resume must not replay the new resource as if it were playing.
+          // A load()/src reset discards the deferred play: resume must
+          // not replay the new resource as if it were playing. This is
+          // unconditional (not paused-only): a post-thaw detached-resume
+          // park and an unpaused detached-playing park must also be
+          // withdrawn by a reset while detached, or a reinsertion would
+          // play a new resource the page never played.
           // (A plain `pause` event must NOT do this: the host's own pause
           // fires it right after recording the intent. The page's pause
           // wrapper below clears intent instead.)
-          if (paused && ev && ev.type === 'emptied') clearDeferredPlay(element);
+          if (ev && ev.type === 'emptied') clearDeferredPlay(element);
         });
       }
     }
@@ -483,6 +487,13 @@
     noteMediaConnected(element);
     try { everConnectedMedia.add(element); } catch {}
     trackMedia(element);
+    // `trackMedia` synced the volume, but a was-playing reinsertion
+    // fires no `play` event for `onPlay` to re-sync the rate from, and
+    // the host rate may have changed while the element was detached:
+    // sync it here so the resumed playback is not stale until the next
+    // rate/play. (The parks were already unparked above; syncing the
+    // rate does not disturb any remaining intent.)
+    try { syncRate(element); } catch {}
     try {
       if (element.ended) {
         clearDeferredPlay(element);
@@ -588,7 +599,9 @@
   if (typeof media.load === 'function') {
     const loadMedia = media.load;
     media.load = function () {
-      if (paused) clearDeferredPlay(this);
+      // Unconditional: also withdraws detached parks (post-thaw resume
+      // park / unpaused was-playing park) for a reset while detached.
+      clearDeferredPlay(this);
       return loadMedia.call(this);
     };
   }
@@ -601,7 +614,7 @@
       Object.defineProperty(media, 'src', {
         ...srcDesc,
         set(value) {
-          if (paused) clearDeferredPlay(this);
+          clearDeferredPlay(this);
           return nativeSrcSet.call(this, value);
         },
       });
@@ -616,7 +629,7 @@
       Object.defineProperty(media, 'srcObject', {
         ...srcObjectDesc,
         set(value) {
-          if (paused) clearDeferredPlay(this);
+          clearDeferredPlay(this);
           return nativeSrcObjectSet.call(this, value);
         },
       });
@@ -625,13 +638,23 @@
   // Attribute-path resets (`setAttribute`/`removeAttribute` for src/
   // srcObject bypass the IDL setters above): intercept them on the media
   // prototype so a deferred play intent recorded for the old resource is
-  // cleared with the reset, not replayed onto the new one at thaw.
+  // cleared with the reset, not replayed onto the new one at thaw. The
+  // clear is unconditional (not paused-only) so a detached park is
+  // withdrawn by a reset while detached, too. The NS variants
+  // (`setAttributeNS`/`removeAttributeNS`) are the same reset through
+  // another spelling and get the same leg: the local name after any
+  // `prefix:` is what must match.
   try {
+    const nsLocalName = (name) => String(name ?? '').toLowerCase().split(':').pop();
+    const nsResets = (name) => {
+      const attr = nsLocalName(name);
+      return attr === 'src' || attr === 'srcobject';
+    };
     if (typeof media.removeAttribute === 'function') {
       const nativeRemoveAttribute = media.removeAttribute;
       media.removeAttribute = function (name) {
         const attr = String(name).toLowerCase();
-        if (paused && (attr === 'src' || attr === 'srcobject')) clearDeferredPlay(this);
+        if (attr === 'src' || attr === 'srcobject') clearDeferredPlay(this);
         return nativeRemoveAttribute.call(this, name);
       };
     }
@@ -639,8 +662,22 @@
       const nativeSetAttribute = media.setAttribute;
       media.setAttribute = function (name, value) {
         const attr = String(name).toLowerCase();
-        if (paused && (attr === 'src' || attr === 'srcobject')) clearDeferredPlay(this);
+        if (attr === 'src' || attr === 'srcobject') clearDeferredPlay(this);
         return nativeSetAttribute.call(this, name, value);
+      };
+    }
+    if (typeof media.removeAttributeNS === 'function') {
+      const nativeRemoveAttributeNS = media.removeAttributeNS;
+      media.removeAttributeNS = function (namespace, name) {
+        if (nsResets(name)) clearDeferredPlay(this);
+        return nativeRemoveAttributeNS.apply(this, arguments);
+      };
+    }
+    if (typeof media.setAttributeNS === 'function') {
+      const nativeSetAttributeNS = media.setAttributeNS;
+      media.setAttributeNS = function (namespace, name, value) {
+        if (nsResets(name)) clearDeferredPlay(this);
+        return nativeSetAttributeNS.apply(this, arguments);
       };
     }
   } catch {}
@@ -650,21 +687,39 @@
   // `<source>` child's `src` swap (its parent media element resets).
   try {
     const attrResets = (attr) => {
-      const attrName = String(attr?.name ?? '').toLowerCase();
+      const attrName = String(attr?.name ?? '').toLowerCase().split(':').pop();
       return attrName === 'src' || attrName === 'srcobject';
     };
     if (typeof media.setAttributeNode === 'function') {
       const nativeSetAttributeNode = media.setAttributeNode;
       media.setAttributeNode = function (attr) {
-        if (paused && attrResets(attr)) clearDeferredPlay(this);
+        if (attrResets(attr)) clearDeferredPlay(this);
         return nativeSetAttributeNode.call(this, attr);
       };
     }
     if (typeof media.removeAttributeNode === 'function') {
       const nativeRemoveAttributeNode = media.removeAttributeNode;
       media.removeAttributeNode = function (attr) {
-        if (paused && attrResets(attr)) clearDeferredPlay(this);
+        if (attrResets(attr)) clearDeferredPlay(this);
         return nativeRemoveAttributeNode.call(this, attr);
+      };
+    }
+    // NS node forms: `setAttributeNodeNS(ns, attr)` resets on the attr's
+    // local name; `removeAttributeNodeNS(ns, localName)` takes the name
+    // string itself.
+    if (typeof media.setAttributeNodeNS === 'function') {
+      const nativeSetAttributeNodeNS = media.setAttributeNodeNS;
+      media.setAttributeNodeNS = function (namespace, attr) {
+        if (attrResets(attr)) clearDeferredPlay(this);
+        return nativeSetAttributeNodeNS.apply(this, arguments);
+      };
+    }
+    if (typeof media.removeAttributeNodeNS === 'function') {
+      const nativeRemoveAttributeNodeNS = media.removeAttributeNodeNS;
+      media.removeAttributeNodeNS = function (namespace, name) {
+        const attr = String(name ?? '').toLowerCase().split(':').pop();
+        if (attr === 'src' || attr === 'srcobject') clearDeferredPlay(this);
+        return nativeRemoveAttributeNodeNS.apply(this, arguments);
       };
     }
   } catch {}
@@ -676,24 +731,22 @@
         Object.defineProperty(Attr.prototype, 'value', {
           ...attrValueDesc,
           set(value) {
-            if (paused) {
-              try {
-                const owner = this.ownerElement;
-                const attrName = String(this.name ?? '').toLowerCase();
-                // A `<source>` element's Attr resets its parent media
-                // element's resource, like the source IDL/attribute wraps.
-                let mediaOwner = null;
-                if (owner instanceof HTMLMediaElement) {
-                  mediaOwner = owner;
-                } else if (typeof HTMLSourceElement !== 'undefined' && owner instanceof HTMLSourceElement) {
-                  const parent = owner.parentNode;
-                  if (parent instanceof HTMLMediaElement) mediaOwner = parent;
-                }
-                if (mediaOwner && (attrName === 'src' || attrName === 'srcobject')) {
-                  clearDeferredPlay(mediaOwner);
-                }
-              } catch {}
-            }
+            try {
+              const owner = this.ownerElement;
+              const attrName = String(this.name ?? '').toLowerCase().split(':').pop();
+              // A `<source>` element's Attr resets its parent media
+              // element's resource, like the source IDL/attribute wraps.
+              let mediaOwner = null;
+              if (owner instanceof HTMLMediaElement) {
+                mediaOwner = owner;
+              } else if (typeof HTMLSourceElement !== 'undefined' && owner instanceof HTMLSourceElement) {
+                const parent = owner.parentNode;
+                if (parent instanceof HTMLMediaElement) mediaOwner = parent;
+              }
+              if (mediaOwner && (attrName === 'src' || attrName === 'srcobject')) {
+                clearDeferredPlay(mediaOwner);
+              }
+            } catch {}
             return nativeAttrValueSet.call(this, value);
           },
         });
@@ -708,12 +761,10 @@
         Object.defineProperty(HTMLSourceElement.prototype, 'src', {
           ...sourceSrcDesc,
           set(value) {
-            if (paused) {
-              try {
-                const parent = this.parentNode;
-                if (parent instanceof HTMLMediaElement) clearDeferredPlay(parent);
-              } catch {}
-            }
+            try {
+              const parent = this.parentNode;
+              if (parent instanceof HTMLMediaElement) clearDeferredPlay(parent);
+            } catch {}
             return nativeSourceSrcSet.call(this, value);
           },
         });
@@ -728,13 +779,15 @@
   try {
     if (typeof HTMLSourceElement !== 'undefined') {
       const sourceProto = HTMLSourceElement.prototype;
+      // Unconditional (not paused-only), like the media legs: a reset
+      // while the parent is detached-parked withdraws the park.
       const clearParentMedia = (el) => {
-        if (!paused) return;
         try {
           const parent = el.parentNode;
           if (parent instanceof HTMLMediaElement) clearDeferredPlay(parent);
         } catch {}
       };
+      const sourceNsResets = (name) => String(name ?? '').toLowerCase().split(':').pop() === 'src';
       if (typeof sourceProto.setAttribute === 'function') {
         const nativeSourceSetAttribute = sourceProto.setAttribute;
         sourceProto.setAttribute = function (name, value) {
@@ -754,15 +807,48 @@
       if (typeof sourceProto.setAttributeNode === 'function') {
         const nativeSourceSetAttributeNode = sourceProto.setAttributeNode;
         sourceProto.setAttributeNode = function (attr) {
-          if (String(attr?.name ?? '').toLowerCase() === 'src') clearParentMedia(this);
+          if (String(attr?.name ?? '').toLowerCase().split(':').pop() === 'src') clearParentMedia(this);
           return nativeSourceSetAttributeNode.call(this, attr);
         };
       }
       if (typeof sourceProto.removeAttributeNode === 'function') {
         const nativeSourceRemoveAttributeNode = sourceProto.removeAttributeNode;
         sourceProto.removeAttributeNode = function (attr) {
-          if (String(attr?.name ?? '').toLowerCase() === 'src') clearParentMedia(this);
+          if (String(attr?.name ?? '').toLowerCase().split(':').pop() === 'src') clearParentMedia(this);
           return nativeSourceRemoveAttributeNode.call(this, attr);
+        };
+      }
+      // NS attribute resets on the `<source>` element itself, like the
+      // string/node forms above: `setAttributeNS`/`removeAttributeNS`
+      // take the (qualified/local) name as their second argument,
+      // `setAttributeNodeNS(ns, attr)` the attr node, and
+      // `removeAttributeNodeNS(ns, localName)` the name string.
+      if (typeof sourceProto.setAttributeNS === 'function') {
+        const nativeSourceSetAttributeNS = sourceProto.setAttributeNS;
+        sourceProto.setAttributeNS = function (namespace, name, value) {
+          if (sourceNsResets(name)) clearParentMedia(this);
+          return nativeSourceSetAttributeNS.apply(this, arguments);
+        };
+      }
+      if (typeof sourceProto.removeAttributeNS === 'function') {
+        const nativeSourceRemoveAttributeNS = sourceProto.removeAttributeNS;
+        sourceProto.removeAttributeNS = function (namespace, name) {
+          if (sourceNsResets(name)) clearParentMedia(this);
+          return nativeSourceRemoveAttributeNS.apply(this, arguments);
+        };
+      }
+      if (typeof sourceProto.setAttributeNodeNS === 'function') {
+        const nativeSourceSetAttributeNodeNS = sourceProto.setAttributeNodeNS;
+        sourceProto.setAttributeNodeNS = function (namespace, attr) {
+          if (sourceNsResets(attr?.name)) clearParentMedia(this);
+          return nativeSourceSetAttributeNodeNS.apply(this, arguments);
+        };
+      }
+      if (typeof sourceProto.removeAttributeNodeNS === 'function') {
+        const nativeSourceRemoveAttributeNodeNS = sourceProto.removeAttributeNodeNS;
+        sourceProto.removeAttributeNodeNS = function (namespace, name) {
+          if (sourceNsResets(name)) clearParentMedia(this);
+          return nativeSourceRemoveAttributeNodeNS.apply(this, arguments);
         };
       }
     }
@@ -907,6 +993,11 @@
     masterVolume = Math.min(1, Math.max(0, Number(level) || 0));
     for (const element of activeMedia) syncMedia(element);
     document.querySelectorAll('video, audio').forEach(syncMedia);
+    // A was-playing element removed while playing is parked OUT of
+    // `activeMedia` but keeps sounding while detached: the volume
+    // sweep must still reach it (the park itself is kept for the
+    // reinsertion resume intent).
+    for (const element of liveDetachedPlaying()) syncMedia(element);
     syncMasterNodes();
     propagateVolumeToSubframes(masterVolume);
   });
@@ -1167,8 +1258,9 @@
           // Drained records run the observer callback's other per-record
           // work too, or takes through this prune would lose it: a
           // `<source>` add/remove under a media element resets that
-          // element's deferred play while paused.
-          if (paused && typeof HTMLSourceElement !== 'undefined'
+          // element's deferred play (unconditionally, like the other
+          // resource resets, so detached parks are withdrawn too).
+          if (typeof HTMLSourceElement !== 'undefined'
               && record.target instanceof HTMLMediaElement) {
             for (const node of [...(record.addedNodes ?? []), ...(record.removedNodes ?? [])]) {
               if (node instanceof HTMLSourceElement) clearDeferredPlay(record.target);
@@ -1894,7 +1986,9 @@
       }
       // A `<source>` child added/removed under a media element resets its
       // resource (like a `src` swap): clear any deferred play intent.
-      if (paused && typeof HTMLSourceElement !== 'undefined') {
+      // Unconditional (not paused-only), like the other resource resets,
+      // so a detached park is withdrawn by a reset while detached too.
+      if (typeof HTMLSourceElement !== 'undefined') {
         for (const record of records) {
           if (!(record.target instanceof HTMLMediaElement)) continue;
           for (const node of [...(record.addedNodes ?? []), ...(record.removedNodes ?? [])]) {
@@ -2148,6 +2242,9 @@
       rate = next;
       document.querySelectorAll('video, audio').forEach(syncRate);
       for (const element of activeMedia) syncRate(element);
+      // Detached was-playing parks (see the volume sweep): rate must
+      // reach an element still sounding while detached, park kept.
+      for (const element of liveDetachedPlaying()) syncRate(element);
       for (const a of collectAnimations()) {
         if (a.id !== 'truongpaper-reveal') syncAnimationRate(a);
       }
@@ -2299,6 +2396,12 @@
       for (const entry of idleCallbacks.values()) unscheduleIdle(entry);
       for (const element of activeMedia) pauseMedia(element);
       document.querySelectorAll('video, audio').forEach(pauseMedia);
+      // Detached was-playing parks are out of `activeMedia` and out of
+      // the document query, but still sounding: pause them here too.
+      // `pauseMedia` records the resume intent in `playingMedia`
+      // without touching the park, so a later reinsertion (or the
+      // thaw's prune converting it to a resume park) still resumes.
+      for (const element of liveDetachedPlaying()) pauseMedia(element);
       pauseAnimations();
     } else {
       if (pausedSincePerf !== null) pausedAccum += realPerfNow() - pausedSincePerf;

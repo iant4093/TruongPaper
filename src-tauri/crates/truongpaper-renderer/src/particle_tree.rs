@@ -268,6 +268,19 @@ impl ParticleSystemInstance {
         let mut inst = ParticleSystemInstance::new_unwarmed(Arc::clone(file));
         static NEXT_SEED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         inst.instance_seed = NEXT_SEED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // Seed the spawn RNG from the per-instance seed (splitmix64 of
+        // it): every child used to start from the same constant
+        // `rng_state`, so simultaneous burst/follow instances produced
+        // byte-identical spawn patterns.
+        let mut z = inst.instance_seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        let seeded = z ^ (z >> 31);
+        inst.rng_state = if seeded == 0 {
+            0x853C_49E6_748F_EA9B
+        } else {
+            seeded
+        };
         inst.anchor = finite_or_per_component(anchor, self.anchor);
         let parent_scale = sane_draw_scale(self.draw_scale, 1.0);
         inst.draw_scale = sane_draw_scale(parent_scale * spec.scale.x, parent_scale);
@@ -1436,6 +1449,28 @@ mod tests {
             "{:?}",
             geo.vertices
         );
+    }
+
+    #[test]
+    fn round22_child_instances_get_distinct_rng_states() {
+        // Simultaneous burst/follow children must not spawn from the
+        // same constant RNG state (byte-identical patterns).
+        let parent = ParticleSystemInstance::new_unwarmed(Arc::new(tree()));
+        let file = Arc::new(parse(r#"{"maxcount":1}"#));
+        let spec = ParticleChildSpec {
+            name: "x.json".into(),
+            kind: ParticleChildKind::EventSpawn,
+            origin: Vec3::ZERO,
+            scale: Vec3::ONE,
+            angles: Vec3::ZERO,
+            maxcount: 1,
+            probability: 1.0,
+        };
+        let a = parent.make_child(&spec, &file, Vec3::ZERO, true, Vec3::ZERO);
+        let b = parent.make_child(&spec, &file, Vec3::ZERO, true, Vec3::ZERO);
+        assert_ne!(a.instance_seed, b.instance_seed);
+        assert_ne!(a.rng_state, b.rng_state);
+        assert_ne!(a.rng_state, 0x853C_49E6_748F_EA9B);
     }
 }
 

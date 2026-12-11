@@ -237,10 +237,10 @@ describe('<PropertyInspector />', () => {
     const { onPropertyChange, rerenderActive } = renderInspector({}, shortcutProject);
     // Rendered: an assigned value shows as the button label; an empty one
     // offers "Assign shortcut". Both carry the assign aria-label.
-    const toggleButton = screen.getByRole('button', { name: 'Assign shortcut for Toggle Effect' });
+    const toggleButton = screen.getByRole('button', { name: /Assign shortcut for Toggle Effect/ });
     expect(toggleButton.textContent).toBe('ctrl+alt+t');
     expect(toggleButton.getAttribute('aria-pressed')).toBe('false');
-    expect(screen.getByRole('button', { name: 'Assign shortcut for Unassigned Shortcut' }).textContent).toBe('Assign shortcut');
+    expect(screen.getByRole('button', { name: /Assign shortcut for Unassigned Shortcut/ }).textContent).toBe('Assign shortcut');
     // Assign: click arms capture (button flips to the press-a-key prompt),
     // the next non-modifier keydown writes "<modifiers>+<key>" lowercased.
     fireEvent.click(toggleButton);
@@ -389,7 +389,7 @@ describe('<PropertyInspector />', () => {
         );
       };
       render(<Harness />);
-      const toggleButton = screen.getByRole('button', { name: 'Assign shortcut for Toggle Effect' });
+      const toggleButton = screen.getByRole('button', { name: /Assign shortcut for Toggle Effect/ });
       fireEvent.click(toggleButton);
       expect(toggleButton.getAttribute('aria-pressed')).toBe('true');
       expect(toggleButton.textContent).toContain('Press a key…');
@@ -397,7 +397,7 @@ describe('<PropertyInspector />', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Close wallpaper details' }));
       // Still mounted (inert slot — hidden from role queries while closed,
       // hence hidden:true), but disarmed at once…
-      expect(screen.getByRole('button', { name: 'Assign shortcut for Toggle Effect', hidden: true })).toBe(toggleButton);
+      expect(screen.getByRole('button', { name: /Assign shortcut for Toggle Effect/, hidden: true })).toBe(toggleButton);
       expect(toggleButton.getAttribute('aria-pressed')).toBe('false');
       expect(toggleButton.textContent).not.toContain('Press a key…');
       // …and a later keypress anywhere assigns nothing (no live listener).
@@ -1014,7 +1014,7 @@ describe('<PropertyInspector />', () => {
     }
     // The gates themselves render their controls with the empty display:
     // an unassigned shortcut button and file choosers with no file chosen.
-    expect(screen.getByRole('button', { name: 'Assign shortcut for Gate Shortcut' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Assign shortcut for Gate Shortcut/ })).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Choose file for Gate File' })).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Choose file for Gate Texture' })).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Choose file for Gate Directory' })).toBeTruthy();
@@ -1032,6 +1032,31 @@ describe('<PropertyInspector />', () => {
     expect(screen.queryByText('Framing')).toBeNull();
     expect(screen.queryByRole('combobox', { name: 'Scene fit mode' })).toBeNull();
     video.unmount();
+  });
+
+  it("implicit color default (NO value): dependents judge the DISPLAYED white fallback ('1 1 1'), not ''/missing", () => {
+    // The color twin of the usershortcut/file/scenetexture/directory
+    // implicit-gate leg: with no definition value, the picker displays
+    // weColorToHex(undefined) === '#ffffff', so effectiveValues must
+    // substitute that displayed fallback in WE format ('1 1 1') —
+    // a condition on the gate judges white, never ''/undefined.
+    const colorProject = {
+      title: 'Implicit Color',
+      type: 'scene',
+      file: 'scene.json',
+      general: {
+        properties: {
+          gate_color: { type: 'color', text: 'Gate Color', order: 0 },
+          dep_color_white: { type: 'textinput', text: 'Dep Color White', order: 1, condition: "gate_color.value == '1 1 1'" },
+          dep_color_empty: { type: 'textinput', text: 'Dep Color Empty', order: 2, condition: "gate_color.value == ''" },
+        },
+      },
+    } as unknown as ProjectJsonSchema;
+    renderInspector({}, colorProject);
+    // The gate itself renders with the white fallback shown.
+    expect(screen.getByText('#FFFFFF')).toBeTruthy();
+    expect(screen.getByRole('textbox', { name: 'Dep Color White' })).toBeTruthy();
+    expect(screen.queryByRole('textbox', { name: 'Dep Color Empty' })).toBeNull();
   });
 
   it('markdown mailto QUERY is rejected (no headers smuggled into a mail client), while a bare single-recipient mailto links', () => {

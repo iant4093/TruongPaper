@@ -308,6 +308,13 @@ export function createMockBackend(
   schedule: (fn: () => void, ms: number) => void = (fn, ms) => void setTimeout(fn, ms)
 ): MockBackend {
   let photoSeq = 0;
+  /** Monotonic id counter (Rust `db::new_id`: `{prefix}-{now_ms}-{counter}`
+   *  with a process-static counter). A session counter suffices for preview
+   *  parity — crucially it never shrinks/reuses when a preset/playlist is
+   *  deleted, so delete+recreate in the same millisecond cannot resurrect a
+   *  live id (which `playlist_save`'s upsert / preset matching would hit). */
+  let mockIdSeq = 0;
+  const newMockId = (prefix: string): string => `${prefix}-${Date.now()}-${mockIdSeq++}`;
   /** Every photo id ever created here (the backend cache row survives eviction, so a
    *  favorited-evicted id is "known but not downloaded", unlike a never-seen id). */
   const knownPhotoIds = new Set<string>();
@@ -571,6 +578,7 @@ export function createMockBackend(
       isPrimary: true,
       isPortrait: false,
       userPaused: false,
+      policyState: 'playing',
       activeSource: { kind: 'photo_api' },
       activeWallpaperId: null,
       volume: 1,
@@ -585,6 +593,7 @@ export function createMockBackend(
       isPrimary: false,
       isPortrait: true,
       userPaused: false,
+      policyState: 'playing',
       activeSource: { kind: 'workshop', wallpaperId: 'workshop:2841928371' },
       activeWallpaperId: 'workshop:2841928371',
       volume: 0.6,
@@ -603,6 +612,58 @@ export function createMockBackend(
   const presets: WallpaperPreset[] = [];
   /** Current item index per monitor showing a playlist (for `playback_next`). */
   const playlistIndexByMonitor = new Map<string, { playlistId: string; index: number }>();
+
+  // --- Span-mode routing (backend `is_span_mode` + `WallpaperHost::span_route` /
+  // `route_apply` / `routed_entry_id`) -------------------------------------
+  // In span mode the span-source monitor's runtime is drawn on every display:
+  // a Photo/Scene apply for a secondary lands on the SOURCE entry (the
+  // secondary derives it at read), lock-screen stills capture from the
+  // source, and the audible volume is the source's. The span source is the
+  // primary display (the mock has no geometry for the origin rule; DISPLAY-1
+  // is both primary and first). Web/Video/Application runtimes are pinned
+  // per-display and never route (and block routing onto a pinned source).
+  const spanSourceMonitor = (): MonitorInfo | null =>
+    (settings.multiMonitorMode === 'span' ? (monitors.find((m) => m.isPrimary) ?? monitors[0] ?? null) : null);
+  const monitorWallpaperType = (m: MonitorInfo): string | undefined =>
+    (m.activeWallpaperId ? wallpapers.find((w) => w.wallpaperId === m.activeWallpaperId)?.type : undefined);
+  const isNativePinnedMonitor = (m: MonitorInfo): boolean => {
+    const t = monitorWallpaperType(m);
+    return t === 'web' || t === 'video' || t === 'application';
+  };
+  /** Source runtime the renderer would draw spanned (Photo/Scene only). */
+  const isSpanEligibleMonitor = (m: MonitorInfo): boolean => {
+    if (isNativePinnedMonitor(m)) return false;
+    if (m.activeSource.kind === 'photo_api' || m.activeSource.kind === 'playlist') return true;
+    if (m.activeSource.kind === 'workshop') return monitorWallpaperType(m) === 'scene';
+    return false;
+  };
+  /** Installed-entry routing (`routed_entry_id`): what `monitorId` draws NOW. */
+  const routedDrawId = (monitorId: string): string => {
+    const source = spanSourceMonitor();
+    if (!source || source.monitorId === monitorId) return monitorId;
+    const target = monitors.find((m) => m.monitorId === monitorId);
+    if (!target || isNativePinnedMonitor(target)) return monitorId;
+    return isSpanEligibleMonitor(source) ? source.monitorId : monitorId;
+  };
+  /** Apply-time routing (`route_apply`): where an incoming GPU (Photo/Scene)
+   *  apply for `target` lands. A pinned source blocks routing; the target's
+   *  current pin does not. */
+  const routedApplyId = (monitorId: string, incomingGpu: boolean): string => {
+    if (!incomingGpu) return monitorId;
+    const source = spanSourceMonitor();
+    if (!source || source.monitorId === monitorId) return monitorId;
+    return isNativePinnedMonitor(source) ? monitorId : source.monitorId;
+  };
+  /** `monitors_list` read: a spanned secondary derives its source,
+   *  wallpaper and volume from the span-source entry (its own entry's
+   *  volume/source are shadowed while spanned, like the backend). */
+  const monitorsForRead = (): MonitorInfo[] => monitors.map((m) => {
+    const routedId = routedDrawId(m.monitorId);
+    if (routedId === m.monitorId) return m;
+    const source = monitors.find((x) => x.monitorId === routedId);
+    if (!source) return m;
+    return { ...m, activeSource: source.activeSource, activeWallpaperId: source.activeWallpaperId, volume: source.volume };
+  });
 
   /** Whether a photo matches the active featured/albums filter (backend
    *  `list_unused_queue` scoping; orientation is not part of the status filter). */
@@ -633,6 +694,13 @@ export function createMockBackend(
     return overrides;
   };
 
+  /** Backend `list_favorite_photos` order: `ORDER BY last_shown_at DESC,
+   *  downloaded_at DESC, id` (NULL `last_shown_at` sorts last under DESC). */
+  const compareFavoritePhotos = (a: PhotoItem, b: PhotoItem): number =>
+    ((b.lastShownAt ?? -1) - (a.lastShownAt ?? -1))
+    || ((b.downloadedAt ?? 0) - (a.downloadedAt ?? 0))
+    || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+
   const photoStatus = (): PhotoStatus => ({
     filterMode,
     featuredOnly: filterMode === 'featured' || (filterMode === 'albums' && featuredOnly),
@@ -642,7 +710,7 @@ export function createMockBackend(
     featuredOnlyPersisted: featuredOnly,
     featured_only_persisted: featuredOnly,
     unusedQueue: queue.filter(matchesActivePhotoFilter),
-    favoritePhotos: [...favorites.values()],
+    favoritePhotos: [...favorites.values()].sort(compareFavoritePhotos),
     currentPhotoByMonitor: currentByMonitor,
     cachedBytes,
     maxCacheBytes: settings.maxPhotoCacheBytes,
@@ -661,6 +729,11 @@ export function createMockBackend(
   });
 
   const updatePhoto = (id: string, patch: Partial<PhotoItem>) => {
+    // Keep the favorites copy in sync with every other pool: a second copy
+    // that patches miss would serve a stale `lastShownAt`/`isFavorite`
+    // forever (callers read favorites as the same single photo record).
+    const favoriteCopy = favorites.get(id);
+    if (favoriteCopy) favorites.set(id, { ...favoriteCopy, ...patch });
     queue = queue.map((p) => (p.id === id ? { ...p, ...patch } : p));
     const pooled = shownPool.get(id);
     if (pooled) shownPool.set(id, { ...pooled, ...patch });
@@ -986,6 +1059,10 @@ export function createMockBackend(
     if (previousCurrent && previousCurrent.id !== next.id) rememberShownPhoto(previousCurrent);
     shownPool.delete(next.id);
     const shown = { ...next, lastShownAt: Date.now() };
+    // A rotation-drawn favorite's new `lastShownAt` must land in the
+    // favorites copy too (single photo record): the backend writes it back
+    // to the cache row, and `list_favorite_photos` order derives from it.
+    if (favorites.has(shown.id)) favorites.set(shown.id, shown);
     currentByMonitor = { ...currentByMonitor, [monitorId]: shown };
     recordShownInHistory(shown);
     const source = monitors.find((m) => m.monitorId === monitorId)?.activeSource ?? { kind: 'photo_api' };
@@ -1186,7 +1263,7 @@ export function createMockBackend(
         ? { ...m, activeSource: source, activeWallpaperId: item.wallpaperId } : m));
       // Rust `show_library_wallpaper` uses `transition_for`, which prefers the
       // playlist's OWN transition when it has one over the global setting.
-      emitEvent('wallpaper://changed', { monitorId, source, currentItem: wallpaper, transitionUsed: playlist.transition?.type ?? settings.transitionType });
+      emitEvent('wallpaper://changed', { monitorId, source, currentItem: resolveWallpaperForRead(wallpaper), transitionUsed: playlist.transition?.type ?? settings.transitionType });
       emitEvent('wallpaper://loaded', { monitorId, wallpaperId: item.wallpaperId });
       return wallpaper;
     }
@@ -1552,7 +1629,10 @@ export function createMockBackend(
       emitEvent('photo-queue://updated', photoStatus());
       return stored;
     },
-    photo_list_albums: () => savedAlbums,
+    // Backend `list_saved_albums`: `ORDER BY added_at, album_slug` (oldest
+    // first) — same-millisecond adds order by slug, not insertion order.
+    photo_list_albums: () => [...savedAlbums].sort((a, b) =>
+      (a.addedAt - b.addedAt) || (a.albumSlug < b.albumSlug ? -1 : a.albumSlug > b.albumSlug ? 1 : 0)),
     photo_toggle_album: (args) => {
       // Serde parity: `enabled: bool` — a missing/wrong-typed value rejects the
       // whole command before any mutation (no Boolean() coercion).
@@ -2077,12 +2157,14 @@ export function createMockBackend(
       if (!record) return false;
       record.cancelled = true;
       activeDownloads.delete(workshopId);
+      // Rust cancelled progress carries NO error detail (`detail` is only
+      // `Some` for the `error` state; the field is skip-serialized when
+      // absent) — omit the key entirely, don't mirror the rejection text.
       emitEvent('steam-download://progress', {
         workshopId,
         title: previewFor(workshopId).title,
         progressPercent: 0,
         state: 'cancelled',
-        error: 'Download cancelled.',
       });
       return true;
     },
@@ -2144,10 +2226,20 @@ export function createMockBackend(
       if (typeof args.path !== 'string') throw new Error('library_import_local: path must be a string');
       const path = args.path;
       if (!path) throw new Error('Choose a folder or a video file.');
-      const name = path.split(/[\\/]/).pop() ?? 'item';
+      // Trailing separators name the last segment, not an empty one
+      // (`/a/b/` is `b`): strip them before taking the final component.
+      const name = path.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || 'item';
       const stem = name.replace(/\.[^.]+$/, '');
       const isVideo = /\.(mp4|webm|mov|mkv)$/i.test(name);
-      const slug = stem.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'item';
+      // Mirror Rust `slugify` (local_import.rs) EXACTLY: map each char
+      // (ASCII-alphanumeric → lowercase, anything else → `-`, NO collapsing
+      // of dash runs), truncate to 40 chars, THEN trim ALL leading/trailing
+      // dashes, falling back to `item` when nothing remains.
+      const slug = (() => {
+        let mapped = [...stem].map((c) => (/[A-Za-z0-9]/.test(c) ? c.toLowerCase() : '-')).join('');
+        mapped = mapped.slice(0, 40).replace(/^-+|-+$/g, '');
+        return mapped || 'item';
+      })();
       const wallpaperId = `local:${slug}-00000000`;
       const item: WallpaperItem = {
         wallpaperId,
@@ -2236,7 +2328,7 @@ export function createMockBackend(
       return null;
     },
     // --- Monitor, Playback & Property Customization ---
-    monitors_list: () => monitors,
+    monitors_list: () => monitorsForRead(),
     monitor_apply_wallpaper: (args) => {
       ensureNotUpdaterShutdown();
       if (typeof args.monitorId !== 'string') throw new Error('monitor_apply_wallpaper: monitorId must be a string');
@@ -2306,14 +2398,18 @@ export function createMockBackend(
             throw new Error('Application wallpaper executable changed since it was trusted');
           }
         }
+        // Span routing: a Scene (GPU) apply for a secondary lands on the
+        // span-source entry; the secondary derives it at read. Web/Video/
+        // Application applies stay per-display.
+        const effectiveMonitorId = routedApplyId(monitorId, target.type === 'scene');
         // A direct Workshop apply replaces the photo runtime on this display.
-        retireDisplayPhoto(monitorId);
-        currentByMonitor = { ...currentByMonitor, [monitorId]: null };
-        monitors = monitors.map((m) => m.monitorId === monitorId
+        retireDisplayPhoto(effectiveMonitorId);
+        currentByMonitor = { ...currentByMonitor, [effectiveMonitorId]: null };
+        monitors = monitors.map((m) => m.monitorId === effectiveMonitorId
           ? { ...m, activeSource: source, activeWallpaperId: source.wallpaperId } : m);
-        playlistIndexByMonitor.delete(monitorId);
-        emitEvent('wallpaper://changed', { monitorId, source, currentItem: target, transitionUsed: settings.transitionType });
-        emitEvent('wallpaper://loaded', { monitorId, wallpaperId: source.wallpaperId });
+        playlistIndexByMonitor.delete(effectiveMonitorId);
+        emitEvent('wallpaper://changed', { monitorId: effectiveMonitorId, source, currentItem: resolveWallpaperForRead(target), transitionUsed: settings.transitionType });
+        emitEvent('wallpaper://loaded', { monitorId: effectiveMonitorId, wallpaperId: source.wallpaperId });
         return null;
       }
       if (source.kind === 'playlist') {
@@ -2327,35 +2423,44 @@ export function createMockBackend(
             ? `Playlist '${playlist.name}' has no playable items`
             : `Playlist '${playlist.name}' has no items allowed by its mode`);
         }
-        showPlaylistItem(monitorId, playlist, index, false);
+        // Span routing keys on the first playable item's kind: a photo draw
+        // or a Scene item lands on the span source; a pinned item stays.
+        const firstItem = playlist.items[index];
+        const playlistIncomingGpu = firstItem.kind === 'photo_api_draw'
+          || (firstItem.kind === 'workshop'
+            && wallpapers.find((w) => w.wallpaperId === firstItem.wallpaperId)?.type === 'scene');
+        showPlaylistItem(routedApplyId(monitorId, playlistIncomingGpu), playlist, index, false);
         return null;
       }
       // photo_api shows the current photo; none shows no wallpaper (currentItem null,
       // never a stale photo misresolved as the item for a playlist/none apply) — and a
       // none apply clears the on-screen photo for this display outright.
+      // Span routing: a photo_api apply lands on the span source (a `none`
+      // apply is not GPU and stays on the target, like Rust).
+      const effectiveMonitorId = routedApplyId(monitorId, source.kind === 'photo_api');
       if (source.kind === 'none') {
-        retireDisplayPhoto(monitorId);
-        currentByMonitor = { ...currentByMonitor, [monitorId]: null };
+        retireDisplayPhoto(effectiveMonitorId);
+        currentByMonitor = { ...currentByMonitor, [effectiveMonitorId]: null };
       }
-      monitors = monitors.map((m) => m.monitorId === monitorId
+      monitors = monitors.map((m) => m.monitorId === effectiveMonitorId
         ? { ...m, activeSource: source, activeWallpaperId: null } : m);
-      playlistIndexByMonitor.delete(monitorId);
+      playlistIndexByMonitor.delete(effectiveMonitorId);
       // Backend `show_photo`: with no photo currently assigned (e.g. restored after a
       // Workshop/none apply cleared it), or with a current photo in the wrong
       // orientation (skipping on), a photo_api apply draws a matching one instead
       // of leaving the display empty / mismatched.
-      if (source.kind === 'photo_api' && !photoMatchesMonitorOrientation(currentByMonitor[monitorId] ?? null, monitorId)) {
+      if (source.kind === 'photo_api' && !photoMatchesMonitorOrientation(currentByMonitor[effectiveMonitorId] ?? null, effectiveMonitorId)) {
         try {
-          rotate(monitorId, true); // emits changed + loaded itself
+          rotate(effectiveMonitorId, true); // emits changed + loaded itself
           return null;
         } catch { /* no photo available yet: fall through to the empty change */ }
       }
-      const item = source.kind === 'photo_api' ? currentByMonitor[monitorId] ?? null : null;
+      const item = source.kind === 'photo_api' ? currentByMonitor[effectiveMonitorId] ?? null : null;
       // Rust `show_no_wallpaper` always reports `crossfade` as the transition
       // used (it hands the display back to the system wallpaper); only the
       // photo_api fall-through uses the global setting.
-      emitEvent('wallpaper://changed', { monitorId, source, currentItem: item, transitionUsed: source.kind === 'none' ? 'crossfade' : settings.transitionType });
-      emitEvent('wallpaper://loaded', { monitorId, wallpaperId: null });
+      emitEvent('wallpaper://changed', { monitorId: effectiveMonitorId, source, currentItem: item, transitionUsed: source.kind === 'none' ? 'crossfade' : settings.transitionType });
+      emitEvent('wallpaper://loaded', { monitorId: effectiveMonitorId, wallpaperId: null });
       return null;
     },
     wallpaper_set_lock_screen: (args) => {
@@ -2369,12 +2474,18 @@ export function createMockBackend(
       }
       const monitor = monitors.find((m) => m.monitorId === monitorId);
       if (!monitor) throw new Error(`Monitor '${monitorId}' is not connected`);
-      const activeWallpaper = monitor.activeWallpaperId
-        ? wallpapers.find((w) => w.wallpaperId === monitor.activeWallpaperId)
+      // Span capture: the still comes from the entry this display actually
+      // draws (the span source in span mode), not its own shadowed entry —
+      // a spanned secondary's own runtime may be empty/stale while the
+      // shown wallpaper lives on the source (Rust `capture_route`).
+      const captureId = routedDrawId(monitorId);
+      const captureMonitor = monitors.find((m) => m.monitorId === captureId) ?? monitor;
+      const activeWallpaper = captureMonitor.activeWallpaperId
+        ? wallpapers.find((w) => w.wallpaperId === captureMonitor.activeWallpaperId)
         : undefined;
       const stillPath = activeWallpaper
         ? activeWallpaper.previewPath || null
-        : (currentByMonitor[monitorId]?.filePath || null);
+        : (currentByMonitor[captureId]?.filePath || null);
       if (!stillPath) throw new Error('This wallpaper has no preview image to use as a still');
       return null;
     },
@@ -2421,7 +2532,7 @@ export function createMockBackend(
       }
       const w = findWallpaper(args.wallpaperId);
       const preset: WallpaperPreset = {
-        presetId: `preset-${Date.now().toString(36)}-${presets.length}`,
+        presetId: newMockId('preset'),
         wallpaperId: w.wallpaperId,
         name: presetName,
         properties: { ...w.userProperties },
@@ -2543,7 +2654,12 @@ export function createMockBackend(
       const volume = Math.fround(args.volume);
       if (!Number.isFinite(volume) || volume < 0 || volume > 1) throw new Error('Volume must be between 0 and 1');
       if (!monitors.some((m) => m.monitorId === monitorId)) throw new Error(`Monitor '${monitorId}' is not connected`);
-      monitors = monitors.map((m) => (m.monitorId === monitorId ? { ...m, volume } : m));
+      // Route to the entry actually drawn: on a spanned secondary the
+      // audible runtime lives on the span source, whose volume governs —
+      // persist/set BOTH entries (Rust `monitor_set_volume` does), so the
+      // list (which resolves the routed entry) and a later un-span agree.
+      const routedId = routedDrawId(monitorId);
+      monitors = monitors.map((m) => (m.monitorId === monitorId || m.monitorId === routedId ? { ...m, volume } : m));
       return null;
     },
 
@@ -2723,7 +2839,7 @@ export function createMockBackend(
         };
       }
       const playlist: Playlist = {
-        playlistId: trimmedPlaylistId || `playlist-${Date.now().toString(36)}-${playlists.length}`,
+        playlistId: trimmedPlaylistId || newMockId('playlist'),
         name,
         mode,
         intervalSeconds,

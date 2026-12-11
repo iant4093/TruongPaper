@@ -1042,7 +1042,7 @@ it('keeps refreshing until probe 2 settles when probe 1 resolves AFTER probe 2 s
   expect(screen.queryByRole('button', { name: 'Checking GGNetwork…' })).toBeNull();
   expect(screen.queryByRole('button', { name: 'Download via GGNetwork' })).toBeNull();
   // The stale probe's 'available' never published into the store either.
-  expect(useAppStore.getState().guestAvailability['1234567890']).toBeUndefined();
+  expect(useAppStore.getState().guestAvailability['1234567890']).toBe('unavailable');
 });
 
 it('keeps the stale unavailable status when probe 1 resolves available AFTER probe 2 already failed', async () => {
@@ -1075,7 +1075,7 @@ it('keeps the stale unavailable status when probe 1 resolves available AFTER pro
   expect((screen.getByRole('button', { name: 'Not on GGNetwork' }) as HTMLButtonElement).disabled).toBe(true);
   expect(screen.queryByRole('button', { name: 'Checking GGNetwork…' })).toBeNull();
   expect(screen.queryByRole('button', { name: 'Download via GGNetwork' })).toBeNull();
-  expect(useAppStore.getState().guestAvailability['1234567890']).toBeUndefined();
+  expect(useAppStore.getState().guestAvailability['1234567890']).toBe('unavailable');
 });
 
 it('disables the GGNetwork button as Checking… during the first probe when there is NO stale entry', async () => {

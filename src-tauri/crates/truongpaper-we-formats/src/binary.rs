@@ -2026,8 +2026,8 @@ fn embedded_iccp_profile_len(chunk_data: &[u8]) -> Option<u64> {
 /// baseline/extended frames whose first scan is partial (see
 /// `embedded_jpeg_retained_bound`): the same derivation as photo-api's
 /// `progressive_coeff_bytes`:
-/// per component `ceil(comp_w/8) * ceil(comp_h/8)` DCT blocks at 128
-/// B/block, component dims scaled by the SOF2 sampling factors (~3 B/px
+/// per component MCU-padded DCT blocks at 128 B/block
+/// (`ceil(w/(8*h_max)) * hs` by `ceil(h/(8*v_max)) * vs`, ~3 B/px
 /// at 4:2:0, ~6 B/px at 4:4:4). A zero sampling nibble is malformed:
 /// fail closed at the cap.
 fn embedded_progressive_coeff_bytes(w: u32, h: u32, sampling: &[(u32, u32)]) -> u64 {
@@ -2045,9 +2045,15 @@ fn embedded_progressive_coeff_bytes(w: u32, h: u32, sampling: &[(u32, u32)]) -> 
         if hs == 0 || vs == 0 {
             return CAP;
         }
-        let comp_w = (u64::from(w) * u64::from(hs)).div_ceil(u64::from(h_max));
-        let comp_h = (u64::from(h) * u64::from(vs)).div_ceil(u64::from(v_max));
-        let blocks = comp_w.div_ceil(8).saturating_mul(comp_h.div_ceil(8));
+        // MCU-padded blocks (mirrors photo-api): MCUs are
+        // `ceil(w / (8*h_max))` by `ceil(h / (8*v_max))`, each holding
+        // `hs*vs` blocks of this component — up to hs-1/vs-1 extra
+        // blocks per row/column over the naive per-component ceil.
+        let mcus_x = u64::from(w).div_ceil(8 * u64::from(h_max));
+        let mcus_y = u64::from(h).div_ceil(8 * u64::from(v_max));
+        let blocks = mcus_x
+            .saturating_mul(u64::from(hs))
+            .saturating_mul(mcus_y.saturating_mul(u64::from(vs)));
         total = total.saturating_add(blocks.saturating_mul(128));
         if total >= CAP {
             return CAP;
@@ -2291,9 +2297,18 @@ fn embedded_gif_retained_bound(raw: &[u8]) -> u64 {
     let mut xmp_peak = 0u64;
     let mut icc_peak = 0u64;
     let extension_total = |xmp_peak: u64, icc_peak: u64| -> u64 {
-        xmp_peak
-            .min(GIF_VEC_CAP)
-            .saturating_add(icc_peak.min(GIF_VEC_CAP))
+        // Charge Vec CAPACITY, not length (mirrors photo-api): the gif
+        // crate grows these Vecs by doubling `extend_from_slice`, so a
+        // 33.5 MB-length Vec holds a 64 MiB buffer.
+        let capacity_bound = |len: u64| -> u64 {
+            let len = len.min(GIF_VEC_CAP);
+            if len == 0 {
+                0
+            } else {
+                len.next_power_of_two()
+            }
+        };
+        capacity_bound(xmp_peak).saturating_add(capacity_bound(icc_peak))
     };
     let mut budget = 1usize << 20;
     loop {
@@ -2391,18 +2406,47 @@ fn embedded_gif_retained_bound(raw: &[u8]) -> u64 {
     }
 }
 
+/// Capacity a doubling-grown Vec holds for `len` bytes: the next power
+/// of two at/above the length (0 for empty). Mirrors photo-api's PNG
+/// ancillary model exactly (same constants): the png decoder's chunk,
+/// profile and string buffers retain CAPACITY, not length.
+fn png_capacity_bound(len: u64) -> u64 {
+    if len == 0 {
+        0
+    } else {
+        len.next_power_of_two()
+    }
+}
+
+/// Peak bytes while a doubling-grown Vec reaches `len`: capacity +
+/// capacity/2 (the new buffer coexists with the old at the final
+/// `reserve_exact` growth). Mirrors photo-api.
+fn png_growth_peak(len: u64) -> u64 {
+    let cap = png_capacity_bound(len);
+    cap.saturating_add(cap / 2)
+}
+
+/// Per-entry `Info` overhead retained beyond payload bytes (text-chunk
+/// structs, Vec slots, heap-string bookkeeping): 112 B per counted
+/// ancillary entry, mirroring photo-api. Millions of minimal entries
+/// otherwise charge only their few payload bytes while retaining
+/// hundreds of MiB of entry structs.
+const PNG_ENTRY_OVERHEAD_BYTES: u64 = 112;
+
 /// Extra retained bytes an embedded PNG/JPEG/GIF holds beyond its native +
 /// RGBA buffers, mirroring photo-api's decoder prescan (same 512 MiB
 /// ceiling): a JPEG's whole-input copy plus APP metadata copies and
 /// progressive coefficients (see `embedded_jpeg_retained_bound`), a
 /// GIF's subframe/converter staging plus XMP/ICC extension Vecs (see
 /// `embedded_gif_retained_bound`), and a PNG's PRE-IDAT ancillary
-/// retention measured like photo-api: `iCCP` at compressed +
-/// decompressed profile size (the compressed chunk buffer coexists
-/// with the retained profile), `zTXt`/`iTXt` at 2x compressed length
-/// (raw chunk buffer + retained compressed copy), `tEXt` at 3x
-/// (raw bytes + retained text, up to 2 B/byte), `eXIf` at 2x (raw
-/// bytes + cloned retained copy). `0` for other formats.
+/// retention measured like photo-api: `iCCP` at compressed-buffer +
+/// decompressed-profile growth peaks (both buffers coexist through the
+/// inflate), `zTXt`/`iTXt` at raw growth peak + retained compressed
+/// copy + string capacity, `tEXt` at raw growth peak + retained-text
+/// growth peak (up to 2 B/byte expanded), `eXIf` at raw growth peak +
+/// cloned retained copy — every counted entry also charged
+/// [`PNG_ENTRY_OVERHEAD_BYTES`], and the chunk walk capped at 1<<20
+/// chunks (fail closed past it) like photo-api. `0` for other formats.
 fn embedded_retained_bound(raw: &[u8]) -> u64 {
     const CAP: u64 = 512 * 1024 * 1024;
     if raw.starts_with(b"\xFF\xD8") {
@@ -2416,7 +2460,15 @@ fn embedded_retained_bound(raw: &[u8]) -> u64 {
     }
     let mut bound = 0u64;
     let mut rel = 8usize;
+    // Chunk-count cap mirroring photo-api's walk budget: past 1<<20
+    // pre-IDAT chunks the scan fails closed at the cap instead of
+    // walking (and charging entry-by-entry) an unbounded chunk list.
+    let mut chunk_count = 0usize;
     while rel.saturating_add(8) <= raw.len() {
+        chunk_count += 1;
+        if chunk_count > (1 << 20) {
+            return CAP;
+        }
         let chunk_len = u32::from_be_bytes([raw[rel], raw[rel + 1], raw[rel + 2], raw[rel + 3]]);
         let ty = &raw[rel + 4..rel + 8];
         if ty == b"IEND" || ty == b"IDAT" {
@@ -2425,18 +2477,31 @@ fn embedded_retained_bound(raw: &[u8]) -> u64 {
         let data_start = rel + 8;
         let data_end = data_start.saturating_add(chunk_len as usize).min(raw.len());
         let extra = match ty {
-            // Compressed chunk buffer + decompressed retained profile
-            // coexist through the decode; a malformed profile charges
-            // only the compressed buffer (no profile is retained then).
-            b"iCCP" => u64::from(chunk_len)
-                .saturating_add(embedded_iccp_profile_len(&raw[data_start..data_end]).unwrap_or(0)),
-            // Raw chunk buffer + retained compressed copy (capacity
-            // retained through the decode): 2x compressed length.
-            b"zTXt" | b"iTXt" => u64::from(chunk_len).saturating_mul(2),
-            // Raw bytes + retained text (up to 2 B/byte as UTF-8): 3x.
-            b"tEXt" => u64::from(chunk_len).saturating_mul(3),
-            // Raw bytes + cloned retained buffer: 2x.
-            b"eXIf" => u64::from(chunk_len).saturating_mul(2),
+            // Compressed chunk buffer growth peak + decompressed
+            // retained profile growth peak coexist through the
+            // inflate; a malformed profile charges only the compressed
+            // buffer peak (no profile is retained then).
+            b"iCCP" => png_growth_peak(u64::from(chunk_len))
+                .saturating_add(png_growth_peak(
+                    embedded_iccp_profile_len(&raw[data_start..data_end]).unwrap_or(0),
+                ))
+                .saturating_add(PNG_ENTRY_OVERHEAD_BYTES),
+            // Raw chunk buffer growth peak + retained compressed copy
+            // + string capacities (next-pow2) + entry overhead.
+            b"zTXt" | b"iTXt" => png_growth_peak(u64::from(chunk_len))
+                .saturating_add(u64::from(chunk_len))
+                .saturating_add(png_capacity_bound(u64::from(chunk_len)))
+                .saturating_add(PNG_ENTRY_OVERHEAD_BYTES),
+            // Raw chunk buffer growth peak + retained text growth peak
+            // (up to 2 B/byte as UTF-8) + entry overhead.
+            b"tEXt" => png_growth_peak(u64::from(chunk_len))
+                .saturating_add(png_growth_peak(u64::from(chunk_len).saturating_mul(2)))
+                .saturating_add(PNG_ENTRY_OVERHEAD_BYTES),
+            // Raw chunk buffer growth peak + cloned retained buffer +
+            // entry overhead.
+            b"eXIf" => png_growth_peak(u64::from(chunk_len))
+                .saturating_add(u64::from(chunk_len))
+                .saturating_add(PNG_ENTRY_OVERHEAD_BYTES),
             _ => 0,
         };
         bound = bound.saturating_add(extra);
@@ -3574,7 +3639,8 @@ mod tests {
         gif.extend_from_slice(&100u16.to_le_bytes());
         gif.extend_from_slice(&100u16.to_le_bytes());
         gif.push(0);
-        assert_eq!(embedded_retained_bound(&gif), 100 * 100 + 32 + 30);
+        // XMP/ICC charged at Vec capacity (next pow2): 32 -> 32, 30 -> 32.
+        assert_eq!(embedded_retained_bound(&gif), 100 * 100 + 32 + 32);
         // PNG: iCCP at compressed + decompressed, zTXt at 2x, pre-IDAT only.
         fn chunk(out: &mut Vec<u8>, ty: &[u8; 4], data: &[u8]) {
             out.extend_from_slice(&(data.len() as u32).to_be_bytes());
@@ -3597,8 +3663,13 @@ mod tests {
         chunk(&mut png, b"tEXt", &vec![b't'; 9999]); // post-IDAT: not counted
         assert_eq!(
             embedded_retained_bound(&png),
-            iccp.len() as u64 + 50_000 + 1234 * 2,
-            "iCCP compressed+decompressed, zTXt doubled, post-IDAT ignored"
+            png_growth_peak(iccp.len() as u64)
+                + png_growth_peak(50_000)
+                + 2 * PNG_ENTRY_OVERHEAD_BYTES
+                + png_growth_peak(1234)
+                + 1234
+                + png_capacity_bound(1234),
+            "iCCP growth peaks + zTXt peak/copy/capacity (+112/entry), post-IDAT ignored"
         );
         // Junk byte before APP2 + SOF2: byte-scan resync (zune-style)
         // still finds both (a length-walk from the junk byte overshoots).
@@ -3666,5 +3737,34 @@ mod tests {
         );
         // Other formats charge nothing here.
         assert_eq!(embedded_retained_bound(b"RIFF....WEBP"), 0);
+    }
+
+    #[test]
+    fn embedded_png_chunk_walk_caps_at_one_million_chunks() {
+        // Minimal empty iTXt chunks: past 1<<20 pre-IDAT chunks the walk
+        // fails closed at the cap (per-entry charges alone would also
+        // accumulate, but the count cap bounds the walk itself).
+        fn chunk(out: &mut Vec<u8>, ty: &[u8; 4], data: &[u8]) {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(ty);
+            out.extend_from_slice(data);
+            out.extend_from_slice(&[0, 0, 0, 0]);
+        }
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        chunk(&mut png, b"IHDR", &[0u8; 13]);
+        for _ in 0..((1 << 20) + 1) {
+            chunk(&mut png, b"iTXt", &[]);
+        }
+        chunk(&mut png, b"IDAT", &[]);
+        assert_eq!(embedded_retained_bound(&png), 512 * 1024 * 1024);
+        // Growth-peak helpers: capacity and old+new transient.
+        assert_eq!(png_capacity_bound(0), 0);
+        assert_eq!(png_capacity_bound(1), 1);
+        assert_eq!(png_capacity_bound(65), 128);
+        assert_eq!(png_growth_peak(65), 128 + 64);
+        assert_eq!(
+            png_growth_peak(170 * 1024 * 1024),
+            256 * 1024 * 1024 * 3 / 2
+        );
     }
 }

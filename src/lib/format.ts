@@ -242,7 +242,14 @@ export const PLAYLIST_MODE_LABEL = {
   mixed: 'Photos + wallpapers',
 } as const;
 
-export const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+/** Default plural: consonant+y -> ies (entry -> entries), sibilant endings
+ *  -> es (class -> classes), everything else -> +s. An explicit `many`
+ *  always wins. */
+export const plural = (n: number, one: string, many?: string) => {
+  const form = many ?? (/[^aeiou\s]y$/i.test(one) ? `${one.slice(0, -1)}ies`
+    : /(?:s|x|z|ch|sh)$/i.test(one) ? `${one}es` : `${one}s`);
+  return `${n} ${n === 1 ? one : form}`;
+};
 
 /** Shown in Photography and the tray while the photo service is unreachable. */
 export const OFFLINE_NOTICE = 'Offline - showing cached photos';

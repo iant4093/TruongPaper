@@ -1597,13 +1597,26 @@ pub async fn backup_import(
                 Applied(Result<(), String>),
                 Superseded,
                 Shutdown,
+                Disconnected,
             }
             let outcome = {
                 let _apply = crate::commands::monitor::lock_monitor_apply(&monitor_id).await;
-                // In-lock updater recheck: the window can open while this
-                // refresh waited on the apply lock. Bail without recording
-                // a failure for this display (see the per-iteration gate).
-                if crate::commands::updater::updater_shutdown_requested() {
+                // In-lock connected recheck: the pre-lock enumeration above
+                // is stale by the time this refresh holds the apply lock —
+                // a disconnect queued behind the apply must not be applied
+                // to (phantom host entry / wasted work for a gone display).
+                // The imported source is already persisted, so skipping
+                // leaves it to restore on reconnect, exactly like the
+                // pre-lock disconnected case.
+                if !crate::commands::monitor::live_monitors(&app)
+                    .iter()
+                    .any(|m| m.id == monitor_id)
+                {
+                    RefreshOutcome::Disconnected
+                } else if crate::commands::updater::updater_shutdown_requested() {
+                    // In-lock updater recheck: the window can open while this
+                    // refresh waited on the apply lock. Bail without recording
+                    // a failure for this display (see the per-iteration gate).
                     RefreshOutcome::Shutdown
                 } else {
                     // Recheck under the apply lock: a user apply that landed after
@@ -1639,6 +1652,13 @@ pub async fn backup_import(
                 }
             };
             match outcome {
+                RefreshOutcome::Disconnected => {
+                    tracing::warn!(
+                        "backup import: {monitor_id} disconnected while its refresh \
+                         waited on the apply lock; skipping the apply (its imported \
+                         source is persisted and restores on reconnect)"
+                    );
+                }
                 RefreshOutcome::Shutdown => {
                     tracing::warn!(
                         "backup import: updater shutdown in progress; stopping display \

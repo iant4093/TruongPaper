@@ -101,17 +101,17 @@ pub async fn settings_update(
                 Ok(())
             }
         };
-        // The OS autostart entry is part of the update: a failure rejects it and the stored
-        // setting keeps its old value.
+        // Persist *before* applying the OS autostart entry: dying between
+        // the two (the DB-lock wait here can be long) must leave the stored
+        // setting matching the OS state the user picked — an OS-first
+        // enable with the setting still `false` is an invisible, permanent
+        // login item (startup only ever enabled, never disabled). Persist
+        // first and a crash between leaves setting=`true` visible in the
+        // UI, reconciled with the OS at the next launch (startup syncs the
+        // login item to the stored setting both ways). Failure semantics
+        // are unchanged in outcome: an OS failure rejects the update and
+        // rolls the persisted setting back to its old value.
         let launch_changed = before.launch_at_login != after.launch_at_login;
-        if launch_changed {
-            if let Err(err) = apply_launch_at_login(&app, after.launch_at_login) {
-                return Err(match restore_hotkeys(&app) {
-                    Ok(()) => err,
-                    Err(rollback_err) => format!("{err}; {rollback_err}"),
-                });
-            }
-        }
         let persisted = {
             let conn = state.db.lock();
             persist_settings(&conn, &after)
@@ -121,12 +121,30 @@ pub async fn settings_update(
             if let Err(rollback_err) = restore_hotkeys(&app) {
                 messages.push(rollback_err);
             }
-            if launch_changed {
+            return Err(messages.join("; "));
+        }
+        if launch_changed {
+            if let Err(err) = apply_launch_at_login(&app, after.launch_at_login) {
+                // Roll the persisted setting back to its old value (and make
+                // a best-effort OS restore), so a failed OS apply rejects
+                // the whole update exactly as the OS-first ordering did.
+                let mut messages = vec![err];
+                {
+                    let conn = state.db.lock();
+                    if let Err(rollback_err) = persist_settings(&conn, &before) {
+                        messages.push(format!(
+                            "could not restore the previous settings: {rollback_err}"
+                        ));
+                    }
+                }
+                if let Err(rollback_err) = restore_hotkeys(&app) {
+                    messages.push(rollback_err);
+                }
                 if let Err(rollback_err) = apply_launch_at_login(&app, before.launch_at_login) {
                     messages.push(format!("could not restore launch-at-login: {rollback_err}"));
                 }
+                return Err(messages.join("; "));
             }
-            return Err(messages.join("; "));
         }
         *guard = after.clone();
         (before, after)

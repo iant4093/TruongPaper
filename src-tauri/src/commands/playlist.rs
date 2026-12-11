@@ -230,28 +230,46 @@ pub async fn playlist_delete(
                         // this lock): a newer persisted choice (e.g. a
                         // routed apply that landed after the snapshot
                         // above) must never be overwritten with PhotoApi
-                        // on a disconnected display.
+                        // on a disconnected display. A DB error on either
+                        // read fails closed: surface it instead of
+                        // treating "unknown" as "not still deleted" and
+                        // returning Ok with the dangling playlist source
+                        // persisted (a later restore would fail on it).
                         let still_deleted = db::monitor_sources(&conn)
-                            .map(|sources| sources.get(monitor_id) == Some(&deleted_source))
-                            .unwrap_or(false)
-                            && db::get_playlist(&conn, &playlist_id)
-                                .map(|playlist| playlist.is_none())
-                                .unwrap_or(false);
-                        if still_deleted {
-                            if let Err(err) = db::set_monitor_source(
-                                &conn,
-                                monitor_id,
-                                &WallpaperSource::PhotoApi,
-                            ) {
-                                first_error.get_or_insert_with(|| {
-                                    format!(
-                                        "could not persist the photo fallback for a disconnected display: {err}"
-                                    )
-                                });
+                            .and_then(
+                                |sources| Ok(sources.get(monitor_id) == Some(&deleted_source)),
+                            )
+                            .and_then(|is_deleted| {
+                                db::get_playlist(&conn, &playlist_id)
+                                    .map(|playlist| (is_deleted, playlist.is_none()))
+                            });
+                        match still_deleted {
+                            Ok((true, true)) => {
+                                if let Err(err) = db::set_monitor_source(
+                                    &conn,
+                                    monitor_id,
+                                    &WallpaperSource::PhotoApi,
+                                ) {
+                                    first_error.get_or_insert_with(|| {
+                                        format!(
+                                            "could not persist the photo fallback for a disconnected display: {err}"
+                                        )
+                                    });
+                                }
+                                Ok(())
+                            }
+                            Ok(_) => Ok(()),
+                            Err(err) => {
+                                let msg = format!(
+                                    "could not verify the persisted source for a disconnected display: {err}"
+                                );
+                                first_error.get_or_insert_with(|| msg.clone());
+                                Err(msg)
                             }
                         }
+                    } else {
+                        Ok(())
                     }
-                    Ok(())
                 } else {
                     let res =
                         apply_source(&app, &state, &photo, monitor_id, &WallpaperSource::PhotoApi)

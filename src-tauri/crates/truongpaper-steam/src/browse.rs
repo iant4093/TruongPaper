@@ -3,10 +3,7 @@
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{
-    collections::{HashMap, HashSet},
-    time::Duration,
-};
+use std::{collections::HashMap, time::Duration};
 
 use crate::{WorkshopPreview, WALLPAPER_ENGINE_APP_ID};
 
@@ -528,21 +525,40 @@ fn html_tag_at(lower: &[u8], i: usize, prefix: &[u8]) -> bool {
 struct ForeignHtmlStack {
     open: Vec<String>,
     depths: Vec<usize>,
+    /// Per-entry push stamps (parallel to `open`): every push gets a fresh
+    /// stamp, so an entry rebuilt at the same index after a truncate/pop
+    /// carries a different stamp. The special-blocked cache validates its
+    /// blocker by stamp in O(1) — pushes/pops ABOVE the blocker (which
+    /// cannot change the verdict) leave the stamp untouched, while any
+    /// removal/rebuild of the blocker slot invalidates the entry.
+    stamps: Vec<u64>,
+    next_stamp: u64,
     counts: HashMap<usize, HashMap<String, usize>>,
     depth_totals: HashMap<usize, usize>,
     depths_sorted: bool,
     /// Any-other end tags proven blocked by a SPECIAL element above their
-    /// match, keyed by (segment depth, tag). Cleared on EVERY stack
-    /// mutation (push/pop/truncate), so a verdict is only reused while the
-    /// stack is unchanged — the repeated-unmatched-end-tag attack (no
-    /// mutation between repeats) then costs one hash lookup, not a full
-    /// segment rescan with a linear SPECIAL lookup per element.
-    special_blocked: HashSet<(usize, String)>,
+    /// match, keyed by (segment depth, tag), valued by the blocker's
+    /// (index, stamp, name) and the segment's count of the tag at cache
+    /// time. A hit requires the blocker slot to still hold the same entry
+    /// (stamp + name + depth) and the tag count to be unchanged, so trivial
+    /// push/pop pairs ABOVE the blocker (e.g. interleaved `<i></i>` between
+    /// repeats — which cannot unblock the verdict) do NOT invalidate it,
+    /// while popping/rebuilding the blocker or pushing/popping the tag
+    /// itself does. The repeated-blocked-end-tag attack then costs one
+    /// hash lookup instead of a full segment rescan per repeat.
+    special_blocked: HashMap<(usize, String), (usize, u64, String, usize)>,
 }
 
 impl ForeignHtmlStack {
     fn push_entry(&mut self, name: String, depth: usize) {
-        self.special_blocked.clear();
+        // No special_blocked clear: a push appends ABOVE every cached
+        // blocker, which cannot unblock a verdict (a push of the cached
+        // tag itself is caught by the cached segment count at lookup).
+        self.next_stamp = self.next_stamp.wrapping_add(1);
+        if self.next_stamp == 0 {
+            self.next_stamp = 1;
+        }
+        let stamp = self.next_stamp;
         if self.depths.last().is_some_and(|&d| d > depth) {
             self.depths_sorted = false;
         }
@@ -559,6 +575,7 @@ impl ForeignHtmlStack {
         }
         self.open.push(name);
         self.depths.push(depth);
+        self.stamps.push(stamp);
     }
 
     fn uncount_in(
@@ -587,9 +604,12 @@ impl ForeignHtmlStack {
     }
 
     fn pop_entry(&mut self) -> Option<String> {
-        self.special_blocked.clear();
+        // No special_blocked clear: popping ABOVE a cached blocker cannot
+        // change its verdict; popping the blocker itself (or rebuilding
+        // its slot) is caught by the stamp check at lookup.
         let name = self.open.pop()?;
         let depth = self.depths.pop().expect("depths parallel to open");
+        self.stamps.pop();
         Self::uncount_in(&mut self.counts, &mut self.depth_totals, &name, depth);
         Some(name)
     }
@@ -598,7 +618,9 @@ impl ForeignHtmlStack {
         if new_len >= self.open.len() {
             return;
         }
-        self.special_blocked.clear();
+        // As in pop_entry: cached blockers below `new_len` are untouched
+        // (their stamps survive); removed/rebuilt slots fail the stamp
+        // check at lookup.
         // Disjoint field borrows: `open`/`depths` read while the indexes
         // are mutated, one removed entry at a time.
         for idx in new_len..self.open.len() {
@@ -612,6 +634,7 @@ impl ForeignHtmlStack {
         }
         self.open.truncate(new_len);
         self.depths.truncate(new_len);
+        self.stamps.truncate(new_len);
     }
 
     /// Start index of the contiguous suffix segment at `depth` (the
@@ -637,6 +660,34 @@ impl ForeignHtmlStack {
         self.counts
             .get(&depth)
             .is_some_and(|per_tag| per_tag.contains_key(tag))
+    }
+
+    /// Count of `tag` in the segment at `depth` (O(1)).
+    fn seg_count(&self, depth: usize, tag: &str) -> usize {
+        self.counts
+            .get(&depth)
+            .and_then(|per_tag| per_tag.get(tag))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Whether `(depth, tag)` has a cached blocked verdict that is still
+    /// exact: the blocker slot still holds the same entry (stamp, name
+    /// and depth — a pop/rebuild of that slot changes the stamp) and the
+    /// segment's count of `tag` is unchanged (a push of the tag above the
+    /// blocker — which would now match first — changes the count).
+    /// Mutations that cannot affect the verdict (push/pop of unrelated
+    /// entries above the blocker) leave both untouched and keep hitting.
+    fn special_blocked_hit(&self, depth: usize, tag: &str) -> bool {
+        let Some(&(idx, stamp, ref name, count)) =
+            self.special_blocked.get(&(depth, tag.to_string()))
+        else {
+            return false;
+        };
+        count == self.seg_count(depth, tag)
+            && self.open.get(idx) == Some(name)
+            && self.depths.get(idx) == Some(&depth)
+            && self.stamps.get(idx) == Some(&stamp)
     }
 
     /// Whether any entry sits at `depth` (the old zip+`any` below-HTML
@@ -667,80 +718,117 @@ impl ForeignHtmlStack {
     }
 }
 
-/// Per-name occurrence counts for the foreign-root stack (`foreign_stack`):
-/// existence of an end-tag match is an O(1) lookup here, so the repeated
-/// unmatched-end-tag scan (`</math>` after 400k `<svg>`) never rescans.
-/// The nearest-match `rposition` runs only when the name is present.
-fn foreign_name_count_inc(counts: &mut HashMap<String, usize>, name: &str) {
-    *counts.entry(name.to_string()).or_insert(0) += 1;
+/// Per-name occurrence index for a foreign stack (the root stack
+/// `foreign_stack` and the element stack `foreign_elem_stack`): existence
+/// of an end-tag match is an O(1) count lookup, and the NEAREST match is
+/// answered from per-name position lists (binary search) instead of a
+/// linear `rposition` rescan. The rescan was quadratic on adversarial
+/// repeats: a failed `</template>` search over a deep foreign stack (no
+/// truncation, so every repeat rescanned all of it), and a blocked
+/// `</svg>`/`</math>` whose only match sits at the stack bottom under
+/// hundreds of thousands of nested roots of the other name. Positions
+/// are recorded on push and dropped on pop/truncate, so the index is
+/// exact under every mutation interleaving (no version/cache heuristic).
+#[derive(Default)]
+struct NameIndex {
+    counts: HashMap<String, usize>,
+    positions: HashMap<String, Vec<usize>>,
 }
 
-fn foreign_name_count_dec(counts: &mut HashMap<String, usize>, name: &str) {
-    if let Some(count) = counts.get_mut(name) {
-        *count -= 1;
-        if *count == 0 {
-            counts.remove(name);
+impl NameIndex {
+    fn contains_key(&self, name: &str) -> bool {
+        self.counts.contains_key(name)
+    }
+
+    fn inc(&mut self, name: &str, pos: usize) {
+        *self.counts.entry(name.to_string()).or_insert(0) += 1;
+        self.positions
+            .entry(name.to_string())
+            .or_default()
+            .push(pos);
+    }
+
+    fn dec(&mut self, name: &str) {
+        if let Some(count) = self.counts.get_mut(name) {
+            *count -= 1;
+            if *count == 0 {
+                self.counts.remove(name);
+            }
         }
+        if let Some(list) = self.positions.get_mut(name) {
+            list.pop();
+            if list.is_empty() {
+                self.positions.remove(name);
+            }
+        }
+    }
+
+    /// Index of the nearest (topmost) occurrence of `name`.
+    fn rposition(&self, name: &str) -> Option<usize> {
+        self.positions
+            .get(name)
+            .and_then(|list| list.last().copied())
+    }
+
+    /// Index of the nearest occurrence of `name` at or after `base`
+    /// (the stack-slice `rposition` the template scanners used).
+    fn rposition_from(&self, name: &str, base: usize) -> Option<usize> {
+        let list = self.positions.get(name)?;
+        let from = list.partition_point(|&p| p < base);
+        list.get(from..).and_then(|rest| rest.last().copied())
     }
 }
 
-fn foreign_stack_push(stack: &mut Vec<String>, counts: &mut HashMap<String, usize>, name: String) {
-    foreign_name_count_inc(counts, &name);
+fn foreign_stack_push(stack: &mut Vec<String>, counts: &mut NameIndex, name: String) {
+    counts.inc(&name, stack.len());
     stack.push(name);
 }
 
 #[allow(dead_code)]
-fn foreign_stack_pop(
-    stack: &mut Vec<String>,
-    counts: &mut HashMap<String, usize>,
-) -> Option<String> {
+fn foreign_stack_pop(stack: &mut Vec<String>, counts: &mut NameIndex) -> Option<String> {
     let name = stack.pop()?;
-    foreign_name_count_dec(counts, &name);
+    counts.dec(&name);
     Some(name)
 }
 
-fn foreign_stack_truncate(
-    stack: &mut Vec<String>,
-    counts: &mut HashMap<String, usize>,
-    new_len: usize,
-) {
+fn foreign_stack_truncate(stack: &mut Vec<String>, counts: &mut NameIndex, new_len: usize) {
     if new_len >= stack.len() {
         return;
     }
     for name in &stack[new_len..] {
-        foreign_name_count_dec(counts, name);
+        counts.dec(name);
     }
     stack.truncate(new_len);
 }
 
 fn foreign_elem_push(
     stack: &mut Vec<(String, u8, String)>,
-    counts: &mut HashMap<String, usize>,
+    counts: &mut NameIndex,
     entry: (String, u8, String),
 ) {
-    foreign_name_count_inc(counts, &entry.0);
+    counts.inc(&entry.0, stack.len());
     stack.push(entry);
 }
 
 fn foreign_elem_pop(
     stack: &mut Vec<(String, u8, String)>,
-    counts: &mut HashMap<String, usize>,
+    counts: &mut NameIndex,
 ) -> Option<(String, u8, String)> {
     let entry = stack.pop()?;
-    foreign_name_count_dec(counts, &entry.0);
+    counts.dec(&entry.0);
     Some(entry)
 }
 
 fn foreign_elem_truncate(
     stack: &mut Vec<(String, u8, String)>,
-    counts: &mut HashMap<String, usize>,
+    counts: &mut NameIndex,
     new_len: usize,
 ) {
     if new_len >= stack.len() {
         return;
     }
     for entry in &stack[new_len..] {
-        foreign_name_count_dec(counts, &entry.0);
+        counts.dec(&entry.0);
     }
     stack.truncate(new_len);
 }
@@ -917,8 +1005,8 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         // Per-name existence indexes for both foreign stacks (see
         // `foreign_name_count_inc`): unmatched end tags are decided in
         // O(1) instead of rescanning the whole stack per tag.
-        let mut foreign_counts: HashMap<String, usize> = HashMap::new();
-        let mut foreign_elem_counts: HashMap<String, usize> = HashMap::new();
+        let mut foreign_counts = NameIndex::default();
+        let mut foreign_elem_counts = NameIndex::default();
         // Foreign elements currently open inside the foreign content
         // (svg/math roots plus their foreign descendants, e.g. `g`,
         // `circle`, `foreignObject`): the top is the current foreign node,
@@ -1216,10 +1304,12 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 return false;
             }
             // Repeated blocked verdicts (match below a SPECIAL element,
-            // e.g. `</b>` with a `div` under 300k spans): the cache is
-            // cleared by every stack mutation, so a hit here is exact for
-            // the current stack and skips the rescan entirely.
-            if stack.special_blocked.contains(&(depth, tag.to_string())) {
+            // e.g. `</b>` with a `div` under 300k spans): a hit is exact
+            // while the blocker slot and the tag count are unchanged
+            // (see `special_blocked_hit`) — trivial interleaved push/pop
+            // pairs above the blocker do not invalidate it, so the
+            // rescan is skipped entirely.
+            if stack.special_blocked_hit(depth, tag) {
                 return false;
             }
             let start = stack.segment_start(depth);
@@ -1233,7 +1323,11 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 // `special` is the sorted SPECIAL_HTML_TAGS table at every
                 // call site: binary search instead of a linear scan.
                 if special.binary_search(&stack.open[idx].as_str()).is_ok() {
-                    stack.special_blocked.insert((depth, tag.to_string()));
+                    let count = stack.seg_count(depth, tag);
+                    stack.special_blocked.insert(
+                        (depth, tag.to_string()),
+                        (idx, stack.stamps[idx], stack.open[idx].clone(), count),
+                    );
                     return false;
                 }
             }
@@ -1247,9 +1341,9 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         // popped roots are truncated with them.
         fn pop_foreign_ancestors_for_breakout(
             foreign_stack: &mut Vec<String>,
-            foreign_counts: &mut HashMap<String, usize>,
+            foreign_counts: &mut NameIndex,
             foreign_elem_stack: &mut Vec<(String, u8, String)>,
-            foreign_elem_counts: &mut HashMap<String, usize>,
+            foreign_elem_counts: &mut NameIndex,
             foreign_html_stack: &mut ForeignHtmlStack,
         ) {
             while let Some((name, kind, _)) = foreign_elem_stack.last().cloned() {
@@ -1261,7 +1355,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                     if foreign_stack.last().is_some_and(|n| n == &name) {
                         foreign_stack_pop(foreign_stack, foreign_counts);
                     } else if foreign_counts.contains_key(&name) {
-                        if let Some(pos) = foreign_stack.iter().rposition(|n| n == &name) {
+                        if let Some(pos) = foreign_counts.rposition(&name) {
                             foreign_stack_truncate(foreign_stack, foreign_counts, pos);
                         }
                     }
@@ -2082,9 +2176,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                         // HTML element of THIS root's subtree
                                         // is open inside it.
                                         if foreign_counts.contains_key(&tname) {
-                                            if let Some(pos) =
-                                                foreign_stack.iter().rposition(|n| n == &tname)
-                                            {
+                                            if let Some(pos) = foreign_counts.rposition(&tname) {
                                                 if !foreign_html_stack.has_depth(pos + 1) {
                                                     if let Some(hpos) =
                                                         foreign_html_stack.first_depth_gt(pos)
@@ -2097,9 +2189,8 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                                         pos,
                                                     );
                                                     if foreign_elem_counts.contains_key(&tname) {
-                                                        if let Some(pos) = foreign_elem_stack
-                                                            .iter()
-                                                            .rposition(|(n, _, _)| n == &tname)
+                                                        if let Some(pos) =
+                                                            foreign_elem_counts.rposition(&tname)
                                                         {
                                                             foreign_elem_truncate(
                                                                 &mut foreign_elem_stack,
@@ -2120,14 +2211,19 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                         // itself (mirror of the depth-1 walk).
                                         let base =
                                             template_foreign_base.min(foreign_elem_stack.len());
-                                        if let Some(pos) = foreign_elem_stack[base..]
-                                            .iter()
-                                            .rposition(|(n, _, _)| n == "template")
+                                        // Position index, not a rescan: a
+                                        // FAILED search mutates only
+                                        // `template_depth`, so repeats would
+                                        // otherwise rescan the whole foreign
+                                        // stack per `</template>` (quadratic
+                                        // in depth × foreign elements).
+                                        if let Some(pos) =
+                                            foreign_elem_counts.rposition_from("template", base)
                                         {
                                             foreign_elem_truncate(
                                                 &mut foreign_elem_stack,
                                                 &mut foreign_elem_counts,
-                                                base + pos,
+                                                pos,
                                             );
                                         } else {
                                             template_depth -= 1;
@@ -2179,9 +2275,8 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                                 && !below_now
                                             {
                                                 if foreign_elem_counts.contains_key(&tname) {
-                                                    if let Some(pos) = foreign_elem_stack
-                                                        .iter()
-                                                        .rposition(|(n, _, _)| n == &tname)
+                                                    if let Some(pos) =
+                                                        foreign_elem_counts.rposition(&tname)
                                                     {
                                                         foreign_elem_truncate(
                                                             &mut foreign_elem_stack,
@@ -2238,17 +2333,14 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                         // handling below, closing the template AND every
                         // foreign element opened inside it.
                         let base = template_foreign_base.min(foreign_elem_stack.len());
-                        if let Some(pos) = foreign_elem_stack[base..]
-                            .iter()
-                            .rposition(|(n, _, _)| n == "template")
-                        {
+                        if let Some(pos) = foreign_elem_counts.rposition_from("template", base) {
                             // Pop the matched FOREIGN template element (and
                             // anything above it): the HTML template stays
                             // open, and the end tag is consumed as a tag.
                             foreign_elem_truncate(
                                 &mut foreign_elem_stack,
                                 &mut foreign_elem_counts,
-                                base + pos,
+                                pos,
                             );
                             i = skip_tag_tail(i + raw_end.len());
                             continue;
@@ -2390,9 +2482,12 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                             // of THIS root's subtree is still open, this end
                             // tag is ignored and the root stays open.
                             if foreign_counts.contains_key(&tag_name) {
-                                if let Some(pos) =
-                                    foreign_stack.iter().rposition(|n| n == &tag_name)
-                                {
+                                // Nearest-root lookup from the position
+                                // index: a BLOCKED close (HTML open at the
+                                // root's depth) truncates nothing, so the
+                                // old linear rposition rescanned every
+                                // nested root on each repeat.
+                                if let Some(pos) = foreign_counts.rposition(&tag_name) {
                                     if !foreign_html_stack.has_depth(pos + 1) {
                                         if let Some(hpos) = foreign_html_stack.first_depth_gt(pos) {
                                             foreign_html_stack.truncate(hpos);
@@ -2403,9 +2498,8 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                             pos,
                                         );
                                         if foreign_elem_counts.contains_key(&tag_name) {
-                                            if let Some(pos) = foreign_elem_stack
-                                                .iter()
-                                                .rposition(|(n, _, _)| n == &tag_name)
+                                            if let Some(pos) =
+                                                foreign_elem_counts.rposition(&tag_name)
                                             {
                                                 foreign_elem_truncate(
                                                     &mut foreign_elem_stack,
@@ -2457,9 +2551,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                 );
                                 if !matched && !below_html && tag_name != "br" && tag_name != "p" {
                                     if foreign_elem_counts.contains_key(&tag_name) {
-                                        if let Some(pos) = foreign_elem_stack
-                                            .iter()
-                                            .rposition(|(n, _, _)| n == &tag_name)
+                                        if let Some(pos) = foreign_elem_counts.rposition(&tag_name)
                                         {
                                             foreign_elem_truncate(
                                                 &mut foreign_elem_stack,
@@ -3436,6 +3528,82 @@ mod tests {
         let html = format!(
             "<svg><foreignObject>{}</foreignObject></svg>{real}",
             "<div>".repeat(200_000)
+        );
+        let started = std::time::Instant::now();
+        let page = parse_browse_page(&html).unwrap();
+        assert_eq!(page.items[0].preview.title, "Ocean");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn repeated_failed_template_close_over_deep_foreign_stack_stays_linear() {
+        // 60k nested <template> depths over 60k foreign elements, then
+        // 60k failed </template> searches: each search used to rescan
+        // the whole foreign-element stack without mutating it
+        // (quadratic in depth x elements). The position index answers
+        // each in O(log n).
+        let real = fixture(json!([
+            {"publishedfileid":"1234567890","consumer_appid":431960,"title":"Ocean"}
+        ]));
+        let html = format!(
+            "<template>{}<svg>{}</svg>{}</template>{real}",
+            "<template>".repeat(60_000),
+            "<g>".repeat(60_000),
+            "</template>".repeat(60_000),
+        );
+        let started = std::time::Instant::now();
+        let page = parse_browse_page(&html).unwrap();
+        assert_eq!(page.items[0].preview.title, "Ocean");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn repeated_blocked_root_close_over_deep_foreign_stack_stays_linear() {
+        // A <math> root at the bottom is BLOCKED by an HTML element at
+        // its depth (annotation-xml html integration point + div), so
+        // every </math> is ignored without truncating; with 60k nested
+        // <svg> roots above it, the nearest-math search used to rescan
+        // all of them per repeat (quadratic).
+        let real = fixture(json!([
+            {"publishedfileid":"1234567890","consumer_appid":431960,"title":"Ocean"}
+        ]));
+        let html = format!(
+            "<math><annotation-xml encoding=\"text/html\"><div>{}{}{}</div></math>{real}",
+            "<svg>".repeat(60_000),
+            "</math>".repeat(60_000),
+            "</svg>".repeat(60_000),
+        );
+        let started = std::time::Instant::now();
+        let page = parse_browse_page(&html).unwrap();
+        assert_eq!(page.items[0].preview.title, "Ocean");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn repeated_special_blocked_end_tag_with_trivial_interleave_stays_linear() {
+        // </b> with a div SPECIAL blocker under 60k spans, repeated
+        // with a trivial <i></i> push/pop interleaved: the old cache
+        // cleared on every mutation, so each repeat rescanned the
+        // whole segment past the spans to the blocker (quadratic).
+        // The stamp+count cache survives push/pop above the blocker.
+        let real = fixture(json!([
+            {"publishedfileid":"1234567890","consumer_appid":431960,"title":"Ocean"}
+        ]));
+        let html = format!(
+            "<svg><foreignObject><b><div>{}</div></foreignObject></svg>{real}",
+            "<span>".repeat(60_000) + &"</b><i></i>".repeat(60_000),
         );
         let started = std::time::Instant::now();
         let page = parse_browse_page(&html).unwrap();

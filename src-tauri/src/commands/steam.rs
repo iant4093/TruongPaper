@@ -37,7 +37,7 @@ const SIDECAR_NAME: &str = "DepotDownloader";
 #[derive(Default)]
 pub struct SteamSession {
     working_dir: PathBuf,
-    downloads: Mutex<HashMap<String, Arc<Notify>>>,
+    downloads: Mutex<HashMap<String, Arc<CancelSignal>>>,
     /// Workshop folder ids a leftover-recovery pass has claimed for
     /// delete/restore (see `recover_install_leftovers`): claimed under the
     /// `downloads` lock together with the not-active check, and refused by
@@ -127,8 +127,8 @@ struct SidecarLimits {
     inactivity: Option<std::time::Duration>,
     /// Folder the sidecar writes into: while its files keep changing the run is not stalled.
     watch_dir: Option<PathBuf>,
-    /// Kill the process when notified.
-    cancel: Option<Arc<Notify>>,
+    /// Kill the process when cancelled.
+    cancel: Option<Arc<CancelSignal>>,
 }
 
 /// Total size and newest modification time of the files under `dir` (bounded walk), so a
@@ -240,10 +240,63 @@ async fn watch_activity(dir: Option<&Path>) -> Option<(u64, Option<std::time::Sy
         .ok()
 }
 
+/// Sticky (level) download-cancellation signal: an `AtomicBool` flag plus a
+/// `Notify` wakeup. A bare `Notify` permit is single-shot and losable — a
+/// `select!` that polls `notified()` alongside a completion/event branch
+/// consumes the permit when both are ready but the other branch wins, and
+/// the permit is then gone for every later waiter (the install-phase cancel
+/// watcher would never set `download_cancelled`, so a cancelled download
+/// proceeded to install/commit). The flag survives any lost race: every
+/// `wait` rechecks it, and `request` is idempotent.
+struct CancelSignal {
+    requested: std::sync::atomic::AtomicBool,
+    notify: Notify,
+}
+
+impl CancelSignal {
+    fn new() -> Self {
+        Self {
+            requested: std::sync::atomic::AtomicBool::new(false),
+            notify: Notify::new(),
+        }
+    }
+
+    /// Records the cancel (sticky) and wakes current waiters.
+    fn request(&self) {
+        self.requested.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    fn is_requested(&self) -> bool {
+        self.requested.load(Ordering::SeqCst)
+    }
+
+    /// Completes once `request` has been called (immediately if already).
+    async fn wait(&self) {
+        loop {
+            if self.is_requested() {
+                return;
+            }
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            // `enable` registers the waiter before the recheck below, so a
+            // `request` landing between the flag check and the await cannot
+            // be lost (it either wakes this future or the recheck sees it).
+            if notified.as_mut().enable() {
+                return;
+            }
+            if self.is_requested() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
 struct DownloadGuard<'a> {
-    downloads: &'a Mutex<HashMap<String, Arc<Notify>>>,
+    downloads: &'a Mutex<HashMap<String, Arc<CancelSignal>>>,
     id: String,
-    cancel: Arc<Notify>,
+    cancel: Arc<CancelSignal>,
 }
 
 impl Drop for DownloadGuard<'_> {
@@ -271,7 +324,7 @@ impl SteamSession {
     }
 
     fn track_download(&self, id: &str) -> Result<DownloadGuard<'_>, String> {
-        let cancel = Arc::new(Notify::new());
+        let cancel = Arc::new(CancelSignal::new());
         {
             let mut downloads = self.downloads.lock();
             if self.registrations_quiesced() {
@@ -301,7 +354,7 @@ impl SteamSession {
     pub fn cancel_download(&self, id: &str) -> bool {
         match self.downloads.lock().get(id) {
             Some(cancel) => {
-                cancel.notify_one();
+                cancel.request();
                 true
             }
             None => false,
@@ -508,7 +561,7 @@ impl SteamSession {
             {
                 let downloads = self.downloads.lock();
                 for cancel in downloads.values() {
-                    cancel.notify_one();
+                    cancel.request();
                 }
             }
             let login_ids: HashSet<u64> = self.logins.lock().clone();
@@ -836,9 +889,9 @@ async fn recv_within<T>(
     }
 }
 
-async fn wait_cancel(cancel: Option<&Notify>) {
+async fn wait_cancel(cancel: Option<&CancelSignal>) {
     match cancel {
-        Some(cancel) => cancel.notified().await,
+        Some(cancel) => cancel.wait().await,
         None => std::future::pending().await,
     }
 }
@@ -914,9 +967,23 @@ async fn run_sidecar(
     }
     drop(_login_gate);
     let mut activity = watch_activity(limits.watch_dir.as_deref()).await;
+    // A task removed/aborted by a concurrent drain after the cancel was
+    // notified (closed event channel / taken handle) is a *user* cancel
+    // when the cancel signal was requested — map it to `DOWNLOAD_CANCELLED`
+    // below instead of the generic red "Steam task was cancelled" error.
+    let cancel_requested = |limits: &SidecarLimits| {
+        limits
+            .cancel
+            .as_deref()
+            .is_some_and(|cancel| cancel.is_requested())
+    };
     loop {
+        // Biased: when a cancel and an event are both ready, the cancel
+        // branch wins the poll instead of racing the event branch (with
+        // the sticky `CancelSignal` the cancel also survives losing here —
+        // the next iteration's `wait` returns immediately).
         let next = tokio::select! {
-            next = recv_within(&mut event_rx, limits.inactivity) => next,
+            biased;
             () = wait_cancel(limits.cancel.as_deref()) => {
                 // Keep the task registered until its teardown completed (see
                 // `abort_task_and_wait`), so concurrent drains/late logins cannot miss it.
@@ -924,6 +991,7 @@ async fn run_sidecar(
                 session.unregister(id);
                 return Err(DOWNLOAD_CANCELLED.into());
             }
+            next = recv_within(&mut event_rx, limits.inactivity) => next,
         };
         let ev = match next {
             Ok(Some(ev)) => ev,
@@ -962,6 +1030,8 @@ async fn run_sidecar(
         session.unregister(id);
         return Err(if signing_in {
             SIGN_IN_CANCELLED
+        } else if cancel_requested(&limits) {
+            DOWNLOAD_CANCELLED
         } else {
             "Steam task was cancelled"
         }
@@ -973,6 +1043,8 @@ async fn run_sidecar(
             session.unregister(id);
             return Err(if signing_in {
                 SIGN_IN_CANCELLED
+            } else if cancel_requested(&limits) {
+                DOWNLOAD_CANCELLED
             } else {
                 "Steam task was cancelled"
             }
@@ -986,6 +1058,9 @@ async fn run_sidecar(
         }
         Ok(r) => r,
         Err(err) if err.is_cancelled() && signing_in => Err(SIGN_IN_CANCELLED.into()),
+        Err(err) if err.is_cancelled() && cancel_requested(&limits) => {
+            Err(DOWNLOAD_CANCELLED.into())
+        }
         Err(err) if err.is_cancelled() => Err("Steam task was cancelled".into()),
         Err(err) => Err(err.to_string()),
     }
@@ -1232,7 +1307,7 @@ fn sibling_dir(workshop_root: &Path, name: &str) -> PathBuf {
 fn recover_install_leftovers<F: Fn(&str) -> bool>(
     workshop_root: &Path,
     is_active: F,
-    active_downloads: Option<&Mutex<HashMap<String, Arc<Notify>>>>,
+    active_downloads: Option<&Mutex<HashMap<String, Arc<CancelSignal>>>>,
     deleting_folders: Option<&Mutex<HashMap<String, u64>>>,
     pending_delete_dirs: Option<&[String]>,
 ) {
@@ -2340,9 +2415,12 @@ pub async fn steam_download_workshop_item(
                 },
             );
             let mut guest = Box::pin(guest);
+            // Biased cancel-first (see the sidecar select): a cancel ready
+            // in the same poll as guest completion wins instead of racing
+            // it, and the sticky signal would survive losing anyway.
             tokio::select! {
-                res = &mut guest => res.map_err(|e| e.to_string())?,
-                () = download_guard.cancel.notified() => {
+                biased;
+                () = download_guard.cancel.wait() => {
                     download_cancelled.store(true, Ordering::SeqCst);
                     // Drain the guest future instead of dropping it: dropping detaches its
                     // `spawn_blocking` unpack/install, which would keep writing into the
@@ -2363,6 +2441,7 @@ pub async fn steam_download_workshop_item(
                     }
                     return Err(DOWNLOAD_CANCELLED.to_string());
                 }
+                res = &mut guest => res.map_err(|e| e.to_string())?,
             }
         }
 
@@ -2377,13 +2456,16 @@ pub async fn steam_download_workshop_item(
             Vec::new()
         };
         // Poll cancellation through the install/sync phase too: a watcher turns the
-        // download's `Notify` into the flag the blocking install closure checks (before
-        // the staged install and on every `with_io_retry` attempt).
+        // download's sticky cancel signal into the flag the blocking install closure
+        // checks (before the staged install and on every `with_io_retry` attempt).
+        // The signal is level-based, so a cancel already requested during the
+        // download phase (whose waiter may have lost its poll race there) still
+        // sets the flag here instead of being lost with a consumed permit.
         let cancel_watcher = {
             let flag = Arc::clone(&download_cancelled);
             let cancel = Arc::clone(&download_guard.cancel);
             tokio::spawn(async move {
-                cancel.notified().await;
+                cancel.wait().await;
                 flag.store(true, Ordering::SeqCst);
             })
         };
@@ -3424,6 +3506,29 @@ mod tests {
         drop(guard);
         assert!(!session.cancel_download("1"));
         assert!(session.track_download("1").is_ok());
+    }
+
+    #[tokio::test]
+    async fn cancel_signal_is_sticky_for_late_waiters() {
+        // A cancel requested before any waiter arrives (or whose waiter
+        // lost a select poll race) must still release later waiters: a bare
+        // `Notify` permit consumed by a losing `select!` branch was gone
+        // for the install-phase watcher, which then never set its flag.
+        let signal = Arc::new(CancelSignal::new());
+        signal.request();
+        assert!(signal.is_requested());
+        tokio::time::timeout(std::time::Duration::from_secs(1), signal.wait())
+            .await
+            .expect("sticky cancel releases a late waiter immediately");
+        // And a waiter already parked wakes on request.
+        let signal2 = Arc::new(CancelSignal::new());
+        let waiter = Arc::clone(&signal2);
+        let handle = tokio::spawn(async move { waiter.wait().await });
+        signal2.request();
+        tokio::time::timeout(std::time::Duration::from_secs(1), handle)
+            .await
+            .expect("parked waiter wakes on request")
+            .unwrap();
     }
 
     #[test]

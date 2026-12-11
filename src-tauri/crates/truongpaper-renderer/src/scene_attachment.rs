@@ -84,7 +84,13 @@ fn parse_mdat_at(bytes: &[u8], start: usize) -> Option<Vec<PuppetAttachment>> {
         return None;
     };
     if count == 0 {
-        return Some(Vec::new());
+        // An empty candidate is only valid when the section ends
+        // exactly where the count was read (a sane end offset, or the
+        // EOF fallback with the count at EOF): a false tag inside
+        // other bytes reads a zero count there and must fall through
+        // to the real section instead of shadowing it with an empty
+        // list.
+        return (section_end == pos).then(Vec::new);
     }
     // Candidate validation: the first entry must parse fully (bone,
     // a bounded name, a finite matrix); a false tag's random payload
@@ -290,6 +296,27 @@ mod tests {
         assert_eq!(a.len(), 1, "{a:?}");
         assert_eq!(a[0].name, "head");
         assert_eq!(a[0].local.w_axis.truncate(), Vec3::new(3.0, 4.0, 0.0));
+    }
+
+    #[test]
+    fn round22_empty_false_candidate_does_not_shadow_real_section() {
+        // False tag with a zero count amid following bytes, then the
+        // real section: the empty candidate is invalid (its section
+        // does not end at the count) and falls through.
+        let mut b = b"junkMDAT0001\0".to_vec();
+        b.extend(0u32.to_le_bytes());
+        b.extend(0u16.to_le_bytes());
+        b.extend(b"....");
+        b.extend(&mdat(&[(0, "head", [3.0, 4.0])]));
+        let a = parse_attachments(&b);
+        assert_eq!(a.len(), 1, "{a:?}");
+        assert_eq!(a[0].name, "head");
+        // A genuine empty section at EOF (count is the last field)
+        // still validates as empty.
+        let mut b = b"junkMDAT0001\0".to_vec();
+        b.extend(0u32.to_le_bytes());
+        b.extend(0u16.to_le_bytes());
+        assert!(parse_attachments(&b).is_empty());
     }
 
     #[test]

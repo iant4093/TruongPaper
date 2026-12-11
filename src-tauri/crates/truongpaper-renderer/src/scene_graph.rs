@@ -1188,12 +1188,23 @@ fn resolve_color_blend_mode(
 /// authored default is carried as the outer binding's default instead
 /// of dropping the whole field to the caller's hard-coded default,
 /// and a user-less wrapper passes the inner binding through intact.
-fn raw_bound<T>(v: Option<&Value>, conv: fn(&Value) -> Option<T>) -> Option<UserBoundValue<T>> {
+fn raw_bound<T>(
+    v: Option<&Value>,
+    conv: fn(&Value) -> Option<T>,
+    props: &UserPropertyMap,
+) -> Option<UserBoundValue<T>>
+where
+    T: Clone,
+{
     fn raw_bound_depth<T>(
         v: &Value,
         conv: fn(&Value) -> Option<T>,
         depth: usize,
-    ) -> Option<UserBoundValue<T>> {
+        props: &UserPropertyMap,
+    ) -> Option<UserBoundValue<T>>
+    where
+        T: Clone,
+    {
         if depth > 32 {
             return None;
         }
@@ -1201,7 +1212,7 @@ fn raw_bound<T>(v: Option<&Value>, conv: fn(&Value) -> Option<T>) -> Option<User
             return Some(UserBoundValue::Plain(plain));
         }
         let inner = v.get("value")?;
-        let inner_bound = raw_bound_depth(inner, conv, depth + 1);
+        let inner_bound = raw_bound_depth(inner, conv, depth + 1, props);
         let user = match v.get("user") {
             Some(Value::String(name)) => Some(UserConditionSpec::PropertyName(name.clone())),
             Some(obj @ Value::Object(_)) => {
@@ -1223,9 +1234,33 @@ fn raw_bound<T>(v: Option<&Value>, conv: fn(&Value) -> Option<T>) -> Option<User
             }
             return None;
         }
+        // The outer binding's default is the inner binding *resolved
+        // against user properties* (like the camera fov path's
+        // `resolve_bound_with`): a live inner property wins over the
+        // inner authored default when the outer property is absent at
+        // resolve time, instead of collapsing to the plain default and
+        // losing the inner user property entirely. A wrong-typed live
+        // inner value falls back to the inner default.
         let value = match inner_bound {
             Some(UserBoundValue::Plain(x)) => x,
-            Some(UserBoundValue::Bound { value, .. }) => value,
+            Some(UserBoundValue::Bound {
+                user: inner_user,
+                value: inner_default,
+                ..
+            }) => {
+                let inner_key = match &inner_user {
+                    Some(UserConditionSpec::PropertyName(k)) => Some(k.as_str()),
+                    Some(UserConditionSpec::Conditional {
+                        name,
+                        condition: None,
+                    }) => Some(name.as_str()),
+                    _ => None,
+                };
+                inner_key
+                    .and_then(|k| props.get(k))
+                    .and_then(|raw| Value::parse(&raw.to_string()).ok().and_then(|v| conv(&v)))
+                    .unwrap_or(inner_default)
+            }
             None => return None,
         };
         Some(UserBoundValue::Bound {
@@ -1236,7 +1271,7 @@ fn raw_bound<T>(v: Option<&Value>, conv: fn(&Value) -> Option<T>) -> Option<User
         })
     }
     let v = v?;
-    raw_bound_depth(v, conv, 0)
+    raw_bound_depth(v, conv, 0, props)
 }
 
 fn opt_bool(b: &Option<UserBoundValue<bool>>, props: &UserPropertyMap, default: bool) -> bool {
@@ -1607,8 +1642,13 @@ impl SceneGraph {
                     .iter()
                     .enumerate()
                     .filter_map(|(i, o)| {
-                        let parallax = raw_bound::<String>(o.get("parallaxDepth"), value_to_string);
-                        let blend = raw_bound::<i32>(o.get("colorBlendMode"), value_to_i32);
+                        let parallax = raw_bound::<String>(
+                            o.get("parallaxDepth"),
+                            value_to_string,
+                            &user_props,
+                        );
+                        let blend =
+                            raw_bound::<i32>(o.get("colorBlendMode"), value_to_i32, &user_props);
                         (parallax.is_some() || blend.is_some()).then_some((i, (parallax, blend)))
                     })
                     .collect()
@@ -1776,11 +1816,11 @@ impl SceneGraph {
             }
         };
 
-        let shake = raw_bound(raw.get("camerashake"), value_to_bool);
-        let shake_amp = raw_bound(raw.get("camerashakeamplitude"), value_to_f32);
-        let shake_rough = raw_bound(raw.get("camerashakeroughness"), value_to_f32);
-        let shake_speed = raw_bound(raw.get("camerashakespeed"), value_to_f32);
-        let zoom = raw_bound(raw.get("zoom"), value_to_f32);
+        let shake = raw_bound(raw.get("camerashake"), value_to_bool, props);
+        let shake_amp = raw_bound(raw.get("camerashakeamplitude"), value_to_f32, props);
+        let shake_rough = raw_bound(raw.get("camerashakeroughness"), value_to_f32, props);
+        let shake_speed = raw_bound(raw.get("camerashakespeed"), value_to_f32, props);
+        let zoom = raw_bound(raw.get("zoom"), value_to_f32, props);
 
         let zoom = opt_f32(&zoom, props, 1.0);
         self.camera = CameraRuntime {
@@ -1813,6 +1853,7 @@ impl SceneGraph {
         self.clear_enabled = match raw_bound::<bool>(
             raw.get("clearenabled").or_else(|| raw.get("clearEnabled")),
             value_to_bool,
+            props,
         ) {
             Some(bound) => resolve_bound_bool(&bound, props),
             None => general.clearenabled.unwrap_or(true),
@@ -3542,7 +3583,7 @@ mod round2_tests {
         // authored default (2.5) is carried as the outer default
         // instead of dropping the field to the hard-coded 1.0.
         let v = Value::parse(r#"{"user":"zprop","value":{"user":"inner","value":2.5}}"#).unwrap();
-        let bound = raw_bound(Some(&v), value_to_f32);
+        let bound = raw_bound(Some(&v), value_to_f32, &UserPropertyMap::new());
         assert!(bound.is_some(), "nested bound must not drop to None");
         let props = UserPropertyMap::new();
         assert_eq!(opt_f32(&bound, &props, 1.0), 2.5);
@@ -3552,19 +3593,32 @@ mod round2_tests {
         assert_eq!(opt_f32(&bound, &props, 1.0), 3.0);
         // User-less wrapper passes the inner binding through intact.
         let v = Value::parse(r#"{"value":{"user":"inner","value":4.5}}"#).unwrap();
-        let bound = raw_bound(Some(&v), value_to_f32);
+        let bound = raw_bound(Some(&v), value_to_f32, &UserPropertyMap::new());
         let props = UserPropertyMap::new();
         assert_eq!(opt_f32(&bound, &props, 1.0), 4.5);
         // Nested bool (shake/clearEnabled shape) carries its default.
         let v = Value::parse(r#"{"user":"sprop","value":{"user":"inner","value":true}}"#).unwrap();
-        let bound = raw_bound(Some(&v), value_to_bool);
+        let bound = raw_bound(Some(&v), value_to_bool, &UserPropertyMap::new());
         assert!(opt_bool(&bound, &UserPropertyMap::new(), false));
+        // (37) The inner binding resolves against user values at build
+        // time: a live inner property becomes the outer default when
+        // the outer property is absent; a wrong-typed inner value
+        // falls back to the inner authored default.
+        let v = Value::parse(r#"{"user":"zprop","value":{"user":"inner","value":2.5}}"#).unwrap();
+        let mut props = UserPropertyMap::new();
+        props.insert("inner".into(), serde_json::json!(7.0));
+        let bound = raw_bound(Some(&v), value_to_f32, &props);
+        assert_eq!(opt_f32(&bound, &props, 1.0), 7.0);
+        let mut props = UserPropertyMap::new();
+        props.insert("inner".into(), serde_json::json!("junk"));
+        let bound = raw_bound(Some(&v), value_to_f32, &props);
+        assert_eq!(opt_f32(&bound, &props, 1.0), 2.5);
         // Plain and single-level shapes are unchanged.
         let v = Value::parse(r#"{"user":"z","value":9.0}"#).unwrap();
-        let bound = raw_bound(Some(&v), value_to_f32);
+        let bound = raw_bound(Some(&v), value_to_f32, &UserPropertyMap::new());
         assert_eq!(opt_f32(&bound, &UserPropertyMap::new(), 1.0), 9.0);
         let v = Value::parse("7.0").unwrap();
-        let bound = raw_bound(Some(&v), value_to_f32);
+        let bound = raw_bound(Some(&v), value_to_f32, &UserPropertyMap::new());
         assert_eq!(opt_f32(&bound, &UserPropertyMap::new(), 1.0), 7.0);
     }
 

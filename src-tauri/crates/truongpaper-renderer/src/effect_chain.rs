@@ -783,38 +783,46 @@ impl EffectChainPlan {
                     // them (stale cleared target instead of rollback).
                     let mut effective_slots: std::collections::HashMap<u32, String> =
                         std::collections::HashMap::new();
-                    if let Some(first) = &material_first {
-                        for (slot, name) in first.textures.iter().enumerate().skip(1) {
-                            if let Some(name) = name.as_deref().filter(|n| !n.trim().is_empty()) {
-                                effective_slots.insert(slot as u32, name.to_string());
-                            }
-                        }
-                        if let Some(over) = over {
-                            for (slot, name) in over.textures.iter().enumerate().take(8) {
+                    // Command passes (copy/swap) execute without a
+                    // material: their texture/bind/default slots are
+                    // discarded wholesale by the execution loop, so no
+                    // slot reference may activate an FBO from them.
+                    if !is_command {
+                        if let Some(first) = &material_first {
+                            for (slot, name) in first.textures.iter().enumerate().skip(1) {
                                 if let Some(name) = name.as_deref().filter(|n| !n.trim().is_empty())
                                 {
                                     effective_slots.insert(slot as u32, name.to_string());
                                 }
                             }
-                        }
-                        for bind in &pass.bind {
-                            if bind.name.trim().is_empty() {
-                                continue;
+                            if let Some(over) = over {
+                                for (slot, name) in over.textures.iter().enumerate().take(8) {
+                                    if let Some(name) =
+                                        name.as_deref().filter(|n| !n.trim().is_empty())
+                                    {
+                                        effective_slots.insert(slot as u32, name.to_string());
+                                    }
+                                }
                             }
-                            if !conditions_met(&bind.conditions, &merged, user_props) {
-                                continue;
+                            for bind in &pass.bind {
+                                if bind.name.trim().is_empty() {
+                                    continue;
+                                }
+                                if !conditions_met(&bind.conditions, pass_ctx, user_props) {
+                                    continue;
+                                }
+                                effective_slots.insert(bind.index as u32, bind.name.clone());
                             }
-                            effective_slots.insert(bind.index as u32, bind.name.clone());
-                        }
-                        let defaults = shader_defaults_cache
-                            .entry(first.shader.clone())
-                            .or_insert_with(|| shader_default_textures(vfs, &first.shader))
-                            .clone();
-                        for (slot, name) in defaults {
-                            effective_slots.entry(slot).or_insert(name);
+                            let defaults = shader_defaults_cache
+                                .entry(first.shader.clone())
+                                .or_insert_with(|| shader_default_textures(vfs, &first.shader))
+                                .clone();
+                            for (slot, name) in defaults {
+                                effective_slots.entry(slot).or_insert(name);
+                            }
                         }
                     }
-                    let slot_ref = effective_slots.values().any(|s| references(s));
+                    let slot_ref = !is_command && effective_slots.values().any(|s| references(s));
                     // `source` is only read by copy commands (a material
                     // pass's source field is discarded, as is a swap's
                     // target/source); `target` is the write target for
@@ -831,7 +839,14 @@ impl EffectChainPlan {
                         continue;
                     }
                     any_ref = true;
-                    if conditions_met(&fbo.conditions, &merged, user_props) {
+                    // The FBO's own conditions evaluate in this pass's
+                    // execution context (`pass_ctx`): override combos
+                    // for command passes, merged combos for material
+                    // passes. The merged context for a copy targeting a
+                    // gated FBO let material combos deny an FBO the
+                    // override context activates — the copy then hit an
+                    // unallocated target and rolled back the whole effect.
+                    if conditions_met(&fbo.conditions, pass_ctx, user_props) {
                         return true;
                     }
                 }

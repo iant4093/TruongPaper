@@ -2,7 +2,7 @@
 // Keyboard behaviour shared by modal dialogs: focus moves in, Tab stays inside,
 // Escape closes, and focus returns to the opener.
 import { useEffect, useLayoutEffect, useRef, type RefObject } from 'react';
-import { hasNewerEscapeLayer, isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from './escapeStack';
+import { hasNewerEscapeLayer, isTopEscapeLayer, popEscapeLayer, pushEscapeLayer, setEscapeLayerPrePushFlush } from './escapeStack';
 
 const FOCUSABLE =
   'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [href], area[href], [tabindex]:not([tabindex="-1"]), summary, details, [contenteditable]:not([contenteditable="false"]), audio[controls], video[controls], iframe';
@@ -171,10 +171,18 @@ function isReadingFlowContainer(el: Element): boolean {
     // actually applies. Treating any non-'normal' captured text as a
     // reading-flow container misclassified all of those.
     if (chosen !== null && chosen !== '') {
+      // The complete valid set is SINGLE keywords only (incl. the hyphenated
+      // layout keywords): space-separated combos are invalid declarations
+      // and must fall through to the computed style, and a lone hyphenated
+      // keyword is a real container the computed style may not report.
       const tokens = chosen.split(/\s+/).filter(Boolean);
-      const validValues = new Set(['normal', 'columns', 'rows', 'flex', 'grid', 'source-order', 'visual']);
-      if (tokens.length > 0 && tokens.every((token) => validValues.has(token))) {
-        return chosen !== 'normal';
+      const validValues = new Set([
+        'normal', 'columns', 'rows', 'source-order',
+        'flex-visual', 'flex-flow', 'flex-source-order',
+        'grid-rows', 'grid-columns', 'grid-order',
+      ]);
+      if (tokens.length === 1 && validValues.has(tokens[0])) {
+        return tokens[0] !== 'normal';
       }
     }
   } catch { /* fall through to computed style */ }
@@ -1324,17 +1332,7 @@ interface PendingEscapeLayer {
 let pendingEscapeLayers: PendingEscapeLayer[] = [];
 let pendingEscapeSeq = 0;
 let escapeFlushScheduled = false;
-function composedDepth(el: Element | null): number {
-  let depth = 0;
-  let node: Element | null = el;
-  const seen = new Set<Element>();
-  while (node && !seen.has(node)) {
-    seen.add(node);
-    depth += 1;
-    node = composedParent(node);
-  }
-  return depth;
-}
+let escapeFlushRunning = false;
 function compareEscapeTreeOrder(a: PendingEscapeLayer, b: PendingEscapeLayer): number {
   const ea = a.dialogRef.current;
   const eb = b.dialogRef.current;
@@ -1346,22 +1344,34 @@ function compareEscapeTreeOrder(a: PendingEscapeLayer, b: PendingEscapeLayer): n
         if (pos & Node.DOCUMENT_POSITION_PRECEDING) return 1; // b precedes a: a sorts later (on top)
         if (pos & Node.DOCUMENT_POSITION_FOLLOWING) return -1; // b follows a: a sorts earlier
       }
-    } catch { /* fall through to depth/sequence */ }
-    const da = composedDepth(ea);
-    const db = composedDepth(eb);
-    if (da !== db) return da - db;
+      // Disconnected pair: document position is meaningless (and a depth
+      // fallback made a deeper earlier sibling sort ABOVE a later shallow
+      // one, with mixed connected/disconnected pairs cycling the
+      // comparator). Fall back to mount sequence — a deterministic total
+      // order consistent for every pair in the batch.
+    } catch { /* fall through to sequence */ }
   }
   return a.seq - b.seq;
 }
 function flushPendingEscapeLayers(): void {
+  if (escapeFlushRunning) return;
   escapeFlushScheduled = false;
   if (pendingEscapeLayers.length === 0) return;
-  const batch = pendingEscapeLayers;
-  pendingEscapeLayers = [];
-  const live = batch.filter((entry) => !entry.cancelled);
-  live.sort(compareEscapeTreeOrder);
-  for (const entry of live) entry.assign(pushEscapeLayer());
+  escapeFlushRunning = true;
+  try {
+    const batch = pendingEscapeLayers;
+    pendingEscapeLayers = [];
+    const live = batch.filter((entry) => !entry.cancelled);
+    live.sort(compareEscapeTreeOrder);
+    for (const entry of live) entry.assign(pushEscapeLayer());
+  } finally {
+    escapeFlushRunning = false;
+  }
 }
+// Direct passive pushes (menus, dropdowns) flush this queue first (see
+// escapeStack.pushEscapeLayer), so a same-commit passive layer lands ABOVE
+// the modal tokens its commit queued instead of being buried under them.
+setEscapeLayerPrePushFlush(flushPendingEscapeLayers);
 function queueEscapeLayer(
   dialogRef: RefObject<HTMLElement | null>,
   assign: (token: symbol) => void,
@@ -1417,7 +1427,13 @@ export function useModalFocus(
     // only an element that survives `tabbableIn` may be the initial target.
     const initialItems = focusable();
     const initialTarget = initial && initialItems.includes(initial) ? initial : undefined;
-    (initialTarget ?? initialItems[0])?.focus();
+    // Only the TOP layer initial-focuses: passive effects run
+    // child-before-parent in a same-commit nested mount, so an ungated
+    // parent effect would focus its first item AFTER the child focused
+    // its own, stealing focus (and Enter/Space) to the underlying dialog.
+    // Non-top layers defer (their opener-restore on the top layer's close
+    // lands focus back inside them).
+    if (isTopEscapeLayer(layer)) (initialTarget ?? initialItems[0])?.focus();
     const onKey = (event: KeyboardEvent, iframeElement?: HTMLIFrameElement) => {
       // Capture phase + stopImmediatePropagation: one Escape closes only the top layer.
       if (event.key === 'Escape') {

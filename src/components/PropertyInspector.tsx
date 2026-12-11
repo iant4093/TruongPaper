@@ -4,6 +4,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { open } from '@tauri-apps/plugin-dialog';
 import { ColorPicker, normalizeHex } from './ColorPicker';
+import { anyModalOpenInDom, useAnyModalOpen } from './WallpaperCard';
 import { FIT_MODE_LABEL } from '../lib/format';
 import { adjustmentWriteKey, propertyWriteKey, wallpaperWrites } from '../lib/writeQueue';
 import type {
@@ -989,6 +990,48 @@ function markdownLinkHref(rawUrl: string): string | null {
   return null;
 }
 
+/** Plain-text form of a markdown-lite label, for aria-labels / menu text /
+ *  accessible names where raw syntax (**Storm**, [label](url), ![alt](src))
+ *  would be spoken literally: emphasis markers stripped (inner text kept),
+ *  links/images reduced to their label text, backslash escapes resolved. */
+export function markdownPlainText(text: string): string {
+  const escapable = '*~[]()\\';
+  let out = '';
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === '\\' && i + 1 < text.length && escapable.includes(text[i + 1])) { out += text[i + 1]; i += 2; continue; }
+    if (ch === '[' || text.startsWith('![', i)) {
+      const labelStart = text.startsWith('![', i) ? i + 2 : i + 1;
+      let j = labelStart;
+      while (j < text.length) {
+        if (text[j] === '\\' && j + 1 < text.length && escapable.includes(text[j + 1])) { j += 2; continue; }
+        if (text[j] === ']') break;
+        j += 1;
+      }
+      if (j < text.length && text[j + 1] === '(') {
+        let depth = 1;
+        let k = j + 2;
+        while (k < text.length && depth > 0) {
+          if (text[k] === '\\') { k += 2; continue; }
+          if (text[k] === '(') depth += 1;
+          else if (text[k] === ')') depth -= 1;
+          if (depth === 0) break;
+          k += 1;
+        }
+        if (depth === 0) { out += markdownPlainText(text.slice(labelStart, j)); i = k + 1; continue; }
+      }
+      out += ch; i += 1; continue;
+    }
+    if (ch === '*' || ch === '~') {
+      while (i < text.length && (text[i] === '*' || text[i] === '~')) i += 1;
+      continue;
+    }
+    out += ch; i += 1;
+  }
+  return out.replace(/\s+/g, ' ').trim();
+}
+
 /** Bounds for the markdown-lite renderer: past the length cap the text
  *  degrades to plain text, recursion (nested emphasis/links) is depth-
  *  capped, and every closer search is windowed — without these, repeated
@@ -1000,9 +1043,40 @@ const MARKDOWN_SCAN_WINDOW = 1024;
 
 function renderMarkdownLite(text: string, depth = 0): React.ReactNode {
   if (depth > MARKDOWN_MAX_DEPTH || text.length > MARKDOWN_MAX_LENGTH) return <>{text}</>;
+  // Escape-aware closer search: a backslash-escaped character (\*, \], \\…)
+  // never matches a closer — an escaped \* inside emphasis used to close it
+  // early (and render a stray literal backslash), and a \] killed links.
   const findClose = (needle: string, from: number): number => {
-    const rel = text.slice(from, from + MARKDOWN_SCAN_WINDOW).indexOf(needle);
-    return rel === -1 ? -1 : from + rel;
+    const limit = Math.min(text.length, from + MARKDOWN_SCAN_WINDOW);
+    for (let j = from; j < limit; j += 1) {
+      if (text[j] === '\\' && j + 1 < text.length && '*~[]()\\'.includes(text[j + 1])) { j += 1; continue; }
+      if (text.startsWith(needle, j)) return j;
+    }
+    return -1;
+  };
+  // `**` closer search that parses nesting: `**bold *italic***` — the first
+  // `*` of the trailing `***` closes the inner single-* emphasis, leaving
+  // the remaining `**` to close the strong span. A naive first-`**` search
+  // ended the strong span at the italic's closer star, breaking the italic.
+  const findStrongClose = (from: number): number => {
+    let pos = from;
+    let italicOpen = false;
+    const limit = Math.min(text.length, from + MARKDOWN_SCAN_WINDOW);
+    while (pos < limit) {
+      if (text[pos] === '\\' && pos + 1 < text.length && '*~[]()\\'.includes(text[pos + 1])) { pos += 2; continue; }
+      if (text[pos] === '*') {
+        if (text[pos + 1] === '*') {
+          const isTriple = text[pos + 2] === '*' || (pos > from && text[pos - 1] === '*');
+          if (isTriple && italicOpen) { italicOpen = false; pos += 1; continue; }
+          return pos;
+        }
+        italicOpen = !italicOpen;
+        pos += 1;
+        continue;
+      }
+      pos += 1;
+    }
+    return -1;
   };
   // Single-`*` closer search that SKIPS `**` pairs (and the `**` span they
   // open): the first `*` of an inner `**bold**` must not end — or, via the
@@ -1012,6 +1086,7 @@ function renderMarkdownLite(text: string, depth = 0): React.ReactNode {
     let pos = from;
     const limit = Math.min(text.length, from + MARKDOWN_SCAN_WINDOW);
     while (pos < limit) {
+      if (text[pos] === '\\' && pos + 1 < text.length && '*~[]()\\'.includes(text[pos + 1])) { pos += 2; continue; }
       const star = text.indexOf('*', pos);
       if (star === -1 || star >= limit) return -1;
       if (text[star + 1] === '*') {
@@ -1057,7 +1132,7 @@ function renderMarkdownLite(text: string, depth = 0): React.ReactNode {
       if (close > i + 3) { flush(); nodes.push(<strong key={key++}><em>{renderMarkdownLite(text.slice(i + 3, close), depth + 1)}</em></strong>); i = close + 3; continue; }
     }
     if (text.startsWith('**', i)) {
-      const close = findClose('**', i + 2);
+      const close = findStrongClose(i + 2);
       if (close > i + 2) { flush(); nodes.push(<strong key={key++}>{renderMarkdownLite(text.slice(i + 2, close), depth + 1)}</strong>); i = close + 2; continue; }
     }
     if (text.startsWith('~~', i)) {
@@ -1214,6 +1289,11 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
   };
   // The usershortcut property currently capturing a key assignment, if any.
   const [capturingShortcutKey, setCapturingShortcutKey] = useState<string | null>(null);
+  // Load-failed image properties (key -> src that failed): a loadable-looking
+  // src that fails to load falls back to the placeholder instead of a
+  // broken glyph. Keyed by src so a changed image retries.
+  const [failedImageSrcByKey, setFailedImageSrcByKey] = useState<Record<string, string>>({});
+  const modalOpenPresent = useAnyModalOpen();
   const adjustmentsRef = useRef(adjustments);
   adjustmentsRef.current = adjustments;
 
@@ -1258,9 +1338,24 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
   useEffect(() => {
     if (!active) setCapturingShortcutKey(null);
   }, [active]);
+  // A modal opening over the (still active) drawer disarms capture too:
+  // the top layer owns the keyboard, and the next keydown belongs to it.
+  useEffect(() => {
+    if (modalOpenPresent) setCapturingShortcutKey(null);
+  }, [modalOpenPresent]);
   useEffect(() => {
     if (!capturingShortcutKey || !active) return;
     const onKeyDown = (event: KeyboardEvent) => {
+      // Hidden/unmounted capture target or a modal now on top: disarm
+      // instead of hijacking this keydown into the shortcut. The capture
+      // button unmounts when its property is condition-hidden (or the
+      // inspector itself hides), and any open modal owns the key press.
+      if (anyModalOpenInDom()
+        || ![...document.querySelectorAll<HTMLElement>('[data-usershortcut-key]')]
+          .some((el) => el.dataset.usershortcutKey === capturingShortcutKey)) {
+        setCapturingShortcutKey(null);
+        return;
+      }
       // IME-composing keydowns are not a chosen shortcut yet: ignore them
       // (capture stays armed for the real key choice).
       if (event.isComposing || event.keyCode === 229) return;
@@ -1378,6 +1473,7 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
           if (!isVisible || (!activeGroupVisible && !activeGroupRefs.has(prop.key))) return null;
 
           const label = resolveLocalizedText(prop.text, project) || prop.key;
+          const plainLabel = markdownPlainText(label);
           const currentVal = (Object.hasOwn(values, prop.key) ? values[prop.key] : undefined) ?? prop.value;
 
           // Title entries are layout headings: display-only static text,
@@ -1401,21 +1497,33 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
             return <hr key={prop.key} className="property-divider" aria-hidden="true" />;
           }
           if (propType === 'image') {
-            const imageAlt = resolveLocalizedText(prop.text, project);
+            const imageAlt = markdownPlainText(resolveLocalizedText(prop.text, project));
             // WE image entries carry their image in the `image` field (the
             // `value` is typically ''), so read prop.image — currentVal's
             // empty value always produced the placeholder.
             const imageRaw = (prop as unknown as { image?: unknown }).image;
             const imageValue = typeof imageRaw === 'string' && imageRaw !== '' ? imageRaw : currentVal;
             const src = typeof imageValue === 'string' && /^(?:https?:|data:)/i.test(imageValue) ? imageValue : null;
+            // Accessible-name fallback: a linked image with no text gets
+            // its filename rather than an empty name (the link's name
+            // would vanish entirely in a screen reader list).
+            const srcName = typeof imageValue === 'string' && imageValue !== ''
+              ? (() => {
+                  const base = imageValue.split(/[?#]/)[0].replace(/[\\/]+$/, '').split(/[\\/]/).pop() ?? '';
+                  try { return decodeURIComponent(base); } catch { return base; }
+                })()
+              : '';
+            const effectiveAlt = imageAlt || srcName || 'Wallpaper image';
             // WE image entries carry an optional URL that opens on click:
             // wrap the image (or its placeholder) in a link when a safe one
             // is present, and render it plain otherwise.
             const rawUrl = (prop as unknown as { url?: unknown }).url;
             const linkHref = typeof rawUrl === 'string' ? markdownLinkHref(rawUrl) : null;
-            const imageEl = src
-              ? <img className="property-image" src={src} alt={imageAlt} />
-              : <div className="property-image-placeholder" role="img" aria-label={imageAlt || 'Wallpaper image'} />;
+            const imageLoadFailed = !!src && failedImageSrcByKey[prop.key] === src;
+            const imageEl = src && !imageLoadFailed
+              ? <img className="property-image" src={src} alt={effectiveAlt}
+                  onError={() => setFailedImageSrcByKey((prev) => (prev[prop.key] === src ? prev : { ...prev, [prop.key]: src }))} />
+              : <div className="property-image-placeholder" role="img" aria-label={effectiveAlt} />;
             return linkHref
               ? <a key={prop.key} href={linkHref} target="_blank" rel="noreferrer">{imageEl}</a>
               : <React.Fragment key={prop.key}>{imageEl}</React.Fragment>;
@@ -1429,7 +1537,12 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
             const stepRaw = Number(prop.step);
             const step = Number.isFinite(stepRaw) && stepRaw > 0 ? stepRaw : (prop.fraction && range > 0 ? range / 100 : 1);
             const rawValue = Number(currentVal);
-            const sliderValue = Math.min(max, Math.max(min, Number.isFinite(rawValue) ? rawValue : num(prop.value, min)));
+            // A null/undefined value displays the implicit min (mirroring
+            // effectiveValues): Number(null) is 0, which displayed 0 on a
+            // negative-min slider instead of its min.
+            const sliderValue = Math.min(max, Math.max(min,
+              currentVal === null || currentVal === undefined ? min
+                : Number.isFinite(rawValue) ? rawValue : num(prop.value, min)));
             // WE stores `precision` as decimal places + 1: display that many
             // fewer places (precision 2 = 1 place). Without the field, a
             // fraction slider shows 2 places and an integer slider none.
@@ -1480,7 +1593,7 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
               <ColorPicker
                 key={prop.key}
                 label={renderMarkdownLite(label)}
-                labelText={label}
+                labelText={plainLabel}
                 value={weColorToHex(String(currentVal))}
                 onChange={(hex) => handleChange(prop.key, hexToWeColor(hex))}
               />
@@ -1494,8 +1607,8 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
             return (
               <div key={prop.key} className="property-field">
                 <span>{renderMarkdownLite(label)}</span>
-                <Dropdown label={label} value={String(currentVal ?? '')}
-                  options={comboOptions.map((option) => [String(option.value), resolveLocalizedText(option.label, project) || String(option.value)])}
+                <Dropdown label={plainLabel} value={String(currentVal ?? '')}
+                  options={comboOptions.map((option) => [String(option.value), markdownPlainText(resolveLocalizedText(option.label, project) || String(option.value))])}
                   onChange={(value) => {
                     // Send the option's original (often numeric) value: the backend's
                     // enum encoding is numeric for combos, not the picker's string form.
@@ -1507,13 +1620,20 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
           }
 
           if (prop.type === 'file' || prop.type === 'scenetexture' || prop.type === 'directory') {
+            const fileValueText = currentVal ? String(currentVal) : '';
+            // Trailing-separator values ('folder/') pop to '' — trim the
+            // separator tail first, then fall back to the full value.
+            const poppedName = fileValueText.replace(/[\\/]+$/, '').split(/[\\/]/).pop() ?? '';
+            const rawDisplayName = poppedName || fileValueText;
+            let fileDisplayName = rawDisplayName;
+            try { fileDisplayName = decodeURIComponent(rawDisplayName); } catch { /* keep raw */ }
             return (
               <div key={prop.key} className="property-field">
                 <span>{renderMarkdownLite(label)}</span>
                 <button
                   type="button"
                   className="button"
-                  aria-label={`Choose file for ${label}`}
+                  aria-label={`Choose file for ${plainLabel}${fileValueText ? `: ${fileValueText}` : ''}`}
                   onClick={async () => {
                     try {
                       // WE fileType restricts the picker: "image"/"video"
@@ -1545,10 +1665,7 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
                     }
                   }}
                 >
-                  {currentVal ? (() => {
-                    const name = String(currentVal).split(/[\\/]/).pop() ?? '';
-                    try { return decodeURIComponent(name); } catch { return name; }
-                  })() : 'Choose File...'}
+                  {fileDisplayName || 'Choose File...'}
                 </button>
               </div>
             );
@@ -1563,8 +1680,8 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
             return (
               <div key={prop.key} className="property-field">
                 <span>{renderMarkdownLite(label)}</span>
-                <button type="button" className="button"
-                  aria-label={`Assign shortcut for ${label}`} aria-pressed={capturing}
+                <button type="button" className="button" data-usershortcut-key={prop.key}
+                  aria-label={`Assign shortcut for ${plainLabel}${capturing ? ' (press a key)' : assigned ? `: ${assigned}` : ''}`} aria-pressed={capturing}
                   onClick={() => setCapturingShortcutKey(capturing ? null : prop.key)}>
                   {capturing ? 'Press a key… (Esc to cancel)' : assigned ?? 'Assign shortcut'}
                 </button>
@@ -1591,7 +1708,10 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
                 type="text"
                 className="button"
                 value={String(currentVal ?? '')}
-                onChange={(e) => handleChange(prop.key, e.target.value, false)}
+                // Cap at the backend's 4096 code points in the handler
+                // (maxLength counts UTF-16 units): an uncapped paste was
+                // written, rejected, and silently discarded on blur.
+                onChange={(e) => handleChange(prop.key, [...e.target.value].slice(0, 4096).join(''), false)}
                 onBlur={flushWrites}
               />
             </label>

@@ -164,6 +164,11 @@ pub struct ParticleEmitterSpec {
     /// strings that never change for a given spec.
     origin_vec3_cache: std::sync::OnceLock<Vec3>,
     directions_vec3_cache: std::sync::OnceLock<Vec3>,
+    /// Memoised `distancemin`/`distancemax` parses, like the origin/
+    /// directions caches above: the boxrandom spawn path re-parsed the
+    /// raw JSON values on every spawn before this.
+    distancemin_vec3_cache: std::sync::OnceLock<Vec3>,
+    distancemax_vec3_cache: std::sync::OnceLock<Vec3>,
 }
 
 impl ParticleEmitterSpec {
@@ -177,6 +182,18 @@ impl ParticleEmitterSpec {
         *self
             .directions_vec3_cache
             .get_or_init(|| parse_vec3_str(&self.directions, Vec3::ONE))
+    }
+
+    fn distancemin_vec3(&self) -> Vec3 {
+        *self
+            .distancemin_vec3_cache
+            .get_or_init(|| parse_vec3_json_saturating(Some(&self.distancemin), Vec3::ZERO))
+    }
+
+    fn distancemax_vec3(&self) -> Vec3 {
+        *self
+            .distancemax_vec3_cache
+            .get_or_init(|| parse_vec3_json_saturating(Some(&self.distancemax), Vec3::splat(100.0)))
     }
 }
 
@@ -262,6 +279,8 @@ impl Default for ParticleEmitterSpec {
             controlpoint: 0,
             origin_vec3_cache: std::sync::OnceLock::new(),
             directions_vec3_cache: std::sync::OnceLock::new(),
+            distancemin_vec3_cache: std::sync::OnceLock::new(),
+            distancemax_vec3_cache: std::sync::OnceLock::new(),
         }
     }
 }
@@ -284,6 +303,8 @@ impl ParticleEmitterSpec {
             controlpoint: json_u32(v, "controlpoint", 0) as usize,
             origin_vec3_cache: std::sync::OnceLock::new(),
             directions_vec3_cache: std::sync::OnceLock::new(),
+            distancemin_vec3_cache: std::sync::OnceLock::new(),
+            distancemax_vec3_cache: std::sync::OnceLock::new(),
         })
     }
 }
@@ -405,8 +426,12 @@ impl ParticleFile {
                 .take(MAX_PARTICLE_OPERATORS)
                 .cloned()
                 .collect(),
+            // Only the first renderer is ever used (`particle_tree`
+            // reads `renderer.first()`); parsing/retaining the whole
+            // array let a huge crafted list sit cloned in every spec.
             renderer: json_array(v, "renderer")
                 .iter()
+                .take(1)
                 .map(ParticleRendererSpec::from_json)
                 .collect::<Result<_, _>>()?,
             controlpoint: json_array(v, "controlpoint")
@@ -755,12 +780,13 @@ impl ParticleSystemInstance {
             prewarming: false,
             prewarm_driven: false,
             emit_accumulators: vec![0.0; spec.emitter.len()],
-            // Preallocation bounded by the tree instance budget: a
-            // 10k-particle reservation per instance, times the 2048
-            // instances the tree budget allows, retained ~2^31 slots of
-            // dead capacity. The vec still grows to `max_count` as
+            // Small initial reservation only: the live-particle budget
+            // already caps admission, so preallocating up to the tree
+            // instance cap per instance reserved ~0.5 GiB of virtual
+            // slots (2048 instances × 2048 slots) before anything
+            // spawned. The vec grows amortized to `max_count` as
             // particles actually spawn.
-            particles: Vec::with_capacity(max_count.min(crate::particle_tree::MAX_TREE_INSTANCES)),
+            particles: Vec::with_capacity(max_count.min(64)),
             control_points,
             rng_state: 0x853C_49E6_748F_EA9B,
             elapsed_time: 0.0,
@@ -1175,8 +1201,8 @@ impl ParticleSystemInstance {
             // `rand_range_f64`): a huge finite distancemax (1e308) saturates
             // to the f32 range instead of falling back to the 100 default
             // through the f32 casts in `parse_vec3_json`.
-            let dmax = parse_vec3_json_saturating(Some(&emitter.distancemax), Vec3::splat(100.0));
-            let dmin = parse_vec3_json_saturating(Some(&emitter.distancemin), Vec3::ZERO);
+            let dmax = emitter.distancemax_vec3();
+            let dmin = emitter.distancemin_vec3();
             let (mut rx, mut ry, mut rz) = (
                 self.rand_range_f64(-(dmax.x as f64), dmax.x as f64),
                 self.rand_range_f64(-(dmax.y as f64), dmax.y as f64),
@@ -2681,5 +2707,36 @@ mod round13_tests {
             p.velocity
         );
         assert!(wrong > p.velocity.x, "anchor must close the distance");
+    }
+
+    #[test]
+    fn round22_particle_reservation_renderer_cap_and_distance_memo() {
+        // (3) Initial reservation stays small regardless of maxcount.
+        let file = ParticleFile::from_json_str(r#"{"maxcount":10000}"#).unwrap();
+        let inst = ParticleSystemInstance::new_unwarmed(std::sync::Arc::new(file));
+        assert!(
+            inst.particles.capacity() <= 64,
+            "prealloc must stay lazy: {}",
+            inst.particles.capacity()
+        );
+        // (4) Only the first renderer is retained/parsed.
+        let renderers = (0..500)
+            .map(|_| r#"{"name":"r"}"#)
+            .collect::<Vec<_>>()
+            .join(",");
+        let file =
+            ParticleFile::from_json_str(&format!(r#"{{"maxcount":1,"renderer":[{renderers}]}}"#))
+                .unwrap();
+        assert_eq!(file.renderer.len(), 1);
+        // (5) Boxrandom distance values are memoised on the spec.
+        let file = ParticleFile::from_json_str(
+            r#"{"maxcount":10,"emitter":[{"name":"boxrandom","distancemin":"5 6 7","distancemax":"50 60 70"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(file.emitter[0].distancemin_vec3(), Vec3::new(5.0, 6.0, 7.0));
+        assert_eq!(
+            file.emitter[0].distancemax_vec3(),
+            Vec3::new(50.0, 60.0, 70.0)
+        );
     }
 }

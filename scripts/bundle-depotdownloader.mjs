@@ -159,14 +159,31 @@ if (windows) {
   ];
   const failures = [];
   let extracted = false;
+  // Remove any stale executable BEFORE the loop: an existsSync-only success
+  // check would accept a leftover from a prior run when every extractor
+  // errors, skipping the remaining fallbacks and failing later with a
+  // misleading SHA mismatch instead of naming the extractor failures.
+  try { if (existsSync(extractedPath)) unlinkSync(extractedPath); } catch { /* per-attempt removal below retries */ }
   for (const extractor of extractors) {
+    // Record absence before EACH attempt (a failed attempt may leave a
+    // partial file behind): success counts only when the executable
+    // APPEARS during this attempt — present afterwards with a nonzero
+    // size, having been absent immediately before the run. (An mtime
+    // comparison against attempt-start would be wrong here: tar/7z
+    // restore the zip member's stored timestamp, not the extraction time.)
+    try { if (existsSync(extractedPath)) unlinkSync(extractedPath); } catch { /* absence check below gates success */ }
+    const existedBeforeAttempt = existsSync(extractedPath);
+    let producedSize = 0;
     try {
       extractor.run();
     } catch (err) {
       failures.push(`${extractor.label}: ${err instanceof Error ? err.message : String(err)}`);
       continue;
     }
-    if (existsSync(extractedPath)) { extracted = true; break; }
+    if (!existedBeforeAttempt && existsSync(extractedPath)) {
+      try { producedSize = statSync(extractedPath).size; } catch { producedSize = 0; }
+    }
+    if (producedSize > 0) { extracted = true; break; }
     failures.push(`${extractor.label}: ran but did not produce ${extractedPath}`);
   }
   if (!extracted) {

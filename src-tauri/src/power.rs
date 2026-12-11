@@ -309,17 +309,25 @@ mod platform {
                 emit("pause", "console_disconnect")
             }
             WM_WTSSESSION_CHANGE if wparam.0 as u32 == WTS_CONSOLE_CONNECT => {
-                emit("resume", "console_disconnect");
-                // Re-query all session state: the Glass-session fallback in
-                // `query_remote_active` may have latched the remote flag while
-                // this session was switched away (our session was not the
-                // console session then), and only this re-query clears it now
-                // that this session is the console session again. The seeding
-                // itself is silent (`record` only), so re-announce the seeded
-                // remote/console/lock reasons afterwards: without the emit a
-                // seed-cleared remote flag stays in the frontend's reason set
-                // forever ("Auto-paused" while playing), and a seed-re-paused
-                // console/lock flag never reaches it at all.
+                // Re-query *first*, emit from the final state — never an
+                // unconditional resume up front: the Glass-session
+                // fallback in `query_remote_active` may have latched the
+                // remote flag while this session was switched away (our
+                // session was not the console session then), the session
+                // may still be locked, or a remote client may still hold
+                // it. Resuming `console_disconnect` before the re-query
+                // transiently cleared every flag when it was the last one
+                // set (spurious `WAKE_GENERATION` bump + unsuspend of a
+                // hidden desktop) until the seed re-paused. The seed
+                // applies pause-first through `record` (pauses land before
+                // resumes; the wake bump fires only on the resume that
+                // completes an all-clear final state), and
+                // `seed_all_states_announced` then emits the seeded
+                // remote/console/lock snapshot from the final flags:
+                // without the emits a seed-cleared remote flag stays in
+                // the frontend's reason set forever ("Auto-paused" while
+                // playing), and a seed-re-paused console/lock flag never
+                // reaches it at all.
                 seed_all_states_announced();
             }
             // A Remote Desktop client connecting hides the console desktop the same way;

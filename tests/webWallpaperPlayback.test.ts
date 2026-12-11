@@ -113,6 +113,30 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
       if (key === 'src') this.srcLevel = '';
       return attr;
     }
+    // NS-form attribute resets (round-22): setAttributeNS/removeAttributeNS
+    // with a null/default namespace reflect like setAttribute; the node
+    // NS forms delegate to the node forms above (identity rules apply).
+    setAttributeNS(_namespace: string | null, name: string, value: string) {
+      const key = String(name).toLowerCase().split(':').pop()!;
+      this.attrs.set(key, String(value));
+      if (key === 'src') this.srcLevel = String(value);
+    }
+    removeAttributeNS(_namespace: string | null, name: string) {
+      const key = String(name).toLowerCase().split(':').pop()!;
+      const prevNode = this.attrNodes.get(key);
+      if (prevNode) { try { (prevNode as { ownerElement?: unknown }).ownerElement = null; } catch {} this.attrNodes.delete(key); }
+      this.attrs.delete(key);
+      if (key === 'src') this.srcLevel = '';
+    }
+    setAttributeNodeNS(_namespace: string | null, attr: { name: string; value: string; ownerElement?: unknown }) {
+      return this.setAttributeNode(attr);
+    }
+    removeAttributeNodeNS(_namespace: string | null, localName: string) {
+      const key = String(localName).toLowerCase().split(':').pop()!;
+      const node = this.attrNodes.get(key);
+      if (!node) throw new Error(`Failed to execute 'removeAttributeNodeNS' on 'Element': attribute '${key}' is not associated with this element`);
+      return this.removeAttributeNode(node as { name: string; value?: string; ownerElement?: unknown });
+    }
     load() {
       this.paused = true;
       // The native load empties ASYNCHRONOUSLY: queue the event so a test
@@ -439,6 +463,26 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
       this.attrs.delete(key);
       if (key === 'src') this.srcLevel = '';
       return attr;
+    }
+    // NS-form attribute resets on <source> (round-22), mirroring Media.
+    setAttributeNS(_namespace: string | null, name: string, value: string) {
+      const key = String(name).toLowerCase().split(':').pop()!;
+      this.attrs.set(key, String(value));
+      if (key === 'src') this.srcLevel = String(value);
+    }
+    removeAttributeNS(_namespace: string | null, name: string) {
+      const key = String(name).toLowerCase().split(':').pop()!;
+      this.attrs.delete(key);
+      if (key === 'src') this.srcLevel = '';
+    }
+    setAttributeNodeNS(_namespace: string | null, attr: { name: string; value: string; ownerElement?: unknown }) {
+      return this.setAttributeNode(attr);
+    }
+    removeAttributeNodeNS(_namespace: string | null, localName: string) {
+      const key = String(localName).toLowerCase().split(':').pop()!;
+      const node = this.attrNodes.get(key);
+      if (!node) throw new Error(`Failed to execute 'removeAttributeNodeNS' on 'Element': attribute '${key}' is not associated with this element`);
+      return this.removeAttributeNode(node as { name: string; value?: string; ownerElement?: unknown });
     }
   }
   // Captured MutationObserver instances: the preload constructs one to scan
@@ -914,10 +958,22 @@ it('rIC FALLBACK path (no native pair): synthetic deadline counts down from the 
   ric(cb2, { timeout: 30 });
   const [timerHandle, timerEntry] = p.latestTimer()!;
   expect(timerEntry.delay).toBe(30);
+  // The fallback entry has exactly one native frame in flight, whose
+  // handle is captured so the timeout win can be checked against the
+  // NATIVE cancel (not just the absence of a second callback below).
+  const fallbackFrameHandle = [...p.pendingFrames.keys()].at(-1)!;
+  expect(p.pendingFrames.has(fallbackFrameHandle)).toBe(true);
+  p.nativeCancel.mockClear();
   p.fireTimerHandle(timerHandle);
   expect(cb2).toHaveBeenCalledTimes(1);
   expect(deadlines.at(-1)!.didTimeout).toBe(true);
   expect(deadlines.at(-1)!.timeRemaining()).toBe(0);
+  // Timeout won the race: the losing native frame was CANCELLED with its
+  // exact handle (pending count drops to zero for this entry) — a
+  // missing cancel would leave the frame queued to fire cb2 again.
+  expect(p.nativeCancel).toHaveBeenCalledWith(fallbackFrameHandle);
+  expect(p.pendingFrames.has(fallbackFrameHandle)).toBe(false);
+  expect(p.pendingFrames.size).toBe(0);
   // The frame that lost the race was cancelled natively: delivering
   // frames now must not re-call either callback.
   p.frame(200);
@@ -2079,18 +2135,63 @@ it('prototype-level seek traps isolated: a NEVER-SWEPT animation (no per-instanc
   // the native play(), which is not the mechanism under test here).
   stray.play();
   stray.startTime = 250;
+  expect(stray.startTime).toBe(250); // native assignment landed
   expect(stray.playState).toBe('paused');
   expect(stray.playbackRate).toBe(2);
+  // NOTE: the first caught seek calls hostPauseAnimation, which NOW
+  // installs per-instance traps (composition) — so hasOwn can no longer
+  // distinguish the mechanisms after that point. The isolation proof is
+  // the hasOwn===false precondition BEFORE the first seek (above): the
+  // prototype trap caught a never-swept animation with no traps at all.
   stray.play();
+  stray.playbackRate = 7; // prototype rate trap re-syncs at once while paused
   const timeline = { currentTime: 0 };
   stray.timeline = timeline;
+  expect(stray.timeline).toBe(timeline); // native assignment landed
   expect(stray.playState).toBe('paused');
+  expect(stray.playbackRate).toBe(2);
   // Unpaused assignments pass through untouched (no re-pause).
   win.__truongpaper_set_paused(false);
   stray.play();
   stray.currentTime = 99;
   expect(stray.currentTime).toBe(99);
   expect(stray.playState).toBe('running');
+});
+
+it('prototype seek-trap REVEAL exemption: a truongpaper-reveal stray seek while host-paused is NOT re-paused/rate-synced', () => {
+  const p = page();
+  const { win } = p;
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 });
+  win.__truongpaper_set_paused(true);
+  // Constructed directly (never swept, no per-instance traps) with the
+  // reveal id, via the wrapped constructor: exempt at creation.
+  type AnimCtor = new (keyframes?: unknown, timeline?: unknown, options?: { id?: string }) => InstanceType<typeof p.FakeAnimation>;
+  const Anim = (win as unknown as { Animation: AnimCtor }).Animation;
+  const revealAnim = new Anim({}, undefined, { id: 'truongpaper-reveal' });
+  expect(revealAnim.playState).toBe('running');
+  expect(revealAnim.playbackRate).toBe(1);
+  expect(Object.hasOwn(revealAnim, 'currentTime')).toBe(false);
+  // Seeks that re-pause + rate-sync every non-reveal stray (twin above)
+  // must pass the reveal through untouched: native seek lands, the
+  // animation keeps RUNNING at its OWN rate.
+  revealAnim.currentTime = 4200;
+  expect(revealAnim.currentTime).toBe(4200);
+  expect(revealAnim.playState).toBe('running');
+  expect(revealAnim.playbackRate).toBe(1);
+  revealAnim.startTime = 250;
+  expect(revealAnim.startTime).toBe(250);
+  expect(revealAnim.playState).toBe('running');
+  expect(revealAnim.playbackRate).toBe(1);
+  const timeline = { currentTime: 0 };
+  revealAnim.timeline = timeline;
+  expect(revealAnim.timeline).toBe(timeline);
+  expect(revealAnim.playState).toBe('running');
+  expect(revealAnim.playbackRate).toBe(1);
+  // Control in the same paused stretch: a non-reveal stray IS caught.
+  const stray = new p.FakeAnimation();
+  stray.currentTime = 99;
+  expect(stray.playState).toBe('paused');
+  expect(stray.playbackRate).toBe(2);
 });
 
 it('Media isConnected legs: SPA removal while paused parks intent (thaw must not replay the detached ghost); a same-pause move restores it; was-playing moves re-track; never-connected pool media is never pruned', async () => {
@@ -2138,6 +2239,33 @@ it('Media isConnected legs: SPA removal while paused parks intent (thaw must not
   expect(playing.paused).toBe(true); // re-tracked: the sweep reaches it
   win.__truongpaper_set_paused(false);
   expect(playing.paused).toBe(false);
+  // WAS-PLAYING SHADOW-TREE leg: shadow media reached ONLY via
+  // activeMedia (a play dispatched through its shadow root), never via
+  // the document querySelectorAll fixture — a remove + reinsert move
+  // while actually playing (records targeting the shadow root through
+  // the shared observer) parks its was-playing state and re-tracks it,
+  // so the next host pause reaches it again.
+  const shadowHost = new p.FakeElement();
+  const shadowRoot = shadowHost.attachShadow({ mode: 'open' });
+  const shadowMedia = new p.Media();
+  shadowRoot.elements.push(shadowMedia);
+  // Precondition: this element is NOT in the document fixture set — only
+  // the shadow play dispatch can have tracked it.
+  expect(p.document.querySelectorAll('video')).not.toContain(shadowMedia);
+  shadowMedia.paused = false;
+  shadowRoot.dispatch('play', { target: shadowHost, composedPath: () => [shadowMedia, shadowRoot, shadowHost] });
+  expect(shadowMedia.paused).toBe(false);
+  // Move while playing: removal + reinsertion records on the shadow root.
+  shadowMedia.isConnected = false;
+  fireRecords([{ target: shadowRoot, removedNodes: [shadowMedia], addedNodes: [] }]);
+  shadowMedia.isConnected = true;
+  fireRecords([{ target: shadowRoot, removedNodes: [], addedNodes: [shadowMedia] }]);
+  // Re-tracked: the host pause sweep reaches it (via activeMedia)…
+  win.__truongpaper_set_paused(true);
+  expect(shadowMedia.paused).toBe(true);
+  // …and the thaw replays it.
+  win.__truongpaper_set_paused(false);
+  expect(shadowMedia.paused).toBe(false);
   // POOL leg: never-connected media (isConnected=false from birth, a
   // detached `new Audio()` voice) is NEVER pruned as DOM media — it is
   // pause-swept and thaw-resumed like any tracked playing element.
@@ -4593,4 +4721,164 @@ it('string timer handlers still run via the eval branch in fireTimer', () => {
   p.fireTimerHandle(armed[0]);
   expect(mark).toHaveBeenCalledTimes(1);
   expect(mark).toHaveBeenCalledWith('fired');
+});
+
+it('round-22: a resource reset while DETACHED (host unpaused) withdraws detached-resume and was-playing parks', async () => {
+  const p = page();
+  const { win, playing } = p;
+  const observer = p.mutationObservers[0];
+  const fireRecords = (records: unknown[]) => observer.cb(records as never);
+  // Leg 1 — post-thaw detached-resume park: played, host-paused,
+  // removed while paused (parked), thawed while detached (park kept,
+  // ghost not played), then a src reset while detached+unpaused.
+  // The reset must withdraw the park: reinsertion must NOT play the
+  // new resource the page never played.
+  await playing.play();
+  win.__truongpaper_set_paused(true);
+  expect(playing.paused).toBe(true);
+  playing.isConnected = false;
+  fireRecords([{ target: p.root, removedNodes: [playing], addedNodes: [] }]);
+  win.__truongpaper_set_paused(false);
+  expect(playing.paused).toBe(true); // thaw did not replay the ghost
+  playing.src = 'swapped-while-detached.mp4';
+  expect(playing.src).toBe('swapped-while-detached.mp4');
+  playing.isConnected = true;
+  fireRecords([{ target: p.root, addedNodes: [playing], removedNodes: [] }]);
+  expect(playing.paused).toBe(true); // NOT played after the reset
+  // Leg 2 — control: the same flow WITHOUT a reset replays on
+  // reinsertion (the park path itself is live).
+  await playing.play();
+  expect(playing.paused).toBe(false);
+  win.__truongpaper_set_paused(true);
+  playing.isConnected = false;
+  fireRecords([{ target: p.root, removedNodes: [playing], addedNodes: [] }]);
+  win.__truongpaper_set_paused(false);
+  expect(playing.paused).toBe(true);
+  playing.isConnected = true;
+  fireRecords([{ target: p.root, addedNodes: [playing], removedNodes: [] }]);
+  expect(playing.paused).toBe(false); // replayed: no reset intervened
+  // Leg 3 — unpaused was-playing park + load() reset while detached:
+  // removed while actually playing (parked was-playing, still
+  // sounding), then load() (native reset pauses it) while detached.
+  // Reinsertion must not play the reset resource.
+  playing.isConnected = false;
+  fireRecords([{ target: p.root, removedNodes: [playing], addedNodes: [] }]);
+  expect(playing.paused).toBe(false); // still sounding detached
+  playing.load();
+  expect(playing.paused).toBe(true); // native load reset
+  playing.isConnected = true;
+  fireRecords([{ target: p.root, addedNodes: [playing], removedNodes: [] }]);
+  expect(playing.paused).toBe(true); // NOT replayed after the reset
+});
+
+it('round-22: pause/volume/rate sweeps reach detached was-playing parks (park kept for resume)', async () => {
+  const p = page();
+  const { win } = p;
+  const observer = p.mutationObservers[0];
+  const fireRecords = (records: unknown[]) => observer.cb(records as never);
+  // A stray element outside the document query's fixture list, so
+  // only the activeMedia/detached-park sweeps can reach it.
+  const stray = new p.Media();
+  await stray.play();
+  expect(stray.paused).toBe(false);
+  stray.isConnected = false;
+  fireRecords([{ target: p.root, removedNodes: [stray], addedNodes: [] }]);
+  expect(stray.paused).toBe(false); // sounding while detached (parked)
+  // Volume while detached.
+  win.__truongpaper_set_volume(0.375);
+  expect(stray.outputLevel()).toBeCloseTo(0.375);
+  // Rate while detached.
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 });
+  expect(stray.playbackRate).toBe(2);
+  // Host pause while detached: silenced despite leaving activeMedia.
+  win.__truongpaper_set_paused(true);
+  expect(stray.paused).toBe(true);
+  // Thaw while still detached: no ghost replay...
+  win.__truongpaper_set_paused(false);
+  expect(stray.paused).toBe(true);
+  // ...but the park kept the intent: reinsertion resumes it, at the
+  // rate set while detached.
+  stray.isConnected = true;
+  fireRecords([{ target: p.root, addedNodes: [stray], removedNodes: [] }]);
+  expect(stray.paused).toBe(false);
+  expect(stray.playbackRate).toBe(2);
+});
+
+it('round-22: reattachDetachedMedia syncs playbackRate (host rate changed while detached-resume-parked)', async () => {
+  const p = page();
+  const { win } = p;
+  const observer = p.mutationObservers[0];
+  const fireRecords = (records: unknown[]) => observer.cb(records as never);
+  const m = new p.Media();
+  await m.play();
+  win.__truongpaper_set_paused(true);
+  expect(m.paused).toBe(true);
+  m.isConnected = false;
+  fireRecords([{ target: p.root, removedNodes: [m], addedNodes: [] }]);
+  // Rate + volume change while detached-resume-parked (not in the
+  // detached-playing sweeps): both stay stale until reinsertion.
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 });
+  win.__truongpaper_set_volume(0.5);
+  expect(m.playbackRate).toBe(1);
+  win.__truongpaper_set_paused(false);
+  expect(m.paused).toBe(true); // thaw did not replay the detached ghost
+  m.isConnected = true;
+  fireRecords([{ target: p.root, addedNodes: [m], removedNodes: [] }]);
+  expect(m.paused).toBe(false); // resumed on reinsertion
+  expect(m.playbackRate).toBe(2); // rate synced on reattach
+  expect(m.outputLevel()).toBeCloseTo(0.5); // volume synced (trackMedia)
+});
+
+it('round-22: setAttributeNS/removeAttributeNS src resets (media and <source>) discard the deferred play; unrelated NS attrs do not', async () => {
+  const p = page();
+  const { win, idle, playing } = p;
+  // Leg 1 — media setAttributeNS('src').
+  win.__truongpaper_set_paused(true);
+  await idle.play();
+  await playing.play();
+  idle.setAttributeNS(null, 'src', 'ns-replacement.mp4');
+  expect(idle.src).toBe('ns-replacement.mp4');
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(true); // NOT replayed
+  expect(playing.paused).toBe(false); // control replayed
+  // Leg 2 — media removeAttributeNS('src').
+  win.__truongpaper_set_paused(true);
+  await idle.play();
+  idle.removeAttributeNS(null, 'src');
+  expect(idle.src).toBe('');
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(true); // NOT replayed
+  // Leg 3 — <source> setAttributeNS('src') resets its parent media.
+  const source = new p.FakeSourceElement();
+  source.parentNode = idle;
+  win.__truongpaper_set_paused(true);
+  await idle.play();
+  await playing.play();
+  source.setAttributeNS(null, 'src', 'source-ns.mp4');
+  expect(source.src).toBe('source-ns.mp4');
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(true); // NOT replayed
+  expect(playing.paused).toBe(false); // control replayed
+  // Leg 4 — <source> removeAttributeNS('src').
+  win.__truongpaper_set_paused(true);
+  await idle.play();
+  source.removeAttributeNS(null, 'src');
+  expect(source.src).toBe('');
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(true); // NOT replayed
+  // Leg 5 — an unrelated NS attribute is NOT a resource reset.
+  win.__truongpaper_set_paused(true);
+  await idle.play();
+  idle.setAttributeNS(null, 'poster', 'poster.png');
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(false); // replayed
+  // Leg 6 — NodeNS forms: setAttributeNodeNS(src node) discards.
+  win.__truongpaper_set_paused(true);
+  await idle.play();
+  await playing.play();
+  idle.setAttributeNodeNS(null, { name: 'src', value: 'node-ns.mp4' });
+  expect(idle.src).toBe('node-ns.mp4');
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(true); // NOT replayed
+  expect(playing.paused).toBe(false); // control replayed
 });

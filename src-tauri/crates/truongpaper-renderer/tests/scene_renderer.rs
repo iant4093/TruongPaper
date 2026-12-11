@@ -223,6 +223,14 @@ fn round21_reflection_mirrors_translator_attributes_and_sampler_statements() {
     // A wrapped grouped sampler reflects its continuation declarator.
     let slots = reflect_texture_slots(&["uniform sampler2D g_Texture1,\n g_Texture2;\n"]);
     assert_eq!(slots, vec![1, 2]);
+    // (31) Wrapped grouped attributes locate like the translator
+    // assigns them (continuation declarator at the next location).
+    let attrs = vertex_attribute_locations("attribute vec4 a_P,\n a_T;\n");
+    let got: Vec<(u32, &str, &str)> = attrs
+        .iter()
+        .map(|a| (a.location, a.glsl_type.as_str(), a.name.as_str()))
+        .collect();
+    assert_eq!(got, [(0, "vec4", "a_P"), (1, "vec4", "a_T")]);
 }
 
 #[test]

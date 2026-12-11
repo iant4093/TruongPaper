@@ -10,6 +10,7 @@ vi.mock('@tauri-apps/api/core', () => ({
 }));
 
 import { PhotoSchemeColorControls, PhotosApiView } from '../src/components/views/PhotosApiView';
+import { normalizeHex } from '../src/components/ColorPicker';
 import { isWindowsPlatform } from '../src/components/WindowControls';
 import { useAppStore } from '../src/store/useAppStore';
 import type { AppSettings } from '../src/types/ipc';
@@ -162,6 +163,33 @@ describe('PhotoSchemeColorControls', () => {
     expect(onChange.mock.calls).toEqual([[{ photoSchemeColor: '#12AB34' }]]);
     await pick('Don’t change');
     expect(onChange).toHaveBeenLastCalledWith({ photoSchemeColor: '' });
+  });
+
+  it('rust-trim scheme parsing: NEL-padded hex is the stored custom color; FEFF-padded "auto" is Don\'t-change (normalizeHex unit + UI)', () => {
+    // Desired behavior (round-22 production fix): normalizeHex must
+    // trim with the RUST trim set (str::trim via rustTrim), not JS
+    // trim(). The sets differ on U+0085 (NEL: Rust yes, JS no) and
+    // U+FEFF (JS yes, Rust no) — the backend parse uses Rust trim, so
+    // a JS-trimmed normalizeHex diverges on exactly these paddings.
+    // Unit legs pin normalizeHex itself:
+    expect(normalizeHex('\u0085#1e90ff')).toBe('#1E90FF'); // NEL padding trimmed (Rust)
+    expect(normalizeHex('#1e90ff\u0085')).toBe('#1E90FF');
+    expect(normalizeHex('\uFEFF#1e90ff')).toBeNull(); // FEFF NOT trimmed (Rust) → not hex
+    expect(normalizeHex('#1e90ff\uFEFF')).toBeNull();
+    // UI legs through the controls:
+    const onChange = vi.fn();
+    const { rerender } = render(<PhotoSchemeColorControls settings={settings({ photoSchemeColor: '\u0085#1e90ff' })} onChange={onChange} />);
+    // \u0085#hex picks the CUSTOM stored color — and the picker value is
+    // THE stored color (#1E90FF), not the #0078D4 fallback a null
+    // normalizeHex would seed.
+    expect(screen.getByRole('combobox', { name: 'Windows color for photos' }).textContent).toContain('Custom color');
+    expect(screen.getByRole('button', { name: /^Color(:|$)/ }).textContent).toContain('#1E90FF');
+    expect((screen.getByRole('button', { name: /^Color(:|$)/ }).querySelector('.color-picker-swatch') as HTMLElement).style.backgroundColor).toBe('rgb(30, 144, 255)');
+    // \uFEFFauto: FEFF is not Rust trim, so this is NOT 'auto' — it
+    // reads as Don't-change, with no color picker.
+    rerender(<PhotoSchemeColorControls settings={settings({ photoSchemeColor: '\uFEFFauto' })} onChange={onChange} />);
+    expect(screen.getByRole('combobox', { name: 'Windows color for photos' }).textContent).toContain('Don’t change');
+    expect(screen.queryByRole('button', { name: /^Color(:|$)/ })).toBeNull();
   });
 
   it('settings=null renders a disabled Loading placeholder (never poses as "Don’t change")', () => {

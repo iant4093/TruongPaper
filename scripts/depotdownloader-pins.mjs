@@ -147,10 +147,41 @@ export function isHostProcTranslatedArm64() {
 }
 
 /**
+ * True when this Windows process runs NATIVELY on ARM64. Detection uses the
+ * runtime environment, not the toolchain: under x64 emulation on Windows
+ * ARM64, both Node (`process.arch`) and rustc (`host:`) report x86_64 —
+ * the rustc triple names the TOOLCHAIN arch, not the OS/kernel arch — so
+ * neither candidate proves the host cannot exec an arm64 sidecar. The
+ * native-arch env vars do: `PROCESSOR_ARCHITECTURE=ARM64` is the
+ * architecture of the OS/process WITHOUT emulation (an emulated x64
+ * process gets `x64` there), and `PROCESSOR_ARCHITEW6432` (present only
+ * for a 32-bit process under WOW64) reads `ARM64` for a 32-bit process on
+ * ARM64 Windows; `PROCESSOR_IDENTIFIER` names the (emulated) CPU in
+ * fallback. Native ARM64 means the kernel execs the arm64 sidecar (x64
+ * emulation is the reverse direction), so the host counts as arm64.
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {boolean}
+ */
+export function isHostNativeArm64Windows(env = process.env) {
+  if (process.platform !== 'win32') return false;
+  const arch = env.PROCESSOR_ARCHITECTURE?.trim().toUpperCase();
+  if (arch === 'ARM64') return true;
+  // A WOW64-emulated process reports PROCESSOR_ARCHITECTURE=x86 with the
+  // NATIVE arch in PROCESSOR_ARCHITEW6432 ('ARM64' on ARM64 Windows).
+  if (env.PROCESSOR_ARCHITEW6432?.trim().toUpperCase() === 'ARM64') return true;
+  // Identifier is a last resort (it names the emulated CPU under x64 emulation).
+  return /ARM/i.test(env.PROCESSOR_IDENTIFIER ?? '');
+}
+
+/**
  * Host triple used for cross-arch sidecar checks: any arm64 indication wins,
  * and a Rosetta-translated process (both Node and rustc reporting x86_64 on
  * arm64 hardware) counts as an arm64-capable host — the kernel execs the
  * sidecar, and verify-depotdownloader's mandatory spawn stays authoritative.
+ * The Windows-ARM64 analogue: an x64-emulated Node/rustc on a native ARM64
+ * host reports x86_64 too, so the native-arch env probe above counts the
+ * host as arm64 instead of falsely rejecting aarch64-pc-windows-msvc
+ * targets an emulated toolchain would otherwise condemn.
  * @returns {string | null}
  */
 export function effectiveHostTargetTriple() {
@@ -158,6 +189,7 @@ export function effectiveHostTargetTriple() {
   const arm64 = candidates.find((h) => archForTargetTriple(h) === 'arm64');
   if (arm64) return arm64;
   if (process.platform === 'darwin' && isHostProcTranslatedArm64()) return 'aarch64-apple-darwin';
+  if (isHostNativeArm64Windows()) return 'aarch64-pc-windows-msvc';
   return hostTargetTriple(process.platform, process.arch) ?? hostTargetTriple();
 }
 

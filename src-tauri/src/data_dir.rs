@@ -257,6 +257,90 @@ fn same_dir_suffix(a: &str, b: &str) -> bool {
     eq_ignore_case_unicode(&lexical_normalize_dir(a), &lexical_normalize_dir(b))
 }
 
+/// Canonicalizes the longest existing ancestor of `path` and appends the
+/// remaining tail with `.`/`..` resolved lexically (mirrors the library's
+/// `canonical_or_lexical`, which the deleting-set key uses): answers for a
+/// folder that no longer exists (its parent still does), and resolves a
+/// junction/symlink component of a *stored* path to the physical form the
+/// deleting-set/marker readers canonicalize to.
+fn canonical_or_lexical_path(path: &Path) -> PathBuf {
+    let mut existing = path.to_path_buf();
+    loop {
+        if let Ok(canon) = existing.canonicalize() {
+            let mut out = canon;
+            if let Ok(rest) = path.strip_prefix(&existing) {
+                for component in rest.components() {
+                    match component {
+                        std::path::Component::CurDir => {}
+                        std::path::Component::ParentDir => {
+                            out.pop();
+                        }
+                        other => out.push(other.as_os_str()),
+                    }
+                }
+            }
+            return out;
+        }
+        match existing.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => existing = parent.to_path_buf(),
+            _ => break,
+        }
+    }
+    // No existing ancestor at all (relative path in a missing directory): lexical only.
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// The canonical-or-lexical form of `path` as a plain (verbatim-stripped,
+/// trailing-separator-trimmed) string, for prefix matching against
+/// canonicalized roots.
+fn canonical_dir_string(path: &Path) -> String {
+    let raw = canonical_or_lexical_path(path)
+        .to_string_lossy()
+        .into_owned();
+    let stripped = strip_verbatim_prefix(&raw);
+    let trimmed = stripped.trim_end_matches(['\\', '/']);
+    if trimmed.is_empty() {
+        stripped
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// `value` with a leading `old` root prefix replaced by `new`, trying every
+/// supplied/canonicalized spelling of the old root — and the canonical form
+/// of `value` itself: stored paths under a junction/physical spelling of
+/// the old root (the form the deleting-set key canonicalizes to) never
+/// prefix-match the supplied spelling alone. Returns `value` untouched
+/// when nothing matches.
+fn rewrite_dir_prefix(value: &str, olds: &[String], new: &str) -> String {
+    for old in olds {
+        let rewritten = path_with_new_prefix(value, old, new);
+        if rewritten != value {
+            return rewritten;
+        }
+    }
+    let canonical_value = canonical_dir_string(Path::new(value));
+    if canonical_value != value {
+        for old in olds {
+            let rewritten = path_with_new_prefix(&canonical_value, old, new);
+            if rewritten != canonical_value {
+                return rewritten;
+            }
+        }
+    }
+    value.to_string()
+}
+
 /// The final value when `candidate` (the value being renamed, or an
 /// already-merged accumulation) merges with an existing new-root value:
 /// truthiness for live-row markers, max for completed-delete generations,
@@ -1041,6 +1125,30 @@ pub fn rewrite_moved_paths(
     // the coverage check below proves no old-prefix rows remain).
     let old = strip_verbatim_prefix(old_dir.to_string_lossy().trim_end_matches(['\\', '/']));
     let new = strip_verbatim_prefix(new_dir.to_string_lossy().trim_end_matches(['\\', '/']));
+    // Canonicalized spellings of both roots alongside the supplied ones:
+    // stored paths/marker suffixes under a junction/physical spelling of a
+    // root (what `deleting_dir_key` canonicalizes readers' keys to) never
+    // prefix-match the supplied spelling alone, in either the rewrite or
+    // the coverage check below — which used the same supplied-spelling
+    // predicate, so it cleared the migration marker while completed-delete
+    // generation markers stayed stranded under the old physical root
+    // (readers then saw generation 0 for the moved folder).
+    let old_variants: Vec<String> = {
+        let mut variants = vec![old.clone()];
+        let canon = canonical_dir_string(old_dir);
+        if !canon.is_empty() && !variants.contains(&canon) {
+            variants.push(canon);
+        }
+        variants
+    };
+    let new_variants: Vec<String> = {
+        let mut variants = vec![new.clone()];
+        let canon = canonical_dir_string(new_dir);
+        if !canon.is_empty() && !variants.contains(&canon) {
+            variants.push(canon);
+        }
+        variants
+    };
     // Leftover check BEFORE committing any path: when the leftover move
     // rolled back (entries back in the old folder), rewriting the pending
     // deletes / stored paths to the new root now would point them at
@@ -1086,7 +1194,7 @@ pub fn rewrite_moved_paths(
             if let Ok(dirs) = serde_json::from_str::<Vec<String>>(&raw) {
                 let rewritten: Vec<String> = dirs
                     .iter()
-                    .map(|dir| path_with_new_prefix(dir, &old, &new))
+                    .map(|dir| rewrite_dir_prefix(dir, &old_variants, &new))
                     .collect();
                 if rewritten != dirs {
                     tx.execute(
@@ -1158,14 +1266,15 @@ pub fn rewrite_moved_paths(
                 let Some((_, suffix)) = marker_key_suffix(&key, marker) else {
                     continue;
                 };
-                let mut new_suffix = path_with_new_prefix(suffix, &old, &new);
+                let mut new_suffix = rewrite_dir_prefix(suffix, &old_variants, &new);
                 let mut under_moved_root = new_suffix != suffix;
                 if !under_moved_root {
                     // Already under the new root (or an unrelated dir):
                     // canonicalize the prefix spelling when it is under the
-                    // new root, so a verbatim/case variant of the new root
-                    // becomes the readers' plain spelling.
-                    new_suffix = path_with_new_prefix(suffix, &new, &new);
+                    // new root (supplied or canonicalized spelling), so a
+                    // verbatim/case/physical variant of the new root becomes
+                    // the readers' plain spelling.
+                    new_suffix = rewrite_dir_prefix(suffix, &new_variants, &new);
                     under_moved_root = new_suffix != suffix;
                 }
                 if under_moved_root {
@@ -1211,22 +1320,39 @@ pub fn rewrite_moved_paths(
                 existing_rows.dedup();
                 // Both spellings exist: merge instead of dropping the
                 // old-spelling value outright (see `merged_marker_value`).
-                // The canonical-head row (`new_key`, the spelling readers
-                // actually look up) merges last so its value wins for owner
-                // tokens (`merged_marker_value` prefers the existing value);
-                // the order is irrelevant for the truthiness/max merges.
-                existing_rows.sort_by(|a, b| {
-                    let a_canonical = a.0 == new_key;
-                    let b_canonical = b.0 == new_key;
-                    // Canonical *last*: `merged_marker_value` prefers the
-                    // existing value it is handed, so the row merged last
-                    // wins for owner tokens. The canonical-head row is the
-                    // authoritative spelling readers look up.
-                    a_canonical.cmp(&b_canonical).then_with(|| a.cmp(b))
-                });
-                let mut final_value = value_json.clone();
-                for (_, existing_json) in &existing_rows {
-                    final_value = merged_marker_value(marker, &final_value, existing_json);
+                // Precedence is by *head*, applied lowest-first so the
+                // highest wins for owner tokens (`merged_marker_value`
+                // prefers the value it is handed as `existing`): the exact
+                // canonical key (`new_key`, the spelling readers actually
+                // look up) outranks a canonical-head row whose suffix is a
+                // verbatim/case-variant spelling of the new root, which in
+                // turn outranks legacy-head rows. The candidate row being
+                // renamed ranks by its own head too — ranking only the
+                // *existing* rows made the result order-dependent: a
+                // canonical-head candidate merged as the seed value lost
+                // to any legacy-head existing row (`existing wins`), leaving
+                // a stale token at the canonical key that readers (and the
+                // owning delete's token check) actually use. The order is
+                // irrelevant for the truthiness/max merges.
+                let canonical_prefix = format!("{marker}:");
+                let head_rank = |k: &str| {
+                    if k == new_key {
+                        0
+                    } else if k.starts_with(&canonical_prefix) {
+                        1
+                    } else {
+                        2
+                    }
+                };
+                let mut merge_order: Vec<(u8, String, String)> = existing_rows
+                    .iter()
+                    .map(|(k, v)| (head_rank(k), k.clone(), v.clone()))
+                    .collect();
+                merge_order.push((head_rank(&key), key.clone(), value_json.clone()));
+                merge_order.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                let mut final_value = merge_order[0].2.clone();
+                for (_, _, merged_json) in &merge_order[1..] {
+                    final_value = merged_marker_value(marker, &final_value, merged_json);
                 }
                 tx.execute(
                     "INSERT OR REPLACE INTO settings (key, value_json) VALUES (?1, ?2)",
@@ -1274,10 +1400,10 @@ pub fn rewrite_moved_paths(
         for (rowid, install_dir, preview_path) in rows {
             let new_install = install_dir
                 .as_deref()
-                .map(|v| path_with_new_prefix(v, &old, &new));
+                .map(|v| rewrite_dir_prefix(v, &old_variants, &new));
             let new_preview = preview_path
                 .as_deref()
-                .map(|v| path_with_new_prefix(v, &old, &new));
+                .map(|v| rewrite_dir_prefix(v, &old_variants, &new));
             if new_install != install_dir || new_preview != preview_path {
                 tx.execute(
                     "UPDATE wallpaper_configs SET install_dir = ?1, preview_path = ?2 WHERE rowid = ?3",
@@ -1312,7 +1438,9 @@ pub fn rewrite_moved_paths(
     }
     // Coverage check: only clear the marker when the rewrite actually covered
     // every stored path still pointing at the old folder (verbatim-normalized,
-    // Unicode case-insensitive like the rewrite itself).
+    // Unicode case-insensitive, and canonicalized-root aware like the rewrite
+    // itself — the same predicate, so a physical-spelling remainder keeps
+    // the marker instead of being invisible to both).
     let mut remaining = 0usize;
     if has_wallpaper_table {
         let mut stmt = conn.prepare("SELECT install_dir, preview_path FROM wallpaper_configs")?;
@@ -1325,7 +1453,7 @@ pub fn rewrite_moved_paths(
         for row in mapped {
             let (install_dir, preview_path) = row?;
             for value in [install_dir, preview_path].into_iter().flatten() {
-                if path_with_new_prefix(&value, &old, &new) != value {
+                if rewrite_dir_prefix(&value, &old_variants, &new) != value {
                     remaining += 1;
                 }
             }
@@ -1344,7 +1472,7 @@ pub fn rewrite_moved_paths(
             if let Ok(dirs) = serde_json::from_str::<Vec<String>>(&raw) {
                 remaining += dirs
                     .iter()
-                    .filter(|dir| path_with_new_prefix(dir, &old, &new) != dir.as_str())
+                    .filter(|dir| rewrite_dir_prefix(dir, &old_variants, &new) != dir.as_str())
                     .count();
             }
         }
@@ -1363,7 +1491,7 @@ pub fn rewrite_moved_paths(
             for row in mapped {
                 let key = row?;
                 if let Some((_, suffix)) = marker_key_suffix(&key, marker) {
-                    if path_with_new_prefix(suffix, &old, &new) != suffix {
+                    if rewrite_dir_prefix(suffix, &old_variants, &new) != suffix {
                         remaining += 1;
                     }
                 }
@@ -1750,6 +1878,109 @@ mod tests {
             )
             .unwrap();
         assert_eq!(remaining, 1, "all spellings merge into the canonical key");
+    }
+
+    #[test]
+    fn canonical_head_variant_suffix_wins_owner_token_merge() {
+        // The canonical-head row's suffix is a verbatim spelling of the new
+        // root, so its key is NOT the exact canonical key readers look up.
+        // Ranking only exact-key rows made the merge order-dependent: when
+        // the canonical-head row was the candidate being renamed, a
+        // legacy-head existing row won the token (`existing wins`), leaving
+        // the stale token at the canonical key the owning delete checks.
+        // Canonical-head precedence must hold regardless of order.
+        let conn = crate::state::test_db();
+        let old = r"C:\Users\me\AppData\Roaming\app";
+        let new = r"C:\Users\me\AppData\Local\app";
+        let dir_suffix = |root: &str| format!(r"{root}\wallpapers\w");
+        let token = |value: &str| serde_json::json!(value).to_string();
+        let rows: Vec<(String, String)> = vec![
+            (
+                format!(r"pending_delete_owner:\\?\{}", dir_suffix(new)),
+                token("authoritative-token"),
+            ),
+            (
+                format!("other:pending_delete_owner:{}", dir_suffix(new)),
+                token("stale-token"),
+            ),
+        ];
+        for (key, value) in &rows {
+            conn.execute(
+                "INSERT INTO settings (key, value_json) VALUES (?1, ?2)",
+                params![key, value],
+            )
+            .unwrap();
+        }
+        rewrite_moved_paths(&conn, Path::new(old), Path::new(new)).unwrap();
+        let canonical_key = format!("pending_delete_owner:{}", dir_suffix(new));
+        let merged: String = conn
+            .query_row(
+                "SELECT value_json FROM settings WHERE key = ?1",
+                [&canonical_key],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<String>(&merged).unwrap(),
+            "authoritative-token",
+            "the canonical-head row must win the owner token regardless of merge order"
+        );
+        let remaining: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM settings WHERE key LIKE '%pending_delete_owner%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 1, "all spellings merge into the canonical key");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rewrite_matches_physical_suffix_under_symlinked_old_root() {
+        // Stored marker suffixes under the *physical* old root (the form
+        // the deleting-set key canonicalizes to) must rewrite when the
+        // supplied old root is a symlink to it — supplied-spelling matching
+        // alone missed them in both the rewrite and the coverage check, so
+        // the marker cleared with the generation stranded at generation 0.
+        let conn = crate::state::test_db();
+        let root = temp("physical-suffix");
+        let real_old = root.join("real-old");
+        let link_old = root.join("link-old");
+        let new_dir = root.join("new");
+        std::fs::create_dir_all(&real_old).unwrap();
+        std::fs::create_dir_all(&new_dir).unwrap();
+        std::os::unix::fs::symlink(&real_old, &link_old).unwrap();
+        let suffix = format!("{}/wallpapers/w", real_old.display());
+        conn.execute(
+            "INSERT INTO settings (key, value_json) VALUES (?1, '5')",
+            params![format!("completed_delete_gen:{suffix}")],
+        )
+        .unwrap();
+        rewrite_moved_paths(&conn, &link_old, &new_dir).unwrap();
+        // Exactly one marker survives, now under the new root (the rename
+        // lexical-normalizes separators, so compare separator-agnostically).
+        let mut stmt = conn
+            .prepare("SELECT key, value_json FROM settings WHERE key LIKE '%completed_delete_gen%'")
+            .unwrap();
+        let rows: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            rows.len(),
+            1,
+            "the marker must not be stranded under the old root"
+        );
+        let (key, value) = &rows[0];
+        let normalized = key.replace('\\', "/");
+        assert!(
+            normalized.ends_with("/new/wallpapers/w"),
+            "physical-suffix generation must move to the new root, got {key:?}"
+        );
+        assert_eq!(value, "5");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

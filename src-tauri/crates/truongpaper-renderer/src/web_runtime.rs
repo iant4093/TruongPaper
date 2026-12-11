@@ -138,6 +138,15 @@ fn fold_supplement_char(c: char) -> Option<char> {
     if matches!(cp, 0x2025 | 0x2026 | 0xFE19 | 0xFE30 | 0x22EF) {
         return Some('.');
     }
+    // Low-line skeletons the shared table's callers fold explicitly:
+    // the modifier letter low macron (U+02CD) and undertie (U+203F)
+    // are underscore-shaped spacing forms, so `__video‿host__.html`
+    // must claim the reserved page exactly like the FE4D spelling.
+    // (Kept here as well as in the shared `fold_case` table so the
+    // supplement and the delegate agree.)
+    if matches!(cp, 0x02CD | 0x203F) {
+        return Some('_');
+    }
     // Letterlike symbols (the BMP counterparts the math blocks leave
     // unassigned, plus estimated/script forms).
     match cp {

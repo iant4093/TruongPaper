@@ -221,6 +221,67 @@ pub fn is_mp4_container(bytes: &[u8]) -> bool {
     bytes.len() >= 8 && &bytes[4..8] == b"ftyp"
 }
 
+/// Prefixes `_` when `name`'s stem before the first dot is a reserved DOS
+/// device (`CON`, `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`, `COM1`–`COM9`,
+/// `LPT1`–`LPT9`, any case, with leading DOS junk trimmed like the VFS
+/// stem check): a cache file named `con.txt-<hash>.mp4` routes to the CON
+/// device on Windows regardless of the trailing extension, so the
+/// `create_new`/rename in extraction would fail and the layer be skipped.
+/// The underscore keeps the name readable and hash-disambiguated.
+fn prefix_dos_device_stem(name: &str) -> String {
+    let stem_src = name.trim_start_matches(|c: char| matches!(c, ' ' | '\t' | '.' | ','));
+    let stem = stem_src.split('.').next().unwrap_or(stem_src);
+    // Fold super/subscript digits and fullwidth ASCII to ASCII first,
+    // mirroring the VFS DOS-stem folds (`COM¹`, `ＣＯＭ１` name the device
+    // to those layers), then compare case-insensitively.
+    let stem_upper: String = stem
+        .trim_matches(|c: char| matches!(c, ' ' | '\t' | '.' | ','))
+        .chars()
+        .map(|c| match c {
+            '\u{2070}' | '\u{2080}' => '0',
+            '\u{00B9}' | '\u{2081}' => '1',
+            '\u{00B2}' | '\u{2082}' => '2',
+            '\u{00B3}' | '\u{2083}' => '3',
+            '\u{2074}'..='\u{2079}' => char::from_digit(c as u32 - 0x2070, 10).unwrap_or(c),
+            '\u{2084}'..='\u{2089}' => char::from_digit(c as u32 - 0x2080, 10).unwrap_or(c),
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+            c => c,
+        })
+        .collect::<String>()
+        .to_ascii_uppercase();
+    if matches!(
+        stem_upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "CONIN$"
+            | "CONOUT$"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    ) {
+        format!("_{name}")
+    } else {
+        name.to_string()
+    }
+}
+
 /// `<wallpaper_dir>/.cache/<sanitized name>-<path hash>.mp4` for a `.tex` virtual path
 /// such as `materials/videos/clip.tex` (-> `materials_videos_clip-<hash>.mp4`).
 ///
@@ -275,6 +336,9 @@ pub fn embedded_mp4_cache_path(wallpaper_dir: &Path, tex_virtual_path: &str) -> 
     } else {
         name
     };
+    // DOS-device guard on the final cache filename's stem (after
+    // truncation, so the guard sees exactly what is written).
+    let name = prefix_dos_device_stem(&name);
     Some(
         wallpaper_dir
             .join(".cache")
@@ -352,10 +416,14 @@ pub fn extract_embedded_tex_mp4(
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64 ^ ((d.as_secs()) << 32))
             .unwrap_or(0);
-        let stem = path
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        // Same DOS-device guard as the cache filename itself, in case a
+        // caller ever hands this extractor a path built elsewhere.
+        let stem = prefix_dos_device_stem(
+            &path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        );
         path.with_file_name(format!(
             "{stem}.mp4.part-{}-{n}-{:x}",
             std::process::id(),

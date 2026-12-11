@@ -178,8 +178,13 @@ describe('createMockBackend (browser preview)', () => {
     // out-of-bounds number DOES surface Invalid monitor id (body validates
     // the id before the bounds check) in both.
     for (const blank of [...blankIds, 'x'.repeat(257), 'é'.repeat(129)]) {
+      // Pin the MOCK's current error identity explicitly: the mock validates
+      // the id before the volume TYPE, so blank+non-number surfaces
+      // 'Invalid monitor id' here — DIVERGING from Rust (serde-first: the
+      // volume type error would surface). This pins current mock behavior;
+      // fixing the divergence belongs to the mock/store owner, not here.
       expect(() => backend.handle('monitor_set_volume', { monitorId: blank, volume: 'loud' }), JSON.stringify(blank).slice(0, 24))
-        .toThrow();
+        .toThrow(/^Invalid monitor id$/);
       expect(() => backend.handle('monitor_set_volume', { monitorId: blank, volume: 99 }), JSON.stringify(blank).slice(0, 24))
         .toThrow(/^Invalid monitor id$/);
     }
@@ -2391,7 +2396,9 @@ describe('createMockBackend (browser preview)', () => {
     }
     // Setup precondition: the floor must fall strictly inside the candidate
     // list, or this test would pin single/no-candidate eviction again.
-    expect(expectedEvicted.length).toBeGreaterThanOrEqual(1);
+    // Multi-candidate pin: the excess is sized to cover candidate 0 plus
+    // half of candidate 1, so at least TWO candidates must evict.
+    expect(expectedEvicted.length).toBeGreaterThanOrEqual(2);
     expect(expectedEvicted.length).toBeLessThan(candidates.length);
     const expectedRetained = candidates.filter((id) => !expectedEvicted.includes(id));
     backend.handle('photo_set_cache_limit', { maxBytes: limitBytes });
@@ -2514,8 +2521,9 @@ describe('createMockBackend (browser preview)', () => {
     const events: string[] = [];
     // Capture (don't run) the background-refill step so its orientation/
     // top counts can be asserted: rotate picks the head of the filtered
-    // queue, dropping it to the <=2 refill threshold and scheduling ONE
-    // unoriented refill pass.
+    // queue, dropping that orientation to the <=2 refill threshold and
+    // scheduling ONE per-orientation refill pass, which tops EACH
+    // present orientation up separately (asserted below).
     const queued: Array<() => void> = [];
     const backend = createMockBackend((e) => events.push(e), (fn) => { queued.push(fn); });
     const status = () => backend.handle('photo_get_status') as {
@@ -2815,6 +2823,10 @@ describe('createMockBackend (browser preview)', () => {
     // previously-shown photos with downloadsToday UNMOVED.
     const shown = backend.handle('photo_rotate_next', { monitorId: 'DISPLAY-1' }) as { id: string };
     expect(shownOrder).toContain(shown.id);
+    // The exhausted rotation really ROTATED: the drawn photo is not the
+    // one that was on screen before it (shownOrder's last entry) — a
+    // silent re-show of the current photo would pass the contains check.
+    expect(shown.id).not.toBe(shownOrder[shownOrder.length - 1]);
     expect(status().currentPhotoByMonitor['DISPLAY-1']!.id).toBe(shown.id);
     expect(status().downloadsToday).toBe(downloadsAtExhaustion);
     // The auto-reset dropped the pre-reset shown history (on-screen
@@ -2843,6 +2855,11 @@ describe('createMockBackend (browser preview)', () => {
         shownOrder.push(shown.id);
       } catch { break; }
     }
+    // Drain precondition: at least three distinct shown photos were
+    // retired into the pool (initial + >=2 rotations), so the emptying
+    // loop below really had a multi-photo pool to clear — a drain that
+    // stopped at the first rotation would pass vacuously.
+    expect(shownOrder.length).toBeGreaterThanOrEqual(3);
     // Empty every fallback source: blacklist whatever remains queued and
     // every pooled (previously-shown) photo, unfavorite all favorites.
     for (const p of [...status().unusedQueue]) {

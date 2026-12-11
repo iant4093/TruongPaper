@@ -143,7 +143,18 @@ const GlobalShortcuts: React.FC<{ nextHotkey: string; pauseHotkey: string; disab
     shortcutBusyRenderRef,
     (target) => target instanceof Node && [nextInputRef.current, pauseInputRef.current, saveShortcutsBtnRef.current]
       .some((el) => !!el && el.contains(target)),
-    () => { shortcutFocusKindRef.current = null; shortcutDeferredRef.current = null; },
+    () => {
+      // The heading park is OUR programmatic focus landing while the
+      // parent keeps everything disabled: its own focusin (and the scroll
+      // it induces) must not self-cancel the deferred record, or the
+      // re-enable below finds no deferred kind and strands focus on the
+      // heading. The deferred record survives while the heading still
+      // holds focus; a real move elsewhere (activeElement changes first)
+      // still cancels through here.
+      const deferred = shortcutDeferredRef.current;
+      if (deferred && deferred.heading && document.activeElement === deferred.heading) return;
+      shortcutFocusKindRef.current = null; shortcutDeferredRef.current = null;
+    },
   );
   useEffect(() => {
     const wasSaving = prevShortcutSavingRef.current;
@@ -470,8 +481,13 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
   const focusSettingsHeading = () => document.querySelector<HTMLElement>('.view-content h2[tabindex="-1"]')?.focus();
   useBusyAwayCancels(
     backupBusyRenderRef,
-    (target) => target instanceof Node && [exportBtnRef.current, importBtnRef.current, downloadMissingBtnRef.current]
-      .some((el) => !!el && el.contains(target)),
+    // Focus/pointer inside the restore CONFIRM modal is part of the import
+    // flow, not an away move: clearing the kind there left the settle
+    // (:478 effect below) with nothing to refocus — the modal closes back
+    // to the still-disabled import button, which cannot re-record it.
+    (target) => target instanceof Node && ([exportBtnRef.current, importBtnRef.current, downloadMissingBtnRef.current]
+      .some((el) => !!el && el.contains(target))
+      || !!(target instanceof Element && target.closest?.('[aria-modal="true"], .modal-backdrop, .confirm-dialog'))),
     () => { backupFocusKindRef.current = null; },
   );
   const prevBusyActionRef = useRef(busyAction);

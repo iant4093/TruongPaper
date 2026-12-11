@@ -51,6 +51,19 @@ const HARD_MAX_TOASTS = MAX_TOASTS * 3;
  *  pre-existing token/settled record for its freshly allocated id before
  *  installing its own. */
 const settledConfirmTokens = new Set<object>();
+/** Tokens whose publishing `ask()` is still in flight (`publishAskConfirm`
+ *  pins its token until it returns). The reset subscription must NOT prune a
+ *  pinned settled token (or its id registration): a subscriber answering
+ *  sync during the publish notification settles the token and removes the
+ *  entry in a nested set, and a LATER listener in that same outer
+ *  notification pushing a toast produces an intervening notification where
+ *  the token is in neither `prev` nor the present state — the plain
+ *  prev-or-present retention would prune the tombstone before the publish's
+ *  post-publish settled-check runs, and the ask would republish as a phantom
+ *  prompt. Pinning until the publish completes closes that window; the pin
+ *  is released in `publishAskConfirm`'s wrapper `finally`, after which the
+ *  next notification prunes normally. */
+const pinnedConfirmTokens = new Set<object>();
 /** Raw promise resolvers keyed by the per-ask token (see above), captured at
  *  `ask()` creation. Settling goes ONLY through this map (never through a
  *  foreign entry's `resolve`), so a mutated published/cloned entry cannot
@@ -376,7 +389,7 @@ export const useFeedback = create<FeedbackState>((set, get) => {
    *  latest state, with a version check around the probe compute and a
    *  still-present verify after publishing, so a reentrant change during
    *  computation is recomputed rather than overwritten by a stale queue. */
-  const publishAskConfirm = (entry: ConfirmRequest, entryId: number, token: object): void => {
+  const publishAskConfirmInner = (entry: ConfirmRequest, entryId: number, token: object): void => {
     // Duplicate/presence checks are TOKEN-IDENTITY based, never bare-id based:
     // a foreign entry that happens to carry this ask's id must not block (or
     // impersonate) this ask's publication. Identity is the entry object
@@ -468,6 +481,20 @@ export const useFeedback = create<FeedbackState>((set, get) => {
     }
   };
 
+  /** Pin-aware wrapper: the token stays retention-pinned for the whole
+   *  publish (see `pinnedConfirmTokens`), so an intervening notification
+   *  (a later listener's unrelated set during the publish notification)
+   *  cannot prune the settled tombstone before the publish's own
+   *  settled-check observes it. */
+  const publishAskConfirm = (entry: ConfirmRequest, entryId: number, token: object): void => {
+    pinnedConfirmTokens.add(token);
+    try {
+      publishAskConfirmInner(entry, entryId, token);
+    } finally {
+      pinnedConfirmTokens.delete(token);
+    }
+  };
+
   return {
   toasts: [],
   confirm: null,
@@ -476,60 +503,41 @@ export const useFeedback = create<FeedbackState>((set, get) => {
     // Build the entry OUTSIDE the set: a throwing getter on the input (message/tone/
     // undo) aborts here and nothing is stored — the caller then gets no id (0)
     // instead of a phantom id for a toast that never landed.
-    let entry: Toast;
-    let id: number;
+    let snapshot: Omit<Toast, 'id' | 'tone'> & { tone?: ToastTone };
+    let tone: ToastTone;
     try {
       if (!toast || typeof toast !== 'object') return 0;
       // Single-read snapshot: the spread reads each input getter ONCE into a
       // plain copy; the tone fallback then reads the COPY's data property —
       // a per-read-varying `tone` getter can never pair one read's value
       // with another read's decision.
-      const snapshot = { ...toast };
+      snapshot = { ...toast };
       // Validate the UI-required types on the snapshot (like
       // `safeToastWithId`/`snapshotToast`): a malformed message/tone/undo
       // would land a toast the UI discards while the caller got its id.
-      const tone = snapshot.tone ?? 'info';
+      tone = snapshot.tone ?? 'info';
       if (typeof snapshot.message !== 'string') return 0;
       if (tone !== 'info' && tone !== 'success' && tone !== 'error') return 0;
       if (snapshot.undo !== undefined && typeof snapshot.undo !== 'function') return 0;
-      // Allocate an id no existing toast currently occupies (a seeded toast
-      // at `nextId` must not duplicate — dismiss would remove both), with a
-      // `confirmStateVersion` recheck/retry after the occupied snapshot: a
-      // reentrant getter seeding a toast during that snapshot bumps the
-      // version, and the retry picks the seeded id up instead of missing it.
-      const occupiedIds = new Set<number>();
-      let snapshotStable = false;
-      try {
-        for (let attempt = 0; attempt < 10; attempt += 1) {
-          occupiedIds.clear();
-          const versionAtAlloc = confirmStateVersion;
-          const currentState = get();
-          for (const candidate of safeArraySnapshot(safeToastsOf(currentState))) {
-            const occupiedId = safeEntryId(candidate);
-            if (occupiedId !== null) occupiedIds.add(occupiedId);
-          }
-          if (confirmStateVersion === versionAtAlloc) { snapshotStable = true; break; }
-        }
-      } catch { snapshotStable = false; /* never allocate from a snapshot that could not be read */ }
-      // Retries exhausted on an unstable snapshot (a reentrant getter kept
-      // seeding entries mid-read): the occupied set is STALE and may miss the
-      // very id a seeded entry occupies — allocating the next counter could
-      // duplicate it (dismiss would then remove both). Fail the allocation
-      // safely: publish nothing and report no toast landed (0), exactly like
-      // the malformed-input bail above, instead of proceeding on stale state.
-      if (!snapshotStable) return 0;
-      while (occupiedIds.has(nextId)) nextId += 1;
-      id = nextId++;
-      entry = { ...snapshot, tone, id };
+      // NOTE: no id is allocated here. Allocation happens INSIDE each
+      // publish attempt (below), validated against the occupied set of the
+      // very state snapshot being published — an id allocated up front goes
+      // stale the moment a reentrant getter seeds a toast at that id during
+      // the updater reads, and the retry must revalidate, never reuse it.
     } catch { return 0; }
     // Guarded: a throwing subscriber must not reject the push (state was applied
     // before notification). Foreign null/throwing entries already in the list are
     // filtered per entry so the eviction scan never dereferences one.
-    const entryLanded = (): boolean => {
+    // Landed-check by ENTRY IDENTITY (object reference), never bare id: an
+    // aborted attempt (`{}`) whose id a reentrant getter seeded during the
+    // updater reads would otherwise read as "landed" and return that seeded
+    // toast's id for a toast this push never published (dismiss would then
+    // remove the seeded toast instead). Only OUR entry object counts.
+    const entryLanded = (attemptEntry: Toast): boolean => {
       const landed = safeGetState();
       if (!landed) return false;
       for (const candidate of safeArraySnapshot(safeToastsOf(landed))) {
-        if (safeEntryId(candidate) === id) return true;
+        if (candidate === attemptEntry) return true;
       }
       return false;
     };
@@ -539,15 +547,24 @@ export const useFeedback = create<FeedbackState>((set, get) => {
     // pre-nested snapshot would overwrite (lose) that nested toast. Abort the
     // attempt (`{}`) on a moved version and recompute from the then-current
     // state; the still-present verify after each publish decides success.
+    // Each attempt allocates its id at the publish moment (inside the
+    // updater, against that snapshot's occupied ids) and builds its own
+    // entry object, so a retry never reuses an id a nested seed now occupies.
     for (let attempt = 0; attempt < 10; attempt += 1) {
+      const attemptEntryHolder: { entry: Toast | null } = { entry: null };
       safeSet(() => set((state) => {
         const versionAtUpdater = confirmStateVersion;
         const existing: Toast[] = [];
+        const occupiedIds = new Set<number>();
         for (const candidate of safeArraySnapshot(safeToastsOf(state))) {
+          const occupiedId = safeEntryId(candidate);
+          if (occupiedId !== null) occupiedIds.add(occupiedId);
           const kept = safeToast(candidate);
           if (kept) existing.push(kept);
         }
-        const toasts = [...existing, entry];
+        while (occupiedIds.has(nextId)) nextId += 1;
+        attemptEntryHolder.entry = { ...snapshot, tone, id: nextId++ };
+        const toasts = [...existing, attemptEntryHolder.entry];
         // Evict the oldest plain toasts first, but never the toast just pushed: it is the
         // newest entry and evicting it would return a phantom id the caller cannot dismiss.
         // An Undo toast is skipped while any older plain toast is evictable; when every
@@ -565,8 +582,9 @@ export const useFeedback = create<FeedbackState>((set, get) => {
         if (confirmStateVersion !== versionAtUpdater) return {};
         return { toasts };
       }));
-      // The id is returned only when the entry actually landed in state.
-      if (entryLanded()) return id;
+      // The id is returned only when THIS attempt's entry actually landed.
+      const landedEntry = attemptEntryHolder.entry;
+      if (landedEntry && entryLanded(landedEntry)) return landedEntry.id;
     }
     return 0;
   },
@@ -863,17 +881,21 @@ useFeedback.subscribe((state, prev) => {
     // blocking the queue. Keeping the tombstone through the notification
     // that removed the entry (it prunes on the next one, where it is in
     // neither `prev` nor the present state) lets the publish cycle observe
-    // the settlement first.
+    // the settlement first. That prev-or-present retention alone is NOT
+    // enough when a later listener in the same outer notification makes an
+    // intervening set (the token is then in neither): `publishAskConfirm`
+    // pins the token until it finishes, and pinned tokens are retained here
+    // regardless of prev/present until that pin releases.
     const prevTokens = new Set<object>();
     for (const snap of prevSnapshots) {
       const guardToken = snap.token ?? tokenForConfirmEntry(snap.entry, snap.id);
       if (guardToken) prevTokens.add(guardToken);
     }
     for (const settledToken of [...settledConfirmTokens]) {
-      if (!presentTokens.has(settledToken) && !prevTokens.has(settledToken)) settledConfirmTokens.delete(settledToken);
+      if (!presentTokens.has(settledToken) && !prevTokens.has(settledToken) && !pinnedConfirmTokens.has(settledToken)) settledConfirmTokens.delete(settledToken);
     }
     for (const [registeredId, registeredToken] of [...tokenByConfirmId]) {
-      if (!presentTokens.has(registeredToken) && !prevTokens.has(registeredToken) && !rawResolversByToken.has(registeredToken)) {
+      if (!presentTokens.has(registeredToken) && !prevTokens.has(registeredToken) && !pinnedConfirmTokens.has(registeredToken) && !rawResolversByToken.has(registeredToken)) {
         tokenByConfirmId.delete(registeredId);
       }
     }

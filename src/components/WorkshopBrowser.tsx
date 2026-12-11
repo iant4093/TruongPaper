@@ -172,7 +172,19 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
     if (prev !== null && inspectedId === null && activatedTileRef.current) {
       const id = activatedTileRef.current;
       activatedTileRef.current = null;
-      if (active && document.activeElement === document.body) focusPreviewTile(id);
+      // The modal's own focus cleanup runs after this effect, and the
+      // dialog is still animating out (focus inside it) for several
+      // frames: retry until the dialog is gone and focus has actually
+      // landed on <body>, bounded so a user focus move wins immediately.
+      let attempts = 0;
+      const tryRestore = () => {
+        const dialog = document.querySelector('[role="dialog"]');
+        const ae = document.activeElement;
+        const inDialog = dialog !== null && ae instanceof Node && dialog.contains(ae);
+        if (active && ae === document.body && !dialog) { focusPreviewTile(id); return; }
+        if (attempts++ < 120 && (ae === document.body || inDialog)) requestAnimationFrame(tryRestore);
+      };
+      requestAnimationFrame(tryRestore);
     }
   }, [inspectedId, active, focusPreviewTile, armDebounce]);
   const preview = async (id: string) => {

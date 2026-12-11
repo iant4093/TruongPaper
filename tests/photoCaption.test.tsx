@@ -26,6 +26,34 @@ describe('caption settings', () => {
     expect(hasOwnCaption(s, 'B')).toBe(true);
   });
 
+  it('PARTIAL per-monitor override: missing fields default to false (never undefined) — unit + checkbox', () => {
+    // Desired behavior (round-22 production fix): captionFor must
+    // normalize a partial stored override ({time:true} with album/exif
+    // ABSENT) to explicit booleans. Returning the raw partial leaves
+    // album/exif `undefined` — checkboxes render unchecked either way,
+    // so the COMPONENT leg alone cannot distinguish; the unit leg
+    // pins the values themselves (=== false, own keys present via
+    // toStrictEqual), and captionPatch must not propagate undefined.
+    const s = settings({
+      photoShowTime: false, photoShowAlbum: true, photoShowExif: true,
+      photoCaptionByMonitor: { B: { time: true } as never },
+    });
+    const parts = captionFor(s, 'B');
+    expect(parts.time).toBe(true);
+    expect(parts.album).toBe(false); // NOT the default (true), NOT undefined
+    expect(parts.exif).toBe(false);
+    expect(parts).toStrictEqual({ time: true, album: false, exif: false });
+    expect(captionPatch(s, 'B', 'album', true)).toEqual({
+      photoCaptionByMonitor: { B: { time: true, album: true, exif: false } },
+    });
+    // Component leg: single-display B scope — the partial override's
+    // missing parts render UNCHECKED, its present part checked.
+    render(<CaptionControls settings={s} monitors={[monitor('B', 'Right')]} onChange={vi.fn()} />);
+    expect((screen.getByRole('checkbox', { name: 'Time and date' }) as HTMLInputElement).checked).toBe(true);
+    expect((screen.getByRole('checkbox', { name: 'Album name' }) as HTMLInputElement).checked).toBe(false);
+    expect((screen.getByRole('checkbox', { name: /^Camera settings/ }) as HTMLInputElement).checked).toBe(false);
+  });
+
   it('treats missing caption fields as off', () => {
     const bare = {} as AppSettings;
     expect(captionFor(bare, 'A')).toEqual({ time: false, album: false, exif: false });

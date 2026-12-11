@@ -1220,6 +1220,29 @@ fn rollback_pending_delete(
     }
 }
 
+/// Claims pending-delete ownership at `dir` (owner token, then tombstone) with
+/// a bounded retry for a transient DB write failure. Callers on the delete
+/// path must treat an `Err` here as fatal to the removal (fail closed): a
+/// missing claim at the folder's final path leaves that folder with no
+/// tombstone, so the next sync would resurrect it at the moved location
+/// while the removal guard stands down on the token check.
+fn claim_pending_delete_with_retry(
+    conn: &rusqlite::Connection,
+    dir: &str,
+    delete_token: &str,
+) -> Result<(), String> {
+    let mut last_err = String::new();
+    for _ in 0..3 {
+        match set_pending_delete_owner_token(conn, dir, delete_token)
+            .and_then(|()| db::add_pending_delete_dir(conn, dir))
+        {
+            Ok(()) => return Ok(()),
+            Err(err) => last_err = err.to_string(),
+        }
+    }
+    Err(last_err)
+}
+
 /// Lexical (no filesystem access) "strictly inside `parent`", resolving `.`/`..` textually:
 /// for paths that no longer exist, where canonicalization cannot answer.
 fn lexically_within(child: &Path, parent: &Path) -> bool {
@@ -1799,6 +1822,12 @@ pub async fn library_import_local(
     // after it (live-row marker / tombstone clear / re-read) keep the
     // swapped folder under its live row.
     let mut commit_upserted = false;
+    // Live-row marker failure after the upsert, surfaced separately at the
+    // end (after the aside cleanup and reapply): it must not abort the
+    // commit path before the tombstone clear below, or the useless aside
+    // cleanup — leaving a committed live row hidden by its pre-existing
+    // tombstone (no marker) until a sweep/retry, and the aside in place.
+    let mut marker_error: Option<String> = None;
     let outcome = {
         let conn = state.db.lock();
         (|| {
@@ -1874,7 +1903,17 @@ pub async fn library_import_local(
             // clear any pending-delete tombstone for it (canonically: the tombstone may
             // be stored under a different spelling than the recreated folder), or the
             // new item stays hidden by `list_items`, and the marker goes with it.
-            set_live_row_override(&conn, &found.install_dir)?;
+            if let Err(err) = set_live_row_override(&conn, &found.install_dir) {
+                tracing::warn!(
+                    "import committed {} but could not record its live-row marker: {err}",
+                    found.install_dir
+                );
+                marker_error = Some(err);
+            }
+            // Cleared regardless of the marker outcome above: the marker only
+            // protects the row while the tombstone stands, and the error is
+            // surfaced (logged above, returned at the end) without skipping
+            // this clear or the aside cleanup on the committed path.
             clear_pending_delete_dir(&conn, &found.install_dir)?;
             clear_live_row_overrides_canonical(&conn, &found.install_dir);
             db::get_wallpaper(&conn, &found.wallpaper_id)
@@ -2051,6 +2090,14 @@ pub async fn library_import_local(
     }
     reapply_wallpaper(&app, &state, &found.wallpaper_id, &showing).await;
     state.library.invalidate(Path::new(&found.install_dir));
+    // The commit (row, tombstone clear, aside cleanup, reapply) all landed;
+    // only the protective live-row marker failed. Surface that separately
+    // now instead of aborting before the clear/cleanup above.
+    if let Some(err) = marker_error {
+        return Err(format!(
+            "Imported, but its live-row marker could not be recorded: {err}"
+        ));
+    }
     row.and_then(|r| state.library.item(&r, fit))
         .ok_or_else(|| "The imported wallpaper could not be read".to_string())
 }
@@ -2147,41 +2194,112 @@ pub async fn library_delete_wallpaper(
     // while the switch/scrub below runs, and an apply read of the row simply fails.)
     let row = {
         let conn = state.db.lock();
+        // Final-path rebind *before* the row goes, under this same lock: a
+        // sync may have moved the row (and its folder) between the preamble
+        // snapshot and this lock acquisition, and the tombstone/guard must
+        // bind the folder the removal actually targets. Rebinding here —
+        // rather than from the already-deleted returned row — means a claim
+        // failure aborts fail-closed with the row and folder still
+        // consistent (row live at the final path, both tombstone claims
+        // rolled back), instead of proceeding unguarded past a deleted row
+        // with only the old-path tombstone (the removal guard would stand
+        // down on the token check, and the next sync would resurrect the
+        // moved folder). The lock is held across the read and the deletion
+        // below, so the returned row cannot diverge from this read.
+        match db::get_wallpaper(&conn, &wallpaper_id) {
+            Err(err) => {
+                return Err(
+                    match rollback_pending_delete(&conn, &pending_dir, &delete_token) {
+                        Ok(()) => err,
+                        Err(rollback_err) => format!("{err}; {rollback_err}"),
+                    },
+                );
+            }
+            Ok(None) => {
+                return Err(
+                    match rollback_pending_delete(&conn, &pending_dir, &delete_token) {
+                        Ok(()) => {
+                            format!("Wallpaper '{wallpaper_id}' is not in the library")
+                        }
+                        Err(rollback_err) => {
+                            format!(
+                                "Wallpaper '{wallpaper_id}' is not in the library; {rollback_err}"
+                            )
+                        }
+                    },
+                );
+            }
+            Ok(Some(pre_row)) if !same_install_dir(&pre_row.install_dir, &pending_dir) => {
+                let old_pending_dir = pending_dir.clone();
+                let old_owned_by_us = pending_delete_owner_token(&conn, &old_pending_dir)
+                    .as_deref()
+                    == Some(delete_token.as_str());
+                _deleting_registration_final =
+                    Some(register_wallpaper_deleting(&pre_row.install_dir));
+                pending_dir = pre_row.install_dir.clone();
+                if let Err(err) =
+                    claim_pending_delete_with_retry(&conn, &pending_dir, &delete_token)
+                {
+                    // Abort fail-closed: the row is still live at the final
+                    // path. Roll the final-path claim back (marking/clearing
+                    // per ownership) and clear the superseded preamble
+                    // tombstone when it is ours — its rollback would no-op
+                    // (no live row denotes the old path any more).
+                    let mut messages = vec![format!(
+                        "Could not record the pending deletion for '{pending_dir}' \
+                         (moved from '{old_pending_dir}'): {err}"
+                    )];
+                    if let Err(rollback_err) =
+                        rollback_pending_delete(&conn, &pending_dir, &delete_token)
+                    {
+                        messages.push(rollback_err);
+                    }
+                    if old_owned_by_us {
+                        if let Err(clear_err) = clear_pending_delete_dir(&conn, &old_pending_dir) {
+                            messages.push(format!(
+                                "could not clear its superseded pending-delete record \
+                                 at {old_pending_dir}: {clear_err}"
+                            ));
+                        }
+                    }
+                    return Err(messages.join("; "));
+                }
+                // The preamble tombstone at the old path is cleared only when
+                // this call owns it (its token is ours); a foreign owner's
+                // tombstone (a concurrent duplicate's) is left for its
+                // owner/sweep.
+                if old_owned_by_us {
+                    if let Err(err) = clear_pending_delete_dir(&conn, &old_pending_dir) {
+                        tracing::warn!(
+                            "deleted {pending_dir} but could not clear its superseded \
+                             pending-delete record at {old_pending_dir}: {err}"
+                        );
+                    }
+                }
+            }
+            Ok(Some(_)) => {}
+        }
         match db::delete_wallpaper(&conn, &wallpaper_id) {
             Ok(Some(row)) => {
-                // The returned row is authoritative for the folder being
-                // removed: a sync may have moved the row (and its folder)
-                // between the preamble snapshot and this lock acquisition.
-                // Rebind the tombstone/guard to the returned path — under
-                // this same lock — before claiming ownership below, so the
-                // removal guard, the completed-delete bump and the final
-                // tombstone clear all key on the final path. The preamble
-                // tombstone at the old path is cleared only when this call
-                // owns it (its token is ours); a foreign owner's tombstone
-                // (a concurrent duplicate's) is left for its owner/sweep.
+                // Defensive belt (unreachable while the pre-delete rebind
+                // above holds this lock across read+delete): if the returned
+                // row somehow diverged, claim the final path with the same
+                // bounded retry and abort the removal on failure — never
+                // proceed past a deleted row with no tombstone binding the
+                // folder being removed.
                 if !same_install_dir(&row.install_dir, &pending_dir) {
                     let old_pending_dir = pending_dir.clone();
-                    let old_owned_by_us = pending_delete_owner_token(&conn, &old_pending_dir)
-                        .as_deref()
-                        == Some(delete_token.as_str());
                     _deleting_registration_final =
                         Some(register_wallpaper_deleting(&row.install_dir));
                     pending_dir = row.install_dir.clone();
                     if let Err(err) =
-                        set_pending_delete_owner_token(&conn, &pending_dir, &delete_token)
-                            .and_then(|()| db::add_pending_delete_dir(&conn, &pending_dir))
+                        claim_pending_delete_with_retry(&conn, &pending_dir, &delete_token)
                     {
-                        tracing::error!(
-                            "deleted {old_pending_dir} (moved to {pending_dir}) but could \
-                             not record its pending-delete ownership at the final path: {err}"
-                        );
-                    } else if old_owned_by_us {
-                        if let Err(err) = clear_pending_delete_dir(&conn, &old_pending_dir) {
-                            tracing::warn!(
-                                "deleted {pending_dir} but could not clear its superseded \
-                                 pending-delete record at {old_pending_dir}: {err}"
-                            );
-                        }
+                        return Err(format!(
+                            "Deleted {old_pending_dir} (moved to {pending_dir}) but could \
+                             not record its pending-delete ownership at the final path: \
+                             {err}; the folder was left in place for the startup sweep"
+                        ));
                     }
                 }
                 // This call won the row deletion, so it owns the tombstone from here:
@@ -2255,13 +2373,15 @@ pub async fn library_delete_wallpaper(
             let old_pending_dir = pending_dir.clone();
             _deleting_registration_final = Some(register_wallpaper_deleting(&row.install_dir));
             pending_dir = row.install_dir.clone();
-            if let Err(err) = set_pending_delete_owner_token(&conn, &pending_dir, &delete_token)
-                .and_then(|()| db::add_pending_delete_dir(&conn, &pending_dir))
-            {
-                tracing::error!(
-                    "deleted {old_pending_dir} (moved to {pending_dir}) but could not \
-                     rebind its pending-delete ownership at the final path: {err}"
-                );
+            // Fail closed like the row-deletion rebind: a failed claim here
+            // aborts the removal (bounded retry first) instead of proceeding
+            // toward the folder with no tombstone binding its final path.
+            if let Err(err) = claim_pending_delete_with_retry(&conn, &pending_dir, &delete_token) {
+                return Err(format!(
+                    "Deleted {old_pending_dir} (moved to {pending_dir}) but could not \
+                     rebind its pending-delete ownership at the final path: {err}; \
+                     the folder was left in place for the startup sweep"
+                ));
             }
         }
     }
@@ -3020,12 +3140,11 @@ async fn switch_monitors_off(
             Err(err) => tracing::warn!("could not scrub {wallpaper_id} from playlists: {err}"),
         }
     }
-    let saved_sources = db::monitor_sources(&state.db.lock()).unwrap_or_default();
     let mut switched = false;
     let mut captured: HashMap<String, (u64, u64)> = HashMap::new();
     // Pre-switch source per switched monitor, in switch order (see the
-    // return-value doc above): the source this switch replaced, read from
-    // the same saved-sources snapshot the switch decision used.
+    // return-value doc above): the source this switch replaced, re-read
+    // under the monitor's apply lock below (authoritative — see there).
     let mut switched_sources: Vec<(String, crate::models::WallpaperSource)> = Vec::new();
     // `(generation, ticket)` of a monitor right now; only called while its apply lock is
     // held, so the pair is a consistent snapshot no apply of ours can straddle.
@@ -3053,33 +3172,47 @@ async fn switch_monitors_off(
             // sentinel in `release_wallpaper_files`, which never restores.
             continue;
         }
-        // Re-read this monitor's persisted source under its apply lock and
-        // compare it with the pre-loop snapshot: a manual apply of the same
-        // wallpaper that landed after the snapshot (while this monitor
-        // waited on its lock) recorded a newer source choice. Switching
-        // from the stale snapshot would restore that old source (and, for
-        // a delete, advance/delete the wrong Playlist/PhotoApi target),
-        // clobbering the newer choice — so skip this monitor entirely
-        // (no switch, no captured baseline, no restore entry), exactly
-        // like the already-moved case above. A read failure likewise
-        // skips rather than switching blind from the snapshot.
+        // Re-read this monitor's persisted source under its apply lock: it
+        // is authoritative for the switch below. A manual apply of the
+        // same wallpaper that landed after any earlier enumeration (while
+        // this monitor waited on its lock) recorded a newer source choice,
+        // and switching *from that current source* (not from a stale
+        // snapshot) is exactly right: the monitor still shows the target
+        // wallpaper (`still_showing` above), so it must still be switched
+        // off it — releasing its files for the delete/remove behind this
+        // call — whether the newer choice named it directly or via a
+        // playlist. Skipping here instead would leave the wallpaper on
+        // screen with no captured baseline, so the caller's VFS unmount
+        // would never restore it and the file removal would run live
+        // under the still-mounted runtime. Only a source naming a
+        // *different* wallpaper is skipped: the persisted source no
+        // longer describes what is on screen, so switching from it would
+        // clobber that newer choice. A read failure falls back to the
+        // direct workshop source (the `still_showing` check above already
+        // proved the target is on screen) rather than skipping: switching
+        // to PhotoApi is safe from either source shape.
         let current_source = match db::monitor_sources(&state.db.lock()) {
             Ok(sources) => sources.get(&monitor_id).cloned(),
             Err(err) => {
                 tracing::warn!(
                     "could not re-read the source for {monitor_id} before switching \
-                     it off {wallpaper_id}: {err}"
+                     it off {wallpaper_id}: {err}; falling back to the direct \
+                     workshop source"
                 );
-                continue;
+                None
             }
         };
-        if current_source != saved_sources.get(&monitor_id).cloned() {
+        if matches!(
+            &current_source,
+            Some(crate::models::WallpaperSource::Workshop { wallpaper_id: other })
+                if other != wallpaper_id
+        ) {
             continue;
         }
-        // Still showing, source unchanged since the snapshot under the
-        // apply lock: record the exact source being replaced (the saved
-        // source, or the direct workshop source when none was persisted)
-        // for the caller's restore set.
+        // Still showing the target under the apply lock: record the exact
+        // source being replaced (the current source, or the direct
+        // workshop source when none was persisted) for the caller's
+        // restore set.
         switched_sources.push((
             monitor_id.clone(),
             current_source

@@ -468,13 +468,23 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
         // when the first hop was Apply -> in-card control.
         const next = event.relatedTarget as Node | null;
         const fromApply = event.target === applyRef.current;
+        // The star's own pending disable-blur keeps its record (its blur
+        // handler below guards the same way); every other article-level
+        // blur-to-body/outside ends the star record too.
+        const fromStarPending = event.target === starRef.current && favoritePendingRenderRef.current;
         if (next) {
-          if (cardRef.current && !cardRef.current.contains(next) && !inModal(next)) applyHadFocusRef.current = false;
+          if (cardRef.current && !cardRef.current.contains(next) && !inModal(next)) { applyHadFocusRef.current = false; if (!fromStarPending) starHadFocusRef.current = false; }
         } else if (document.activeElement === document.body && (!fromApply || pointerAwayRef.current)) {
           // Blur to <body> is a click-away when the press landed outside the
           // card (or focus left another in-card control); Apply's own
           // programmatic disable-blur (press inside the card) keeps rights.
+          // The STAR record ends here too: its own blur handler only sees
+          // star-sourced blurs, so a blur-to-body from another control (or
+          // the star's focus having been recorded before a tile hop) left
+          // stale star rights that a later mouse favorite's settle honored
+          // by stealing focus back to the star.
           applyHadFocusRef.current = false;
+          if (!fromStarPending) starHadFocusRef.current = false;
           pointerAwayRef.current = false;
         }
       }}>
@@ -569,12 +579,17 @@ export interface DownloadCardProps {
   onCancel: (workshopId: string) => void;
   onRetry: (workshopId: string) => void;
   onDismiss: (workshopId: string) => void;
+  /** Notified on unmount so the host can drop a stale focused-card record. */
+  onCardUnmount?: (workshopId: string) => void;
 }
 
 /** A Workshop download in the library grid: grayed out, with a progress bar until it is installed. */
 const DownloadCardBase: React.FC<DownloadCardProps> = ({
-  workshopId, title, preview, percent, failed, error, cancelling, retrying, tabIndex = 0, onCancel, onRetry, onDismiss,
+  workshopId, title, preview, percent, failed, error, cancelling, retrying, tabIndex = 0, onCancel, onRetry, onDismiss, onCardUnmount,
 }) => {
+  // Unmount cleanup: clear the host's focused-id record for this card so a
+  // later settle for ANOTHER card is not blocked by this card's stale id.
+  useEffect(() => () => { onCardUnmount?.(workshopId); }, [workshopId, onCardUnmount]);
   const pct = Math.max(0, Math.min(100, Math.round(percent)));
   return (
     <article className={`wallpaper-card is-downloading${failed ? ' is-failed' : ''}`} aria-busy={!failed} data-workshop-id={workshopId}>

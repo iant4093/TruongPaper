@@ -309,7 +309,11 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
   const downloadCancelBtnRef = useRef<HTMLButtonElement>(null);
   const prevEpisodeIdRef = useRef<string | undefined>(preview?.workshopId);
   const previewIdRef = useRef<string | undefined>(preview?.workshopId);
-  previewIdRef.current = preview?.workshopId;
+  // Keep the LAST OPEN id until exit-complete unmount: assigning the
+  // closed preview's undefined here made the unmount cleanup below skip
+  // its stale-status publish (keyed by this ref), losing the guest badge
+  // until the next probe.
+  if (preview?.workshopId) previewIdRef.current = preview.workshopId;
   // Episode change (preview opened/switched/closed) invalidates every
   // in-flight attempt token from the previous episode; unmount does too.
   // Close/reopen must not reset the starting download (still pre-progress,
@@ -438,6 +442,14 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
         if (isCurrentAttempt(workshopId, 'probe', probeToken)
           && useAppStore.getState().inspectedWorkshop?.workshopId === workshopId) {
           setStaleGuestEntry(workshopId, retainedStale?.status ?? null);
+          // Publish the retained status to the store NOW, on settle-fail,
+          // keyed by the workshop id captured at probe start — not only as
+          // a module-snapshot restore: closing right after this failure
+          // clears the preview ref before the exit-complete unmount, and
+          // the store-backed surfaces (Browser tiles) never saw the badge.
+          if (retainedStale && useAppStore.getState().guestAvailability[workshopId] === undefined) {
+            useAppStore.setState((state) => ({ guestAvailability: { ...state.guestAvailability, [workshopId]: retainedStale.status } }));
+          }
           const latest = latestProbeByWorkshop.get(workshopId);
           if (latest?.token === probeToken) latest.settled = true;
         } else if (latestProbeByWorkshop.get(workshopId)?.token === probeToken) {

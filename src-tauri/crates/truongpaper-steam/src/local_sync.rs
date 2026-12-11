@@ -302,6 +302,11 @@ fn vdf_within_depth_limit(vdf_text: &str) -> bool {
 }
 
 pub fn parse_library_folders_vdf(vdf_text: &str) -> Vec<PathBuf> {
+    // A UTF-8 BOM (Steam/Windows tools may write one; `read_to_string`
+    // retains it) makes the keyvalues parser return nothing, silently
+    // dropping every secondary library — strip it before both the depth
+    // pre-scan and the parse, like the JSON paths do.
+    let vdf_text = vdf_text.strip_prefix('\u{feff}').unwrap_or(vdf_text);
     if !vdf_within_depth_limit(vdf_text) {
         return Vec::new();
     }
@@ -732,17 +737,34 @@ pub fn read_item_dir(dir_path: &Path, folder_name: &str) -> Option<DiscoveredWor
         _ => "scene".to_string(),
     };
     // `preview` comes from downloaded content, so keep it inside the item folder.
+    // A leading `./` (CurDir components) is dropped and the remainder must
+    // be all-Normal components — rejecting the whole value fell back to
+    // the root `preview.jpg`, missing `./images/preview.jpg` previews.
+    // Containment is still enforced below by
+    // [`contained_preview_path`]'s canonical check.
     let preview_rel = project_json
         .get("preview")
         .and_then(|v| v.as_str())
-        .filter(|p| {
-            let path = Path::new(p);
-            !p.is_empty()
-                && path
-                    .components()
+        .and_then(|p| {
+            let mut rest = Path::new(p).components().peekable();
+            while matches!(rest.peek(), Some(std::path::Component::CurDir)) {
+                rest.next();
+            }
+            let rest: Vec<std::path::Component<'_>> = rest.collect();
+            if rest.is_empty()
+                || !rest
+                    .iter()
                     .all(|c| matches!(c, std::path::Component::Normal(_)))
+            {
+                return None;
+            }
+            let mut normalized = PathBuf::new();
+            for c in &rest {
+                normalized.push(c.as_os_str());
+            }
+            normalized.to_str().map(str::to_owned)
         })
-        .unwrap_or("preview.jpg");
+        .unwrap_or_else(|| "preview.jpg".to_string());
     let audio_reactive = project_json
         .pointer("/general/supportsaudioprocessing")
         .and_then(|v| v.as_bool())
@@ -759,7 +781,7 @@ pub fn read_item_dir(dir_path: &Path, folder_name: &str) -> Option<DiscoveredWor
     // tolerates a missing file) rather than the escaping symlink path. A
     // missing preview keeps its lexical path, as before.
     let real_dir = dir_path.canonicalize().ok();
-    let preview_path = contained_preview_path(dir_path, real_dir.as_deref(), preview_rel)
+    let preview_path = contained_preview_path(dir_path, real_dir.as_deref(), &preview_rel)
         .or_else(|| {
             if preview_rel == "preview.jpg" {
                 None
@@ -1517,6 +1539,58 @@ mod tests {
             .canonicalize()
             .unwrap()
             .starts_with(&real_item));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn vdf_with_utf8_bom_parses() {
+        // A BOM-prefixed libraryfolders.vdf must parse like the plain text:
+        // without the strip the parser yields nothing and every secondary
+        // library is missed.
+        let bom_prefixed = format!("\u{feff}{MODERN_VDF}");
+        let libs = parse_library_folders_vdf(&bom_prefixed);
+        assert_eq!(
+            libs,
+            vec![
+                PathBuf::from("/Users/ian/Library/Application Support/Steam"),
+                PathBuf::from(r"D:\SteamLibrary"),
+            ]
+        );
+    }
+
+    #[test]
+    fn preview_with_leading_curdir_resolves_inside_item() {
+        let root = std::env::temp_dir().join(format!(
+            "truongpaper-steam-curdir-preview-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let item = root.join("444");
+        std::fs::create_dir_all(item.join("images")).unwrap();
+        std::fs::write(
+            item.join("project.json"),
+            r#"{"title":"P","preview":"./images/preview.jpg"}"#,
+        )
+        .unwrap();
+        std::fs::write(item.join("images/preview.jpg"), b"img").unwrap();
+        let found = read_item_dir(&item, "444").expect("item itself is readable");
+        let preview = Path::new(&found.preview_path);
+        assert!(
+            preview.ends_with("images/preview.jpg"),
+            "leading ./ preview must resolve to the nested file, got {preview:?}"
+        );
+        // A `..` escape hidden after a leading CurDir still falls back.
+        std::fs::write(
+            item.join("project.json"),
+            r#"{"title":"P","preview":"./../secret.jpg"}"#,
+        )
+        .unwrap();
+        let found = read_item_dir(&item, "444").unwrap();
+        assert!(
+            !Path::new(&found.preview_path).ends_with("secret.jpg"),
+            "escaping preview must not be returned: {:?}",
+            found.preview_path
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

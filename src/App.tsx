@@ -311,8 +311,17 @@ export const App: React.FC = () => {
       } else {
         previewExitPendingRef.current = true;
       }
-    } else if (!prevId && previewWorkshopId && previewBoundaryDirtyRef.current) {
+    } else if (!prevId && previewWorkshopId && (previewBoundaryDirtyRef.current || previewErroredCloseRef.current)) {
+      // Also consume a latch set by an error AFTER the close transition
+      // already passed (boundary threw while the exit was pending): no
+      // later id->null transition will ever set the dirty flag for it, so
+      // the next open must rotate here directly or the latched Reload
+      // fallback never remounts.
       previewBoundaryDirtyRef.current = false;
+      if (previewErroredCloseRef.current) {
+        previewErroredCloseRef.current = false;
+        previewExitPendingRef.current = false;
+      }
       rotatePreviewBoundaryKey();
     }
     // A->B while open and null->open while an exit is pending keep the

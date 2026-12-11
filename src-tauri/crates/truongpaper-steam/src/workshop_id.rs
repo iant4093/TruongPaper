@@ -235,6 +235,22 @@ mod tests {
             ),
             id
         );
+        // `://` in a query value BEFORE the `id` parameter: scheme
+        // detection is position-based (the first `://` is preceded by the
+        // host path, so it is not a scheme), and the prepended https
+        // candidate still yields the id from its query pair.
+        assert_eq!(
+            parse_workshop_id(
+                "steamcommunity.com/sharedfiles/filedetails/?searchtext=https://example.com/x&id=2841928371"
+            ),
+            id
+        );
+        // A scheme-position `://` with a non-HTTP scheme is NOT treated as
+        // scheme-less: it goes to Url::parse as-is and is rejected there.
+        assert_eq!(
+            parse_workshop_id("ftp://steamcommunity.com/sharedfiles/filedetails/?id=2841928371"),
+            None
+        );
     }
 
     #[test]

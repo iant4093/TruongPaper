@@ -202,9 +202,15 @@ npm run build
 # .pkg/.tex/.mdl binary parsers, shader preprocessor, audio FFT, VFS and keychain vault
 cd src-tauri && cargo test --workspace --locked
 
-# Mandatory CI gates (both must pass; CI runs them on macOS and Windows):
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
+# Mandatory CI gates (both must pass; CI runs them on macOS and Windows).
+# CI pins the Rust toolchain to 1.94.0 for these gates
+# (`.github/workflows/ci.yml`: `rustup toolchain install 1.94.0` +
+# `cargo +1.94.0 …`): run them with the pinned toolchain locally, or an
+# older/default toolchain can pass locally while CI's lints/format fail
+# (a newer stable can also add lints — raise the pin deliberately, after
+# running clippy with the new version locally):
+cargo +1.94.0 fmt --all -- --check
+cargo +1.94.0 clippy --workspace --all-targets --locked -- -D warnings
 
 # Renderer smoke test: initializes a wgpu adapter and compiles the compositor and Kawase blur shaders.
 # TRUONGPAPER_SMOKE_PROBE=1 (Windows) also verifies the Progman desktop window is found.
@@ -216,7 +222,7 @@ TRUONGPAPER_SMOKE_PROBE=1 cargo run --example wallpaper_smoke
 Pull requests and pushes to `main` run:
 
 1. Vitest unit tests, a TypeScript check and a production frontend build.
-2. macOS and Windows builds: `DepotDownloader` sidecar bundling, the mandatory Rust gates (`cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets --locked -- -D warnings` — formatting drift or any clippy warning fails the build), Rust tests and installer packaging.
+2. macOS and Windows builds: `DepotDownloader` sidecar bundling, the mandatory Rust gates (`cargo +1.94.0 fmt --all -- --check` and `cargo +1.94.0 clippy --workspace --all-targets --locked -- -D warnings` on the pinned 1.94.0 toolchain — formatting drift or any clippy warning fails the build), Rust tests and installer packaging.
 3. A Windows wallpaper smoke test that initializes a `wgpu` adapter, compiles the compositor shaders and locates the `Progman` desktop window, failing the build if either step breaks.
 
 Pushes to `main` produce test installers in the Actions artifacts. After desktop acceptance testing, manually run **CI** on `main` with **publish** enabled to publish a GitHub Release `v<major>.<minor>.<run number>` containing `TruongPaper-macOS.dmg`, `TruongPaper-Windows-Setup.exe`, the macOS updater archive (`TruongPaper-macOS.app.tar.gz`), `latest.json` (with the update signatures) and `SHA256SUMS`. The release notes are generated from the commit messages since the previous release, and the same list appears in **Settings › Updates** when a user checks for updates. Installed apps find the new version through `latest.json` only when the user chooses **Check for Updates** there — there is no automatic daily or startup check, and no **Settings › About** update section. Pull requests and ordinary pushes never publish, and pull-request builds are unsigned (code-signing secrets are gated to non-`pull_request` events).

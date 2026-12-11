@@ -353,7 +353,7 @@ pub fn resolve_json_binding(
             name: key,
             condition: None,
         }) => user_prop_value(user_props, &key)
-            .filter(|v| !v.is_null())
+            .filter(|v| usable_bound_value(v))
             .cloned()
             .unwrap_or(default),
         Some(UserConditionSpec::Conditional {
@@ -2135,6 +2135,20 @@ mod tests {
         props.insert("m".into(), json!(["2"]));
         let cond_default = json!({"user": {"name": "m", "condition": "2"}, "value": true});
         assert_eq!(resolve_json_binding(&cond_default, &props), json!(true));
+        // Plain-name (no-condition) bindings apply the same usable-value
+        // filter: an array user value, or a value-less project object
+        // (returned verbatim by `user_prop_value`'s fallback), must fall
+        // back to the authored default instead of passing through.
+        props.insert("a".into(), json!([7]));
+        assert_eq!(
+            resolve_json_binding(&json!({"user": "a", "value": 1}), &props),
+            json!(1)
+        );
+        props.insert("a".into(), json!({"type": "slider"}));
+        assert_eq!(
+            resolve_json_binding(&json!({"user": "a", "value": 1}), &props),
+            json!(1)
+        );
         assert_eq!(
             resolve_json_binding(&json!("plain"), &props),
             json!("plain")

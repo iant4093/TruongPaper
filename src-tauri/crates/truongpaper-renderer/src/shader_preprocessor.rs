@@ -411,6 +411,15 @@ fn expand_includes_recursive(
                     memo.insert(full_inc, expanded.clone());
                 }
                 result.push_str(&expanded);
+                // Same post-append cap as the memoised path: an include
+                // at EOF (no following line to trip the loop-top check)
+                // otherwise returned several times the cap.
+                if result.len() > MAX_EXPANDED_SHADER_BYTES {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "shader is too large after #include expansion",
+                    ));
+                }
                 result.push('\n');
                 continue;
             }
@@ -705,6 +714,18 @@ fn strip_qualifier_words<'a>(mut rest: &'a str, quals: &[&str]) -> &'a str {
     }
 }
 
+/// Whole-body code text for the `declared_*` scans: `//` comments
+/// stripped per line, lines joined with `\n` so a declaration wrapped
+/// across physical lines (`vec4 w1,\n w2;`) scans as one statement —
+/// the old per-physical-line scans recorded `w1` and silently dropped
+/// the continuation declarator `w2`.
+fn joined_declaration_code(src: &str) -> String {
+    src.lines()
+        .map(|line| line.split("//").next().unwrap_or(line))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Declared vector/scalar widths in `src` (line- and statement-scoped declarations,
 /// grouped declarators included), used to size linked-varying widening correctly.
 fn declared_vector_widths(src: &str) -> HashMap<String, usize> {
@@ -733,40 +754,38 @@ fn declared_vector_widths(src: &str) -> HashMap<String, usize> {
         "vec4" | "float4" | "int4" | "uint4" | "bool4" | "ivec4" | "uvec4" | "bvec4" => Some(4),
         _ => None,
     };
-    for line in src.lines() {
-        let code = line.split("//").next().unwrap_or(line);
-        for segment in code.split([';', '{', '}']) {
-            let rest = strip_qualifier_words(
-                segment.trim(),
-                &[
-                    "const",
-                    "varying",
-                    "uniform",
-                    "attribute",
-                    "in",
-                    "out",
-                    "highp",
-                    "mediump",
-                    "lowp",
-                ],
-            );
-            let mut parts = rest.splitn(2, char::is_whitespace);
-            let (Some(ty), Some(declarators)) = (parts.next(), parts.next()) else {
-                continue;
-            };
-            let Some(width) = type_width(ty) else {
-                continue;
-            };
-            for declarator in split_top_level_commas(declarators) {
-                let name = declarator
-                    .split(['[', '='])
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .trim_end_matches(',');
-                if is_ident(name) {
-                    record_width(&mut widths, name, width);
-                }
+    let joined_code = joined_declaration_code(src);
+    for segment in joined_code.split([';', '{', '}']) {
+        let rest = strip_qualifier_words(
+            segment.trim(),
+            &[
+                "const",
+                "varying",
+                "uniform",
+                "attribute",
+                "in",
+                "out",
+                "highp",
+                "mediump",
+                "lowp",
+            ],
+        );
+        let mut parts = rest.splitn(2, char::is_whitespace);
+        let (Some(ty), Some(declarators)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let Some(width) = type_width(ty) else {
+            continue;
+        };
+        for declarator in split_top_level_commas(declarators) {
+            let name = declarator
+                .split(['[', '='])
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_end_matches(',');
+            if is_ident(name) {
+                record_width(&mut widths, name, width);
             }
         }
     }
@@ -775,8 +794,8 @@ fn declared_vector_widths(src: &str) -> HashMap<String, usize> {
     // declarator of `f(vec3 v_X)`, and `for (vec3 v; ...)` starts with the `for`
     // keyword. Scan every parenthesised list (parameter lists and for-headers
     // alike) for `<type> <name>` segments and record their widths the same way.
-    for line in src.lines() {
-        let code = line.split("//").next().unwrap_or(line);
+    {
+        let code = joined_code.as_str();
         let bytes = code.as_bytes();
         let mut i = 0;
         while i < bytes.len() {
@@ -917,43 +936,41 @@ fn declared_array_names(src: &str) -> HashMap<String, usize> {
         }
     };
     // Statement-scoped declarations (grouped declarators included).
-    for line in src.lines() {
-        let code = line.split("//").next().unwrap_or(line);
-        for segment in code.split([';', '{', '}']) {
-            let rest = strip_qualifier_words(
-                segment.trim(),
-                &[
-                    "const",
-                    "varying",
-                    "uniform",
-                    "attribute",
-                    "in",
-                    "out",
-                    "highp",
-                    "mediump",
-                    "lowp",
-                ],
-            );
-            let mut parts = rest.splitn(2, char::is_whitespace);
-            let (Some(ty), Some(declarators)) = (parts.next(), parts.next()) else {
-                continue;
-            };
-            if type_width(ty).is_none() {
+    let joined_code = joined_declaration_code(src);
+    for segment in joined_code.split([';', '{', '}']) {
+        let rest = strip_qualifier_words(
+            segment.trim(),
+            &[
+                "const",
+                "varying",
+                "uniform",
+                "attribute",
+                "in",
+                "out",
+                "highp",
+                "mediump",
+                "lowp",
+            ],
+        );
+        let mut parts = rest.splitn(2, char::is_whitespace);
+        let (Some(ty), Some(declarators)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if type_width(ty).is_none() {
+            continue;
+        }
+        for declarator in split_top_level_commas(declarators) {
+            // A `(` before any `=`/`[` is a function declarator.
+            let head = declarator.split('=').next().unwrap_or(declarator);
+            if head.contains('(') {
                 continue;
             }
-            for declarator in split_top_level_commas(declarators) {
-                // A `(` before any `=`/`[` is a function declarator.
-                let head = declarator.split('=').next().unwrap_or(declarator);
-                if head.contains('(') {
-                    continue;
-                }
-                record(declarator, &mut dims);
-            }
+            record(declarator, &mut dims);
         }
     }
     // Function parameters / for-init locals (parenthesised lists).
-    for line in src.lines() {
-        let code = line.split("//").next().unwrap_or(line);
+    {
+        let code = joined_code.as_str();
         let bytes = code.as_bytes();
         let mut i = 0;
         while i < bytes.len() {
@@ -1193,34 +1210,32 @@ fn declared_integer_names(src: &str) -> HashSet<String> {
             .to_string()
     };
     // Statement-scoped declarations.
-    for line in src.lines() {
-        let code = line.split("//").next().unwrap_or(line);
-        for segment in code.split([';', '{', '}']) {
-            let rest = strip_qualifiers(segment.trim());
-            let mut parts = rest.splitn(2, char::is_whitespace);
-            let (Some(ty), Some(declarators)) = (parts.next(), parts.next()) else {
-                continue;
-            };
-            if is_int_ty(ty) {
-                for declarator in split_top_level_commas(declarators) {
-                    let name = clean_name(declarator);
-                    if is_ident(&name) {
-                        record_int!(&name);
-                    }
+    let joined_code = joined_declaration_code(src);
+    for segment in joined_code.split([';', '{', '}']) {
+        let rest = strip_qualifiers(segment.trim());
+        let mut parts = rest.splitn(2, char::is_whitespace);
+        let (Some(ty), Some(declarators)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if is_int_ty(ty) {
+            for declarator in split_top_level_commas(declarators) {
+                let name = clean_name(declarator);
+                if is_ident(&name) {
+                    record_int!(&name);
                 }
-            } else if is_known_ty(ty) {
-                for declarator in split_top_level_commas(declarators) {
-                    let name = clean_name(declarator);
-                    if is_ident(&name) {
-                        record_nonint!(&name);
-                    }
+            }
+        } else if is_known_ty(ty) {
+            for declarator in split_top_level_commas(declarators) {
+                let name = clean_name(declarator);
+                if is_ident(&name) {
+                    record_nonint!(&name);
                 }
             }
         }
     }
     // Function parameters and `for`-init locals (parenthesised lists).
-    for line in src.lines() {
-        let code = line.split("//").next().unwrap_or(line);
+    {
+        let code = joined_code.as_str();
         let bytes = code.as_bytes();
         let mut i = 0usize;
         while i < bytes.len() {
@@ -2181,10 +2196,7 @@ fn rewrite_linked_assignments(
     if names.is_empty() {
         return line.to_string();
     }
-    let (mut code, comment) = match line.split_once("//") {
-        Some((a, b)) => (a.to_string(), format!("//{b}")),
-        None => (line.to_string(), String::new()),
-    };
+    let (mut code, comment) = strip_chunk_comments(line, false);
     let mut changed = false;
     for var_name in names {
         let mut search_from = 0usize;
@@ -2239,14 +2251,19 @@ fn rewrite_linked_assignments(
             };
             let after_name = &code[idx + target_len..];
             let before_trim = code[..idx].trim_end();
-            let ends_else = before_trim.strip_suffix("else").is_none_or(|pre| {
-                pre.chars()
-                    .next_back()
-                    .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
-            }) && before_trim.ends_with("else");
+            // Brace-less substatement keywords (`else`, `do`) also start
+            // a statement: `do v_X = uv; while (…)` widens like any
+            // other assignment to the upgraded varying.
+            let ends_bareless_kw = ["else", "do"].iter().any(|kw| {
+                before_trim.strip_suffix(kw).is_some_and(|pre| {
+                    pre.chars()
+                        .next_back()
+                        .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+                })
+            });
             let stmt_start = before_trim.is_empty()
                 || before_trim.ends_with(['{', '}', ';', '(', ')', ':'])
-                || ends_else;
+                || ends_bareless_kw;
             if !stmt_start {
                 continue;
             }
@@ -2629,7 +2646,14 @@ fn innermost_enclosing_call(src: &str) -> Option<(String, usize)> {
                 if !word.is_empty()
                     && !matches!(
                         word,
-                        "if" | "while" | "for" | "switch" | "return" | "else" | "do"
+                        "if" | "while"
+                            | "for"
+                            | "switch"
+                            | "return"
+                            | "else"
+                            | "do"
+                            | "case"
+                            | "default"
                     )
                 {
                     stack.push(Frame::Call(word.to_string(), 0));
@@ -2698,7 +2722,14 @@ fn enclosing_call_arg_start(src: &str) -> Option<usize> {
                 if !word.is_empty()
                     && !matches!(
                         word,
-                        "if" | "while" | "for" | "switch" | "return" | "else" | "do"
+                        "if" | "while"
+                            | "for"
+                            | "switch"
+                            | "return"
+                            | "else"
+                            | "do"
+                            | "case"
+                            | "default"
                     )
                 {
                     stack.push(Frame::Call(i + 1));
@@ -2898,7 +2929,14 @@ fn innermost_call_total_args(src: &str, at: usize) -> Option<usize> {
                 if !word.is_empty()
                     && !matches!(
                         word,
-                        "if" | "while" | "for" | "switch" | "return" | "else" | "do"
+                        "if" | "while"
+                            | "for"
+                            | "switch"
+                            | "return"
+                            | "else"
+                            | "do"
+                            | "case"
+                            | "default"
                     )
                 {
                     stack.push(Frame::Call((), 0));
@@ -3567,10 +3605,101 @@ fn truncating_lhs_width(
 /// Joined logical lines for the per-statement passes: physical lines
 /// accumulated until a top-level `;` (paren depth 0, comments stripped
 /// for the scan) completes the chunk, so a statement split across lines
+/// Splits a chunk's `//` comments off per physical line: a comment in
+/// the middle of a wrapped statement (`v_X =\n//pair\nuv;`) must not
+/// swallow the code after it (the old whole-chunk `split_once("//")`
+/// truncated the code at the first comment). Returns the code text
+/// (lines rejoined with `\n`) and the suffix to reattach: a single
+/// trailing comment verbatim, or mid-statement comments collected at
+/// the end, one per line.
+fn strip_chunk_comments(text: &str, leading_space: bool) -> (String, String) {
+    let lines: Vec<&str> = text.lines().collect();
+    let mid_comment = lines[..lines.len().saturating_sub(1)]
+        .iter()
+        .any(|l| l.contains("//"));
+    if !mid_comment {
+        return match text.split_once("//") {
+            Some((a, b)) => (
+                a.to_string(),
+                if leading_space {
+                    format!(" //{b}")
+                } else {
+                    format!("//{b}")
+                },
+            ),
+            None => (text.to_string(), String::new()),
+        };
+    }
+    let mut code = String::with_capacity(text.len());
+    let mut comments: Vec<String> = Vec::new();
+    for (i, l) in lines.iter().enumerate() {
+        if i > 0 {
+            code.push('\n');
+        }
+        match l.split_once("//") {
+            Some((a, b)) => {
+                code.push_str(a);
+                comments.push(format!("//{b}"));
+            }
+            None => code.push_str(l),
+        }
+    }
+    let suffix = if comments.is_empty() {
+        String::new()
+    } else {
+        format!("\n{}", comments.join("\n"))
+    };
+    (code, suffix)
+}
+
 /// (`x =\n  step(a, b);`) converts as one statement instead of two
 /// fragments. Returns `(first_physical_line_index, joined_text)` with
 /// the original newlines kept inside the chunk.
 fn logical_line_chunks(src: &str) -> Vec<(usize, String)> {
+    // Whether the accumulated buffer holds a *pending statement*
+    // fragment: unclosed parens, a trailing fragment after the last
+    // top-level `;`, or a wrapped line ending in an operator/comma
+    // (or containing `=` with no `;` yet). A comment/directive line
+    // arriving while a statement is pending sits *inside* the wrapped
+    // statement (`v_X =\n//pair\nuv;`, `int x = step(\n//t\na, b)`):
+    // flushing there converted the two fragments separately and
+    // missed the conversion entirely. A bare block opening
+    // (`void main() {`) is not a pending statement — a directive
+    // after it stays its own chunk (attaching it swallowed the next
+    // statement into the header chunk and broke its conversion).
+    let buf_pending = |buf: &str| -> bool {
+        let joined: String = buf
+            .lines()
+            .map(|l| l.split("//").next().unwrap_or(l))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut depth = 0i32;
+        let mut last_semi: Option<usize> = None;
+        for (i, c) in joined.char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                ';' if depth <= 0 => last_semi = Some(i + c.len_utf8()),
+                _ => {}
+            }
+        }
+        if depth > 0 {
+            return true;
+        }
+        let t = joined.trim();
+        match last_semi {
+            Some(end) => {
+                let trailing = joined[end..].trim();
+                !(trailing.is_empty() || trailing.chars().all(|c| c == '{' || c == '}'))
+            }
+            None => {
+                !t.ends_with('{')
+                    && (t.ends_with([
+                        ',', '(', '=', '+', '-', '*', '/', '%', '<', '>', '!', '&', '|', '?', ':',
+                    ]) || t.contains('='))
+            }
+        }
+    };
     let mut chunks = Vec::new();
     let mut buf = String::new();
     let mut start = 0usize;
@@ -3580,11 +3709,14 @@ fn logical_line_chunks(src: &str) -> Vec<(usize, String)> {
         // Preprocessor directives and comment-only lines are their own
         // chunk: merging them into the next statement would swallow the
         // statement into the directive/comment in the per-line passes.
+        // Inside an incomplete wrapped statement they attach to the
+        // pending buffer instead (see `buf_complete` above).
         let own_chunk = {
             let t = line.trim_start();
             t.starts_with('#') || t.starts_with("//")
         };
-        if own_chunk && started && !buf.is_empty() {
+        let attach_to_pending = own_chunk && started && !buf.is_empty() && buf_pending(&buf);
+        if own_chunk && started && !buf.is_empty() && !attach_to_pending {
             chunks.push((start, std::mem::take(&mut buf)));
             started = false;
             depth = 0;
@@ -3599,12 +3731,17 @@ fn logical_line_chunks(src: &str) -> Vec<(usize, String)> {
         buf.push_str(line);
         let code = line.split("//").next().unwrap_or(line);
         let mut last_top_semi: Option<usize> = None;
-        for (i, c) in code.char_indices() {
-            match c {
-                '(' => depth += 1,
-                ')' => depth -= 1,
-                ';' if depth <= 0 => last_top_semi = Some(i + c.len_utf8()),
-                _ => {}
+        // Attached comment/directive lines carry no statement code:
+        // their parens/semicolons must not perturb the pending
+        // statement's depth or completeness.
+        if !own_chunk {
+            for (i, c) in code.char_indices() {
+                match c {
+                    '(' => depth += 1,
+                    ')' => depth -= 1,
+                    ';' if depth <= 0 => last_top_semi = Some(i + c.len_utf8()),
+                    _ => {}
+                }
             }
         }
         // Flush only at a statement end: a `;` followed by an unfinished
@@ -3620,7 +3757,7 @@ fn logical_line_chunks(src: &str) -> Vec<(usize, String)> {
                 ]) || trailing.contains('='))
             }
         };
-        if complete || own_chunk {
+        if complete || (own_chunk && !attach_to_pending) {
             chunks.push((start, std::mem::take(&mut buf)));
             started = false;
             depth = 0;
@@ -3723,10 +3860,8 @@ pub fn apply_truncating_assignment_compatibility(src: &str) -> String {
         // `if (c) a = b;`) must still truncate. The comment is split off first
         // and reattached verbatim; each `;`-terminated segment is examined at
         // its statement start (after the last `{`/`}` or an `else`).
-        let (code, comment) = match line.split_once("//") {
-            Some((a, b)) => (a, format!("//{b}")),
-            None => (line, String::new()),
-        };
+        let (code_owned, comment) = strip_chunk_comments(line, false);
+        let code = code_owned.as_str();
         let segments: Vec<&str> = split_semicolons_paren_depth(code);
         let last = segments.len().saturating_sub(1);
         let mut rewritten_line = String::with_capacity(line.len() + 8);
@@ -3779,14 +3914,36 @@ pub fn apply_truncating_assignment_compatibility(src: &str) -> String {
                 .unwrap_or(0);
             let (prefix, stmt) = segment.split_at(boundary);
             let stmt_trimmed = stmt.trim_start();
-            let stmt_core = match stmt_trimmed.strip_prefix("else") {
-                Some(after)
-                    if after.is_empty() || after.starts_with(|c: char| c.is_whitespace()) =>
-                {
-                    after.trim_start()
+            // Strip brace-less headers (`else`, `do`) and `case`/`default`
+            // labels: `do d = w; while (…)` and `case 1: d = w;` truncate
+            // like plain assignments (the `do` keyword previously read as
+            // part of the LHS and the conversion was skipped).
+            let mut stmt_core = stmt_trimmed;
+            loop {
+                let mut stripped = false;
+                for kw in ["else", "do"] {
+                    if let Some(after) = stmt_core.strip_prefix(kw) {
+                        if after.is_empty() || after.starts_with(|c: char| c.is_whitespace()) {
+                            stmt_core = after.trim_start();
+                            stripped = true;
+                            break;
+                        }
+                    }
                 }
-                _ => stmt_trimmed,
-            };
+                if stripped {
+                    continue;
+                }
+                let word_end = stmt_core
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .unwrap_or(stmt_core.len());
+                if matches!(&stmt_core[..word_end], "case" | "default") {
+                    if let Some(colon) = stmt_core.find(':') {
+                        stmt_core = stmt_core[colon + 1..].trim_start();
+                        continue;
+                    }
+                }
+                break;
+            }
             let Some(eq) = stmt_core.find('=') else {
                 continue;
             };
@@ -3952,52 +4109,50 @@ fn declared_scalar_types(src: &str) -> HashMap<String, String> {
             }
         }
     };
-    for line in src.lines() {
-        let code = line.split("//").next().unwrap_or(line);
-        for segment in code.split([';', '{', '}']) {
-            let rest = strip_qualifier_words(
-                segment.trim(),
-                &[
-                    "const",
-                    "varying",
-                    "uniform",
-                    "attribute",
-                    "in",
-                    "out",
-                    "inout",
-                    "highp",
-                    "mediump",
-                    "lowp",
-                    "flat",
-                    "smooth",
-                    "centroid",
-                    "noperspective",
-                    "sample",
-                ],
-            );
-            let mut parts = rest.splitn(2, char::is_whitespace);
-            let (Some(ty), Some(declarators)) = (parts.next(), parts.next()) else {
-                continue;
-            };
-            if !is_scalar_ty(ty) {
+    let joined_code = joined_declaration_code(src);
+    for segment in joined_code.split([';', '{', '}']) {
+        let rest = strip_qualifier_words(
+            segment.trim(),
+            &[
+                "const",
+                "varying",
+                "uniform",
+                "attribute",
+                "in",
+                "out",
+                "inout",
+                "highp",
+                "mediump",
+                "lowp",
+                "flat",
+                "smooth",
+                "centroid",
+                "noperspective",
+                "sample",
+            ],
+        );
+        let mut parts = rest.splitn(2, char::is_whitespace);
+        let (Some(ty), Some(declarators)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if !is_scalar_ty(ty) {
+            continue;
+        }
+        for declarator in split_top_level_commas(declarators) {
+            let head = declarator.split('=').next().unwrap_or(declarator);
+            if head.contains('(') {
                 continue;
             }
-            for declarator in split_top_level_commas(declarators) {
-                let head = declarator.split('=').next().unwrap_or(declarator);
-                if head.contains('(') {
-                    continue;
-                }
-                let name = clean_name(declarator);
-                if is_ident(&name) {
-                    record_type(&mut types, name, ty.to_string());
-                }
+            let name = clean_name(declarator);
+            if is_ident(&name) {
+                record_type(&mut types, name, ty.to_string());
             }
         }
     }
     // Function parameters and `for`-init locals (parenthesised lists),
     // grouped continuators inheriting the previous declarator's type.
-    for line in src.lines() {
-        let code = line.split("//").next().unwrap_or(line);
+    {
+        let code = joined_code.as_str();
         let bytes = code.as_bytes();
         let mut i = 0usize;
         while i < bytes.len() {
@@ -4242,10 +4397,8 @@ fn convert_plain_scalar_statement(
     fn_ranges: &[(usize, usize, usize, usize, String)],
     chunk_start_line: usize,
 ) -> Option<String> {
-    let (code, comment) = match line.split_once("//") {
-        Some((a, b)) => (a, format!(" //{b}")),
-        None => (line, String::new()),
-    };
+    let (stripped_owned, comment) = strip_chunk_comments(line, true);
+    let code = stripped_owned.as_str();
     let code_owned = convert_for_init_plain(code, types, int_names, widths, array_dims, fn_returns);
     let for_init_changed = code_owned != code;
     let code = code_owned.as_str();
@@ -4874,10 +5027,8 @@ fn convert_scalar_decl(
     // A trailing `// comment` is stripped before the semicolon matching (and
     // reattached verbatim): `float x = f(y); // note` is still a single
     // declaration, and a `;` inside the comment must not count.
-    let (code, comment) = match line.split_once("//") {
-        Some((a, b)) => (a, format!(" //{b}")),
-        None => (line, String::new()),
-    };
+    let (stripped_owned, comment) = strip_chunk_comments(line, true);
+    let code = stripped_owned.as_str();
     let code_owned = convert_for_init_decls(code, int_names, widths, array_dims);
     let for_init_changed = code_owned != code;
     let code = code_owned.as_str();
@@ -6599,10 +6750,31 @@ pub(crate) fn attribute_declarations(src: &str) -> Vec<(u32, String, String)> {
     let mut out: Vec<(u32, String, String)> = Vec::new();
     let mut attr_loc = 0u32;
     let mut pending: std::collections::VecDeque<String> = std::collections::VecDeque::new();
-    for line in src.lines() {
+    let mut lines = src.lines();
+    while let Some(line) = lines.next() {
         pending.push_back(line.to_string());
         while let Some(text) = pending.pop_front() {
-            let t = text.trim();
+            // Wrapped attribute declarations (`attribute vec4 a_P,\n
+            // a_T;`) join their continuation lines here exactly like
+            // the 450 rewrite, so continuation declarators get slots
+            // instead of being missed by reflection.
+            let mut joined_text = text.trim().to_string();
+            {
+                let base = strip_qualifier_words(&joined_text, &["highp", "mediump", "lowp"]);
+                if decl_keyword_rest(base, "attribute").is_some() && !joined_text.contains(';') {
+                    while !joined_text.contains(';') {
+                        match lines.next() {
+                            Some(cont) => {
+                                joined_text.push(' ');
+                                joined_text
+                                    .push_str(cont.split("//").next().unwrap_or(cont).trim());
+                            }
+                            None => break,
+                        }
+                    }
+                }
+            }
+            let t = joined_text.trim();
             // Precision qualifiers may precede the keyword, as in the
             // translator's `attr_input` strip.
             let mut r = t;
@@ -7518,6 +7690,47 @@ fn upgrade_to_naga_glsl450(
             .collect();
         let mut main_pending = !array_init.is_empty();
         let mut in_main_signature = false;
+        // A lone `void` at end of line may be `main` split onto the
+        // next line (`void\nmain() {`): remembered for one line.
+        let mut main_void_pending = false;
+        // Byte index just past the `(` of a `void main(` head in `s`
+        // (whitespace-flexible), if any.
+        let main_head_end = |s: &str| -> Option<usize> {
+            let mut from = 0usize;
+            while let Some(at) = s[from..].find("void") {
+                let start = from + at;
+                let before_ok = start == 0
+                    || !s[..start]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+                let after_void = &s[start + 4..];
+                let after_ws = after_void.trim_start();
+                if before_ok
+                    && after_ws.len() != after_void.len()
+                    && after_ws.starts_with("main")
+                    && after_ws[4..]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+                {
+                    let after_main = after_ws[4..].trim_start();
+                    if after_main.starts_with('(') {
+                        return Some(s.len() - after_main.len() + 1);
+                    }
+                }
+                from = start + 4;
+            }
+            None
+        };
+        // Whether trimmed `s` ends with `word` as a whole word.
+        let ends_with_word = |s: &str, word: &str| -> bool {
+            s.strip_suffix(word).is_some_and(|pre| {
+                pre.is_empty()
+                    || pre.ends_with(char::is_whitespace)
+                    || pre.ends_with(['{', '}', ';', ')'])
+            })
+        };
 
         let mut attr_loc = 0u32;
         // Checked location arithmetic below saturates here and poisons
@@ -7600,7 +7813,17 @@ fn upgrade_to_naga_glsl450(
                 // joining, the continuation leaked into the 450 body
                 // as a bare `g_B;` (and the collection scan missed it).
                 let is_uniform_start = uniform_decl_rest(first_code).is_some();
-                if (is_varying_start && first_code.ends_with(',') || is_uniform_start)
+                // Wrapped `attribute` declarations join the same way
+                // (`attribute vec4 a_P,\n a_T;`): unjoined, the rewrite
+                // emitted `layout in vec4 a_P,` plus a bare `a_T;`
+                // fragment that GLSL 450 rejects.
+                let is_attribute_start = {
+                    let base = strip_qualifier_words(first_code, &["highp", "mediump", "lowp"]);
+                    decl_keyword_rest(base, "attribute").is_some()
+                };
+                if ((is_varying_start || is_attribute_start) && first_code.ends_with(',')
+                    || is_uniform_start
+                    || (is_attribute_start && first_code.split_whitespace().count() <= 3))
                     && !first_code.contains(';')
                 {
                     let mut acc = first_code.to_string();
@@ -7873,9 +8096,39 @@ fn upgrade_to_naga_glsl450(
                 }
                 continue;
             }
-            if main_pending && (in_main_signature || t.starts_with("void main(")) {
+            // Detect `main` robustly: same-line after preceding code
+            // (`void m() {} void main() {`), extra whitespace
+            // (`void  main ()`), or split across lines (`void\nmain`,
+            // `void main\n()`, `void main(\n) {`). The injection point
+            // is the `{` opening main's body (searched after the
+            // `main(` match, never an earlier function's brace).
+            let main_head_end_at = main_head_end(t);
+            let is_main_start = main_head_end_at.is_some()
+                || (ends_with_word(t, "main")
+                    && ends_with_word(t.trim_end_matches("main").trim_end(), "void"))
+                || (main_void_pending
+                    && t.strip_prefix("main").is_some_and(|rest| {
+                        rest.chars()
+                            .next()
+                            .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+                    }));
+            if main_void_pending && !is_main_start {
+                main_void_pending = false;
+            }
+            if ends_with_word(t, "void") {
+                main_void_pending = true;
+            }
+            if main_pending && (in_main_signature || is_main_start) {
                 in_main_signature = true;
-                if let Some(brace) = line.find('{') {
+                main_void_pending = false;
+                let brace_at = match main_head_end(line) {
+                    Some(end) => line[end..]
+                        .find('{')
+                        .map(|off| end + off)
+                        .filter(|&b| !line[end..b].contains(';')),
+                    None => line.find('{'),
+                };
+                if let Some(brace) = brace_at {
                     out.push_str(&line[..=brace]);
                     out.push('\n');
                     out.push_str(&array_init);
@@ -9620,5 +9873,123 @@ mod compat_tests {
         assert!(v450.contains("vec3 v_A;"), "{v450}");
         assert!(v450.contains("vec3 v_B;"), "{v450}");
         assert!(!v450.lines().any(|l| l.trim() == "v_B;"), "{v450}");
+    }
+
+    #[test]
+    fn round22_attribute_main_joined_scans_and_chunk_comments() {
+        // (22) Wrapped attribute declarations join in the 450 rewrite
+        // and in the shared reflection parser.
+        let vert = "attribute vec4 a_P,\n a_T;\nvoid main() {}\n";
+        let (v450, _, _, _) = upgrade_to_naga_glsl450(vert, "void main() {}\n");
+        assert!(v450.contains("a_P"), "{v450}");
+        assert!(v450.contains("a_T"), "{v450}");
+        assert!(!v450.lines().any(|l| l.trim() == "a_T;"), "{v450}");
+        let decls = attribute_declarations(vert);
+        assert_eq!(
+            decls,
+            vec![
+                (0, "vec4".to_string(), "a_P".to_string()),
+                (1, "vec4".to_string(), "a_T".to_string())
+            ]
+        );
+        // (23) Joined-line declaration scans record continuation
+        // declarators in all four declared_* maps.
+        let widths = declared_vector_widths("vec4 w1,\n w2;\nvoid m() { vec2 d = w2; }\n");
+        assert_eq!(widths.get("w1"), Some(&4), "{widths:?}");
+        assert_eq!(widths.get("w2"), Some(&4), "{widths:?}");
+        let arrays = declared_array_names("vec4 a1[2],\n a2[3];\n");
+        assert_eq!(arrays.get("a2"), Some(&1), "{arrays:?}");
+        let ints = declared_integer_names("int i1,\n i2;\n");
+        assert!(ints.contains("i2"), "{ints:?}");
+        let scalars = declared_scalar_types("float f1,\n f2;\n");
+        assert_eq!(
+            scalars.get("f2").map(|s| s.as_str()),
+            Some("float"),
+            "{scalars:?}"
+        );
+        let out = apply_truncating_assignment_compatibility(
+            "vec4 w1,\n w2;\nvoid m() { vec2 d; d = w2; }\n",
+        );
+        assert!(out.contains("d = w2.xy;"), "{out}");
+        // (24) Scalar-array injection finds main same-line after code,
+        // with extra whitespace, and split across lines.
+        for main_src in [
+            "void  main() { out_FragColor = vec4(g_X[0]); }\n",
+            "void main(\n) { out_FragColor = vec4(g_X[0]); }\n",
+            "void\nmain() { out_FragColor = vec4(g_X[0]); }\n",
+        ] {
+            let frag = format!(
+                "uniform float g_X[2];\nlayout(location = 0) out vec4 out_FragColor;\n{main_src}"
+            );
+            let (_, f450, _, _) = upgrade_to_naga_glsl450("", &frag);
+            assert!(
+                f450.contains("g_X[we_i] = g_X_WeArr[we_i].x;"),
+                "{main_src} -> {f450}"
+            );
+        }
+        let frag = "uniform float g_X[2];\nlayout(location = 0) out vec4 out_FragColor;\nvoid h() {} void main() { out_FragColor = vec4(g_X[0]); }\n";
+        let (_, f450, _, _) = upgrade_to_naga_glsl450("", frag);
+        assert!(
+            f450.contains("g_X[we_i] = g_X_WeArr[we_i].x;"),
+            "same-line main -> {f450}"
+        );
+        // (26) Comment lines inside a wrapped statement do not flush
+        // the logical chunk.
+        let chunks = logical_line_chunks("void m() {\n v_X =\n// pair\n uv;\n}\n");
+        assert!(
+            chunks
+                .iter()
+                .any(|(_, c)| c.contains("v_X =") && c.contains("// pair") && c.contains("uv;")),
+            "{chunks:?}"
+        );
+        let out = apply_linked_varying_compatibility(
+            "varying vec2 v_X;\nvoid main() { v_X =\n//pair\nuv; }\n",
+            "varying vec4 v_X;\nvoid main() {}\n",
+        );
+        assert!(out.contains("vec4(uv, 0.0, 1.0)"), "{out}");
+        let out =
+            apply_scalar_conversion_compatibility("void m() { int x = step(\n//t\na, b); }\n");
+        assert!(out.contains("int(step("), "{out}");
+        // (27) `do`-prefixed statements widen/truncate like plain ones.
+        let out = apply_linked_varying_compatibility(
+            "varying vec2 v_X;\nvoid m() { do v_X = uv; while (c); }\n",
+            "varying vec4 v_X;\nvoid main() {}\n",
+        );
+        assert!(out.contains("vec4(uv, 0.0, 1.0)"), "{out}");
+        let out = apply_truncating_assignment_compatibility(
+            "vec4 w;\nvoid m() { vec2 d; do d = w; while (c); }\n",
+        );
+        assert!(out.contains("d = w.xy;"), "{out}");
+        // A directive right after a block opening is not inside a
+        // pending statement: it stays its own chunk and the following
+        // declaration still converts.
+        let out = apply_scalar_conversion_compatibility(
+            "void main() {\n#define ALIAS g_Arr\n\tuint idx = v_TexCoord.x * 16.0;\n}\n",
+        );
+        assert!(
+            out.contains("uint idx = uint(v_TexCoord.x * 16.0);"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn round22_include_at_eof_is_capped_on_cold_path() {
+        // (25) An oversized include as the last line fails closed: the
+        // cold append path checks the cap after appending (the loop-top
+        // check never runs again at EOF).
+        let dir = std::env::temp_dir().join(format!(
+            "truongpaper-round22-include-{}",
+            std::process::id()
+        ));
+        let shaders = dir.join("shaders");
+        std::fs::create_dir_all(&shaders).unwrap();
+        std::fs::create_dir_all(dir.join("core")).unwrap();
+        let big = "//x\n".repeat(1_300_000); // ~5.2 MB > 4 MiB cap
+        std::fs::write(shaders.join("h.h"), &big).unwrap();
+        let vfs =
+            truongpaper_we_formats::vfs::WeVirtualFileSystem::mount(dir.clone(), dir.join("core"));
+        let result = expand_includes(&vfs, "#include \"h.h\"\n");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(result.is_err(), "oversized EOF include must fail closed");
     }
 }

@@ -10,7 +10,9 @@ export const isWindowsPlatform = () => /Win/.test(navigator.platform);
 
 type AppWindow = ReturnType<typeof getCurrentWindow>;
 const run = (fn: (w: AppWindow) => Promise<unknown>) => () => {
-  void fn(getCurrentWindow()).catch(() => {});
+  // Async-wrapped: a synchronously-throwing window method/getter must not
+  // escape the click handler (round-22 slice 96).
+  void Promise.resolve().then(() => fn(getCurrentWindow())).catch(() => {});
 };
 
 /** Close = hide only when the tray can bring Studio back; otherwise quit for real
@@ -21,7 +23,7 @@ const closeStudio = async (w: AppWindow) => {
   const reopenable = await Promise.resolve()
     .then(() => invoke<boolean>('tray_is_reopenable'))
     .catch(() => false);
-  if (reopenable) await w.hide();
+  if (reopenable === true) await w.hide();
   else await w.close();
 };
 

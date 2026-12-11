@@ -1065,6 +1065,46 @@ fn round16_unknown_fbo_format_and_blend_warn_in_plan() {
 }
 
 #[test]
+fn round22_copy_target_gated_fbo_uses_override_context() {
+    // A copy pass carrying a material field: execution evaluates its
+    // conditions (and the FBO gate) against the *override* combos
+    // only. The material's GG=0 must not deny the FBO the user
+    // property GG=1 activates in the override context — otherwise the
+    // copy hits an unallocated target and rolls back the whole effect.
+    let t = TempDir::new("fx-copygated22");
+    let (vfs, g) = load(
+        &t,
+        r#"[ { "file": "effects/copygated/effect.json", "passes": [ {} ] } ]"#,
+        Some(r#"{ "GG": 1 }"#),
+    );
+    t.write(
+        "materials/fx/copygated.json",
+        r#"{ "passes": [ { "shader": "effects/copygated", "combos": { "GG": 0 } } ] }"#,
+    );
+    t.write(
+        "effects/copygated/effect.json",
+        r#"{ "fbos": [ { "name": "_rt_G", "conditions": [ { "GG": 1 } ] } ],
+             "passes": [ { "command": "copy", "source": "previous",
+                           "target": "_rt_G", "material": "materials/fx/copygated.json" } ] }"#,
+    );
+    let p = EffectChainPlan::build(&vfs, &g.layers[0], &g.user_props);
+    assert!(
+        p.fbos.iter().any(|f| f.id
+            == RenderTargetId::Named {
+                effect: 0,
+                name: "_rt_G".into(),
+            }),
+        "{:?}",
+        p.fbos.iter().map(|f| &f.id).collect::<Vec<_>>()
+    );
+    assert!(
+        p.steps.iter().any(|s| matches!(s, EffectStep::Copy { .. })),
+        "{:?}",
+        p.steps
+    );
+}
+
+#[test]
 fn integral_float_combo_strings_parse_like_numbers() {
     let m = truongpaper_renderer::scene_assets::MaterialFile::from_json_str(
         r#"{ "passes": [ { "shader": "x", "combos": { "A": "1.0", "B": "2", "C": "1.5" } } ] }"#,

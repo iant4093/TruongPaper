@@ -80,6 +80,18 @@ export function contextMenuItems(
     // same way. Only a total failure (both paths) toasts.
     const runFieldCommand = async (command: 'cut' | 'copy') => {
       field.focus();
+      // Intent at start (same pattern as Paste below): after the clipboard
+      // await, a detached field or a focus the user has since moved must
+      // not be written to — insertText(field, '') would focus-yank the
+      // field back and delete whatever selection it holds NOW.
+      const focusAtStart = document.activeElement;
+      const intentLost = (): boolean => {
+        if (!field.isConnected) return true;
+        const now = document.activeElement;
+        if (now === field) return false;
+        if (focusAtStart === field) return true;
+        return now !== focusAtStart && now !== document.body;
+      };
       let ok = false;
       try { ok = typeof document.execCommand === 'function' && document.execCommand(command); }
       catch { ok = false; }
@@ -91,8 +103,10 @@ export function contextMenuItems(
         if (start === null || end === null) throw new Error('Could not read the selection');
         const text = field.value.slice(start, end);
         await navigator.clipboard.writeText(text);
+        if (intentLost()) return;
         if (command === 'cut') insertText(field, '');
       } catch (err) {
+        if (intentLost()) return;
         toast.error(err, command === 'cut' ? 'Could not cut' : 'Could not copy');
       }
     };
@@ -117,6 +131,7 @@ export function contextMenuItems(
             return now !== focusAtStart && now !== document.body;
           };
           try {
+            if (typeof navigator.clipboard?.readText !== 'function') throw new Error('Clipboard is unavailable');
             const text = await navigator.clipboard.readText();
             if (intentLost()) return;
             // An exactly-empty clipboard is a no-op: inserting '' would run
@@ -125,12 +140,15 @@ export function contextMenuItems(
             if (text === '') return;
             insertText(field, text);
           } catch (err) {
-            if (!field.isConnected) return;
+            // intentLost covers the detached case too, and also a focus
+            // move during the read: a late rejection must not toast over
+            // whatever replaced the field.
+            if (intentLost()) return;
             toast.error(err, 'Could not paste');
           }
         },
       },
-      { label: 'Select all', icon: <TextSelect size={14} />, run: () => { field.focus(); field.select(); } },
+      { label: 'Select all', icon: <TextSelect size={14} />, disabled: field.disabled, run: () => { field.focus(); field.select(); } },
     );
   } else if (selected) {
     items.push({
@@ -156,7 +174,13 @@ export function contextMenuItems(
 }
 
 export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSettings }) => {
-  const [menu, setMenu] = useState<{ x: number; y: number; items: ContextMenuItem[] } | null>(null);
+  const [menu, setMenu] = useState<{ x: number; y: number; items: ContextMenuItem[]; instance: number } | null>(null);
+  // Open-instance counter: the escape-layer effect keys on this identity,
+  // NOT the menu object — an in-menu right-click reposition replaces the
+  // object and would otherwise pop/re-push the layer, stealing top from a
+  // newer layer pushed meanwhile (Escape then closed the menu and restored
+  // focus behind the newer layer).
+  const menuInstanceSeqRef = useRef(0);
   const [highlight, setHighlight] = useState(-1);
   const listRef = useRef<HTMLUListElement>(null);
   const openerRef = useRef<HTMLElement | null>(null);
@@ -228,7 +252,8 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
         openSettings: onOpenSettings,
       });
       setHighlight(-1);
-      setMenu({ x: event.clientX, y: event.clientY, items });
+      menuInstanceSeqRef.current += 1;
+      setMenu({ x: event.clientX, y: event.clientY, items, instance: menuInstanceSeqRef.current });
     };
     document.addEventListener('contextmenu', onContextMenu);
     return () => document.removeEventListener('contextmenu', onContextMenu);
@@ -246,8 +271,9 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
     list.focus();
   }, [menu]);
 
+  const menuInstance = menu?.instance ?? null;
   useEffect(() => {
-    if (!menu) return;
+    if (menuInstance === null) return;
     const onPointer = (event: PointerEvent) => {
       if (!listRef.current?.contains(event.target as Node)) close();
     };
@@ -288,7 +314,7 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
       window.removeEventListener('resize', close);
       document.removeEventListener('scroll', close, true);
     };
-  }, [menu, close, closeAndRestore]);
+  }, [menuInstance, close, closeAndRestore]);
 
   if (!menu) return null;
   const enabled = menu.items.map((item, i) => (item.disabled ? -1 : i)).filter((i) => i >= 0);
@@ -300,11 +326,12 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
     void item.run();
   };
   const onKeyDown = (event: React.KeyboardEvent) => {
+    // Every key this handler acts on is escape-layer-gated: while a newer
+    // layer owns the keyboard, Arrow/Home/End navigation and Enter/Space
+    // activation must not move/close this menu underneath it either (the
+    // capture handler already stood down for Escape/Tab).
+    if (layerRef.current && !isTopEscapeLayer(layerRef.current)) return;
     if (event.key === 'Escape' || event.key === 'Tab') {
-      // Same layer gate as the window handler: the capture handler already
-      // ran and stood down for a newer layer, so this bubble handler must
-      // not close the menu underneath that layer either.
-      if (layerRef.current && !isTopEscapeLayer(layerRef.current)) return;
       event.preventDefault(); closeAndRestore(); return;
     }
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp' || event.key === 'Home' || event.key === 'End') {

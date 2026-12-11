@@ -2056,6 +2056,13 @@ fn remember_album_titles(app: &AppHandle, albums: &[PublicCatalogAlbum]) {
     state
         .host
         .refresh_album_titles(|slug| crate::photo_caption::known_album_title(&db.lock(), slug));
+    // Emit status so the frontend's `albumTitles` picks up the just-stored
+    // titles now (both callers — the catalog fetch and the caption
+    // background fetch — otherwise leave it slug-prettified until some
+    // unrelated action emits a status).
+    if let Some(photo) = app.try_state::<PhotoServiceState>() {
+        photo.emit_status(app);
+    }
 }
 
 /// 4. `photo_trigger_refill`
@@ -2414,9 +2421,17 @@ pub async fn photo_add_album(
     let explicit_title = display_name
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    // The catalog title gets the same trim/filter as the explicit path: a
+    // raw empty/whitespace catalog title would otherwise become the stored
+    // `displayName` verbatim (a blank album), instead of the slug-pretty
+    // fallback below.
+    let catalog_title = catalog_entry.as_ref().and_then(|c| {
+        let trimmed = c.title.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    });
     let mut title = explicit_title
         .clone()
-        .or_else(|| catalog_entry.as_ref().map(|c| c.title.clone()))
+        .or_else(|| catalog_title)
         .unwrap_or_else(|| slug.replace('-', " "));
     // A disallowed (or empty) catalog cover falls back to the sample image;
     // a disallowed fallback yields `None` (the UI's own fallback), never
@@ -2785,10 +2800,23 @@ pub async fn photo_apply_favorite(
         .flatten()
     };
     let rollback_db_source = |state: &PhotoServiceState| {
+        // A previous source whose backing row (playlist/wallpaper) was
+        // deleted while this favorite was being shown must not be
+        // re-persisted dangling: fall back to PhotoApi, the source this
+        // apply committed (single choke point in monitor.rs, fail-closed
+        // on a read error).
+        let rollback_source =
+            if crate::commands::monitor::source_still_exists(&runtime, &previous_db_source)
+                .unwrap_or(false)
+            {
+                previous_db_source.clone()
+            } else {
+                WallpaperSource::PhotoApi
+            };
         let conn = state.db.lock();
-        if let Err(err) = crate::db::set_monitor_source(&conn, &monitor_id, &previous_db_source) {
+        if let Err(err) = crate::db::set_monitor_source(&conn, &monitor_id, &rollback_source) {
             tracing::warn!(
-                "favorite apply on {monitor_id}: could not roll its source back to {previous_db_source:?}: {err}"
+                "favorite apply on {monitor_id}: could not roll its source back to {rollback_source:?}: {err}"
             );
             return;
         }
@@ -3073,6 +3101,12 @@ pub async fn photo_blacklist_and_skip(
 
     let mut clear_error: Option<String> = None;
     for mid in affected_carriers {
+        // This skip consumes a fallback draw attempt: clear the quiet
+        // filters first (mirroring `photo_clear_cache`), or a filter quietly
+        // exhausted by an earlier refill early-returns the rotation's refill
+        // (and the empty-display retry behind it) for hours, leaving the
+        // display empty until the quiet expiry or a manual action.
+        state.quiet_filters.lock().clear();
         if photo_rotate_next(app.clone(), state.clone(), Some(mid.clone()))
             .await
             .is_err()

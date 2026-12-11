@@ -95,9 +95,6 @@ pub const MAX_DECODED_PLAN_BYTES: u64 = 512 * 1024 * 1024;
 /// `f32` x2, regardless of the container's channel count).
 const DECODED_FRAME_BYTES: u64 = 8;
 
-fn be32(b: &[u8]) -> u32 {
-    u32::from_be_bytes([b[0], b[1], b[2], b[3]])
-}
 fn le32(b: &[u8]) -> u32 {
     u32::from_le_bytes([b[0], b[1], b[2], b[3]])
 }
@@ -105,35 +102,58 @@ fn le16(b: &[u8]) -> u16 {
     u16::from_le_bytes([b[0], b[1]])
 }
 
-/// Length of a leading ID3v2 tag (10-byte header + synchsafe size +
-/// optional 10-byte footer), or 0 when the stream does not start with
-/// one. Symphonia's probe treats ID3v2 as chained METADATA: it strips the
-/// tag and then searches for the audio format after it, so an ID3-prefixed
-/// FLAC/OGG starts decoding fine — recognition must strip the tag the
-/// same way instead of falling through to the `encoded * 8` fallback (or,
-/// for MP3, the `u64::MAX` stall verdict) at offset 0.
-fn id3v2_tag_len(bytes: &[u8]) -> usize {
-    if !bytes.starts_with(b"ID3") || bytes.len() < 10 {
+/// Length of the ID3v2 tag at `pos` (10-byte header + synchsafe size +
+/// optional 10-byte footer), or 0 when no complete tag header sits
+/// there. Symphonia's probe treats ID3v2 as chained METADATA: scanning
+/// byte-by-byte it finds the FIRST marker within its 1 MiB search
+/// window — junk included — and when that is an ID3v2 metadata reader
+/// it consumes the tag and RESTARTS the search (fresh 1 MiB window)
+/// right after it, possibly chaining further tags (verified in
+/// symphonia-core's `Probe::format` loop). Recognition must mirror that
+/// instead of only stripping a tag at offset 0: a format sitting after
+/// junk + a >1 MiB tag is still probe-visible, and falling through to
+/// the `encoded * 8` fallback would admit it past the pre-decode gate.
+fn id3v2_len_at(bytes: &[u8], pos: usize) -> usize {
+    let Some(hdr) = bytes.get(pos..pos + 10) else {
+        return 0;
+    };
+    if &hdr[0..3] != b"ID3" {
         return 0;
     }
-    let size = ((bytes[6] as usize & 0x7F) << 21)
-        + ((bytes[7] as usize & 0x7F) << 14)
-        + ((bytes[8] as usize & 0x7F) << 7)
-        + (bytes[9] as usize & 0x7F);
-    let mut end = 10 + size;
-    if bytes[5] & 0x10 != 0 {
-        end += 10; // footer present flag
+    let size = ((hdr[6] as usize & 0x7F) << 21)
+        + ((hdr[7] as usize & 0x7F) << 14)
+        + ((hdr[8] as usize & 0x7F) << 7)
+        + (hdr[9] as usize & 0x7F);
+    let mut len = 10 + size;
+    if hdr[5] & 0x10 != 0 {
+        len += 10; // footer present flag
     }
-    end.min(bytes.len())
+    len.min(bytes.len() - pos)
 }
 
+/// Symphonia's probe search window (`PROBE_SEARCH_LIMIT` in
+/// symphonia-core): each `Probe::next` scan covers at most this many
+/// bytes from the position where the scan started (the stream start,
+/// or the end of a just-consumed metadata tag).
+const PROBE_SEARCH_LIMIT: usize = 1024 * 1024;
+
 /// Container kinds the symphonia probe can locate by signature search.
+/// Only formats whose readers are actually REGISTERED belong here: the
+/// enabled symphonia features (`flac`, `mp3`, `ogg`, `vorbis`, `wav`,
+/// `pcm` in this crate's Cargo.toml) register FLAC, MP3 (MPA), OGG and
+/// WAV readers — there is NO AIFF reader (`aiff` feature off) and NO
+/// ISO-MP4 reader (`isomp4` feature off) in the default probe
+/// (`register_enabled_formats`, cfg-gated per feature). An AIFF/MP4
+/// header therefore short-circuits NOTHING at decode time: the probe
+/// scans straight through it and selects the first registered marker
+/// it finds (an MP3/FLAC/OGG/WAV stream embedded in the container), so
+/// recognition must do the same and bound the EMBEDDED stream by its
+/// own format instead of the container's declared durations.
 #[derive(Clone, Copy, PartialEq)]
 enum ProbeKind {
     Flac,
     Ogg,
     Wav,
-    Aiff,
     Mp3,
 }
 
@@ -143,11 +163,12 @@ enum ProbeKind {
 /// that format reader at the marker, so a 256 KiB-1 MiB junk prefix before
 /// `fLaC`/`OggS`/an MPEG sync still decodes). MP3 candidates must be valid
 /// Layer III frame headers (a superset of the probe's 2-byte sync markers
-/// that also passes bitrate/sample-rate validation). RIFF/FORM count only
-/// with their WAVE/AIFF subtype at +8.
-fn probe_window_marker(slice: &[u8]) -> Option<(usize, ProbeKind)> {
-    const PROBE_SEARCH_LIMIT: usize = 1024 * 1024;
-    let limit = slice.len().min(PROBE_SEARCH_LIMIT);
+/// that also passes bitrate/sample-rate validation). RIFF counts only
+/// with its WAVE subtype at +8. `search_limit` bounds the window
+/// (callers pass the full probe limit, or an ID3 tag's offset when
+/// deciding whether a format marker precedes the tag).
+fn probe_window_marker(slice: &[u8], search_limit: usize) -> Option<(usize, ProbeKind)> {
+    let limit = slice.len().min(search_limit).min(PROBE_SEARCH_LIMIT);
     let find = |needle: &[u8]| -> Option<usize> {
         let end = limit.saturating_add(needle.len() - 1).min(slice.len());
         slice[..end]
@@ -170,42 +191,143 @@ fn probe_window_marker(slice: &[u8]) -> Option<(usize, ProbeKind)> {
             consider(Some((o, ProbeKind::Wav)));
         }
     }
-    if let Some(o) = find(b"FORM") {
-        if slice.get(o + 8..o + 12) == Some(b"AIFF") {
-            consider(Some((o, ProbeKind::Aiff)));
-        }
-    }
+    // No FORM/AIFF consideration: symphonia registers no AIFF reader
+    // under the enabled features (see `ProbeKind`), so the probe would
+    // scan past an AIFF header to the first registered marker instead.
     if let Some(o) = (0..limit).find(|&o| mp3_frame_header(slice, o).is_some()) {
         consider(Some((o, ProbeKind::Mp3)));
     }
     best
 }
 
+/// First ID3v2 signature starting within `search_limit` bytes of the
+/// slice start whose 10-byte tag header is fully present.
+fn find_id3v2_in_window(slice: &[u8], search_limit: usize) -> Option<usize> {
+    let limit = search_limit.min(slice.len());
+    if limit < 3 {
+        return None;
+    }
+    slice[..limit]
+        .windows(3)
+        .position(|w| w == b"ID3")
+        .filter(|&pos| pos + 10 <= slice.len())
+}
+
+/// WAV `fmt ` sample rate when a fmt chunk with a full rate field is
+/// present (`Some(0)` is a declared zero rate — see the zero-rate gate
+/// in [`decoded_size_bound`]).
+fn wav_fmt_sample_rate(bytes: &[u8]) -> Option<u64> {
+    let mut pos = 12usize;
+    while pos + 8 <= bytes.len() {
+        let chunk_len = le32(&bytes[pos + 4..pos + 8]) as usize;
+        if &bytes[pos..pos + 4] == b"fmt " {
+            return bytes
+                .get(pos + 8 + 4..pos + 8 + 8)
+                .map(|b| u64::from(le32(b)));
+        }
+        match pos.checked_add(8).and_then(|p| p.checked_add(chunk_len)) {
+            Some(next) => pos = next + (chunk_len & 1),
+            None => return None,
+        }
+    }
+    None
+}
+
+/// Offset of the first non-ID3 byte the way the probe chains metadata
+/// readers: find the first tag signature within the window; if a format
+/// marker starts BEFORE it, the format wins (probe order) and stripping
+/// stops; otherwise consume the tag and restart the window after it
+/// (chained tags included). Returns `bytes.len()` when tags/junk consume
+/// the whole buffer.
+fn id3_stripped_start(bytes: &[u8]) -> usize {
+    let mut start = 0usize;
+    loop {
+        if start >= bytes.len() {
+            return start;
+        }
+        let slice = &bytes[start..];
+        let Some(id3_pos) = find_id3v2_in_window(slice, PROBE_SEARCH_LIMIT) else {
+            return start;
+        };
+        if probe_window_marker(slice, id3_pos).is_some() {
+            return start;
+        }
+        let tag_len = id3v2_len_at(slice, id3_pos);
+        if tag_len == 0 {
+            return start;
+        }
+        start += id3_pos + tag_len;
+    }
+}
+
+/// Whether the stream the probe would select declares a zero sample
+/// rate (WAV fmt rate 0, or FLAC STREAMINFO rate 0 with no
+/// explicit-rate frame). Checked BEFORE probing in
+/// [`decode_sound_capped`]: symphonia itself panics constructing a
+/// zero-denominator `TimeBase` from a rate-0 WAV/FLAC header, so a
+/// post-probe check would never run.
+fn declared_zero_sample_rate(bytes: &[u8]) -> bool {
+    let start = id3_stripped_start(bytes);
+    if start >= bytes.len() {
+        return false;
+    }
+    let slice = &bytes[start..];
+    let wav_zero = |sub: &[u8]| {
+        sub.starts_with(b"RIFF")
+            && sub.get(8..12) == Some(b"WAVE")
+            && wav_fmt_sample_rate(sub) == Some(0)
+    };
+    let flac_zero = |sub: &[u8]| {
+        sub.starts_with(b"fLaC")
+            && flac_verified_sample_rate(sub) == Some(0)
+            && !flac_scanned_samples(sub).1
+    };
+    if wav_zero(slice) || flac_zero(slice) {
+        return true;
+    }
+    match probe_window_marker(slice, PROBE_SEARCH_LIMIT) {
+        Some((offset, ProbeKind::Wav)) => wav_zero(&slice[offset..]),
+        Some((offset, ProbeKind::Flac)) => flac_zero(&slice[offset..]),
+        _ => false,
+    }
+}
+
 /// Upper bound on the decoded frames size (in bytes) for an encoded sound,
 /// estimated BEFORE any decode from the container header/bytes, so a
 /// <=32 MiB low-bitrate file cannot expand to multi-GB frames inside a
 /// decode before the per-sound cap is consulted. WAV/MP3/FLAC bounds are
-/// exact frame counts; OGG/MP4 resolve duration from the container; AIFF
-/// reads its COMM/SSND counts. Recognition mirrors symphonia's probe: a
-/// leading ID3v2 tag is stripped first, then the container signature must
-/// sit at offset 0 or within the probe's 1 MiB search window (junk-prefix
-/// bytes are charged as input bytes on top of the bound computed from the
-/// signature offset). Unrecognized containers fall back to `encoded * 8`
-/// (the expansion ceiling of uncompressed PCM at 1 byte/sample —
-/// recognized compressed containers above never reach the fallback, and
-/// no probe-visible signature in the window means the decoder's probe
-/// fails before expanding anything).
+/// exact frame counts; OGG resolves duration from the container.
+/// Recognition mirrors symphonia's probe: ID3v2 metadata tags are
+/// stripped wherever they are the earliest probe-visible marker within
+/// the window (junk prefix included), each strip resetting the 1 MiB
+/// search window from the post-tag offset; then the container signature
+/// must sit at offset 0 or within the probe's search window (junk-prefix
+/// bytes are charged as input bytes on top of the bound computed from
+/// the signature offset). Only formats with registered symphonia
+/// readers are recognized (FLAC/MP3/OGG/WAV — no AIFF, no ISO-MP4; see
+/// [`ProbeKind`]): a crafted AIFF/MP4 header with a tiny declared bound
+/// and a probe-visible stream embedded inside it is bounded by THAT
+/// stream via the window search, exactly as the probe would decode it.
+/// Unrecognized containers fall back to `encoded * 8` (the expansion
+/// ceiling of uncompressed PCM at 1 byte/sample — recognized compressed
+/// containers above never reach the fallback, and no probe-visible
+/// signature in the window means the decoder's probe fails before
+/// expanding anything).
 fn decoded_size_bound(bytes: &[u8]) -> u64 {
-    let start = id3v2_tag_len(bytes);
+    let fallback = (bytes.len() as u64).saturating_mul(DECODED_FRAME_BYTES);
+    let start = id3_stripped_start(bytes);
+    if start >= bytes.len() {
+        return fallback;
+    }
     let slice = &bytes[start..];
     let prefix = start as u64;
-    let fallback = (bytes.len() as u64).saturating_mul(DECODED_FRAME_BYTES);
     if slice.starts_with(b"RIFF") && slice.get(8..12) == Some(b"WAVE") {
-        if let Some(bound) = wav_decoded_bound(slice) {
-            return bound.saturating_add(prefix);
+        // Zero declared sample rate: the decode must never be attempted
+        // (kira would advance at rate 0 forever) — fail the pre-bound.
+        if wav_fmt_sample_rate(slice) == Some(0) {
+            return u64::MAX;
         }
-    } else if slice.starts_with(b"FORM") && slice.get(8..12) == Some(b"AIFF") {
-        if let Some(bound) = aiff_decoded_bound(slice) {
+        if let Some(bound) = wav_decoded_bound(slice) {
             return bound.saturating_add(prefix);
         }
     } else if slice.starts_with(b"fLaC") {
@@ -220,14 +342,13 @@ fn decoded_size_bound(bytes: &[u8]) -> u64 {
         return ogg_decoded_bound(slice)
             .map(|b| b.saturating_add(prefix))
             .unwrap_or(u64::MAX);
-    } else if slice.len() >= 8 && &slice[4..8] == b"ftyp" {
-        return mp4_decoded_bound(slice)
-            .map(|b| b.saturating_add(prefix))
-            .unwrap_or(u64::MAX);
     }
     // Probe-window search: earliest signature within 1 MiB (mirrors the
     // symphonia probe, which would find and decode from that offset).
-    if let Some((offset, kind)) = probe_window_marker(slice) {
+    // This is also where AIFF/MP4 containers land: with no registered
+    // reader for the container itself, the probe (and therefore this
+    // bound) selects the first embedded registered-format stream.
+    if let Some((offset, kind)) = probe_window_marker(slice, PROBE_SEARCH_LIMIT) {
         let sub = &slice[offset..];
         let charge = prefix.saturating_add(offset as u64);
         return match kind {
@@ -240,12 +361,15 @@ fn decoded_size_bound(bytes: &[u8]) -> u64 {
             ProbeKind::Mp3 => mp3_decoded_bound(sub)
                 .map(|b| b.saturating_add(charge))
                 .unwrap_or(u64::MAX),
-            ProbeKind::Wav => wav_decoded_bound(sub)
-                .map(|b| b.saturating_add(charge))
-                .unwrap_or(fallback),
-            ProbeKind::Aiff => aiff_decoded_bound(sub)
-                .map(|b| b.saturating_add(charge))
-                .unwrap_or(fallback),
+            ProbeKind::Wav => {
+                if wav_fmt_sample_rate(sub) == Some(0) {
+                    u64::MAX
+                } else {
+                    wav_decoded_bound(sub)
+                        .map(|b| b.saturating_add(charge))
+                        .unwrap_or(fallback)
+                }
+            }
         };
     }
     if let Some(bound) = mp3_decoded_bound(slice) {
@@ -285,47 +409,6 @@ fn wav_decoded_bound(bytes: &[u8]) -> Option<u64> {
         }
     }
     None
-}
-
-fn aiff_decoded_bound(bytes: &[u8]) -> Option<u64> {
-    let mut pos = 12usize;
-    let mut frames: u64 = 0;
-    let mut channels: u64 = 0;
-    let mut sample_bytes: u64 = 0;
-    while pos + 8 <= bytes.len() {
-        let chunk_len = be32(&bytes[pos + 4..pos + 8]) as usize;
-        let data = &bytes[pos + 8..];
-        match &bytes[pos..pos + 4] {
-            b"COMM" if data.len() >= 10 => {
-                // AIFF COMM layout: numChannels i16 BE @0, numSampleFrames
-                // u32 BE @2, sampleSize i16 BE @6, sampleRate @8 (10 bytes,
-                // unused here). Non-positive channels/bits are malformed.
-                let chans = i16::from_be_bytes([data[0], data[1]]);
-                channels = if chans > 0 { chans as u64 } else { 0 };
-                frames = u64::from(be32(&data[2..6]));
-                let bits = i16::from_be_bytes([data[6], data[7]]);
-                sample_bytes = if bits > 0 {
-                    (bits as u64).div_ceil(8)
-                } else {
-                    0
-                };
-            }
-            b"SSND" if data.len() >= 8 => {
-                let ssnd_frames = if channels > 0 && sample_bytes > 0 {
-                    (data.len().saturating_sub(8) as u64) / (channels.saturating_mul(sample_bytes))
-                } else {
-                    0
-                };
-                frames = frames.max(ssnd_frames);
-            }
-            _ => {}
-        }
-        match pos.checked_add(8).and_then(|p| p.checked_add(chunk_len)) {
-            Some(next) => pos = next + (chunk_len & 1),
-            None => break,
-        }
-    }
-    (frames > 0).then(|| frames.saturating_mul(DECODED_FRAME_BYTES))
 }
 
 /// CRC-8 (poly 0x07, init 0) over a FLAC frame header, as symphonia's
@@ -470,16 +553,39 @@ fn flac_frame_header_samples(bytes: &[u8], pos: usize) -> Option<u64> {
 /// data must additionally pass the field constraints and the header
 /// CRC-8, and any that slip through only OVER-count (the safe direction
 /// for an upper bound).
-fn flac_scanned_samples(bytes: &[u8]) -> u64 {
+fn flac_scanned_samples(bytes: &[u8]) -> (u64, bool) {
     let mut total = 0u64;
+    let mut has_explicit_rate = false;
     for pos in 0..bytes.len().saturating_sub(1) {
         if bytes[pos] == 0xFF && bytes[pos + 1] & 0xFC == 0xF8 {
             if let Some(samples) = flac_frame_header_samples(bytes, pos) {
                 total = total.saturating_add(samples);
+                // Sample-rate encoding 0 means "use STREAMINFO"; any
+                // other encoding declares the rate in the frame itself.
+                let desc = u16::from_be_bytes([bytes[pos + 2], bytes[pos + 3]]);
+                if (desc & 0x0F00) >> 8 != 0 {
+                    has_explicit_rate = true;
+                }
             }
         }
     }
-    total
+    (total, has_explicit_rate)
+}
+
+/// The verified STREAMINFO sample rate (20-bit field at streaminfo
+/// bytes 10..13), under the same first-block-is-STREAMINFO verification
+/// as [`flac_verified_total`]. `Some(0)` is a declared zero rate.
+fn flac_verified_sample_rate(bytes: &[u8]) -> Option<u64> {
+    let header = bytes.get(4..8)?;
+    if header[0] & 0x7F != 0 {
+        return None;
+    }
+    let block_len = u32::from_be_bytes([0, header[1], header[2], header[3]]);
+    if block_len != 34 {
+        return None;
+    }
+    let data = bytes.get(8..8 + 34)?;
+    Some((u64::from(data[10]) << 12) | (u64::from(data[11]) << 4) | u64::from(data[12] >> 4))
 }
 
 /// The STREAMINFO-declared total samples, but ONLY when the first
@@ -534,7 +640,15 @@ fn flac_decoded_bound(bytes: &[u8]) -> Option<u64> {
     // header-only/truncated stream decodes to no samples); frame bytes
     // present but no parseable frame header fails closed rather than
     // falling back to the declaration.
-    let scanned = flac_scanned_samples(bytes);
+    let (scanned, has_explicit_rate) = flac_scanned_samples(bytes);
+    // Zero effective rate fails the pre-bound: STREAMINFO declares 0
+    // and no frame header declares its own rate (encoding 0 everywhere
+    // means "use STREAMINFO"), so the decoded sound would carry rate 0
+    // — `decode_sound_capped` rejects it too, but the pre-bound must not
+    // admit it in the first place.
+    if flac_verified_sample_rate(bytes) == Some(0) && !has_explicit_rate {
+        return None;
+    }
     let samples = match (flac_verified_total(bytes), scanned > 0) {
         (Some(total), true) => total.max(scanned),
         (Some(total), false) => {
@@ -610,91 +724,6 @@ fn ogg_decoded_bound(bytes: &[u8]) -> Option<u64> {
             .saturating_mul(DECODED_FRAME_BYTES)
     };
     Some(ratio_bound.max(granule_bound))
-}
-
-fn mp4_decoded_bound(bytes: &[u8]) -> Option<u64> {
-    fn find_mvhd(bytes: &[u8], start: usize, end: usize, depth: usize) -> Option<(u64, u64)> {
-        if depth > 4 {
-            return None;
-        }
-        let mut pos = start;
-        while pos.saturating_add(8) <= end && pos.saturating_add(8) <= bytes.len() {
-            let mut size = be32(&bytes[pos..pos + 4]) as usize;
-            let ty = &bytes[pos + 4..pos + 8];
-            let header = if size == 1 {
-                if pos.checked_add(16).is_none_or(|h| h > bytes.len()) {
-                    return None;
-                }
-                size = usize::try_from(u64::from_be_bytes(
-                    bytes[pos + 8..pos + 16].try_into().ok()?,
-                ))
-                .unwrap_or(usize::MAX);
-                16usize
-            } else {
-                8usize
-            };
-            if size == 0 {
-                size = bytes.len() - pos;
-            }
-            // Malformed size (smaller than the box header): skip this box
-            // by its header and keep searching — never slice a body whose
-            // start lies past its clamped end.
-            if size < header {
-                match pos.checked_add(header) {
-                    Some(next) if next < end.min(bytes.len()) => {
-                        pos = next;
-                        continue;
-                    }
-                    _ => return None,
-                }
-            }
-            // Checked/clamped box end: saturating add for huge declared
-            // sizes, then clamp to the parent/file bounds; if even the
-            // header does not fit inside the clamped end, skip the box.
-            let body_end = pos.saturating_add(size).min(end).min(bytes.len());
-            if body_end < pos + header {
-                return None;
-            }
-            let body = &bytes[pos + header..body_end];
-            match ty {
-                b"mvhd" => {
-                    let version = body.first().copied()?;
-                    let (timescale, duration) = if version == 1 && body.len() >= 32 {
-                        (
-                            u64::from(be32(&body[20..24])),
-                            u64::from_be_bytes(body[24..32].try_into().ok()?),
-                        )
-                    } else if body.len() >= 20 {
-                        (
-                            u64::from(be32(&body[12..16])),
-                            u64::from(be32(&body[16..20])),
-                        )
-                    } else {
-                        return None;
-                    };
-                    if timescale > 0 && duration > 0 {
-                        return Some((duration, timescale));
-                    }
-                }
-                b"moov" | b"trak" | b"mdia" | b"minf" | b"stbl" | b"udta" => {
-                    if let Some(found) = find_mvhd(bytes, pos + header, body_end, depth + 1) {
-                        return Some(found);
-                    }
-                }
-                _ => {}
-            }
-            if size <= header {
-                break;
-            }
-            pos = pos.saturating_add(size);
-        }
-        None
-    }
-    let (duration, timescale) = find_mvhd(bytes, 0, bytes.len(), 0)?;
-    // Duration in seconds times the maximum sample rate any AAC/MP4 audio
-    // realistically declares (96 kHz), times the decoded frame size.
-    let frames = duration.saturating_mul(96_000).checked_div(timescale)?;
-    Some(frames.saturating_mul(DECODED_FRAME_BYTES))
 }
 
 /// Parses one MPEG Layer III frame header at `pos`: returns
@@ -1134,6 +1163,11 @@ fn decode_sound_capped(
     use symphonia::core::{
         audio::AudioBufferRef, errors::Error as SymphoniaError, io::MediaSourceStream,
     };
+    // Pre-probe zero-rate guard: symphonia panics building a TimeBase
+    // from a declared rate of 0, so this must run before `probe.format`.
+    if declared_zero_sample_rate(bytes) {
+        return Err("zero sample rate".to_string());
+    }
     let probe = symphonia::default::get_probe();
     let codecs = symphonia::default::get_codecs();
     let mss = MediaSourceStream::new(Box::new(Cursor::new(bytes.clone())), Default::default());
@@ -1154,6 +1188,15 @@ fn decode_sound_capped(
             .codec_params
             .sample_rate
             .ok_or_else(|| "unknown sample rate".to_string())?;
+        // A declared rate of 0 (WAV fmt rate 0, FLAC STREAMINFO rate 0
+        // with rate-encoding 0 frames) must fail the sound outright:
+        // kira's resampler at rate 0 never advances past the first
+        // frame, so the layer would sit on one frame forever (initial
+        // volume applied, pause/mute gains never reaching new frames)
+        // until stop/unload.
+        if sample_rate == 0 {
+            return Err("zero sample rate".to_string());
+        }
         let decoder = codecs
             .make(&track.codec_params, &Default::default())
             .map_err(|e| e.to_string())?;
@@ -2457,6 +2500,10 @@ mod tests {
         let mut flac = b"fLaC".to_vec();
         flac.extend_from_slice(&[0, 0, 0, 34]); // last-block, STREAMINFO, len 34
         let mut streaminfo = vec![0u8; 34];
+        // 20-bit sample rate 44100 at streaminfo bytes 10..13.
+        streaminfo[10] = 0x0A;
+        streaminfo[11] = 0xC4;
+        streaminfo[12] = 0x40;
         streaminfo[14..18].copy_from_slice(&1_000_000u32.to_be_bytes());
         flac.extend_from_slice(&streaminfo);
         assert_eq!(decoded_size_bound(&flac), 1_000_000 * 8);
@@ -2465,8 +2512,11 @@ mod tests {
         flac0.extend_from_slice(&[0, 0, 0, 34]);
         flac0.extend_from_slice(&vec![0u8; 34]);
         assert_eq!(decoded_size_bound(&flac0), u64::MAX);
-        // MP4: mvhd timescale 1000, duration 60000 (=60 s) at the 96 kHz
-        // ceiling -> 60 * 96000 * 8.
+        // MP4: symphonia registers NO ISO-MP4 reader under the enabled
+        // features, so an ftyp/moov header short-circuits nothing: with
+        // no probe-visible stream embedded, the bound is the PCM
+        // fallback for the whole buffer (the probe fails before
+        // expanding anything).
         let mut mp4 = Vec::new();
         mp4.extend_from_slice(&24u32.to_be_bytes());
         mp4.extend_from_slice(b"ftyp");
@@ -2481,7 +2531,7 @@ mod tests {
         mp4.extend_from_slice(&((moov_body.len() + 8) as u32).to_be_bytes());
         mp4.extend_from_slice(b"moov");
         mp4.extend_from_slice(&moov_body);
-        assert_eq!(decoded_size_bound(&mp4), 60 * 96_000 * 8);
+        assert_eq!(decoded_size_bound(&mp4), mp4.len() as u64 * 8);
     }
 
     #[test]
@@ -2513,6 +2563,11 @@ mod tests {
             let mut flac = b"fLaC".to_vec();
             flac.extend_from_slice(&[0x80 | first_block_type, 0, 0, 34]);
             let mut streaminfo = vec![0u8; 34];
+            // Declared sample rate 44100 (20-bit field at bytes 10..13),
+            // matching the frames' explicit rate encoding.
+            streaminfo[10] = 0x0A;
+            streaminfo[11] = 0xC4;
+            streaminfo[12] = 0x40;
             streaminfo[14..18].copy_from_slice(&total.to_be_bytes());
             flac.extend_from_slice(&streaminfo);
             for i in 0..frames {
@@ -2547,9 +2602,11 @@ mod tests {
     }
 
     #[test]
-    fn aiff_bound_uses_comm_field_offsets() {
-        // COMM: channels i16 BE @0 = 2, frames u32 BE @2 = 1000,
-        // bits i16 BE @6 = 16, rate @8 (ignored). Bound = 1000 frames * 8.
+    fn aiff_container_is_bound_by_embedded_probe_stream_not_comm() {
+        // Symphonia registers NO AIFF reader under the enabled features,
+        // so a FORM/AIFF header short-circuits nothing: a pure AIFF
+        // (COMM declaring 1000 frames — the old bound) gets only the
+        // PCM fallback, and the probe fails on it before expanding.
         let mut aiff = b"FORM".to_vec();
         aiff.extend_from_slice(&0u32.to_be_bytes());
         aiff.extend_from_slice(b"AIFF");
@@ -2559,12 +2616,28 @@ mod tests {
         aiff.extend_from_slice(&1000u32.to_be_bytes());
         aiff.extend_from_slice(&16i16.to_be_bytes());
         aiff.extend_from_slice(&[0u8; 10]);
-        // SSND with 500 frames of stereo 16-bit data (under the COMM count).
         aiff.extend_from_slice(b"SSND");
         aiff.extend_from_slice(&2008u32.to_be_bytes());
         aiff.extend_from_slice(&[0u8; 8]);
         aiff.extend_from_slice(&[0u8; 2000]);
-        assert_eq!(decoded_size_bound(&aiff), 1000 * 8);
+        assert_eq!(decoded_size_bound(&aiff), aiff.len() as u64 * 8);
+        // A probe-visible FLAC embedded after the (tiny-declared) AIFF
+        // chunks is what the probe would decode: bound by the FLAC
+        // stream from its signature offset, NOT by the COMM fields.
+        let mut flac = b"fLaC".to_vec();
+        flac.extend_from_slice(&[0, 0, 0, 34]);
+        let mut streaminfo = vec![0u8; 34];
+        streaminfo[10] = 0x0A;
+        streaminfo[11] = 0xC4;
+        streaminfo[12] = 0x40;
+        streaminfo[14..18].copy_from_slice(&1_000_000u32.to_be_bytes());
+        flac.extend_from_slice(&streaminfo);
+        let mut crafted = aiff.clone();
+        crafted.extend_from_slice(&flac);
+        assert_eq!(
+            decoded_size_bound(&crafted),
+            1_000_000 * 8 + aiff.len() as u64
+        );
     }
 
     #[test]
@@ -2615,6 +2688,9 @@ mod tests {
         let mut flac = b"fLaC".to_vec();
         flac.extend_from_slice(&[0, 0, 0, 34]);
         let mut streaminfo = vec![0u8; 34];
+        streaminfo[10] = 0x0A;
+        streaminfo[11] = 0xC4;
+        streaminfo[12] = 0x40;
         streaminfo[14..18].copy_from_slice(&1_000_000u32.to_be_bytes());
         flac.extend_from_slice(&streaminfo);
         let flac_bound = 1_000_000 * 8;
@@ -2646,6 +2722,37 @@ mod tests {
             junk_mp3.extend_from_slice(&mp3_frame);
         }
         assert_eq!(decoded_size_bound(&junk_mp3), 10 * 1152 * 8 + 300 * 1024);
+        // Junk + a >1 MiB ID3 tag before the FLAC: the probe strips the
+        // tag (found within its window after the junk) and RESTARTS the
+        // search after it, so the FLAC at >1 MiB from the stream start
+        // is still recognised — the old offset-0-only strip missed it
+        // and fell back to encoded*8.
+        let big_id3 = id3_prefix(800 * 1024);
+        let mut junk_tagged = vec![0u8; 300 * 1024];
+        junk_tagged.extend_from_slice(&big_id3);
+        junk_tagged.extend_from_slice(&flac);
+        assert_eq!(
+            decoded_size_bound(&junk_tagged),
+            flac_bound + (300 * 1024 + big_id3.len()) as u64,
+            "junk + oversized ID3 + FLAC bound from the post-tag offset"
+        );
+        // Chained ID3 tags at the start are all stripped.
+        let mut chained = id3_prefix(100);
+        chained.extend_from_slice(&id3_prefix(200));
+        let chained_len = chained.len() as u64;
+        chained.extend_from_slice(&flac);
+        assert_eq!(
+            decoded_size_bound(&chained),
+            flac_bound + chained_len,
+            "chained ID3 tags stripped, all charged"
+        );
+        // A format marker BEFORE an ID3 signature inside its metadata
+        // wins (probe order): the FLAC branch governs — stripping the
+        // late "ID3" would fall through to the encoded*8 fallback.
+        let mut flac_with_late_id3 = flac.clone();
+        flac_with_late_id3.extend_from_slice(b"ID3");
+        flac_with_late_id3.extend_from_slice(&[0u8; 20]);
+        assert_eq!(decoded_size_bound(&flac_with_late_id3), flac_bound);
     }
 
     #[test]
@@ -2660,7 +2767,12 @@ mod tests {
     }
 
     #[test]
-    fn mp4_bound_survives_malformed_mvhd_box_sizes() {
+    fn mp4_headers_are_not_a_probe_format() {
+        // No ISO-MP4 reader is registered under the enabled symphonia
+        // features, so mvhd box contents (well- or malformed) never
+        // short-circuit the bound: with no embedded probe-visible
+        // stream, every shape is just the PCM fallback, and malformed
+        // box sizes cannot panic the walk (there is none).
         fn mp4_with_moov_children(children: &[u8]) -> Vec<u8> {
             let mut mp4 = Vec::new();
             mp4.extend_from_slice(&24u32.to_be_bytes());
@@ -2671,25 +2783,21 @@ mod tests {
             mp4.extend_from_slice(children);
             mp4
         }
-        // Declared size smaller than the box header (4 < 8): the old
-        // slice `bytes[pos+8..pos+4]` panicked. Now: skip + fail closed.
         let mut bad = Vec::new();
         bad.extend_from_slice(&4u32.to_be_bytes());
         bad.extend_from_slice(b"mvhd");
         bad.extend_from_slice(&[0u8; 20]);
-        assert_eq!(decoded_size_bound(&mp4_with_moov_children(&bad)), u64::MAX);
-        // Largesize smaller than the 16-byte extended header.
+        let bad = mp4_with_moov_children(&bad);
+        assert_eq!(decoded_size_bound(&bad), bad.len() as u64 * 8);
         let mut bad64 = Vec::new();
         bad64.extend_from_slice(&1u32.to_be_bytes());
         bad64.extend_from_slice(b"mvhd");
         bad64.extend_from_slice(&8u64.to_be_bytes());
         bad64.extend_from_slice(&[0u8; 20]);
-        assert_eq!(
-            decoded_size_bound(&mp4_with_moov_children(&bad64)),
-            u64::MAX
-        );
-        // Huge largesize: clamped by saturating arithmetic (no overflow
-        // panic in debug), and the valid mvhd body still yields its bound.
+        let bad64 = mp4_with_moov_children(&bad64);
+        assert_eq!(decoded_size_bound(&bad64), bad64.len() as u64 * 8);
+        // A valid mvhd timescale/duration is likewise ignored: nothing
+        // in the MP4 container is probe-visible.
         let mut huge = Vec::new();
         huge.extend_from_slice(&1u32.to_be_bytes());
         huge.extend_from_slice(b"mvhd");
@@ -2698,10 +2806,62 @@ mod tests {
         mvhd[12..16].copy_from_slice(&1000u32.to_be_bytes());
         mvhd[16..20].copy_from_slice(&60_000u32.to_be_bytes());
         huge.extend_from_slice(&mvhd);
-        assert_eq!(
-            decoded_size_bound(&mp4_with_moov_children(&huge)),
-            60 * 96_000 * 8
-        );
+        let huge = mp4_with_moov_children(&huge);
+        assert_eq!(decoded_size_bound(&huge), huge.len() as u64 * 8);
+        // But an MP3 stream EMBEDDED in the MP4 container is exactly
+        // what the probe would select: bound by its frames, charged
+        // from the sync offset — not by any mvhd duration.
+        let mut embedded = mp4_with_moov_children(&[]);
+        let container_len = embedded.len() as u64;
+        let mut frame = vec![0u8; 384];
+        frame[..4].copy_from_slice(&[0xFF, 0xFB, 0x94, 0x00]);
+        for _ in 0..10 {
+            embedded.extend_from_slice(&frame);
+        }
+        assert_eq!(decoded_size_bound(&embedded), 10 * 1152 * 8 + container_len);
+    }
+
+    #[test]
+    fn zero_sample_rate_is_rejected_pre_bound_and_at_decode() {
+        // WAV with a fmt sample rate of 0 (patched into the fixture at
+        // the fmt rate offset 24): pre-bound fails closed, and the
+        // capped decode rejects instead of building a rate-0 sound
+        // kira would never advance.
+        let mut wav = wav_bytes(100);
+        wav[24..28].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(decoded_size_bound(&wav), u64::MAX);
+        let wav_arc: std::sync::Arc<[u8]> = std::sync::Arc::from(wav);
+        assert!(decode_sound_capped(&wav_arc, MAX_DECODED_SOUND_BYTES).is_err());
+        // FLAC with STREAMINFO rate 0 and frame headers whose rate
+        // encoding is also 0 ("use STREAMINFO"): pre-bound fails
+        // closed even though the frames carry a verified total.
+        fn crc8(bytes: &[u8]) -> u8 {
+            let mut crc: u8 = 0;
+            for &b in bytes {
+                crc ^= b;
+                for _ in 0..8 {
+                    crc = if crc & 0x80 != 0 {
+                        (crc << 1) ^ 0x07
+                    } else {
+                        crc << 1
+                    };
+                }
+            }
+            crc
+        }
+        let mut flac = b"fLaC".to_vec();
+        flac.extend_from_slice(&[0x80, 0, 0, 34]);
+        let mut streaminfo = vec![0u8; 34];
+        // Rate stays 0; total samples 12000 at bytes 13..18.
+        streaminfo[14..18].copy_from_slice(&12_000u32.to_be_bytes());
+        flac.extend_from_slice(&streaminfo);
+        // Frame: blocksize enc 0xC, sample-rate enc 0, channels enc 0,
+        // bps enc 4 (desc 0xC008), coded sequence 0, CRC-8.
+        let mut frame = vec![0xFF, 0xF8, 0xC0, 0x08, 0];
+        frame.push(crc8(&frame));
+        frame.extend_from_slice(&[0xAA; 8]);
+        flac.extend_from_slice(&frame);
+        assert_eq!(decoded_size_bound(&flac), u64::MAX);
     }
 
     #[test]

@@ -607,6 +607,71 @@ describe('Library downloads', () => {
     await runPhase('B');
   });
 
+  it('per-id transition-settle eligibility: a downloadsById CHANGE for A while B is focused mid-retry-flight does not steal; B\'s own settle then recovers', async () => {
+    // The transition effect (AllWallpapersView) keys recovery on the
+    // SETTLING id: only that id's away record + focus identity count.
+    // A settling (downloading→error) while the user's focus identity is
+    // B — with B's retry flight still in flight — must NOT reclaim focus
+    // to Search (focusedId mismatch + another in-flight, non-settling
+    // flight blocks eligibility), even with focus stranded on <body>.
+    // When B's OWN flight then settles, its recovery owns the reclaim.
+    await openApp();
+    const searchBox = screen.getByRole('textbox', { name: 'Search library' });
+    let releaseB!: () => void;
+    const gateB = new Promise<void>((resolve) => { releaseB = resolve; });
+    useAppStore.setState({
+      downloadWorkshopItem: async () => { await gateB; },
+      downloadsById: {
+        '123': { workshopId: '123', title: 'Aurora Peaks', progressPercent: 30, state: 'downloading' },
+        '456': { workshopId: '456', title: 'Broken Peaks', progressPercent: 30, state: 'error', error: 'No space left' },
+      },
+    });
+    const cardA = (await screen.findByText('Aurora Peaks')).closest('article')!;
+    const cardB = (await screen.findByText('Broken Peaks')).closest('article')!;
+    const retryB = within(cardB).getByRole('button', { name: /^Retry download:/ }) as HTMLButtonElement;
+    // Focus identity = B before initiating B's retry flight (the flight
+    // captures had-focus; the root focus capture records focusedId=B).
+    retryB.focus();
+    expect(document.activeElement).toBe(retryB);
+    await act(async () => { fireEvent.click(retryB); });
+    await vi.waitFor(() => expect(within(cardB).getByRole('button', { name: /^Retry download:/ }).textContent).toBe('Retrying…'));
+    // Replay the disable-drop to <body> WITHOUT a focusin elsewhere
+    // (a search-box focus/blur would clear the focused-id record via
+    // the root focus capture and mask the eligibility identity): the
+    // un-disable → blur → re-disable replay (jsdom will not blur a
+    // disabled button) leaves focusedId=B recorded, exactly as a
+    // browser disable-drop does.
+    await act(async () => {
+      retryB.removeAttribute('disabled');
+      retryB.blur();
+      retryB.setAttribute('disabled', '');
+    });
+    expect(document.activeElement).toBe(document.body);
+    // A's downloadsById TRANSITION lands mid-B-flight (B entry unchanged:
+    // error→error, so B is NOT in settlingIds).
+    await act(async () => {
+      useAppStore.setState({
+        downloadsById: {
+          '123': { workshopId: '123', title: 'Aurora Peaks', progressPercent: 30, state: 'error', error: 'Network died' },
+          '456': { workshopId: '456', title: 'Broken Peaks', progressPercent: 30, state: 'error', error: 'No space left' },
+        },
+      });
+    });
+    // The A transition really landed (its card now offers Retry)…
+    expect(within(cardA).getByRole('button', { name: /^Retry download:/ })).toBeTruthy();
+    // …but NO steal: focus stays on <body>, never reclaimed to Search by
+    // A's settle while B holds the focus identity / in-flight slot.
+    await act(async () => { await new Promise<void>((resolve) => { requestAnimationFrame(() => resolve()); }); });
+    expect(document.activeElement).toBe(document.body);
+    expect(document.activeElement).not.toBe(searchBox);
+    // B's OWN settle then recovers: the retry flight's finally reclaim
+    // (had-focus at initiation, no B away record, focus on <body>)
+    // lands on Search.
+    await act(async () => { releaseB(); });
+    await vi.waitFor(() => expect(within(cardB).getByRole('button', { name: /^Retry download:/ }).textContent).toBe('Retry'));
+    await vi.waitFor(() => expect(document.activeElement).toBe(searchBox));
+  });
+
   it('touchmove/scroll-away mid-retry-flight cancels settle recovery (touchmove and scroll legs)', async () => {
     // Twins of the wheel-away pin: touchmove (touch-scroll) and scroll on
     // a non-focusable outside element end recovery rights exactly like

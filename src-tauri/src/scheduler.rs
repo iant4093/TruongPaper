@@ -397,7 +397,11 @@ impl RotationScheduler {
             // The rotation that advanced this monitor's playlist position never landed:
             // roll the in-memory and persisted positions back to the pre-advance item.
             if let Some(prev) = self.position_prev.remove(&plan.monitor_id) {
-                LIVE_POSITION_PREV.lock().remove(&plan.monitor_id);
+                // The mirror updates below land in a single hold (schedules
+                // -> position-prev, the snapshot's lock order): removing
+                // the prev mirror here and the rolled-back index under a
+                // second lock let a concurrent snapshot read the cleared
+                // prev paired with the stale advanced index.
                 let still_on_playlist = self.monitors.get(&plan.monitor_id).is_some_and(|s| {
                     matches!(
                         &s.source,
@@ -434,6 +438,8 @@ impl RotationScheduler {
                     }
                     {
                         let mut live = LIVE_SCHEDULES.lock();
+                        let mut live_prev = LIVE_POSITION_PREV.lock();
+                        live_prev.remove(&plan.monitor_id);
                         match live.get_mut(&plan.monitor_id) {
                             Some(mirror) => mirror.playlist_index = prev.1,
                             None => {
@@ -455,6 +461,14 @@ impl RotationScheduler {
                     self.position_changes
                         .push((plan.monitor_id.clone(), prev.0, prev.1));
                     request_replan();
+                } else {
+                    // No rollback applies, but the scheduler's rollback base
+                    // is gone, so its mirror goes too — under the schedules
+                    // lock first (snapshot order), so a snapshot never pairs
+                    // the cleared prev with a schedules read from before
+                    // this outcome.
+                    let _live = LIVE_SCHEDULES.lock();
+                    LIVE_POSITION_PREV.lock().remove(&plan.monitor_id);
                 }
             }
             return;
@@ -485,7 +499,15 @@ impl RotationScheduler {
         // The advance that produced the current position has been shown; it is no longer
         // eligible for rollback on a later, unrelated failure.
         self.position_prev.remove(&plan.monitor_id);
-        LIVE_POSITION_PREV.lock().remove(&plan.monitor_id);
+        // Single hold in snapshot order (schedules -> position-prev): the
+        // schedules guard is taken even though this outcome does not change
+        // it, so a concurrent snapshot (which reads schedules first) either
+        // sees both registries pre-outcome or both post-outcome, never the
+        // cleared prev paired with a stale schedules read.
+        {
+            let _live = LIVE_SCHEDULES.lock();
+            LIVE_POSITION_PREV.lock().remove(&plan.monitor_id);
+        }
         // Executed success releases any deferred revision-stamped position
         // changes for persistence (`run_tick` drains them right after).
         self.revision_deferred_positions.remove(&plan.monitor_id);
@@ -505,40 +527,54 @@ impl RotationScheduler {
         let monitor_id = &plan.monitor_id;
         self.retries.retain(|(p, _)| &p.monitor_id != monitor_id);
         self.failures.remove(monitor_id);
-        LIVE_POSITION_PREV.lock().remove(monitor_id);
         self.discard_deferred_position(monitor_id);
-        if let Some(prev) = self.position_prev.remove(monitor_id) {
-            let still_on_playlist = self.monitors.get(monitor_id).is_some_and(|s| {
+        // The mirror updates land in one combined hold at the end (schedules
+        // -> position-prev, the snapshot's lock order): removing the prev
+        // mirror up front and the reverted index under a second lock let a
+        // concurrent snapshot read the cleared prev paired with the stale
+        // advanced index.
+        let prev = self.position_prev.remove(monitor_id);
+        let still_on_playlist = prev.as_ref().is_some_and(|prev| {
+            self.monitors.get(monitor_id).is_some_and(|s| {
                 matches!(
                     &s.source,
                     WallpaperSource::Playlist { playlist_id } if playlist_id == &prev.0
                 )
-            });
+            })
+        });
+        if still_on_playlist {
+            let prev = prev.as_ref().expect("still-on-playlist implies a prev");
+            if let Some(s) = self.monitors.get_mut(monitor_id) {
+                s.playlist_index = prev.1;
+            }
+        }
+        {
+            let mut live = LIVE_SCHEDULES.lock();
+            let mut live_prev = LIVE_POSITION_PREV.lock();
+            live_prev.remove(monitor_id);
             if still_on_playlist {
-                if let Some(s) = self.monitors.get_mut(monitor_id) {
-                    s.playlist_index = prev.1;
-                }
-                {
-                    let mut live = LIVE_SCHEDULES.lock();
-                    match live.get_mut(monitor_id) {
-                        Some(mirror) => mirror.playlist_index = prev.1,
-                        None => {
-                            if let Some(s) = self.monitors.get(monitor_id) {
-                                live.insert(
-                                    monitor_id.clone(),
-                                    LiveScheduleMirror {
-                                        playlist_index: prev.1,
-                                        source: s.source.clone(),
-                                        restart_playlist_pending: s.restart_playlist_pending,
-                                        restore_pending: s.restore_pending,
-                                    },
-                                );
-                            }
+                let prev = prev.as_ref().expect("still-on-playlist implies a prev");
+                match live.get_mut(monitor_id) {
+                    Some(mirror) => mirror.playlist_index = prev.1,
+                    None => {
+                        if let Some(s) = self.monitors.get(monitor_id) {
+                            live.insert(
+                                monitor_id.clone(),
+                                LiveScheduleMirror {
+                                    playlist_index: prev.1,
+                                    source: s.source.clone(),
+                                    restart_playlist_pending: s.restart_playlist_pending,
+                                    restore_pending: s.restore_pending,
+                                },
+                            );
                         }
                     }
                 }
-                self.positions.insert(monitor_id.clone(), prev);
             }
+        }
+        if still_on_playlist {
+            let prev = prev.expect("still-on-playlist implies a prev");
+            self.positions.insert(monitor_id.clone(), prev);
         }
     }
 
@@ -1966,6 +2002,18 @@ pub(crate) fn live_reset_snapshot(
             group_candidates.push(id);
         }
     }
+    // Drained-this-tick ids too: a note drained earlier in this tick is
+    // already out of `MANUAL_NOTES`, so a pruned/absent sibling named only
+    // by its drained note was missing from the routed group and the
+    // drained-revert check below (which does key on the drained set)
+    // missed it in the drain -> plan-end window. Scoped lock here, under
+    // host locks alone like the queued-note read above; the statics hold
+    // below re-reads the set itself for the revert decision.
+    for (id, _) in LIVE_DRAINED_MANUAL_NOTES.lock().iter() {
+        if !group_candidates.contains(id) {
+            group_candidates.push(id.clone());
+        }
+    }
     for id in group_candidates {
         if routed_entry_for_group(host, &id) == routed && !routed_group.contains(&id) {
             routed_group.push(id);
@@ -2939,7 +2987,6 @@ async fn run_tick(
             return;
         }
     };
-    let suspended = crate::power::rendering_suspended();
     // Playable Workshop items for playlist resolution: installed, readable, OS-supported and
     // (for Application wallpapers) trusted. Unplayable items are skipped, never shown.
     // Application verdicts are cached by executable identity (see
@@ -2949,6 +2996,11 @@ async fn run_tick(
     if stopped() {
         return;
     }
+    // Sampled *after* the playable-ids await (which hashes executables):
+    // a lock/sleep landing during that hashing must not leave this tick
+    // planning for a monitor that is now suspended (`execute_plan`
+    // rechecks again at execution time for suspends landing later still).
+    let suspended = crate::power::rendering_suspended();
     scheduler.set_playable_workshop_ids(playable);
     let monitors = build_monitor_ticks(live, &assigned, &playlists, settings_interval, |id| {
         !suspended && state.host.monitor_should_render(id)
@@ -3394,6 +3446,19 @@ async fn execute(
                     );
                     return Ok(None);
                 }
+                // Suspended/renderable recheck under the apply lock, like
+                // `execute_plan`: a sleep/lock (or pause) landing while
+                // this draw waited must not rotate a hidden monitor.
+                let not_renderable = app2
+                    .try_state::<AppState>()
+                    .is_some_and(|s| !s.host.monitor_should_render(&monitor_id));
+                if crate::power::rendering_suspended() || not_renderable {
+                    tracing::debug!(
+                        "rotation scheduler: {} became suspended or unrenderable; cloned draw skipped for this monitor",
+                        draw_plan.monitor_id
+                    );
+                    return Ok(None);
+                }
                 if stopped() {
                     return Ok(None);
                 }
@@ -3740,6 +3805,19 @@ async fn execute_plan(app: &AppHandle, p: PlannedRotation, clone_photos: bool) -
             "rotation scheduler: playlist edited since {id}'s rotation was planned; rotation dropped"
         );
         return PLAN_REVISION_DROPPED;
+    }
+    // Suspended/renderable recheck at execution time: plans are emitted
+    // only for renderable, unsuspended monitors, but a sleep/lock (or a
+    // user pause) landing between the tick snapshot, the playable-ids
+    // hashing and this plan's apply-lock wait must not let the rotation
+    // execute against a hidden/paused monitor. Dropped as superseded
+    // (advance discarded, replanned from the displayed base on resume),
+    // never confirmed or retried as a failure.
+    if crate::power::rendering_suspended() || !state.host.monitor_should_render(id) {
+        tracing::debug!(
+            "rotation scheduler: {id} became suspended or unrenderable since this rotation was planned; rotation dropped"
+        );
+        return PLAN_SUPERSEDED;
     }
     if stopped() {
         return PLAN_SUPERSEDED;
@@ -6168,6 +6246,46 @@ mod tests {
         assert_eq!(snap.manual_revert_index, None);
         LIVE_POSITION_PREV.lock().remove(id);
         let _ = take_manual_notes_with_snapshot();
+    }
+
+    #[test]
+    fn live_reset_snapshot_reports_drained_sibling_revert_for_a_pruned_monitor() {
+        let _guard = MANUAL_NOTES_TEST_LOCK.lock();
+        let _ = take_manual_notes_with_snapshot();
+        // Span source SRC with no installed runtime anywhere: a pruned
+        // sibling routes to SRC by the apply-time decision alone.
+        let host = crate::host::WallpaperHost::new();
+        host.set_span_source(Some("SRC-DRAIN".into()));
+        assert_eq!(routed_entry_for_group(&host, "SIB-DRAIN"), "SRC-DRAIN");
+        let source = WallpaperSource::Playlist {
+            playlist_id: "p1".to_string(),
+        };
+        LIVE_POSITION_PREV
+            .lock()
+            .insert("SRC-DRAIN".to_string(), ("p1".to_string(), 1));
+        // The sibling's note was drained earlier this tick (out of
+        // MANUAL_NOTES, only in the drained window) and the sibling has
+        // no host entry: the routed group must still count it, or the
+        // revert is missed until the plan-end mirror clears the window.
+        mirror_drained_manual_note(&ManualNote {
+            monitor_id: Some("SIB-DRAIN".to_string()),
+            restart_playlist: false,
+        });
+        let snap = live_reset_snapshot(&host, "SRC-DRAIN", &source);
+        assert_eq!(
+            snap.manual_revert_index,
+            Some(1),
+            "drained sibling note reverts the shared entry in the drain window"
+        );
+        let snap = live_reset_snapshot(&host, "SRC-DRAIN", &WallpaperSource::PhotoApi);
+        assert_eq!(
+            snap.manual_revert_index, None,
+            "revert keys on the playlist"
+        );
+        LIVE_POSITION_PREV.lock().remove("SRC-DRAIN");
+        LIVE_DRAINED_MANUAL_NOTES
+            .lock()
+            .remove(&("SIB-DRAIN".to_string(), false));
     }
 
     #[test]

@@ -1720,12 +1720,18 @@ fn validate_archive(archive_path: &Path, cancelled: &std::sync::atomic::AtomicBo
                             }
                             let name_len = u64::from(u16::from_le_bytes([hdr[28], hdr[29]]));
                             let extra_len = u64::from(u16::from_le_bytes([hdr[30], hdr[31]]));
-                            let comment_len = u64::from(u16::from_le_bytes([hdr[32], hdr[33]]));
-                            let mut cursor = pos
-                                .checked_add(46)?
-                                .checked_add(name_len)?
-                                .checked_add(comment_len)?;
+                            // CDFH layout is name -> extra -> comment: the
+                            // extra fields start right after the name (the
+                            // comment trails them). Adding comment_len here
+                            // (the old code) misread every extra field of a
+                            // commented entry.
+                            let mut cursor = pos.checked_add(46)?.checked_add(name_len)?;
                             let mut remaining = extra_len;
+                            // LAST ZIP64 header_start wins, mirroring the
+                            // zip crate (and `zip64_local_offset`): apply
+                            // every 0x0001 block in order instead of
+                            // returning the first one's offset.
+                            let mut last_offset: Option<u64> = None;
                             while remaining >= 4 {
                                 let field = read_span_at(&magic_file, cursor, 4)?;
                                 let field_id = u16::from_le_bytes([field[0], field[1]]);
@@ -1734,20 +1740,22 @@ fn validate_archive(archive_path: &Path, cancelled: &std::sync::atomic::AtomicBo
                                 cursor = cursor.checked_add(4)?;
                                 remaining -= 4;
                                 if field_size > remaining {
-                                    return None;
+                                    break;
                                 }
-                                if field_id == 0x0001 {
-                                    let at = cursor.checked_add(skip)?;
-                                    let raw = read_span_at(&magic_file, at, 8)?;
-                                    return Some(u64::from_le_bytes([
-                                        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6],
-                                        raw[7],
-                                    ]));
+                                if field_id == 0x0001 && field_size >= skip + 8 {
+                                    if let Some(at) = cursor.checked_add(skip) {
+                                        if let Some(raw) = read_span_at(&magic_file, at, 8) {
+                                            last_offset = Some(u64::from_le_bytes([
+                                                raw[0], raw[1], raw[2], raw[3], raw[4], raw[5],
+                                                raw[6], raw[7],
+                                            ]));
+                                        }
+                                    }
                                 }
                                 cursor = cursor.checked_add(field_size)?;
                                 remaining -= field_size;
                             }
-                            None
+                            last_offset
                         });
                     if cdfh_local_offset
                         .and_then(|local| local.checked_add(archive_offset))
@@ -2262,6 +2270,78 @@ mod tests {
         let path = dir.path().join("prepended-zip64.zip");
         fs::write(&path, &bytes).unwrap();
         assert!(validate_archive(&path, &std::sync::atomic::AtomicBool::new(false)).is_ok());
+    }
+
+    #[test]
+    fn validate_zip64_magic_uses_extra_after_name_and_last_zip64_block() {
+        // CDFH layout is name -> extra -> COMMENT: the extra fields start
+        // right after the name, so a nonzero comment length must not shift
+        // the walk. And when the extra carries duplicate ZIP64 (0x0001)
+        // blocks, the LAST header_start wins (zip's rule): the first block
+        // here carries a bogus offset, the second the real prepend length.
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("plain.zip");
+        let mut writer = ZipWriter::new(File::create(&plain).unwrap());
+        writer
+            .start_file("a.txt", SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(b"hello").unwrap();
+        writer.finish().unwrap();
+        let orig = fs::read(&plain).unwrap();
+        let cdfh_pos = orig
+            .windows(4)
+            .position(|w| w == b"PK\x01\x02")
+            .expect("central directory header");
+        let name_len = u16::from_le_bytes([orig[cdfh_pos + 28], orig[cdfh_pos + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([orig[cdfh_pos + 30], orig[cdfh_pos + 31]]) as usize;
+        let orig_comment_len =
+            u16::from_le_bytes([orig[cdfh_pos + 32], orig[cdfh_pos + 33]]) as usize;
+        assert_eq!(orig_comment_len, 0, "fixture assumes an uncommented entry");
+        let tail_start = cdfh_pos + 46 + name_len + extra_len;
+        let prepend_len = 8u64;
+        let mut bytes = b"JUNKJUNK".to_vec();
+        bytes.extend_from_slice(&orig[..cdfh_pos]);
+        let mut hdr = orig[cdfh_pos..cdfh_pos + 46].to_vec();
+        hdr[42..46].copy_from_slice(&u32::MAX.to_le_bytes());
+        // Two ZIP64 blocks (4-byte field header + 8-byte value each,
+        // 24 bytes total) precede the original extra; the entry comment
+        // (4 bytes) trails the whole extra field.
+        let new_extra_len = (extra_len + 24) as u16;
+        hdr[30..32].copy_from_slice(&new_extra_len.to_le_bytes());
+        hdr[32..34].copy_from_slice(&4u16.to_le_bytes());
+        bytes.extend_from_slice(&hdr);
+        bytes.extend_from_slice(&orig[cdfh_pos + 46..cdfh_pos + 46 + name_len]);
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // extra id 0x0001 (bogus)
+        bytes.extend_from_slice(&8u16.to_le_bytes());
+        bytes.extend_from_slice(&9999u64.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // extra id 0x0001 (real)
+        bytes.extend_from_slice(&8u16.to_le_bytes());
+        bytes.extend_from_slice(&prepend_len.to_le_bytes());
+        bytes.extend_from_slice(&orig[cdfh_pos + 46 + name_len..tail_start]);
+        bytes.extend_from_slice(b"CMNT");
+        bytes.extend_from_slice(&orig[tail_start..]);
+        let eocd_pos = bytes
+            .windows(4)
+            .rposition(|w| w == b"PK\x05\x06")
+            .expect("end of central directory");
+        let cd_size = u32::from_le_bytes([
+            bytes[eocd_pos + 12],
+            bytes[eocd_pos + 13],
+            bytes[eocd_pos + 14],
+            bytes[eocd_pos + 15],
+        ]) + 28;
+        bytes[eocd_pos + 12..eocd_pos + 16].copy_from_slice(&cd_size.to_le_bytes());
+        let cd_offset = u32::from_le_bytes([
+            bytes[eocd_pos + 16],
+            bytes[eocd_pos + 17],
+            bytes[eocd_pos + 18],
+            bytes[eocd_pos + 19],
+        ]) + prepend_len as u32;
+        bytes[eocd_pos + 16..eocd_pos + 20].copy_from_slice(&cd_offset.to_le_bytes());
+        let path = dir.path().join("prepended-zip64-comment.zip");
+        fs::write(&path, &bytes).unwrap();
+        let verdict = validate_archive(&path, &std::sync::atomic::AtomicBool::new(false));
+        assert!(verdict.is_ok(), "validate_archive: {verdict:?}");
     }
 
     #[test]

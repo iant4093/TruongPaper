@@ -101,7 +101,13 @@ export const SteamAuthModal: React.FC = () => {
     if (!authModalOpen) { setUsername(''); setPassword(''); setTwoFaCode(''); setVerifying(false); }
   }, [authModalOpen]);
   // A new 2FA prompt (or its disappearance) is a new attempt: reset verifying with it.
-  useEffect(() => { setVerifying(false); if (!need2Fa) setTwoFaCode(''); }, [need2Fa]);
+  // Clear the typed code on EVERY prompt identity change, not only on
+  // disappearance: a consecutive re-prompt (backend consumed the prior code
+  // but rejected its format and asked again, possibly with the same text)
+  // would otherwise keep the submitted code, so the next typed digit
+  // appends to it and loops forever. Prompt arrival implies the backend
+  // already consumed whatever was submitted for the previous prompt.
+  useEffect(() => { setVerifying(false); setTwoFaCode(''); }, [need2Fa]);
   // Prompt arrival moves focus into the code field. The password→2FA form
   // swap can reuse the password input's DOM node (same type/position), so
   // React's mount-only `autoFocus` never fires there; focus explicitly
@@ -221,7 +227,7 @@ export const SteamAuthModal: React.FC = () => {
 
   return (
     <div className="modal-backdrop" style={{ zIndex: 100 }}
-      onMouseDown={(event) => { if (event.target === event.currentTarget) close(); }}>
+      onMouseDown={(event) => { if (event.button === 0 && event.target === event.currentTarget) close(); }}>
       <div className="panel" ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby="steam-auth-title"
         style={{ width: 'min(420px, calc(100vw - 32px))', maxHeight: 'calc(100vh - 32px)', overflowY: 'auto', padding: 24 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>

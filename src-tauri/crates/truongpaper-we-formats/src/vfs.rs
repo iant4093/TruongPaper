@@ -71,9 +71,33 @@ impl MappedPkg {
     /// Builds from an already-open regular file (e.g. obtained through the contained open).
     fn from_file(mut file: File) -> IoResult<Self> {
         let len = file.metadata()?.len();
-        let backing = if len <= OWNED_PKG_MAX_BYTES {
+        // Bounded owned read: the metadata length only picks the branch,
+        // so a file GROWING past the cap during `read_to_end` would
+        // allocate past 256 MiB (OOM) instead of taking the mmap path.
+        // `take(cap + 1)` bounds the copy by bytes actually read; if the
+        // take saturates (file grew beyond the cap mid-read) fall back
+        // to mmap, and if the length changed under the read at all
+        // (grew but stayed under the cap, or shrank) fail closed rather
+        // than trust a torn snapshot.
+        let owned = if len <= OWNED_PKG_MAX_BYTES {
             let mut bytes = Vec::with_capacity(len as usize);
-            file.read_to_end(&mut bytes)?;
+            file.by_ref()
+                .take(OWNED_PKG_MAX_BYTES + 1)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > OWNED_PKG_MAX_BYTES {
+                None
+            } else if file.metadata()?.len() != bytes.len() as u64 {
+                return Err(Error::new(
+                    ErrorKind::InvalidData,
+                    "package changed size while reading",
+                ));
+            } else {
+                Some(bytes)
+            }
+        } else {
+            None
+        };
+        let backing = if let Some(bytes) = owned {
             PkgBacking::Owned(bytes)
         } else {
             // SAFETY: the mapping is read-only; the file handle is consumed by the mapping
@@ -253,8 +277,11 @@ fn compat_fold(c: char) -> Option<char> {
         // Small low-line forms fold to `_` (ﹳ/ﹴ/﹎/﹏, joining FE4D in
         // the callers' explicit arms), plus the UTS #39 low-line skeletons
         // Arabic tatweel (U+0640), NKO lajanyalan (U+07FA), fullwidth low
-        // line (FF3F) and the Egyptian hieroglyph skeleton (U+145C1).
-        0xFE33 | 0xFE34 | 0xFE4D | 0xFE4E | 0xFE4F | 0x0640 | 0x07FA | 0xFF3F | 0x145C1 => '_',
+        // line (FF3F), the Egyptian hieroglyph skeleton (U+145C1), and
+        // the modifier letter low macron (U+02CD) / undertie (U+203F)
+        // low-line skeletons, whose spacing forms are underscore-shaped.
+        0xFE33 | 0xFE34 | 0xFE4D | 0xFE4E | 0xFE4F | 0x0640 | 0x07FA | 0xFF3F | 0x145C1 | 0x02CD
+        | 0x203F => '_',
         // Dollar skeletons (UTS #39): Armenian dram sign (0586) and the
         // small dollar sign (FE69); fullwidth forms ride the FF01–FF5E
         // arms in the callers.
@@ -713,7 +740,9 @@ pub fn fold_str(s: &str) -> String {
             | '\u{116AC}'
             | '\u{11838}' => ':'.to_lowercase().collect::<Vec<_>>(),
             '\u{FE68}' => '\\'.to_lowercase().collect::<Vec<_>>(),
-            '\u{FE4D}' => '_'.to_lowercase().collect::<Vec<_>>(),
+            // Low-line forms (FE4D presentation form, plus the U+02CD
+            // modifier low macron / U+203F undertie skeletons).
+            '\u{FE4D}' | '\u{02CD}' | '\u{203F}' => '_'.to_lowercase().collect::<Vec<_>>(),
             // Dollar skeletons: small dollar sign and Armenian dram (0586).
             '\u{FE69}' | '\u{0586}' => '$'.to_lowercase().collect::<Vec<_>>(),
             // Default-ignorable code points DELETE in the fold (UTS #39
@@ -834,7 +863,7 @@ pub fn fold_dos_char(c: char) -> char {
         | '\u{0903}' | '\u{0A83}' | '\u{11002}' | '\u{11082}' | '\u{11182}' | '\u{115BE}'
         | '\u{116AC}' | '\u{11838}' | '\u{2237}' | '\u{2E2C}' => ':',
         '\u{FE68}' => '\\',
-        '\u{FE4D}' => '_',
+        '\u{FE4D}' | '\u{02CD}' | '\u{203F}' => '_',
         '\u{FE69}' | '\u{0586}' => '$',
         // Dotted/dotless I fold to plain `I` in the DOS fold too
         // (`to_uppercase` alone leaves `İ` unchanged), Kelvin sign → `K`.
@@ -1783,6 +1812,19 @@ mod tests {
             vfs.read_bytes("__vi\u{0307}deo_host__.html").unwrap(),
             builtin
         );
+        // Low-line skeletons (undertie / modifier low macron) fold to
+        // `_` like FE4D, so these spellings shadow to the builtin too.
+        assert_eq!(
+            vfs.read_bytes("__video\u{203F}host__.html").unwrap(),
+            builtin
+        );
+        assert_eq!(
+            vfs.read_bytes("__video\u{02CD}host__.html").unwrap(),
+            builtin
+        );
+        assert_eq!(fold_case("a\u{203F}b\u{02CD}c"), "a_b_c");
+        assert_eq!(fold_dos_char('\u{203F}'), '_');
+        assert_eq!(fold_dos_char('\u{02CD}'), '_');
         // Fold-then-strip U+0307 for non-ASCII i sources (roman numeral,
         // fullwidth and dotless i all fold to plain `i`).
         assert_eq!(fold_case("\u{2160}\u{0307}"), "i");

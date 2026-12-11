@@ -213,6 +213,47 @@ fn cache_path_is_sanitized_and_rejects_traversal() {
     // The sanitized file always lives directly in `.cache`.
     let p = embedded_mp4_cache_path(dir, "a/b/c/d.tex").unwrap();
     assert_eq!(p.parent().unwrap(), dir.join(".cache"));
+    // DOS device stems are underscore-prefixed: `con.txt-<hash>.mp4`
+    // would route to the CON device on Windows and extraction would
+    // fail (layer skipped). Any case, with or without a second dot.
+    for (tex, prefix) in [
+        ("con.txt.tex", "_con.txt-"),
+        ("CON.tex", "_CON-"),
+        ("Nul.txt.tex", "_Nul.txt-"),
+        ("aux.tex", "_aux-"),
+        ("prn.tex", "_prn-"),
+        ("com1.txt.tex", "_com1.txt-"),
+        ("COM9.tex", "_COM9-"),
+        ("lpt1.tex", "_lpt1-"),
+        ("LPT9.txt.tex", "_LPT9.txt-"),
+        ("conin$.tex", "_conin$-"),
+        ("conout$.txt.tex", "_conout$.txt-"),
+        (".con.txt.tex", "_.con.txt-"),
+        // Folded device spellings (superscript digit, fullwidth letters)
+        // name the device to DOS-folding layers, so they guard too.
+        ("com\u{00B9}.txt.tex", "_com\u{00B9}.txt-"),
+        (
+            "\u{FF43}\u{FF4F}\u{FF4E}.txt.tex",
+            "_\u{FF43}\u{FF4F}\u{FF4E}.txt-",
+        ),
+    ] {
+        let p = embedded_mp4_cache_path(dir, tex).unwrap();
+        assert!(
+            name_of(&p).starts_with(prefix) && name_of(&p).ends_with(".mp4"),
+            "{tex}: {p:?} should start with {prefix:?}"
+        );
+    }
+    // Near-miss stems are not devices and stay unprefixed.
+    for (tex, prefix) in [
+        ("console.tex", "console-"),
+        ("con1.txt.tex", "con1.txt-"),
+        ("com0.tex", "com0-"),
+        ("lpt0.tex", "lpt0-"),
+        ("co.tex", "co-"),
+    ] {
+        let p = embedded_mp4_cache_path(dir, tex).unwrap();
+        assert!(name_of(&p).starts_with(prefix), "{tex}: {p:?}");
+    }
 }
 
 #[test]
@@ -650,6 +691,12 @@ fn reserved_video_host_fold_covers_dotted_i_and_83_aliases() {
     assert!(is_reserved_video_host_path("__video_host__\u{FF61}html"));
     // Presentation forms: FE4D underscore, FE55 colon (ADS suffix stripped).
     assert!(is_reserved_video_host_path("__video\u{FE4D}host__.html"));
+    // Low-line skeletons: undertie (U+203F) and modifier low macron
+    // (U+02CD) fold to `_` too, in the leading pair and mid-name.
+    assert!(is_reserved_video_host_path("__video\u{203F}host__.html"));
+    assert!(is_reserved_video_host_path("__video\u{02CD}host__.html"));
+    assert!(is_reserved_video_host_path("\u{203F}_video_host__.html"));
+    assert!(is_reserved_video_host_path("\u{02CD}_video_host__.html"));
     assert!(is_reserved_video_host_path(
         "__video_host__.html\u{FE55}stream"
     ));

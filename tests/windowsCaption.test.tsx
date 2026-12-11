@@ -62,6 +62,28 @@ describe('WindowsCaptionButtons', () => {
     expect(labels).toEqual(['Minimize window', 'Maximize window', 'Close window']);
   });
 
+  it('minimize/close GLYPHS and the Hide TITLE are pinned (not just aria-labels)', async () => {
+    // Glyph kinds are structurally distinct paths — a minimize/close
+    // kind mix-up under correct labels would pass label-only pins.
+    // With a reopenable tray confirmed, the close button's TITLE must
+    // promise 'Close (hide to tray)' to match its 'Hide window' label
+    // (and Minimize's title is 'Minimize').
+    invokeMock.mockResolvedValue(true);
+    await act(async () => { render(<WindowsCaptionButtons />); });
+    const minimizeBtn = await screen.findByRole('button', { name: 'Minimize window' });
+    expect(minimizeBtn.getAttribute('title')).toBe('Minimize');
+    const minimizePath = minimizeBtn.querySelector('svg path')!;
+    expect(minimizePath.getAttribute('d')).toBe('M0 5.5h10');
+    expect(minimizeBtn.querySelectorAll('svg rect')).toHaveLength(0);
+    const hideBtn = await screen.findByRole('button', { name: 'Hide window' });
+    expect(hideBtn.getAttribute('title')).toBe('Close (hide to tray)');
+    const closePath = hideBtn.querySelector('svg path')!;
+    expect(closePath.getAttribute('d')).toBe('M0.5 0.5l9 9M9.5 0.5l-9 9');
+    expect(hideBtn.querySelectorAll('svg rect')).toHaveLength(0);
+    // The two glyphs are not interchangeable.
+    expect(minimizePath.getAttribute('d')).not.toBe(closePath.getAttribute('d'));
+  });
+
   it('starts as Restore when the window is already maximized', async () => {
     win.max = true;
     await act(async () => { render(<WindowsCaptionButtons />); });
@@ -348,6 +370,45 @@ describe('WindowsCaptionButtons', () => {
     expect(invokeMock).toHaveBeenCalledWith('tray_is_reopenable');
     expect(win.close).toHaveBeenCalledTimes(1);
     expect(win.hide).not.toHaveBeenCalled();
+  });
+
+  it('closeStudio requires === true: a truthy NON-BOOLEAN reopenable answer (1) closes for real, never hides', async () => {
+    // Desired behavior (round-22 production fix): closeStudio must
+    // check `reopenable === true`, mirroring the label hook. A truthy
+    // non-boolean (1, "yes", an object from a foreign/bridge invoke)
+    // is NOT confirmation a tray can reopen the window — hide() on
+    // that basis could strand a windowless process. The mount label
+    // already reads Close for 1 (v === true); the CLICK must agree.
+    invokeMock.mockResolvedValue(1);
+    await act(async () => { render(<WindowsCaptionButtons />); });
+    // Clear mount-time calls so only the click-path query is observed.
+    expect(screen.getByRole('button', { name: 'Close window' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Hide window' })).toBeNull();
+    invokeMock.mockClear();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Close window' })); });
+    expect(invokeMock.mock.calls).toEqual([['tray_is_reopenable']]);
+    expect(win.close).toHaveBeenCalledTimes(1);
+    expect(win.hide).not.toHaveBeenCalled();
+  });
+
+  it('run() swallows SYNCHRONOUS window-method throws (minimize/close sync throw = no crash, no unhandled handler error)', async () => {
+    // Desired behavior (round-22 production fix): the caption click
+    // wrapper must convert a synchronously-throwing window method
+    // into a swallowed rejection — `fn(getCurrentWindow()).catch()`
+    // alone lets a sync throw escape the click handler. Minimize is
+    // the direct leg; Close (via closeStudio) is the async twin.
+    invokeMock.mockResolvedValue(false);
+    await act(async () => { render(<WindowsCaptionButtons />); });
+    win.minimize.mockImplementationOnce(() => { throw new Error('minimize sync boom'); });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Minimize window' })); });
+    expect(win.minimize).toHaveBeenCalledTimes(1);
+    // Close path: w.close() throws synchronously inside closeStudio.
+    win.close.mockImplementationOnce(() => { throw new Error('close sync boom'); });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Close window' })); });
+    expect(win.close).toHaveBeenCalledTimes(1);
+    expect(win.hide).not.toHaveBeenCalled();
+    // Still mounted and usable afterwards (no handler crash wedge).
+    expect(screen.getByRole('button', { name: 'Minimize window' })).toBeTruthy();
   });
 
   it('close re-queries on click instead of trusting the stale Hide label (quits when the tray vanished)', async () => {

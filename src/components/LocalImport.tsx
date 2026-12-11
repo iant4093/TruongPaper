@@ -96,6 +96,16 @@ export const LocalImport: React.FC<{
       suppressEscapeTimerRef.current = null;
     }
   };
+  // (Re)arm the held-Escape guard and refresh its failsafe: while the key
+  // is physically held, auto-repeats keep arriving and keep pushing the
+  // failsafe out, so repeats stay swallowed indefinitely; once repeats
+  // stop (keyup missed elsewhere), the failsafe expires 5s after the LAST
+  // repeat instead of mid-hold.
+  const armSuppressEscapeGuard = () => {
+    suppressEscapeRepeatRef.current = true;
+    if (suppressEscapeTimerRef.current !== null) window.clearTimeout(suppressEscapeTimerRef.current);
+    suppressEscapeTimerRef.current = window.setTimeout(clearSuppressEscapeGuard, 5000);
+  };
   useEffect(() => {
     const outside = (event: Event) => !(event.target instanceof Node && root.current?.contains(event.target));
     const onAway = (event: Event) => {
@@ -111,9 +121,16 @@ export const LocalImport: React.FC<{
     };
     const onEscapeDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || !suppressEscapeRepeatRef.current) return;
+      // Keyed on repeat state, not the armed flag alone: a FRESH (non-repeat)
+      // Escape after a missed keyup is a new press — disarm and let it pass
+      // instead of dead-pressing it once. Only auto-repeats of the original
+      // held press are swallowed, and each one refreshes the failsafe so a
+      // still-held key stays suppressed well past the original 5s bound.
+      if (!event.repeat) { clearSuppressEscapeGuard(); return; }
       event.preventDefault();
       event.stopPropagation();
       event.stopImmediatePropagation();
+      armSuppressEscapeGuard();
     };
     const onEscapeUp = (event: KeyboardEvent) => {
       if (event.key === 'Escape') clearSuppressEscapeGuard();
@@ -182,12 +199,10 @@ export const LocalImport: React.FC<{
         // it (and keep swallowing via the mount-level guard until keyup)
         // instead of letting repeats reach the drawer beneath.
         if (event.repeat) return;
-        suppressEscapeRepeatRef.current = true;
-        // Failsafe: if the keyup is ever missed (other-app release, native
-        // dialog, iframe), bound the suppression so the next fresh Escape
-        // is not swallowed forever.
-        if (suppressEscapeTimerRef.current !== null) window.clearTimeout(suppressEscapeTimerRef.current);
-        suppressEscapeTimerRef.current = window.setTimeout(clearSuppressEscapeGuard, 5000);
+        // Arm the guard (failsafe refreshed by every repeat the mount-level
+        // handler swallows, so a long hold stays suppressed; a missed keyup
+        // still bounds it, and the next FRESH Escape disarms upstream).
+        armSuppressEscapeGuard();
         setChoosing(false);
         triggerRef.current?.focus();
       }
@@ -321,9 +336,17 @@ export const LocalImport: React.FC<{
   // Opening by mouse does not focus anything inside the popover in
   // WKWebView (buttons take no click focus): focus the first menu item so
   // Tab/focusin dismissal and keyboard operation work from the menu.
+  // Keyboard-open focus intent: ArrowDown on the trigger opens to the first
+  // item, ArrowUp to the last (consumed by the mount effect below).
+  const menuOpenFocusLastRef = useRef(false);
   useEffect(() => {
     if (!choosing) return;
-    (root.current?.querySelector<HTMLElement>('.menu-popover .menu-item') ?? triggerRef.current)?.focus();
+    const items = [...(root.current?.querySelectorAll<HTMLElement>('.menu-popover .menu-item:not(:disabled)') ?? [])];
+    const target = (menuOpenFocusLastRef.current ? items[items.length - 1] : items[0])
+      ?? root.current?.querySelector<HTMLElement>('.menu-popover .menu-item')
+      ?? triggerRef.current;
+    menuOpenFocusLastRef.current = false;
+    target?.focus();
   }, [choosing]);
 
   const pick = async (kind: 'folder' | 'video') => {
@@ -382,6 +405,27 @@ export const LocalImport: React.FC<{
         // AND menuitems — the trigger's own guard below covers only itself):
         // a held key must not machine-gun picks or menu toggles.
         if (event.repeat && (event.key === 'Enter' || event.key === ' ' || event.key === 'Spacebar')) event.preventDefault();
+        // Menu keyboard navigation (role=menu): ArrowDown on the closed
+        // trigger opens the menu to the first item; while open, arrows move
+        // (wrapping) between items and Home/End jump to the ends.
+        if (event.key === 'ArrowDown' || event.key === 'ArrowUp' || event.key === 'Home' || event.key === 'End') {
+          if (!choosing) {
+            if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+            event.preventDefault();
+            menuOpenFocusLastRef.current = event.key === 'ArrowUp';
+            setChoosing(true);
+            return;
+          }
+          const items = [...(root.current?.querySelectorAll<HTMLElement>('.menu-popover .menu-item:not(:disabled)') ?? [])];
+          if (items.length === 0) return;
+          event.preventDefault();
+          const at = items.indexOf(document.activeElement as HTMLElement);
+          const next = event.key === 'Home' ? 0
+            : event.key === 'End' ? items.length - 1
+              : event.key === 'ArrowDown' ? (at < 0 ? 0 : (at + 1) % items.length)
+                : (at < 0 ? items.length - 1 : (at - 1 + items.length) % items.length);
+          items[next]?.focus();
+        }
       }}>
       <button ref={triggerRef} type="button" className="button" aria-haspopup="menu" aria-expanded={choosing} disabled={busy}
         onKeyDown={(event) => {

@@ -396,13 +396,31 @@ mod imp {
                 && drawn_entry_holds_wallpaper(&state, &m.id, item)
         });
         if !on_primary {
-            // The primary's drawn entry does not hold this item (e.g. an
-            // unknown-type install that landed nothing, or a de-landed
-            // previous color still recorded): supersede like `refresh`'s
-            // holds-false path, or a queued Auto photo claim broadcasts
+            // The primary's drawn entry does not hold this item (a
+            // secondary apply, a pinned primary drawing its own
+            // wallpaper, or an unknown-type install that landed
+            // nothing): supersede like `refresh`'s holds-false path,
+            // or a queued claim for the pre-apply state broadcasts
             // afterward and tints from the blank/previous wallpaper.
+            // But the bump also kills the PRIMARY's still-pending
+            // claim (e.g. its Auto photo decode, tracked against the
+            // old sequence, which aborts on completion with nothing
+            // re-driving it — the accent then stayed stale until the
+            // next refresh). Mirror `photo_installed`: after the
+            // gated supersede, re-drive the accent from whatever the
+            // primary now draws whenever a primary drawn entry
+            // exists (or changed across the bump). `refresh` bumps
+            // again, re-validates the drawn entry, and re-drives a
+            // tracked claim (re-decoding an Auto photo as needed);
+            // with no primary drawn entry the gated supersede above
+            // is all that remains, exactly as before.
+            let drawn_before = primary_drawn_snapshot(app, &state);
             let seq = PHOTO_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
             supersede_queued_broadcasts_gated(Some(seq));
+            let drawn_after = primary_drawn_snapshot(app, &state);
+            if drawn_after.is_some() || drawn_after != drawn_before {
+                refresh(app);
+            }
             return;
         }
         if !enabled(&state) {

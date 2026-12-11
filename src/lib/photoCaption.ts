@@ -21,9 +21,14 @@ export const captionOverrides = (s: CaptionSettings | null | undefined): Record<
 export const hasOwnCaption = (s: CaptionSettings | null | undefined, monitorId: string): boolean =>
   monitorId !== ALL_DISPLAYS && Object.hasOwn(captionOverrides(s), monitorId);
 
-/** What `monitorId` shows (`ALL_DISPLAYS`: the default). */
-export const captionFor = (s: CaptionSettings | null | undefined, monitorId: string): PhotoCaptionParts =>
-  (hasOwnCaption(s, monitorId) && captionOverrides(s)[monitorId]) || defaultCaption(s);
+/** What `monitorId` shows (`ALL_DISPLAYS`: the default). A stored override
+  * is complete parts: missing fields are `false`, never `undefined`
+  * (uncontrolled-checkbox downstream). */
+export const captionFor = (s: CaptionSettings | null | undefined, monitorId: string): PhotoCaptionParts => {
+  if (!hasOwnCaption(s, monitorId)) return defaultCaption(s);
+  const o = captionOverrides(s)[monitorId];
+  return { time: o?.time ?? false, album: o?.album ?? false, exif: o?.exif ?? false };
+};
 
 /** Settings patch that sets one part of the caption for `monitorId` (or the default). */
 export const captionPatch = (

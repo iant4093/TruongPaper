@@ -126,8 +126,11 @@ const isValidPreset = (p: unknown): p is WallpaperPreset =>
 export const normalizeAlbumSlug = (slug: string): string => rustTrim(slug).toLowerCase();
 
 export function parsePlaylistExport(raw: string): PlaylistExportFile {
-  const data = JSON.parse(raw.replace(/^\uFEFF/, '')) as Partial<PlaylistExportFile>;
-  if (data.format !== 'truongpaper-playlists' || !Array.isArray(data.playlists)) {
+  const data = JSON.parse(raw.replace(/^\uFEFF/, '')) as Partial<PlaylistExportFile> | null;
+  // Null / non-object roots (a bare `null`, number, string, or array file)
+  // get the intended validation error, not a TypeError reading `.format`.
+  if (!data || typeof data !== 'object' || Array.isArray(data)
+    || data.format !== 'truongpaper-playlists' || !Array.isArray(data.playlists)) {
     throw new Error('Not a TruongPaper playlist export file');
   }
   if (data.playlists.length > MAX_IMPORT_PLAYLISTS) throw new Error(`Too many playlists in the file (limit ${MAX_IMPORT_PLAYLISTS})`);
@@ -339,7 +342,21 @@ export const PlaylistsView: React.FC<{
     onDraftStateChange?.(null);
   };
 
-  const startNewPlaylist = () =>
+  // Creating a playlist unmounts the focused New/Create button and opens
+  // the editor below: land focus in the editor's name field (only for a
+  // NEW draft, only from the stranded-<body> state the unmount leaves)
+  // instead of dropping focus to <body> with the editor off-screen.
+  const focusNewDraftRef = useRef(false);
+  React.useEffect(() => {
+    if (!draft || !focusNewDraftRef.current) return;
+    focusNewDraftRef.current = false;
+    if (document.activeElement !== document.body) return;
+    (draftCardRef.current?.querySelector<HTMLElement>('input[aria-label="Playlist name"]:not(:disabled)')
+      ?? draftCardRef.current)?.focus();
+  }, [draft]);
+
+  const startNewPlaylist = () => {
+    focusNewDraftRef.current = true;
     openDraft({
       playlistId: newPlaylistId(),
       name: 'New playlist',
@@ -347,6 +364,7 @@ export const PlaylistsView: React.FC<{
       intervalSeconds: settings?.rotationIntervalSeconds ?? 1800,
       items: [{ kind: 'photo_api_draw' }],
     });
+  };
 
   const editPlaylist = async (playlist: Playlist) => {
     if (anyPlaylistsBusy()) return;
@@ -849,7 +867,11 @@ export const PlaylistsView: React.FC<{
       }
       const overwrites = parsed.playlists.filter((p) => promptPlaylists.has(rustTrim(p.playlistId)));
       if (overwrites.length > 0) {
-        const names = overwrites.map((p) => `“${p.name}”`).join(', ');
+        // Truncate the name list: up to 1000 overwrites would push the
+        // dialog actions below the fold behind an unbounded message.
+        const shownNames = overwrites.slice(0, 5).map((p) => `“${p.name}”`).join(', ');
+        const hiddenCount = overwrites.length - Math.min(overwrites.length, 5);
+        const names = hiddenCount > 0 ? `${shownNames} +${hiddenCount} more` : shownNames;
         if (!await confirmAction(
           `Overwrite ${plural(overwrites.length, 'existing playlist')}?`,
           'Overwrite playlists',

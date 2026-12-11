@@ -85,16 +85,19 @@ struct WebpPrescan {
     is_jpeg: bool,
     /// Retained PNG ancillary bytes the vendored png decoder holds from
     /// PRE-IDAT chunks (only those are read during header decode), charged
-    /// raw-buffer-plus-retained-copy per type (mirroring we-formats'
-    /// `embedded_retained_bound`): `iCCP` at compressed length + its
-    /// decompressed profile size (measured by a bounded inflate in the
-    /// prescan; an inflate error charges the counted-so-far inflated
-    /// bytes, which the real decoder allocated before failing),
-    /// `zTXt`/`iTXt` at 2x compressed length (raw chunk buffer plus the
-    /// retained compressed copy), `tEXt` at 3x (raw chunk bytes plus the
-    /// retained Latin-1 `String`, up to 2 B/byte in UTF-8), `eXIf` at 2x
-    /// (raw chunk bytes plus the cloned retained buffer). Capped at
-    /// [`MAX_DECODE_BYTES`]; `0` for non-PNG inputs.
+    /// per type at CAPACITY/growth-peak, not length (mirroring we-formats'
+    /// `embedded_retained_bound`): `iCCP` at compressed-buffer growth peak
+    /// + decompressed-profile growth peak (measured by a bounded inflate
+    /// in the prescan; an inflate error charges the counted-so-far
+    /// inflated bytes, which the real decoder allocated before failing),
+    /// `zTXt`/`iTXt` at raw growth peak + retained compressed copy +
+    /// string capacity, `tEXt` at raw growth peak + retained Latin-1
+    /// `String` growth peak (up to 2 B/byte in UTF-8), `eXIf` at raw
+    /// growth peak + cloned retained buffer — every counted entry also
+    /// charged [`PNG_ENTRY_OVERHEAD_BYTES`]. Capped at
+    /// [`MAX_DECODE_BYTES`]; `0` for non-PNG inputs. The bound is also
+    /// gated PRE-construction (`png_ancillary_transient_over`), because
+    /// `into_decoder()` itself performs these allocations.
     png_ancillary_bound: u64,
     /// Retained i16 coefficient-block bytes a PROGRESSIVE (SOF2) JPEG holds
     /// through decode: per component `ceil(w_i/8) * ceil(h_i/8)` DCT blocks
@@ -206,6 +209,35 @@ fn iccp_profile_len<R: BufRead + Seek>(
     }
 }
 
+/// Capacity a doubling-grown Vec holds for `len` bytes: the next power
+/// of two at/above the length (0 for empty) — the retention the png
+/// decoder's chunk/profile/string buffers actually keep, not their
+/// lengths.
+fn png_capacity_bound(len: u64) -> u64 {
+    if len == 0 {
+        0
+    } else {
+        len.next_power_of_two()
+    }
+}
+
+/// Peak bytes while a doubling-grown Vec reaches `len`: at the final
+/// growth the new `next_pow2(len)` buffer coexists with the old one at
+/// half that capacity, so the transient is capacity + capacity/2
+/// (`reserve_exact` doubling in the png decoder's chunk reader and in
+/// fdeflate's inflate output alike).
+fn png_growth_peak(len: u64) -> u64 {
+    let cap = png_capacity_bound(len);
+    cap.saturating_add(cap / 2)
+}
+
+/// Per-entry overhead the png `Info` structs retain beyond the payload
+/// bytes (text-chunk structs with their `String` headers, Vec slots and
+/// heap-string bookkeeping): a floor of 112 B per counted ancillary
+/// entry — millions of minimal entries otherwise charge only their few
+/// payload bytes while retaining hundreds of MiB of entry structs.
+const PNG_ENTRY_OVERHEAD_BYTES: u64 = 112;
+
 /// Retained-size bound for the PNG decoder's ancillary handling, counting
 /// only PRE-IDAT chunks (the decoder reads those while reading its header;
 /// an `iCCP` after IDAT is a format error it rejects, and header-bound
@@ -215,13 +247,19 @@ fn iccp_profile_len<R: BufRead + Seek>(
 ///   decode; the raw chunk buffer coexists with the profile Vec while
 ///   it inflates) — measured, NOT estimated as compressed*1032 (which
 ///   rejected every valid profile over ~520 KiB compressed). A malformed
-///   profile header charges only the compressed length; an inflate
-///   error charges compressed + counted-so-far inflated bytes.
-/// - `zTXt`/`iTXt`: raw chunk buffer plus the retained COMPRESSED copy
-///   (`to_vec`, never decompressed on the decode path) — charge 2x.
-/// - `tEXt`: raw chunk bytes plus the retained Latin-1 `String` (up to
-///   2 B/byte in UTF-8) — charge 3x length.
-/// - `eXIf`: raw chunk bytes plus the cloned retained buffer — charge 2x.
+///   profile header charges only the compressed buffer; an inflate
+///   error charges the counted-so-far inflated bytes. Both buffers are
+///   charged at their doubling-growth PEAK (capacity + half capacity),
+///   not their lengths: a 170 MiB chunk's `reserve_exact` growth peaks
+///   at old+new ≈ 384 MiB while its length charges only 170.
+/// - `zTXt`/`iTXt`: raw chunk buffer growth peak plus the retained
+///   COMPRESSED copy (`to_vec`, never decompressed on the decode path)
+///   plus string capacities (next-pow2) plus per-entry overhead.
+/// - `tEXt`: raw chunk buffer growth peak plus the retained Latin-1
+///   `String` growth peak on its up-to-2B/byte UTF-8 expansion plus
+///   per-entry overhead.
+/// - `eXIf`: raw chunk buffer growth peak plus the cloned retained
+///   buffer plus per-entry overhead.
 /// The walk is iteration-bounded; running out of budget without reaching
 /// `IEND`/`IDAT` fails closed at the cap.
 fn png_ancillary_retained_bound<R: BufRead + Seek>(
@@ -267,36 +305,53 @@ fn png_ancillary_retained_bound<R: BufRead + Seek>(
                     chunk_len,
                 )
                 .unwrap_or(0);
-                // Compressed chunk buffer + decompressed profile coexist.
+                // Raw chunk buffer (doubling-growth peak) + decompressed
+                // profile Vec (fdeflate doubling-growth peak) coexist
+                // through the inflate; lengths alone undercharge both.
                 if charge(
                     &mut bound,
-                    chunk_len.min(MAX_DECODE_BYTES).saturating_add(profile),
+                    png_growth_peak(chunk_len)
+                        .saturating_add(png_growth_peak(profile))
+                        .saturating_add(PNG_ENTRY_OVERHEAD_BYTES),
                 ) {
                     return MAX_DECODE_BYTES;
                 }
             }
             b"zTXt" | b"iTXt" => {
-                // Raw chunk buffer + retained compressed copy: 2x.
+                // Raw chunk buffer growth peak + the retained compressed
+                // copy (`to_vec`, exact length) + keyword/string
+                // capacities (next-pow2 bound) + entry overhead.
                 if charge(
                     &mut bound,
-                    chunk_len.min(MAX_DECODE_BYTES).saturating_mul(2),
+                    png_growth_peak(chunk_len)
+                        .saturating_add(chunk_len)
+                        .saturating_add(png_capacity_bound(chunk_len))
+                        .saturating_add(PNG_ENTRY_OVERHEAD_BYTES),
                 ) {
                     return MAX_DECODE_BYTES;
                 }
             }
             b"tEXt" => {
-                // Raw chunk bytes + retained text (up to 2 B/byte): 3x.
+                // Raw chunk buffer growth peak + the retained Latin-1
+                // `String` (up to 2 B/byte expanded, doubling-growth
+                // peak on the expanded length) + entry overhead.
                 if charge(
                     &mut bound,
-                    chunk_len.min(MAX_DECODE_BYTES).saturating_mul(3),
+                    png_growth_peak(chunk_len)
+                        .saturating_add(png_growth_peak(chunk_len.saturating_mul(2)))
+                        .saturating_add(PNG_ENTRY_OVERHEAD_BYTES),
                 ) {
                     return MAX_DECODE_BYTES;
                 }
             }
             b"eXIf" => {
+                // Raw chunk buffer growth peak + cloned retained copy
+                // (exact length) + entry overhead.
                 if charge(
                     &mut bound,
-                    chunk_len.min(MAX_DECODE_BYTES).saturating_mul(2),
+                    png_growth_peak(chunk_len)
+                        .saturating_add(chunk_len)
+                        .saturating_add(PNG_ENTRY_OVERHEAD_BYTES),
                 ) {
                     return MAX_DECODE_BYTES;
                 }
@@ -550,9 +605,21 @@ fn tga_expansion_bound<R: BufRead + Seek>(reader: &mut R, start: u64) -> u64 {
     if !color_map_present && !rgb5x1 {
         return 0;
     }
+    // The colour map itself is read into a Vec retained in the decoder
+    // for the whole decode (map_length entries of ceil(entry_size/8)
+    // bytes each — up to ~256 KiB): charge it alongside the expansion
+    // copy whenever a map is present (`map_type == 1`), including on the
+    // Rgb5x1 path.
+    let color_map_bytes = if map_type == 1 {
+        let map_length = u64::from(u16::from_le_bytes([h[5], h[6]]));
+        map_length.saturating_mul(map_entry_size.div_ceil(8))
+    } else {
+        0
+    };
     width
         .saturating_mul(height)
         .saturating_mul(pixel_depth.div_ceil(8))
+        .saturating_add(color_map_bytes)
         .min(MAX_DECODE_BYTES)
 }
 
@@ -718,8 +785,22 @@ fn webp_prescan<R: BufRead + Seek>(reader: &mut R) -> WebpPrescan {
             }
         }
         if first_present == first_size && first_size > 0 {
-            if let Some(sizes) = read_span_at(reader, first_start + first_size, 21) {
-                buf.extend_from_slice(&sizes);
+            // Read the size array PARTIALLY: a truncated stream whose
+            // first partition is complete but fewer than 21 size bytes
+            // follow still yields the sizes that ARE present (the
+            // decoder's `init_partitions` allocates the first partition
+            // before failing the size read, and claims further
+            // partitions from the sizes it got). The all-or-nothing
+            // 21-byte read charged nothing for those allocations.
+            let sizes_start = first_start + first_size;
+            let sizes_present = match stream_len_rel {
+                Some(len) => (len.saturating_sub(sizes_start)).min(21),
+                None => 21,
+            };
+            if sizes_present > 0 {
+                if let Some(sizes) = read_span_at(reader, sizes_start, sizes_present as usize) {
+                    buf.extend_from_slice(&sizes);
+                }
             }
         }
         // Pad the synthetic buffer like the vendored partition allocation
@@ -1167,12 +1248,12 @@ struct JpegPrescanInfo {
 }
 
 /// Retained coefficient bytes for a progressive (SOF2) frame: per
-/// component, `ceil(comp_w/8) * ceil(comp_h/8)` DCT blocks of 128 B
-/// (64 `i16` coefficients), component dims scaled from the frame dims by
-/// the SOF sampling factors (`(h_sampling, v_sampling)` per component,
-/// relative to the maxima). zune-jpeg retains these blocks for the whole
-/// `decode_into` on progressive scans (~3 B/px at 4:2:0, ~6 B/px at
-/// 4:4:4). A zero sampling nibble is malformed: fail closed at the cap.
+/// component, MCU-padded DCT blocks of 128 B (64 `i16` coefficients) —
+/// `ceil(w/(8*h_max)) * hs` by `ceil(h/(8*v_max)) * vs` blocks, with
+/// `(h_sampling, v_sampling)` per component relative to the maxima.
+/// zune-jpeg retains these blocks for the whole `decode_into` on
+/// progressive scans (~3 B/px at 4:2:0, ~6 B/px at 4:4:4).
+/// A zero sampling nibble is malformed: fail closed at the cap.
 fn progressive_coeff_bytes(w: u32, h: u32, sampling: &[(u32, u32)]) -> u64 {
     if sampling.is_empty() {
         return 0;
@@ -1187,9 +1268,17 @@ fn progressive_coeff_bytes(w: u32, h: u32, sampling: &[(u32, u32)]) -> u64 {
         if hs == 0 || vs == 0 {
             return MAX_DECODE_BYTES;
         }
-        let comp_w = (u64::from(w) * u64::from(hs)).div_ceil(u64::from(h_max));
-        let comp_h = (u64::from(h) * u64::from(vs)).div_ceil(u64::from(v_max));
-        let blocks = comp_w.div_ceil(8).saturating_mul(comp_h.div_ceil(8));
+        // zune-jpeg allocates coefficient blocks per MCU, not per
+        // component-8x8 grid: MCUs are `ceil(w / (8*h_max))` by
+        // `ceil(h / (8*v_max))`, each holding `hs*vs` blocks of this
+        // component. MCU padding adds up to hs-1/vs-1 extra blocks per
+        // row/column over the naive per-component ceil (e.g. a 4:2:0
+        // luma plane at w=24: 3 blocks naive vs 4 MCU-padded).
+        let mcus_x = u64::from(w).div_ceil(8 * u64::from(h_max));
+        let mcus_y = u64::from(h).div_ceil(8 * u64::from(v_max));
+        let blocks = mcus_x
+            .saturating_mul(u64::from(hs))
+            .saturating_mul(mcus_y.saturating_mul(u64::from(vs)));
         total = total.saturating_add(blocks.saturating_mul(128));
         if total >= MAX_DECODE_BYTES {
             return MAX_DECODE_BYTES;
@@ -1480,6 +1569,18 @@ fn jpeg_header_transient_over(prescan: &WebpPrescan, input_cap: u64) -> bool {
             > MAX_DECODE_BYTES
 }
 
+/// Pre-construction PNG verdict: `into_decoder()` itself reads every
+/// PRE-IDAT ancillary chunk (inflating `iCCP`, copying text chunks into
+/// `Info`), so an ancillary peak that alone busts the budget must reject
+/// BEFORE construction — checking only in `check_decoder_limits`
+/// afterwards (the old flow) had already allocated it (a trailing-padded
+/// or bomb `iCCP` peaked hundreds of MiB past the supposed ceiling
+/// before the rejection). The prescan bound is capped at
+/// [`MAX_DECODE_BYTES`], so `>=` is the bust test.
+fn png_ancillary_transient_over(prescan: &WebpPrescan) -> bool {
+    prescan.png_ancillary_bound >= MAX_DECODE_BYTES
+}
+
 /// Rejects a decoder whose header declares absurd dimensions/total_bytes, before
 /// `from_decoder` allocates the full pixel buffer from those untrusted numbers.
 /// For WebP the bound is retained-aware, summing EVERY buffer the vendored
@@ -1738,7 +1839,9 @@ fn swaps_axes(orientation: Orientation) -> bool {
 /// [`inspect_display_dimensions_from_reader`] body once the size/SOF prescans
 /// have passed: build the decoder under the inspect allocation budget.
 fn inspect_with_decoder<R: BufRead + Seek>(reader: R, prescan: &WebpPrescan) -> Option<(u32, u32)> {
-    if jpeg_header_transient_over(prescan, MAX_INSPECT_BYTES) {
+    if jpeg_header_transient_over(prescan, MAX_INSPECT_BYTES)
+        || png_ancillary_transient_over(prescan)
+    {
         return None;
     }
     let mut reader = ImageReader::new(reader).with_guessed_format().ok()?;
@@ -1846,7 +1949,9 @@ fn decode_raw<R: BufRead + Seek>(
     // Bounded reader into `into_decoder()`: the JPEG decoder reads the
     // whole stream to memory at construction, so the encoded input is
     // capped at the decode budget before any format decoder sees it.
-    if jpeg_header_transient_over(&prescan, MAX_DECODE_BYTES) {
+    if jpeg_header_transient_over(&prescan, MAX_DECODE_BYTES)
+        || png_ancillary_transient_over(&prescan)
+    {
         return Err(PhotoApiError::Rejected(format!(
             "image decodes to over {MAX_DECODE_BYTES} retained bytes, over the {MAX_DECODE_BYTES}-byte limit"
         )));
@@ -1922,7 +2027,9 @@ pub fn decode_photo_for_wgpu_fitted(
             "WebP EXIF chunk exceeds the {MAX_WEBP_EXIF_BYTES}-byte limit"
         )));
     }
-    if jpeg_header_transient_over(&prescan, MAX_DECODE_BYTES) {
+    if jpeg_header_transient_over(&prescan, MAX_DECODE_BYTES)
+        || png_ancillary_transient_over(&prescan)
+    {
         return Err(PhotoApiError::Rejected(format!(
             "image decodes to over {MAX_DECODE_BYTES} retained bytes, over the {MAX_DECODE_BYTES}-byte limit"
         )));
@@ -2000,7 +2107,9 @@ pub fn encode_photo_preview(path: &Path) -> PhotoApiResult<Vec<u8>> {
             "WebP EXIF chunk exceeds the {MAX_WEBP_EXIF_BYTES}-byte limit"
         )));
     }
-    if jpeg_header_transient_over(&prescan, MAX_DECODE_BYTES) {
+    if jpeg_header_transient_over(&prescan, MAX_DECODE_BYTES)
+        || png_ancillary_transient_over(&prescan)
+    {
         return Err(PhotoApiError::Rejected(format!(
             "image decodes to over {MAX_DECODE_BYTES} retained bytes, over the {MAX_DECODE_BYTES}-byte limit"
         )));
@@ -2176,10 +2285,61 @@ mod tests {
         png.extend(png_chunk(b"tEXt", &vec![b'c'; 500_000]));
         let mut cursor = Cursor::new(&png);
         let bound = png_ancillary_retained_bound(&mut cursor, 0, Some(png.len() as u64));
+        let iccp_len = iccp_data.len() as u64;
+        let expected = png_growth_peak(iccp_len)
+            .saturating_add(png_growth_peak(700_000))
+            .saturating_add(3 * PNG_ENTRY_OVERHEAD_BYTES + PNG_ENTRY_OVERHEAD_BYTES)
+            .saturating_add(png_growth_peak(ztxt_len as u64))
+            .saturating_add(ztxt_len as u64)
+            .saturating_add(png_capacity_bound(ztxt_len as u64))
+            .saturating_add(png_growth_peak(1000))
+            .saturating_add(png_growth_peak(2000))
+            .saturating_add(png_growth_peak(2000))
+            .saturating_add(2000);
         assert_eq!(
-            bound,
-            iccp_data.len() as u64 + 700_000 + ztxt_len as u64 * 2 + 1000 * 3 + 2000 * 2,
-            "iCCP compressed+decompressed, zTXt raw+retained 2x, tEXt raw+text 3x, eXIf 2x, post-IDAT ignored"
+            bound, expected,
+            "growth-peak/capacity charges per entry (iCCP compressed+profile peaks, zTXt peak+copy+capacity, tEXt peak+expanded peak, eXIf peak+copy; 112B/entry overhead), post-IDAT ignored"
+        );
+    }
+
+    #[test]
+    fn png_ancillary_transient_gate_rejects_before_decoder_construction() {
+        // A declared-huge pre-IDAT tEXt (header only, payload absent):
+        // the prescan charge alone busts the budget, so the decode
+        // rejects with `Rejected` before `into_decoder()` would ever
+        // allocate the chunk buffer.
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend(png_chunk(b"IHDR", &[0u8; 13]));
+        png.extend(170_000_000u32.to_be_bytes());
+        png.extend(b"tEXt");
+        let mut cursor = Cursor::new(&png);
+        let bound = png_ancillary_retained_bound(&mut cursor, 0, Some(png.len() as u64));
+        assert_eq!(bound, MAX_DECODE_BYTES);
+        let prescan = WebpPrescan {
+            png_ancillary_bound: bound,
+            ..Default::default()
+        };
+        assert!(png_ancillary_transient_over(&prescan));
+        assert!(matches!(
+            decode_photo_bytes_for_wgpu(&png, 8192),
+            Err(PhotoApiError::Rejected(_))
+        ));
+    }
+
+    #[test]
+    fn progressive_coeff_bytes_use_mcu_padded_blocks() {
+        // 4:2:0 at 24x24: MCUs are 2x2; Y holds 2x2 blocks/MCU (16
+        // blocks), each chroma 1x1 (4 blocks) — the naive per-component
+        // ceil would charge only 9 Y blocks and 4 per chroma.
+        assert_eq!(
+            progressive_coeff_bytes(24, 24, &[(2, 2), (1, 1), (1, 1)]),
+            (16 + 4 + 4) * 128
+        );
+        // Aligned dims: 16x16 4:2:0 is exactly one MCU (4 Y blocks, 1
+        // per chroma).
+        assert_eq!(
+            progressive_coeff_bytes(16, 16, &[(2, 2), (1, 1), (1, 1)]),
+            (4 + 1 + 1) * 128
         );
     }
 
@@ -2255,6 +2415,14 @@ mod tests {
         // 15-bit true-colour: raw copy 100*50*2.
         let hdr = tga_header(2, 0, 0, 100, 50, 16);
         assert_eq!(tga_expansion_bound(&mut Cursor::new(&hdr), 0), 100 * 50 * 2);
+        // Colour map retained alongside the copy: 256 entries x 3 B
+        // (24-bit entries) on top of the 100*50 raw copy.
+        let mut hdr = tga_header(1, 1, 24, 100, 50, 8);
+        hdr[5..7].copy_from_slice(&256u16.to_le_bytes());
+        assert_eq!(
+            tga_expansion_bound(&mut Cursor::new(&hdr), 0),
+            100 * 50 + 256 * 3
+        );
         // 24-bit true-colour reads straight into the output: no copy.
         let hdr = tga_header(2, 0, 0, 100, 50, 24);
         assert_eq!(tga_expansion_bound(&mut Cursor::new(&hdr), 0), 0);

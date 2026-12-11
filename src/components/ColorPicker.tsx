@@ -1,10 +1,12 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../lib/escapeStack';
+import { rustTrim } from '../lib/format';
 
 type Hsl = { hue: number; saturation: number; lightness: number };
 
 export function normalizeHex(input: string): string | null {
-  const hex = input.trim().replace(/^#/, '');
+  // Rust trim (backend parity): JS trim() strips U+FEFF but not U+0085.
+  const hex = rustTrim(input).replace(/^#/, '');
   if (/^[0-9a-f]{3}$/i.test(hex)) {
     return `#${[...hex].map((digit) => digit.repeat(2)).join('').toUpperCase()}`;
   }

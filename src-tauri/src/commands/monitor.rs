@@ -524,6 +524,56 @@ fn transition_for(state: &AppState, source: &WallpaperSource) -> (IpcTransitionT
     (settings_modes(state).1, None)
 }
 
+/// Whether `source`'s backing row still exists: a playlist row for a
+/// `Playlist` source, a wallpaper row for a `Workshop` source (every
+/// Scene/Web/Video/Application wallpaper is row-backed this way, whatever
+/// runtime kind it installs). `PhotoApi`/`None` have no backing row and
+/// always exist. Row-backed kinds whose row is gone must never be
+/// persisted as a monitor source again — no apply can resolve them.
+pub(crate) fn source_still_exists(
+    state: &AppState,
+    source: &WallpaperSource,
+) -> Result<bool, String> {
+    match source {
+        WallpaperSource::Playlist { playlist_id } => {
+            Ok(db::get_playlist(&state.db.lock(), playlist_id)?.is_some())
+        }
+        WallpaperSource::Workshop { wallpaper_id } => {
+            Ok(db::get_wallpaper(&state.db.lock(), wallpaper_id)?.is_some())
+        }
+        WallpaperSource::PhotoApi | WallpaperSource::None => Ok(true),
+    }
+}
+
+/// Persists `source` for `monitor_id`, rechecking its backing row exists
+/// under the same DB-lock hold (the single choke point for the
+/// playlist/workshop persist paths: a row deleted while this apply was
+/// being prepared — snapshot-then-show across awaits — must not be
+/// persisted as a dangling source). Fails closed: a DB read error aborts
+/// rather than persisting unverified.
+pub(crate) fn persist_monitor_source_checked(
+    state: &AppState,
+    monitor_id: &str,
+    source: &WallpaperSource,
+) -> Result<(), String> {
+    let conn = state.db.lock();
+    match source {
+        WallpaperSource::Playlist { playlist_id } => {
+            if db::get_playlist(&conn, playlist_id)?.is_none() {
+                return Err(format!("Playlist '{playlist_id}' not found"));
+            }
+        }
+        WallpaperSource::Workshop { wallpaper_id } => {
+            if db::get_wallpaper(&conn, wallpaper_id)?.is_none() {
+                return Err(format!("Wallpaper '{wallpaper_id}' is not in the library"));
+            }
+        }
+        WallpaperSource::PhotoApi | WallpaperSource::None => {}
+    }
+    db::set_monitor_source(&conn, monitor_id, source)?;
+    Ok(())
+}
+
 fn settings_modes(state: &AppState) -> (IpcFitMode, IpcTransitionType) {
     let s = state.settings.lock();
     (
@@ -2835,17 +2885,13 @@ async fn start_wallpaper_runtime(
         // Web/Video this runs inside wallpaper_webview::show's activation callback,
         // whose failure path destroys the just-built window instead of showing it.
         crate::commands::updater::ensure_not_updater_shutdown()?;
-        // Playlist-exists recheck at the persist point: an apply that
-        // snapshotted its playlist before a concurrent delete must not
-        // persist (or show) a dangling `Playlist{deleted}` source when it
-        // finally activates — bail instead, under the caller's apply lock.
-        if let WallpaperSource::Playlist { playlist_id } = source {
-            if db::get_playlist(&state.db.lock(), playlist_id)?.is_none() {
-                return Err(format!("Playlist '{playlist_id}' not found"));
-            }
-        }
+        // Backing-row recheck at the persist point (single choke point,
+        // `persist_monitor_source_checked`): an apply that snapshotted its
+        // playlist/wallpaper before a concurrent delete must not persist
+        // (or show) a dangling source when it finally activates — bail
+        // instead, under the caller's apply lock.
         seed_persisted_pause_volume(state, monitor_id);
-        db::set_monitor_source(&state.db.lock(), monitor_id, source)?;
+        persist_monitor_source_checked(state, monitor_id, source)?;
         let (transition, secs) = transition_for(state, source);
         host.set_source(
             monitor_id,
@@ -3372,7 +3418,9 @@ pub(crate) fn forward_adjustments(
     // exact-target-entry uniforms writer on the host, so shadowed entries
     // go first and their routed source is restored immediately after
     // (synchronously, before this call returns): the routed write records
-    // the secondary's exact fields in the host's clobber stash, and the
+    // the secondary's exact fields in the host's clobber stash (its own
+    // `transition_secs` is refreshed into that stash explicitly, since a
+    // routed `set_source` alone would snapshot the *source's* length), and the
     // restoring direct `set_source` on the drawn source materializes
     // those fields onto the secondary entry while leaving the drawn
     // entry with its own source/uniforms — the final state writes only
@@ -3426,6 +3474,13 @@ pub(crate) fn forward_adjustments(
         source: WallpaperSource,
         wallpaper_id: Option<String>,
         uniforms: truongpaper_renderer::CompositorUniforms,
+        // The secondary's own install-time transition length (its source's
+        // playlist duration, or the global `None`): the routed `set_source`
+        // stash snapshot would otherwise carry the *span source's*
+        // `transition_secs`, and the restoring direct write below
+        // materializes that snapshot onto the secondary — leaving an
+        // unspanned secondary with the source's duration instead of its own.
+        transition_secs: Option<f32>,
     }
     let mut shadow_writes: Vec<ShadowWrite> = Vec::new();
     for (monitor_id, before, entry_transition) in &shadowed {
@@ -3443,6 +3498,7 @@ pub(crate) fn forward_adjustments(
             source: now.source.clone(),
             wallpaper_id: now.wallpaper_id.clone(),
             uniforms: adjustments.compositor_uniforms(*entry_transition),
+            transition_secs: transition_for(state, &now.source).1,
         });
     }
     // A routed group executes only when complete (every shadow targeting
@@ -3473,6 +3529,17 @@ pub(crate) fn forward_adjustments(
                 write.wallpaper_id.clone(),
                 write.uniforms,
             );
+            // Refresh this secondary's stash entry with its *own*
+            // transition length before the restore below materializes the
+            // stash onto it (see `ShadowWrite::transition_secs`): routed
+            // `set_transition_secs` lands on the span source entry now and
+            // updates the stash `written` snapshot (standing entry refresh,
+            // or the target's own `written.transition_secs` when not
+            // standing), so the materialized secondary carries its own
+            // duration/global instead of the source's.
+            state
+                .host
+                .set_transition_secs(&write.monitor_id, write.transition_secs);
         }
         executed_routed.push(snap.id.clone());
     }
@@ -3505,6 +3572,11 @@ pub(crate) fn forward_adjustments(
             rt.wallpaper_id.clone(),
             uniforms,
         );
+        // The routed secondary writes above overwrote this entry's
+        // `transition_secs` with the last secondary's (their stash refresh
+        // lands here); the direct `set_source` does not touch that field,
+        // so put the source's own length back.
+        state.host.set_transition_secs(&snap.id, rt.transition_secs);
         restored.push(snap.id.clone());
     }
     for (monitor_id, before, entry_transition) in &drawn_fixups {
@@ -3725,36 +3797,21 @@ pub(crate) async fn show_photo(
                 // persist the safe PhotoApi fallback instead (the error
                 // still surfaces, so callers/scheduler can retry).
                 if let Some(previous) = previous_before_rotate {
-                    let rollback_source = match &previous.source {
-                        WallpaperSource::Playlist { playlist_id } => {
-                            let playlist_exists = db::get_playlist(&state.db.lock(), playlist_id)
-                                .map(|playlist| playlist.is_some())
-                                .unwrap_or(true);
-                            if playlist_exists {
-                                previous.source.clone()
-                            } else {
-                                WallpaperSource::PhotoApi
-                            }
-                        }
-                        WallpaperSource::Workshop { wallpaper_id } => {
-                            // Same dangling-source guard for a directly shown
-                            // Workshop wallpaper: deleted during this show, its
-                            // row is gone, and rolling back to `Workshop{deleted}`
-                            // would persist a source no apply can resolve (every
-                            // later restore fails "not in the library") instead
-                            // of the safe PhotoApi fallback. The error still
-                            // surfaces below.
-                            let workshop_exists = db::get_wallpaper(&state.db.lock(), wallpaper_id)
-                                .map(|row| row.is_some())
-                                .unwrap_or(true);
-                            if workshop_exists {
-                                previous.source.clone()
-                            } else {
-                                WallpaperSource::PhotoApi
-                            }
-                        }
-                        other => other.clone(),
-                    };
+                    // Dangling-source guard for every row-backed previous
+                    // kind (Playlist row; Workshop row — which also covers
+                    // Scene/Web/Video/Application runtimes, all row-backed
+                    // Workshop sources whatever runtime they installed):
+                    // deleted during this show, rolling back to it would
+                    // persist a source no apply can resolve instead of the
+                    // safe PhotoApi fallback. A DB read error fails closed
+                    // to the fallback too. PhotoApi/None have no backing
+                    // row and always pass. The error still surfaces below.
+                    let rollback_source =
+                        if source_still_exists(state, &previous.source).unwrap_or(false) {
+                            previous.source.clone()
+                        } else {
+                            WallpaperSource::PhotoApi
+                        };
                     db::set_monitor_source(&state.db.lock(), monitor_id, &rollback_source)?;
                     return Err(err);
                 }
@@ -3848,16 +3905,11 @@ pub(crate) async fn show_playlist_item(
             show_library_wallpaper(app, state, monitor_id, wallpaper_id, source).await
         }
         PlaylistItem::PhotoApiDraw => {
-            {
-                let conn = state.db.lock();
-                // Recheck at the persist point: a playlist deleted while
-                // this show was being prepared must not be persisted as a
-                // dangling source (bail under the caller's apply lock).
-                if db::get_playlist(&conn, playlist_id)?.is_none() {
-                    return Err(format!("Playlist '{playlist_id}' not found"));
-                }
-                db::set_monitor_source(&conn, monitor_id, &source)?;
-            }
+            // Recheck at the persist point (single choke point, under one
+            // DB-lock hold with the write): a playlist deleted while this
+            // show was being prepared must not be persisted as a dangling
+            // source (bail under the caller's apply lock).
+            persist_monitor_source_checked(state, monitor_id, &source)?;
             show_photo(app, state, photo, monitor_id, draw_new_photo).await
         }
     }
@@ -3873,10 +3925,7 @@ pub(crate) fn show_no_wallpaper(
 ) -> Result<(), String> {
     let source = WallpaperSource::None;
     seed_persisted_pause_volume(state, monitor_id);
-    {
-        let conn = state.db.lock();
-        db::set_monitor_source(&conn, monitor_id, &source)?;
-    }
+    persist_monitor_source_checked(state, monitor_id, &source)?;
     state.host.set_source(
         monitor_id,
         source.clone(),
@@ -3915,10 +3964,7 @@ pub(crate) async fn apply_source(
     seed_persisted_pause_volume(state, monitor_id);
     match source {
         WallpaperSource::PhotoApi => {
-            {
-                let conn = state.db.lock();
-                db::set_monitor_source(&conn, monitor_id, source)?;
-            }
+            persist_monitor_source_checked(state, monitor_id, source)?;
             show_photo(app, state, photo, monitor_id, false).await
         }
         WallpaperSource::Workshop { wallpaper_id } => {

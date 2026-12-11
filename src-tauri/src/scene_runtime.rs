@@ -143,6 +143,36 @@ fn finite_cursor(c: [f32; 2]) -> [f32; 2] {
     [f(c[0]), f(c[1])]
 }
 
+/// The property kind whose initial-value typing a slot gets: an
+/// `effectvisible.<n>` slot is a boolean (its result drives effect
+/// visibility via [`slot_bool_value`]), so its authored `"true"`/`"false"`
+/// initial must parse as a real JS boolean — as a generic constant it
+/// fell through to a JS *string* (`"false"` is truthy), and scripts
+/// branching on the initial value misbehaved until their first update.
+fn initial_prop_for_slot(property: &str, prop: Option<ScriptProperty>) -> Option<ScriptProperty> {
+    if property
+        .strip_prefix("effectvisible.")
+        .is_some_and(|n| n.parse::<usize>().is_ok())
+    {
+        Some(ScriptProperty::Visible)
+    } else {
+        prop
+    }
+}
+
+/// Whether a slot disabled by the re-strike syncs of layer `name` is that
+/// layer's wedger: the candidates are recorded per victim layer from its
+/// single-layer syncs only (see `push_layers`), and the wedger is a
+/// *non-owner* slot among them. A disable recorded for a different layer,
+/// or the victim's own owner (a self-freeze), never counts.
+fn wedger_disabled_for(candidates: &HashMap<String, Vec<String>>, name: &str) -> bool {
+    candidates.get(name).is_some_and(|slots| {
+        slots
+            .iter()
+            .any(|slot| slot != name && !slot.starts_with(&format!("{name}/")))
+    })
+}
+
 /// JS expression for a slot's initial value: `register_property_script` evaluates it as code.
 fn initial_value_expr(prop: Option<ScriptProperty>, raw: &str) -> String {
     let raw = raw.trim();
@@ -527,7 +557,7 @@ impl SceneRuntime {
                 &slot.slot_key,
                 &layer_key,
                 &slot.script,
-                &initial_value_expr(prop, &raw),
+                &initial_value_expr(initial_prop_for_slot(&slot.property, prop), &raw),
                 &slot.script_properties_json,
             ) {
                 Ok(value) => {
@@ -1730,10 +1760,22 @@ impl SceneRuntime {
             // engine's disable threshold — a sync that starts landing
             // (clean) stops mattering once its owner drains or the bound
             // runs out, and the push still bails below.
-            // Slots disabled before this re-strike: a slot drained by these
-            // strikes that does not own the failed layer is the wedger
-            // (another script froze the victim layer), handled below.
-            let disabled_before = self.disabled_slots.len();
+            // Wedger attribution is tied to the victim layer: each failed
+            // layer is re-struck with *single-layer* syncs, so a slot
+            // disabled by one of those syncs is the slot the engine's
+            // holder-wedge tracking struck for that layer (the tracked
+            // wedger that froze it, or its owner for a self-freeze) —
+            // never merely "some slot drained during the loop". The old
+            // batch sync plus any-new-disable treated an unrelated slot
+            // drained mid-loop (e.g. by a trapping sync's strike re-issue,
+            // which broke the loop before the real freezer accumulated
+            // its threshold) as the victim's wedger: the victim was
+            // tombstoned into `wedged_layers`, excluded from every later
+            // re-strike, and its pushes silently accepted while the
+            // still-enabled freezer was never struck again. Disables from
+            // a trapping sync are therefore recorded for no layer: that
+            // layer's re-strikes stop here and its attribution stays empty
+            // (it stays failed and is retried next push).
             let failed_states: Vec<LayerState> = changed
                 .iter()
                 // Already-wedged layers need no further strikes: their
@@ -1742,43 +1784,62 @@ impl SceneRuntime {
                 .filter(|s| failed.contains(&s.name) && !self.wedged_layers.contains(&s.name))
                 .cloned()
                 .collect();
+            let mut wedger_candidates: HashMap<String, Vec<String>> = HashMap::new();
             if !failed_states.is_empty() {
+                let mut trapped_layers: HashSet<String> = HashSet::new();
                 for _ in 0..HANDLER_ERROR_STRIKES {
-                    if self.engine.sync_layer_states(&failed_states).is_err() {
-                        self.strike_layer_exchange();
-                        break;
+                    let mut any_owner_enabled = false;
+                    for state in &failed_states {
+                        if trapped_layers.contains(&state.name)
+                            || !self.layer_has_enabled_owner(&state.name)
+                        {
+                            continue;
+                        }
+                        any_owner_enabled = true;
+                        let disabled_before = self.disabled_slots.len();
+                        if self
+                            .engine
+                            .sync_layer_states(std::slice::from_ref(state))
+                            .is_err()
+                        {
+                            self.strike_layer_exchange();
+                            trapped_layers.insert(state.name.clone());
+                            continue;
+                        }
+                        self.drop_disabled_slots(DisableContext::LayerExchange);
+                        let drained: Vec<String> = self
+                            .disabled_slots
+                            .get(disabled_before..)
+                            .unwrap_or_default()
+                            .to_vec();
+                        if !drained.is_empty() {
+                            wedger_candidates
+                                .entry(state.name.clone())
+                                .or_default()
+                                .extend(drained);
+                        }
                     }
-                    self.drop_disabled_slots(DisableContext::LayerExchange);
-                    if failed
-                        .iter()
-                        .all(|name| !self.layer_has_enabled_owner(name))
-                    {
+                    if !any_owner_enabled {
                         break;
                     }
                 }
             }
             self.drop_disabled_slots(DisableContext::LayerExchange);
-            let newly_disabled: Vec<String> = self
-                .disabled_slots
-                .get(disabled_before..)
-                .unwrap_or_default()
-                .to_vec();
             // Layers whose owner the strikes drained (a self-frozen layer's
             // owner *is* the wedger) are accepted as synced, exactly like
             // the no-enabled-owner branch above. So are layers whose wedger
             // the strikes drained while the victim's own owner stayed
-            // enabled: the victim's `setField` failure is attributed to the
-            // freezer (a non-owner slot disabled just now), and the freeze
-            // is irreversible, so marking the snapshot synced lets later
-            // pushes proceed (each is accepted the same way via
-            // `wedged_layers`) instead of bailing every frame behind the
-            // victim — only the rest still failed.
+            // enabled: the victim's `setField` failure is attributed to a
+            // non-owner slot disabled by this layer's own re-strike syncs
+            // (the tracked wedger), and the freeze is irreversible, so
+            // marking the snapshot synced lets later pushes proceed (each
+            // is accepted the same way via `wedged_layers`) instead of
+            // bailing every frame behind the victim — only the rest still
+            // failed.
             let mut still_failed: Vec<String> = Vec::new();
             for name in &failed {
                 let owner_enabled = self.layer_has_enabled_owner(name);
-                let wedger_disabled = newly_disabled
-                    .iter()
-                    .any(|slot| slot != name && !slot.starts_with(&format!("{name}/")));
+                let wedger_disabled = wedger_disabled_for(&wedger_candidates, name);
                 if owner_enabled && !wedger_disabled && !self.wedged_layers.contains(name) {
                     still_failed.push(name.clone());
                 } else if let Some(s) = changed.iter().find(|s| &s.name == name) {
@@ -2168,6 +2229,50 @@ mod tests {
         assert_eq!(initial_value_expr(None, "x"), r#""x""#);
         assert_eq!(initial_value_expr(None, "0.3"), "0.3");
         assert_eq!(initial_value_expr(None, "0.5 0 1"), "new Vec3(0.5, 0, 1)");
+        // Effect-visibility slots are booleans: their authored initial
+        // parses as a JS boolean, never a truthy "false" string.
+        assert_eq!(
+            initial_prop_for_slot("effectvisible.0", None),
+            Some(Visible)
+        );
+        assert_eq!(
+            initial_value_expr(initial_prop_for_slot("effectvisible.2", None), "false"),
+            "false"
+        );
+        assert_eq!(
+            initial_value_expr(initial_prop_for_slot("effectvisible.2", None), "true"),
+            "true"
+        );
+        assert_eq!(initial_prop_for_slot("effectvisible.x", None), None);
+        assert_eq!(initial_prop_for_slot("alpha", Some(Alpha)), Some(Alpha));
+    }
+
+    #[test]
+    fn wedger_attribution_is_tied_to_the_victim_layer() {
+        // A slot disabled by some *other* layer's re-strike syncs, or by a
+        // trapping sync recorded for no layer, is not this victim's
+        // wedger — crediting it tombstoned the victim while the real
+        // freezer stayed enabled and unstruck.
+        let mut candidates: HashMap<String, Vec<String>> = HashMap::new();
+        assert!(!wedger_disabled_for(&candidates, "Victim"));
+        candidates.insert("Other".into(), vec!["Unrelated/scale".into()]);
+        assert!(
+            !wedger_disabled_for(&candidates, "Victim"),
+            "another layer's drained slot must not wedge the victim"
+        );
+        candidates.insert("Victim".into(), vec!["Victim/scale".into()]);
+        assert!(
+            !wedger_disabled_for(&candidates, "Victim"),
+            "the victim's own owner is a self-freeze, not a wedger"
+        );
+        candidates
+            .get_mut("Victim")
+            .unwrap()
+            .push("Bad/alpha".into());
+        assert!(
+            wedger_disabled_for(&candidates, "Victim"),
+            "a non-owner drained by the victim's own syncs is its wedger"
+        );
     }
 
     #[test]

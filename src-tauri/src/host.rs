@@ -93,7 +93,26 @@ pub(crate) fn scene_content_revision(roots: &[PathBuf]) -> std::io::Result<u64> 
     let mut visited_dirs = std::collections::HashSet::new();
     let mut visited = 0usize;
     let mut capped = false;
-    while let Some((path, depth)) = pending.pop() {
+    // Every hashed entry — regular files *and* error markers — counts
+    // against the same cap. The per-entry enumeration-error marker is the
+    // unbounded one: a directory whose `ReadDir` yields persistent errors
+    // would push a marker per yielded error (the `visited`/`pending`
+    // counters never move), growing `files` without bound on the
+    // `spawn_blocking` thread. Past the cap the walk stops and the
+    // `<revision-cap>` marker below hashes instead. Returns whether the
+    // entry was pushed.
+    macro_rules! push_revision_entry {
+        ($path:expr, $len:expr, $mtime:expr) => {{
+            if files.len() >= REVISION_MAX_ENTRIES {
+                capped = true;
+                false
+            } else {
+                files.push(($path, $len, $mtime));
+                true
+            }
+        }};
+    }
+    'walk: while let Some((path, depth)) = pending.pop() {
         visited += 1;
         if visited > REVISION_MAX_ENTRIES {
             capped = true;
@@ -113,11 +132,11 @@ pub(crate) fn scene_content_revision(roots: &[PathBuf]) -> std::io::Result<u64> 
                 if depth == 0 {
                     return Err(err);
                 }
-                files.push((
+                push_revision_entry!(
                     PathBuf::from(format!("<revision-error>:{}", path.display())),
                     0,
-                    None,
-                ));
+                    None
+                );
                 continue;
             }
         };
@@ -134,13 +153,17 @@ pub(crate) fn scene_content_revision(roots: &[PathBuf]) -> std::io::Result<u64> 
             {
                 Ok((canon, metadata)) => {
                     if metadata.is_dir() && !within_roots(&canon) {
-                        files.push((path, link_metadata.len(), link_metadata.modified().ok()));
+                        push_revision_entry!(
+                            path,
+                            link_metadata.len(),
+                            link_metadata.modified().ok()
+                        );
                         continue;
                     }
                     (canon, metadata)
                 }
                 Err(_) => {
-                    files.push((path, link_metadata.len(), link_metadata.modified().ok()));
+                    push_revision_entry!(path, link_metadata.len(), link_metadata.modified().ok());
                     continue;
                 }
             }
@@ -171,11 +194,11 @@ pub(crate) fn scene_content_revision(roots: &[PathBuf]) -> std::io::Result<u64> 
                     if depth == 0 {
                         return Err(err);
                     }
-                    files.push((
+                    push_revision_entry!(
                         PathBuf::from(format!("<revision-error>:{}", path.display())),
                         0,
-                        None,
-                    ));
+                        None
+                    );
                     continue;
                 }
             };
@@ -185,11 +208,17 @@ pub(crate) fn scene_content_revision(roots: &[PathBuf]) -> std::io::Result<u64> 
                     Err(_) => {
                         // Per-entry enumeration failure: skip the entry and
                         // hash a marker (keyed by the parent being walked).
-                        files.push((
+                        // Past the entry cap the marker push refuses: stop
+                        // the whole walk (the capped marker hashes below)
+                        // instead of looping over persistent enumeration
+                        // errors without bound.
+                        if !push_revision_entry!(
                             PathBuf::from(format!("<revision-error>:{}", path.display())),
                             0,
-                            None,
-                        ));
+                            None
+                        ) {
+                            break 'walk;
+                        }
                         continue;
                     }
                 };
@@ -208,7 +237,7 @@ pub(crate) fn scene_content_revision(roots: &[PathBuf]) -> std::io::Result<u64> 
                 }
             }
         } else {
-            files.push((resolved, metadata.len(), metadata.modified().ok()));
+            push_revision_entry!(resolved, metadata.len(), metadata.modified().ok());
         }
     }
     if capped {
@@ -907,16 +936,20 @@ impl WallpaperHost {
                             });
                     rt.source = written.source.clone();
                     rt.wallpaper_id = written.wallpaper_id.clone();
-                    // The landed-runtime stamp only moves when the target's
-                    // generation/active move with it — here they do not (the
-                    // new source keeps its own runtime), so preserve its
-                    // stamp. Copying the old source's stamp would leave a
-                    // third id that is neither its active runtime nor its
-                    // `wallpaper_id`, failing stamp verification until its
-                    // next install.
-                    if rt.generation == written.generation && rt.active == written.active {
-                        rt.runtime_wallpaper_id = written.runtime_wallpaper_id.clone();
-                    }
+                    // The landed-runtime stamp never moves here: this carry
+                    // installs fields only — the new source keeps its own
+                    // generation/active, whose stamp is its own. (The
+                    // previous generation/active-equality guard still copied
+                    // the old source's stamp whenever both entries happened
+                    // to compare equal on generation+active — e.g. a
+                    // never-installed pair at generation 0, or value-equal
+                    // runtimes landed by different installs — pairing the
+                    // new source's runtime with a third id that is neither
+                    // its active runtime nor its `wallpaper_id`, failing
+                    // stamp verification until its next install. Equality
+                    // of the runtime *values* does not make the snapshot's
+                    // stamp this entry's landed pairing; only an install
+                    // that replaces generation/active may restamp.)
                     rt.uniforms = written.uniforms;
                     rt.transition_secs = written.transition_secs;
                 }
@@ -986,16 +1019,18 @@ impl WallpaperHost {
             });
         rt.source = written.source.clone();
         rt.wallpaper_id = written.wallpaper_id.clone();
-        // Only copy the landed-runtime stamp when the target's
-        // generation/active actually are the snapshot's (they do not move
-        // here — materialization installs fields only, never a runtime). An
-        // already-landed deferred target keeps its own correct stamp;
-        // copying the span source's would pair its active runtime with a
-        // third id that is neither the active nor `wallpaper_id`, and stamp
-        // verification (accent) would false-negative until the next install.
-        if rt.generation == written.generation && rt.active == written.active {
-            rt.runtime_wallpaper_id = written.runtime_wallpaper_id.clone();
-        }
+        // The landed-runtime stamp never moves here: materialization
+        // installs fields only — generation/active (and with them the
+        // stamp naming the target's own landed runtime) stay put. (The
+        // previous generation/active-equality guard still copied the
+        // span source's stamp whenever the target's runtime compared
+        // equal to the snapshot's — a landed-deferred target whose own
+        // landed runtime value-matches the snapshot but was landed by a
+        // different install — pairing its active with a third id that is
+        // neither the active nor `wallpaper_id`, and stamp verification
+        // (accent) would false-negative until the next install. Value
+        // equality is not landed identity; only an install that replaces
+        // generation/active restamps.)
         rt.uniforms = written.uniforms;
         rt.transition_secs = written.transition_secs;
         true
@@ -2206,12 +2241,33 @@ impl WallpaperHost {
         // (pre-merge) live descriptor — a predecessor's `written`, a
         // successor's `previous` — still carries the old descriptor. When
         // the standing entry later restores, the live descriptor is the
-        // merged one but the landed predecessor's guard compares against its
-        // stale `written.active` and fails on the active alone, stranding
-        // the source at the predecessor's id/uniforms. Refresh the *active
-        // descriptor only* (other snapshot fields keep their chain values)
-        // on every snapshot that referenced the pre-merge descriptor, so
-        // guards use the merged descriptor consistently down the chain.
+        // merged one but the landed-deferred predecessor's guard compares
+        // against its stale `written.active` and fails on the active alone,
+        // stranding the source at the predecessor's id/uniforms. Refresh
+        // the *active descriptor only* (other snapshot fields keep their
+        // chain values — the guard compares them against the fields the
+        // standing restore just installed from the successor's `previous`,
+        // which are the predecessor's) on every snapshot of this source
+        // that referenced the pre-merge descriptor, predecessor `written`
+        // included, so guards use the merged descriptor down the chain.
+        //
+        // "Referenced" is scene identity (install dir + scene file), not
+        // whole-descriptor equality: chain snapshots were taken at
+        // different routed writes, so a predecessor's `written.active` can
+        // carry an older `content_revision`/`user_properties_json` than
+        // the live pre-merge descriptor even though it is the same scene
+        // the merge just mutated (e.g. a snapshot carried in from a
+        // span-source move, or taken before an earlier descriptor refresh
+        // that only reached the then-standing entry). Exact equality
+        // missed those, and the cascade guard (`matches_snapshot`, which
+        // compares `active` wholesale) then stranded on the active alone.
+        // Every snapshot on the affected source whose active is this
+        // scene was taken from this source's live descriptor (routed
+        // writes never replace `active`), so replacing it with the merged
+        // descriptor aligns its guard with the live entry.
+        fn same_scene(a: &SceneDescriptor, b: &SceneDescriptor) -> bool {
+            a.install_dir == b.install_dir && a.scene_file == b.scene_file
+        }
         for (source_id, pre, post) in &affected {
             let (ActiveRuntime::Scene(pre_desc), ActiveRuntime::Scene(post_desc)) =
                 (&pre.active, &post.active)
@@ -2223,13 +2279,13 @@ impl WallpaperHost {
                     continue;
                 }
                 if let ActiveRuntime::Scene(desc) = &mut entry.written.active {
-                    if desc == pre_desc {
+                    if same_scene(desc, pre_desc) {
                         *desc = post_desc.clone();
                     }
                 }
                 if let Some(previous) = &mut entry.previous {
                     if let ActiveRuntime::Scene(desc) = &mut previous.active {
-                        if desc == pre_desc {
+                        if same_scene(desc, pre_desc) {
                             *desc = post_desc.clone();
                         }
                     }
@@ -3004,6 +3060,48 @@ mod tests {
     }
 
     #[test]
+    fn materialize_written_preserves_stamp_even_when_generation_and_active_match() {
+        // The landed-deferred shape the generation/active-equality guard
+        // missed: the target's own landed runtime value-matches the
+        // snapshot (same generation, same active), but it was landed by a
+        // different install, so its stamp is its own. Materializing fields
+        // must not overwrite it with the span source's stamp.
+        let mut source_rt = MonitorRuntime::default();
+        source_rt.wallpaper_id = Some("incoming".to_string());
+        source_rt.runtime_wallpaper_id = Some("src-old".to_string());
+        source_rt.generation = 3;
+        source_rt.active = ActiveRuntime::Photo {
+            path: Some(PathBuf::from("/src.jpg")),
+        };
+        let written = SpanSourceSnapshot::of(&source_rt);
+        let mut target_rt = MonitorRuntime::default();
+        target_rt.wallpaper_id = Some("own".to_string());
+        target_rt.runtime_wallpaper_id = Some("own".to_string());
+        target_rt.generation = 3;
+        target_rt.active = ActiveRuntime::Photo {
+            path: Some(PathBuf::from("/src.jpg")),
+        };
+        let key = ("S".to_string(), "T".to_string());
+        let mut monitors: HashMap<String, MonitorRuntime> =
+            [("T".to_string(), target_rt)].into_iter().collect();
+        assert!(WallpaperHost::materialize_written(
+            &mut monitors,
+            false,
+            &[],
+            &key,
+            &written,
+        ));
+        let target = &monitors["T"];
+        assert_eq!(target.wallpaper_id.as_deref(), Some("incoming"));
+        assert_eq!(
+            target.runtime_wallpaper_id.as_deref(),
+            Some("own"),
+            "value-equal runtimes landed by different installs keep their own stamps"
+        );
+        assert_eq!(target.generation, 3);
+    }
+
+    #[test]
     fn merge_scene_properties_refreshes_chain_descriptors() {
         let host = WallpaperHost::new();
         host.set_source(
@@ -3071,6 +3169,78 @@ mod tests {
         assert!(
             props(&succ_previous.active).contains("\"k\":1"),
             "successor previous must carry the merged descriptor"
+        );
+    }
+
+    #[test]
+    fn merge_scene_properties_refreshes_a_diverged_predecessor_descriptor() {
+        // The landed-deferred predecessor whose `written.active` diverged
+        // from the live pre-merge descriptor (older content revision and
+        // properties, same scene): whole-descriptor equality missed it,
+        // so the cascade guard failed on the active alone. Scene-identity
+        // refresh must still carry the merged descriptor into it.
+        let host = WallpaperHost::new();
+        host.set_source(
+            "S",
+            WallpaperSource::Workshop {
+                wallpaper_id: "scene".into(),
+            },
+            Some("scene".into()),
+            CompositorUniforms::default(),
+        );
+        host.set_runtime("S", scene(), UniversalAdjustments::default(), false);
+        let live_pre = SpanSourceSnapshot::of(&host.monitor("S").unwrap());
+        let mut pred_written = live_pre.clone();
+        pred_written.wallpaper_id = Some("b-wall".into());
+        if let ActiveRuntime::Scene(desc) = &mut pred_written.active {
+            desc.content_revision = 41;
+            desc.user_properties_json = "{\"stale\":true}".into();
+        }
+        let mut succ_previous = live_pre.clone();
+        succ_previous.wallpaper_id = Some("b-wall".into());
+        let mut succ_written = live_pre.clone();
+        succ_written.wallpaper_id = Some("c-wall".into());
+        {
+            let mut stash = host.clobbered_span_source.lock();
+            stash.insert(
+                ("S".to_string(), "B".to_string()),
+                ClobberedSpanSource {
+                    previous: Some(live_pre.clone()),
+                    written: pred_written,
+                    landed: true,
+                    seq: 1,
+                },
+            );
+            stash.insert(
+                ("S".to_string(), "C".to_string()),
+                ClobberedSpanSource {
+                    previous: Some(succ_previous),
+                    written: succ_written,
+                    landed: false,
+                    seq: 2,
+                },
+            );
+        }
+        let mut changed = serde_json::Map::new();
+        changed.insert("k".to_string(), serde_json::json!(1));
+        host.merge_scene_properties("scene", &changed);
+        let live_desc = match &host.monitor("S").unwrap().active {
+            ActiveRuntime::Scene(desc) => desc.clone(),
+            other => panic!("expected a scene active, got {other:?}"),
+        };
+        let stash = host.clobbered_span_source.lock();
+        let pred = &stash[&("S".to_string(), "B".to_string())];
+        match &pred.written.active {
+            ActiveRuntime::Scene(desc) => assert_eq!(
+                desc, &live_desc,
+                "diverged predecessor written must carry the whole merged descriptor"
+            ),
+            other => panic!("expected a scene active, got {other:?}"),
+        }
+        assert_eq!(
+            pred.written.wallpaper_id.as_deref(),
+            Some("b-wall"),
+            "only the descriptor refreshes; chain fields stay put"
         );
     }
 

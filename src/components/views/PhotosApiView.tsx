@@ -1025,7 +1025,7 @@ export const PhotosApiView: React.FC = () => {
             {settings === null || photoStatus === null
               ? 'Loading…'
               : downloadsPerDay > 0
-                ? `New photos downloaded per day; after that, photos on disk keep rotating. ${photoStatus.downloadsToday} of ${downloadsPerDay} today.`
+                ? `New photos downloaded per day; after that, photos on disk keep rotating. ${photoStatus.downloadsToday ?? 0} of ${downloadsPerDay} today.`
                 : 'Every rotation can download a new photo. Unlimited uses more of the photographer’s bandwidth.'}
           </span>
           <span className="view-subtitle">

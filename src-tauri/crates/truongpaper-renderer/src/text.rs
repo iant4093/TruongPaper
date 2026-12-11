@@ -1195,12 +1195,13 @@ fn glyph_expansion_exceeds_cap_in_face(
     // it outlines from `glyf` only when the `loca` table parses
     // (built from head format + maxp glyph count in `parse_tables`),
     // else from `CFF `, else `CFF2`. A glyf record whose loca is
-    // missing/invalid (bad format, no glyph count, or too short for
-    // numGlyphs+1 entries) must therefore fall through to the CFF
+    // missing/invalid (bad format, no glyph count, or an entry count
+    // past `u16::MAX`) must therefore fall through to the CFF
     // checks instead of failing open — but the glyf walk below still
     // runs when its basics are present (its per-glyph loca bounds
-    // mirror the parser), so a truncated-loca composite bomb with
-    // no CFF table stays bounded too.
+    // mirror the parser's truncated-loca tolerance), so a
+    // truncated-loca composite bomb with no CFF table stays bounded
+    // too, and its `gvar` work is charged below.
     // One directory scan per face (memoised across glyphs in the
     // per-rasterize cache) instead of a full record walk per tag.
     let (dir, dir_work) = memo.sfnt_directory(data, base);
@@ -1215,20 +1216,23 @@ fn glyph_expansion_exceeds_cap_in_face(
         .and_then(|(off, _)| sfnt_be_u16(data, off + 50))
         .map(|v| v as i16);
     // Mirror ttf-parser's `loca::Table::parse`: it refuses a loca whose
-    // entry count exceeds `u16::MAX` (`u16::try_from(actual_total)`), and a
-    // `numGlyphs` of `u16::MAX` needs `numGlyphs + 1` entries — past the
-    // cap. Such a face falls back to CFF/CFF2 in the parser, so the CFF
-    // expansion check below must run for it instead of trusting `glyf`
-    // alone (a hybrid glyf+CFF face's CFF bomb was previously unchecked).
+    // entry count exceeds `u16::MAX` (`u16::try_from(actual_total)`), but
+    // a *truncated* loca still parses — the entry total is
+    // `min(numGlyphs + 1, available)` (with `numGlyphs == u16::MAX`
+    // clamped to `numGlyphs`), so a glyph whose two entries lie inside
+    // the available prefix outlines through `glyf`/`gvar` exactly like a
+    // full loca. Only the oversized-entry-count case falls back to
+    // CFF/CFF2 in the parser, so the CFF expansion check below must run
+    // for it instead of trusting `glyf` alone. The old full-length
+    // requirement therefore also disabled the `gvar` charge below for
+    // truncated-loca faces the parser happily outlines (repeatable
+    // sub-pixel positions re-paid the tuple×points² work for free).
     let glyf_usable = matches!(
         (glyf_range, loca_range, num_glyphs_opt, loc_format_opt),
         (Some(_), Some((loca_off, loca_end)), Some(n), Some(f))
             if n > 0
-                && (n as usize + 1) <= u16::MAX as usize
                 && (f == 0 || f == 1)
                 && (loca_end - loca_off) / if f == 0 { 2 } else { 4 } <= u16::MAX as usize
-                && (f == 0 && (loca_end - loca_off) >= (n as usize + 1) * 2
-                    || f == 1 && (loca_end - loca_off) >= (n as usize + 1) * 4)
     );
     let (cff_exceeds, cff_work) = if glyf_usable {
         (false, 0)
@@ -1993,11 +1997,20 @@ fn cff_dict_is_operator(b: u8) -> bool {
 }
 
 /// Offset operand -> `usize` the way ttf-parser's `parse_offset` does:
-/// through `i32`, rejecting negative, non-finite and out-of-i32-range
-/// values instead of saturating (`1e999 as usize` overflowed offsets
+/// through `i32` (`operands[0] as i32`, then `usize::try_from`), which
+/// truncates toward zero — so a fractional operand in `(-1, 0)` becomes
+/// offset 0 and resolves (a Private/Subrs offset of `-0.5` executes the
+/// locals at table offset 0 in the parser, and must here too, or the
+/// estimator dropped the Private DICT and treated its calls as leaves).
+/// Negative integers, non-finite and out-of-i32-range values still
+/// reject instead of saturating (`1e999 as usize` overflowed offsets
 /// into panics downstream).
 fn cff_offset_usize(v: f64) -> Option<usize> {
-    (v.is_finite() && v >= 0.0 && v <= i32::MAX as f64).then_some(v as usize)
+    if !v.is_finite() {
+        return None;
+    }
+    let t = v.trunc();
+    (t >= 0.0 && t <= i32::MAX as f64).then_some(t as usize)
 }
 
 /// Top DICT scan: `(CharStrings offset, Private DICT (size, offset),
@@ -4474,6 +4487,13 @@ mod tests {
         assert_eq!(cff_offset_usize(f64::INFINITY), None);
         assert_eq!(cff_offset_usize(f64::NAN), None);
         assert_eq!(cff_offset_usize(-1.0), None);
+        // `as i32` truncates toward zero: (-1, 0) fractional offsets
+        // become 0 like the parser (Private at table offset 0), while
+        // out-of-i32 magnitudes still reject.
+        assert_eq!(cff_offset_usize(-0.5), Some(0));
+        assert_eq!(cff_offset_usize(-0.999), Some(0));
+        assert_eq!(cff_offset_usize(-1.5), None);
+        assert_eq!(cff_offset_usize(55.9), Some(55));
         // Empty-stack blend sets exceeded (fail-closed): ttf-parser's
         // outline() pops an empty ArgumentsStack here and panics.
         let empty = CffIndex {
@@ -4678,7 +4698,9 @@ mod tests {
         // one shared peak-0 tuple record (scalar 1 at the default
         // coordinates), a shared packed-points blob, and `tuples`
         // near-identical tuple headers. A ~1000-point simple glyph.
-        let build = |tuples: u16| -> Vec<u8> {
+        // `num_glyphs` is the maxp count; the loca below always carries
+        // only glyph 0's two entries.
+        let build = |tuples: u16, num_glyphs: u16| -> Vec<u8> {
             let mut var = Vec::new();
             var.extend((0x8000u16 | tuples).to_be_bytes());
             var.extend(((4 + 4 * tuples as usize) as u16).to_be_bytes());
@@ -4717,7 +4739,7 @@ mod tests {
             let mut head = vec![0u8; 54];
             head[50..52].copy_from_slice(&0i16.to_be_bytes());
             let mut maxp = vec![0u8; 6];
-            maxp[4..6].copy_from_slice(&1u16.to_be_bytes());
+            maxp[4..6].copy_from_slice(&num_glyphs.to_be_bytes());
             let glyf = simple_glyph(999);
             let mut loca = Vec::new();
             loca.extend(0u16.to_be_bytes());
@@ -4733,12 +4755,26 @@ mod tests {
         };
         // 100 active peak-0 tuples × 1004 points² (shared points)
         // blows the work bound before any outline parse.
-        let bomb = build(100);
+        let bomb = build(100, 1);
         assert!(glyph_expansion_exceeds_cap(&bomb, 0));
         let (_, work) = glyph_expansion_exceeds_cap_charged(&bomb, 0);
         assert!(work > MAX_GVAR_WORK, "gvar work must be charged: {work}");
         // A single active tuple over the same glyph stays bounded.
-        assert!(!glyph_expansion_exceeds_cap(&build(1), 0));
+        assert!(!glyph_expansion_exceeds_cap(&build(1, 1), 0));
+        // Truncated loca (100 glyphs declared, only glyph 0's entries
+        // present): ttf-parser tolerates it and outlines glyph 0 via
+        // gvar, so the tuple×points² work must be charged here too.
+        let truncated_bomb = build(100, 100);
+        assert!(
+            glyph_expansion_exceeds_cap(&truncated_bomb, 0),
+            "truncated-loca gvar bomb must be charged"
+        );
+        let (_, work) = glyph_expansion_exceeds_cap_charged(&truncated_bomb, 0);
+        assert!(
+            work > MAX_GVAR_WORK,
+            "truncated-loca gvar work must be charged: {work}"
+        );
+        assert!(!glyph_expansion_exceeds_cap(&build(1, 100), 0));
     }
 
     #[test]

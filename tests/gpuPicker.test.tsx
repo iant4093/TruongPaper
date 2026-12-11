@@ -202,6 +202,59 @@ describe('GpuPicker', () => {
     }
   });
 
+  it('success CLEARS a pending retry (timer cleared + generation bumped): no redundant load at the old retry due time, no ≤8s poll after', async () => {
+    // Sequence sized so a retry IS pending when a success lands:
+    // t=0 load returns [] (not landed → retry due +500); t=500 retry []
+    // (retry due +1000); t=1500 retry [] (retry due +2000 at t=3500);
+    // t=2500 the post-change reload load(0) SUCCEEDS with a real list.
+    // Success must clear the pending t=3500 retry timer AND bump the
+    // retry generation — otherwise the stale timer fires a redundant
+    // load after the good list landed (and re-arms a ≤8s poll).
+    vi.useFakeTimers();
+    try {
+      invokeMock
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([])
+        .mockResolvedValue(twoGpus);
+      await act(async () => { render(<GpuPicker value="adapter:Old GPU" onChange={vi.fn()} />); });
+      await act(async () => {});
+      const combo = screen.getByRole('combobox', { name: 'Graphics card' });
+      const gpuCalls = () => invokeMock.mock.calls.filter(([cmd]) => cmd === 'gpu_list_adapters').length;
+      expect(gpuCalls()).toBe(1);
+      expect(combo.textContent).toContain('Old GPU (loading…)');
+      await act(async () => { await vi.advanceTimersByTimeAsync(499); });
+      expect(gpuCalls()).toBe(1);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); }); // t=500 retry #1 → [] → retry due t=1500
+      await act(async () => {});
+      expect(gpuCalls()).toBe(2);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1000); }); // t=1500 retry #2 → [] → retry due t=3500
+      await act(async () => {});
+      expect(gpuCalls()).toBe(3);
+      expect(combo.textContent).toContain('Old GPU (loading…)');
+      // t=2500 reload SUCCEEDS while the t=3500 retry is still pending.
+      await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+      await act(async () => {});
+      expect(gpuCalls()).toBe(4);
+      expect(combo.textContent).toContain('Old GPU (not found)');
+      expect(combo.textContent).not.toContain('(loading…)');
+      // The cleared retry's due time (t=3500) passes: NO redundant load.
+      await act(async () => { await vi.advanceTimersByTimeAsync(999); });
+      expect(gpuCalls()).toBe(4);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); }); // t=3500: stale retry would have fired here
+      await act(async () => {});
+      expect(gpuCalls()).toBe(4);
+      // And no re-armed poll afterwards either (advance well past the
+      // 8000ms cap): the landed list simply stands.
+      await act(async () => { await vi.advanceTimersByTimeAsync(10000); });
+      await act(async () => {});
+      expect(gpuCalls()).toBe(4);
+      expect(combo.textContent).toContain('Old GPU (not found)');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('post-success 2500ms reload FAILURE keeps the landed adapters and In-use line (never blanks a good list)', async () => {
     vi.useFakeTimers();
     try {

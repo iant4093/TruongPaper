@@ -2835,6 +2835,10 @@ struct PhotoDone {
     monitor_id: String,
     generation: u64,
     preview: bool,
+    /// The display cap this decode ran against, captured at submit: a decode
+    /// still in flight across a resize rebuild must not install at the
+    /// pre-resize cap (see `MonitorRenderer::finish_photo`).
+    max_display: (u32, u32),
     result: Result<Arc<RgbaImageData>, String>,
 }
 
@@ -2860,6 +2864,7 @@ fn run_photo_job(job: PhotoJob) -> PhotoDone {
         monitor_id,
         generation,
         preview,
+        max_display,
         result,
     }
 }
@@ -2922,13 +2927,18 @@ impl PhotoWorker {
                         // reaching a decoder edge) must neither kill this thread for good
                         // nor strand the monitor's `awaiting_photo` — deliver an error done
                         // for the job so the render thread clears its load-pending marker.
-                        let (monitor_id, generation, preview) =
-                            (job.monitor_id.clone(), job.generation, job.preview);
+                        let (monitor_id, generation, preview, max_display) = (
+                            job.monitor_id.clone(),
+                            job.generation,
+                            job.preview,
+                            job.max_display,
+                        );
                         let done = catch_unwind(AssertUnwindSafe(|| run_photo_job(job)))
                             .unwrap_or_else(|_| PhotoDone {
                                 monitor_id: monitor_id.clone(),
                                 generation,
                                 preview,
+                                max_display,
                                 result: Err("photo decode panicked".into()),
                             });
                         if done_tx.send(done).is_err() {
@@ -3028,6 +3038,10 @@ struct SceneDone {
     monitor_id: String,
     generation: u64,
     desc: SceneDescriptor,
+    /// The monitor size this load ran against, captured at submit: a load
+    /// still in flight across a resize rebuild must not install its
+    /// pre-resize graph (see `MonitorRenderer::finish_scene`).
+    monitor_size: [f32; 2],
     result: Result<SceneCpu, String>,
 }
 
@@ -3086,6 +3100,7 @@ fn run_scene_job(job: SceneJob, is_current: &(dyn Fn() -> bool + Sync)) -> Optio
         monitor_id,
         generation,
         desc,
+        monitor_size,
         result,
     })
 }
@@ -3136,8 +3151,12 @@ impl SceneLoadWorker {
                     }
                     let job = pending_now.remove(0);
                     pending = pending_now;
-                    let (monitor_id, generation, desc) =
-                        (job.monitor_id.clone(), job.generation, job.desc.clone());
+                    let (monitor_id, generation, desc, monitor_size) = (
+                        job.monitor_id.clone(),
+                        job.generation,
+                        job.desc.clone(),
+                        job.monitor_size,
+                    );
                     let is_current = || worker_latest.is_current(&monitor_id, generation);
                     let done = catch_unwind(AssertUnwindSafe(|| run_scene_job(job, &is_current)))
                         .unwrap_or_else(|_| {
@@ -3145,6 +3164,7 @@ impl SceneLoadWorker {
                                 monitor_id: monitor_id.clone(),
                                 generation,
                                 desc,
+                                monitor_size,
                                 result: Err("scene loader panicked".into()),
                             })
                         });
@@ -3659,6 +3679,16 @@ struct MonitorRenderer {
     pending_error: Option<WallpaperErrorPayload>,
     /// A photo for this generation is being decoded on the worker; the previous frame stays.
     awaiting_photo: Option<u64>,
+    /// The monitor size the in-flight scene load was submitted against
+    /// (see `awaiting_photo`): a generation match alone is not enough
+    /// across a resize rebuild at the same host generation, which
+    /// resubmits at the new size — a done result at any other size is
+    /// stale and must not clear the await (see `finish_scene`).
+    awaiting_scene_size: Option<[f32; 2]>,
+    /// The display cap the in-flight photo decode was submitted against:
+    /// same stale-size hazard as `awaiting_scene_size` on the photo path
+    /// (see `finish_photo`).
+    awaiting_photo_cap: Option<(u32, u32)>,
     /// The CPU half of the scene for this generation is loading on the worker; the previous
     /// content stays on screen (shares `awaiting_photo` as the "load pending" marker).
     ready_scene: Option<SceneDone>,
@@ -3698,6 +3728,12 @@ struct Carry {
     last_uniforms: Option<CompositorUniforms>,
     started: Instant,
     awaiting_photo: Option<u64>,
+    /// The size/cap the carried in-flight load was submitted against (see
+    /// `MonitorRenderer::awaiting_scene_size`): carried with the await so a
+    /// load finishing after an unchanged-display rebuild is still
+    /// size-keyed against the resubmit it races.
+    awaiting_scene_size: Option<[f32; 2]>,
+    awaiting_photo_cap: Option<(u32, u32)>,
     /// A pending diagnostics-clear must survive the rebuild or the UI keeps the old scene's
     /// messages forever.
     diag_clear: Option<Option<String>>,
@@ -3826,6 +3862,8 @@ impl MonitorRenderer {
             load_failed: false,
             pending_error: None,
             awaiting_photo: None,
+            awaiting_scene_size: None,
+            awaiting_photo_cap: None,
             ready_scene: None,
             stalled: false,
             diag_clear: None,
@@ -3850,6 +3888,8 @@ impl MonitorRenderer {
             last_uniforms,
             started,
             awaiting_photo,
+            awaiting_scene_size,
+            awaiting_photo_cap,
             diag_clear,
             hidden,
             load_failed,
@@ -3867,6 +3907,8 @@ impl MonitorRenderer {
             last_uniforms,
             started,
             awaiting_photo,
+            awaiting_scene_size,
+            awaiting_photo_cap,
             diag_clear,
             hidden,
             load_failed,
@@ -3885,6 +3927,8 @@ impl MonitorRenderer {
         self.last_uniforms = carry.last_uniforms;
         self.started = carry.started;
         self.awaiting_photo = carry.awaiting_photo;
+        self.awaiting_scene_size = carry.awaiting_scene_size;
+        self.awaiting_photo_cap = carry.awaiting_photo_cap;
         self.diag_clear = carry.diag_clear;
         self.hidden = carry.hidden;
         self.load_failed = carry.load_failed;
@@ -4192,6 +4236,8 @@ impl MonitorRenderer {
         self.photo_retry_at = None;
         let active = rt.map(|r| r.active.clone()).unwrap_or_default();
         self.awaiting_photo = None;
+        self.awaiting_scene_size = None;
+        self.awaiting_photo_cap = None;
         if let Some(stale) = self.ready_scene.take() {
             discard(stale);
         }
@@ -4226,6 +4272,8 @@ impl MonitorRenderer {
                 };
                 // The previous frame stays on screen until the worker delivers this one.
                 self.awaiting_photo = Some(generation);
+                self.awaiting_photo_cap = Some(max_display);
+                self.awaiting_scene_size = None;
                 worker.submit(PhotoJob {
                     monitor_id: self.monitor_id.clone(),
                     generation,
@@ -4274,13 +4322,16 @@ impl MonitorRenderer {
                 }
                 // The CPU stage runs on the worker; the old scene keeps rendering until the
                 // new one is ready (`finish_scene` swaps them).
+                let monitor_size = span_size.unwrap_or_else(|| {
+                    scene_monitor_size(self.config.width, self.config.height, self.scale_factor)
+                });
                 self.awaiting_photo = Some(generation);
+                self.awaiting_scene_size = Some(monitor_size);
+                self.awaiting_photo_cap = None;
                 scene_worker.submit(SceneJob {
                     monitor_id: self.monitor_id.clone(),
                     generation,
-                    monitor_size: span_size.unwrap_or_else(|| {
-                        scene_monitor_size(self.config.width, self.config.height, self.scale_factor)
-                    }),
+                    monitor_size,
                     desc,
                 });
             }
@@ -4294,6 +4345,8 @@ impl MonitorRenderer {
                 self.transition_started = None;
                 self.compositor.invalidate_caches();
                 self.awaiting_photo = Some(generation);
+                self.awaiting_photo_cap = Some(max_display);
+                self.awaiting_scene_size = None;
                 worker.submit(PhotoJob {
                     monitor_id: self.monitor_id.clone(),
                     generation,
@@ -4334,7 +4387,23 @@ impl MonitorRenderer {
             discard(done);
             return;
         }
+        // Size-keyed acceptance: a resize rebuild resubmits this same host
+        // generation at the new size (the fresh renderer has no synced
+        // generation, so `sync_content` submits again), and the pre-resize
+        // load then finishes against the resubmit's generation/await
+        // markers. Installing it would swap in a graph laid out for the old
+        // screen (stale screenResolution/camera/cursor) and clear the await,
+        // discarding the correctly-sized resubmit when it lands. Discard
+        // the stale result and keep the await for the resubmit.
+        if self
+            .awaiting_scene_size
+            .is_some_and(|size| size != done.monitor_size)
+        {
+            discard(done);
+            return;
+        }
         self.awaiting_photo = None;
+        self.awaiting_scene_size = None;
         self.dirty = true;
         if scene_blocked(&done.desc) {
             discard(done);
@@ -4412,7 +4481,20 @@ impl MonitorRenderer {
         {
             return;
         }
+        // Cap-keyed acceptance, like `finish_scene`'s size check: a decode
+        // in flight across a resize rebuild finishes against the
+        // correctly-sized resubmit's generation/await markers. Installing
+        // it would clear the await at the pre-resize cap (blurry after a
+        // grow, oversized after a shrink) and discard the resubmit.
+        // Discard it and keep the await for the resubmit.
+        if self
+            .awaiting_photo_cap
+            .is_some_and(|cap| cap != done.max_display)
+        {
+            return;
+        }
         self.awaiting_photo = None;
+        self.awaiting_photo_cap = None;
         let image = match done.result {
             Ok(image) => image,
             Err(err) => {
@@ -7009,6 +7091,11 @@ mod tests {
             .unwrap()
             .expect("current job finishes");
         assert_eq!((done.monitor_id.as_str(), done.generation), ("m", 9));
+        assert_eq!(
+            done.monitor_size,
+            [1920.0, 1080.0],
+            "the submit size travels to the done result for size-keyed acceptance"
+        );
         assert!(done.result.is_err());
     }
 
@@ -7079,6 +7166,11 @@ mod tests {
             max_display: (100, 50),
             preview: false,
         });
+        assert_eq!(
+            done.max_display,
+            (100, 50),
+            "the submit cap travels to the done result for cap-keyed acceptance"
+        );
         let img = done.result.unwrap();
         assert_eq!((done.generation, img.width, img.height), (7, 126, 63));
         let missing = run_photo_job(job("A", 1, false));

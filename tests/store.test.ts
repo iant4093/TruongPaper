@@ -292,7 +292,11 @@ describe('store → invoke() contract', () => {
       fingerprint: 'fp-queue-b-92j',
       expectedFingerprint: 'fp-queue-b-92j',
     });
-    expect(useAppStore.getState().pendingUntrustedApplication?.applySeq).toBeTypeOf('number');
+    // Exact source (not a subset) and exact applySeq: monB is a fresh
+    // monitor id, so B's park is that monitor's FIRST apply — seq 1. A
+    // type-only check would pass a wrong-monitor/wrong-seq promotion.
+    expect(useAppStore.getState().pendingUntrustedApplication?.source).toEqual({ kind: 'workshop', wallpaperId: appB });
+    expect(useAppStore.getState().pendingUntrustedApplication?.applySeq).toBe(1);
   });
 
   it('applyMonitorSource probe-parks a locally-unknown Application (list miss + readable fingerprint); confirm replays the apply', async () => {
@@ -2458,6 +2462,9 @@ describe('round-9 landing/tombstone race pins', () => {
     const wallpaper = useAppStore.getState().wallpapers.find((w) => w.wallpaperId === 'workshop:1')!;
     expect(wallpaper.isFavorite).toBe(true);
     expect(wallpaper.userProperties).toEqual({ rain_speed: 0.1 });
+    // The skip is wholesale: the stale snapshot's adjustments ({volume: 0.5})
+    // must not land either — the pre-list local adjustments stand untouched.
+    expect(wallpaper.adjustments).toEqual({ volume: 1 });
   });
 
   it('applyPreset re-list landing does not resurrect a wallpaper deleted during the re-list', async () => {

@@ -64,17 +64,28 @@ it('restores focus to the preview tile after an inspect FAILURE settles (tile di
 });
 
 it('restores focus to the preview tile after the preview MODAL closes', async () => {
+  // Gate the inspect so the disabled-tile drop can be replayed BEFORE the
+  // modal opens (same pattern as the inspect-failure leg above): click the
+  // focused tile (tiles disable while previewing — a browser drops focus
+  // to <body> then; jsdom keeps it, so replay by focusing <body> while the
+  // inspect is pending), THEN let the inspect land. The modal therefore
+  // opens with useModalFocus's `previous` = <body>, so its cleanup cannot
+  // restore the tile by itself — only WorkshopBrowser's own inspected-id
+  // → null tile-restore effect (prev=body gate) can. Moving focus to
+  // <body> AFTER open instead would leave previous=tile and let the modal
+  // cleanup mask a deleted tile-restore effect.
+  let releaseInspect!: (v: typeof item) => void;
+  const inspectGate = new Promise<typeof item>((resolve) => { releaseInspect = resolve; });
+  invokeMock.mockImplementation(async (cmd: string, args?: { query?: { page: number }; urlOrId?: string }) => {
+    if (cmd === 'steam_browse_workshop') return { ...page, page: args?.query?.page ?? 1 };
+    if (cmd === 'steam_inspect_url') return inspectGate;
+    return { residentBytes: 32 * 1024 * 1024 };
+  });
   render(<><WorkshopBrowser /><WorkshopPreviewModal /></>);
   const tile = await screen.findByRole('button', { name: 'Preview Test mountain' });
   await act(async () => { tile.focus(); });
   expect(document.activeElement).toBe(tile);
   await act(async () => { fireEvent.click(tile); });
-  expect(await screen.findByRole('dialog', { name: 'Workshop Preview' })).toBeTruthy();
-  // Replay the disabled-tile drop BEFORE the close (a browser drops the
-  // disabled tile's focus to <body> at preview start; jsdom keeps it, and
-  // the modal's own focus handling otherwise masks the path): with focus
-  // stranded on <body> at close time, the inspected-id → null effect in
-  // WorkshopBrowser must restore the activated tile itself (prev=body gate).
   document.body.tabIndex = -1;
   try {
     await act(async () => { document.body.focus(); });
@@ -82,12 +93,45 @@ it('restores focus to the preview tile after the preview MODAL closes', async ()
   } finally {
     document.body.removeAttribute('tabindex');
   }
+  await act(async () => { releaseInspect(item); });
+  expect(await screen.findByRole('dialog', { name: 'Workshop Preview' })).toBeTruthy();
   await act(async () => { useAppStore.getState().closeWorkshopPreview(); });
   // The dialog exits via AnimatePresence: wait for the exit to finish and
   // the dialog to unmount before asserting where focus landed.
   await vi.waitFor(() => expect(screen.queryByRole('dialog', { name: 'Workshop Preview' })).toBeNull(), { timeout: 5000 });
   const tileAfter = screen.getByRole('button', { name: 'Preview Test mountain' });
   await vi.waitFor(() => expect(document.activeElement).toBe(tileAfter), { timeout: 5000 });
+});
+
+it('installed Apply Now closes the preview and the dialog DOM unmounts (real-timer dialog-null pin)', async () => {
+  // Consolidated here (round-22 #94): the positive Apply-Now leg in
+  // workshopBrowser.test.tsx pins only inspectedWorkshop → null, because
+  // that file's fake-timer tests can leave rAF permanently dead and a
+  // dialog-DOM-null waitFor there times out shuffle-dependently. This
+  // file runs with live timers/rAF, so the DOM-null exit signal is
+  // pinned here instead: after Apply Now, the dialog must actually LEAVE
+  // the DOM (AnimatePresence exit completes), not just null the store id.
+  const installedId = 'workshop:1234567890';
+  useAppStore.setState({
+    inspectedWorkshop: item,
+    wallpapers: [{ wallpaperId: installedId, workshopId: item.workshopId, title: item.title, type: 'scene', userProperties: {}, adjustments: {} } as never],
+    monitors: [{ monitorId: 'M1' }, { monitorId: 'M2' }] as never,
+    selectedMonitorId: 'M2',
+    guestAvailability: { '1234567890': 'available' },
+    downloadsById: {},
+  });
+  const selectWallpaper = vi.fn();
+  const applyMonitorSource = vi.fn(async () => {});
+  useAppStore.setState({ selectWallpaper, applyMonitorSource });
+  invokeMock.mockImplementation(async (cmd: string) => cmd === 'steam_guest_availability' ? { '1234567890': 'available' } : {});
+  render(<WorkshopPreviewModal />);
+  expect(screen.getByRole('dialog', { name: 'Workshop Preview' })).toBeTruthy();
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Apply Now' })); });
+  expect(selectWallpaper).toHaveBeenCalledWith(installedId);
+  expect(applyMonitorSource).toHaveBeenCalledWith('M2', { kind: 'workshop', wallpaperId: installedId });
+  await vi.waitFor(() => expect(useAppStore.getState().inspectedWorkshop).toBeNull(), { timeout: 5000 });
+  await vi.waitFor(() => expect(screen.queryByRole('dialog', { name: 'Workshop Preview' })).toBeNull(), { timeout: 5000 });
+  expect(invokeMock.mock.calls.some(([cmd]) => String(cmd).startsWith('application_'))).toBe(false);
 });
 
 it('settle-restore NOT-STEAL (inspect flight): focusing another control mid-inspect means the settle rAF must not steal it back to the tile', async () => {
@@ -198,12 +242,12 @@ it('guest probe SETTLED-FAILED then real unmount/remount: the known unavailable 
   const firstButton = await screen.findByRole('button', { name: 'Not on GGNetwork' });
   expect((firstButton as HTMLButtonElement).disabled).toBe(true);
   await vi.waitFor(() => expect(probeRejecters).toHaveLength(1));
-  // Probe 1 SETTLES BY FAILING: stale unavailable stands, store entry was
-  // dropped at probe start (the stale lives only in the module snapshot).
+  // Probe 1 SETTLES BY FAILING: stale unavailable stands and is published
+  // back into the store at settle (round-21 — no longer waits for unmount).
   await act(async () => { probeRejecters[0](new Error('probe down')); });
   await act(async () => {});
   expect((screen.getByRole('button', { name: 'Not on GGNetwork' }) as HTMLButtonElement).disabled).toBe(true);
-  expect(useAppStore.getState().guestAvailability['1234567890']).toBeUndefined();
+  expect(useAppStore.getState().guestAvailability['1234567890']).toBe('unavailable');
   // REAL unmount: the cleanup must publish the settled stale into the
   // store (and clear the snapshot copy) before the remount recaptures it.
   first.unmount();

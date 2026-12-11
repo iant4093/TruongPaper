@@ -182,6 +182,14 @@ export const MonitorsView: React.FC = () => {
   // instead of discarding every other app's pending result with it.
   const trustCheckSeq = useRef(0);
   const justTrustedRef = useRef<Set<string>>(new Set());
+  // Post-clear recheck target: a clear at confirm start may have published
+  // a pre-trust verdict whose bounded recheck gets ABORTED by a superseding
+  // check (seq bump) while the confirm's hash/set_trusted flight is still
+  // running. The replay landing afterwards changes only `monitors`, which
+  // retriggered nothing — the stale untrusted label stuck until the
+  // wallpaper list changed or a remount. The monitors effect below watches
+  // landings while this ref is set and rechecks that one id.
+  const trustRecheckRef = useRef<string | null>(null);
   // The pending slot as of the last trust check: a clear (non-null → null)
   // at confirm START is pre-trust (the store clears the slot before it
   // records trust), so that pass's false verdict must not stick — see the
@@ -210,6 +218,7 @@ export const MonitorsView: React.FC = () => {
     const apps = wallpapers.filter((w) => w.type === 'application');
     if (apps.length === 0) {
       prevPendingRef.current = pendingAtStart;
+      trustRecheckRef.current = null;
       setUntrustedApps(new Set());
       return;
     }
@@ -221,6 +230,9 @@ export const MonitorsView: React.FC = () => {
         const r = results[i]; return !r || r.status !== 'fulfilled' || r.value === false;
       }).map((w) => w.wallpaperId));
       setUntrustedApps(next);
+      // An authoritative commit that no longer lists the recheck target as
+      // untrusted retires the landing watch for it.
+      if (trustRecheckRef.current && !next.has(trustRecheckRef.current)) trustRecheckRef.current = null;
       // The slot cleared at confirm START, before trust was recorded, so
       // this pass may have read the pre-trust false for the cleared item.
       // Recheck THAT item (bounded, backing off) until trust is recorded —
@@ -228,6 +240,7 @@ export const MonitorsView: React.FC = () => {
       // "(Application — not trusted)" forever. A dismiss also clears the
       // slot; the retries then simply keep answering false and stop.
       if (clearedPendingId && next.has(clearedPendingId)) {
+        trustRecheckRef.current = clearedPendingId;
         void (async () => {
           for (const delay of [0, 100, 250, 500, 1000, 2000]) {
             await new Promise((resolve) => { setTimeout(resolve, delay); });
@@ -245,6 +258,26 @@ export const MonitorsView: React.FC = () => {
     });
     return () => { alive = false; };
   }, [wallpapers, pendingUntrustedApplication]);
+  // Watch MONITOR landings too (bounded to the recheck target): the
+  // confirm's replay landing is the event that proves trust was recorded,
+  // and it changes only `monitors` — with the timed recheck above aborted
+  // by a superseding run, this landing is the remaining retrigger that
+  // clears the stale "(Application — not trusted)" label.
+  useEffect(() => {
+    const id = trustRecheckRef.current;
+    if (!id) return;
+    if (!useAppStore.getState().wallpapers.some((w) => w.wallpaperId === id)) {
+      trustRecheckRef.current = null;
+      return;
+    }
+    let alive = true;
+    void isApplicationTrusted(id).then((ok) => {
+      if (!alive || !ok) return;
+      if (trustRecheckRef.current === id) trustRecheckRef.current = null;
+      forgetUntrusted(id);
+    }).catch(() => { /* keep watching until a landing reads trusted */ });
+    return () => { alive = false; };
+  }, [monitors]);
   const showsOptions = useMemo(() => [
     ['photo_api', 'Photos'] as const,
     ...wallpapers.filter((w) => w.type !== 'photo').map((w) =>
@@ -558,55 +591,20 @@ export const MonitorsView: React.FC = () => {
         if (myPos === -1) return true;
         return myPos > occupantPos;
       };
-      // The store queue's ACTUAL order (when exposed): monitor ids in
-      // queue-array order, matching this clone's source. Presence in that
-      // queue is itself the still-pending evidence — an entry stays queued
-      // behind a live occupant, behind a jump-ahead occupant that took the
-      // empty slot during a confirm replay, and behind a replaying
-      // (occupant-less) prompt alike.
-      const queuedParkIdsInOrder = (): string[] | null => {
-        const raw = queuedParkList();
-        if (!raw) return null;
-        const ids: string[] = [];
-        for (const entry of raw) {
-          try {
-            const pending = ((entry as { pending?: unknown } | null)?.pending ?? entry) as { monitorId?: unknown } | null;
-            if (pending && typeof pending === 'object' && typeof pending.monitorId === 'string'
-              && sourceMatchesSlot(pending) && !ids.includes(pending.monitorId)) ids.push(pending.monitorId);
-          } catch { /* skip malformed queue entries */ }
-        }
-        return ids;
-      };
       const queuedStillPending = (monitorId: string): boolean => hasQueuedEntry(monitorId);
-      // An exact park (this display WAS the slot occupant at park time)
-      // whose prompt has since been confirmed is occupant-less while its
-      // replay is in flight: it sits AHEAD of the queue, not behind the
-      // current occupant. Position by park time against the actual queue:
-      // the replay is still pending while the slot is empty, while an
-      // unrelated occupant holds it, or while the current occupant jumped
-      // ahead of entries parked between this display and the occupant
-      // (those entries are still in the actual queue — the queue has not
-      // drained past this display). When the queue is not drained past it
-      // and the occupant is a later exact park, the occupant took the
-      // empty slot during this replay (jump-ahead), which the park-time
-      // gap plus the occupant's own exact park identifies.
+      // Classification from the STORE QUEUE STATE for THIS monitor at
+      // verify time — pending-occupant identity plus actual queue
+      // membership — never slot-adjacency heuristics. The old
+      // position-between / occPos>myPos+1 rules misclassified both ways:
+      // a confirmed replay whose successor sits adjacent in park order
+      // counted failed though it landed after the toast, and a
+      // dismissed/failed exact park with an empty or unrelated slot
+      // counted parked though no prompt remained for it.
       const exactReplayStillPending = (monitorId: string): boolean => {
         if (!exactParkedIds.has(monitorId)) return false;
         const slot = useAppStore.getState().pendingUntrustedApplication;
-        if (!slot) return true;
-        if (!sourceMatchesSlot(slot)) return true;
-        if (slot.monitorId === monitorId) return true;
-        const myPos = parkedOrder.indexOf(monitorId);
-        const occPos = parkedOrder.indexOf(slot.monitorId);
-        if (myPos < 0 || occPos < 0) return false;
-        const queueIds = queuedParkIdsInOrder();
-        if (queueIds !== null) {
-          return queueIds.some((id) => {
-            const p = parkedOrder.indexOf(id);
-            return p > myPos && p < occPos;
-          });
-        }
-        return exactParkedIds.has(slot.monitorId) && occPos > myPos + 1;
+        if (slot && sourceMatchesSlot(slot) && slot.monitorId === monitorId) return true;
+        return hasQueuedEntry(monitorId);
       };
       const stillPendingFor = (monitorId: string): boolean => {
         if (isParkedFor(monitorId) || queuedStillPending(monitorId) || exactReplayStillPending(monitorId)) return true;
@@ -717,6 +715,15 @@ export const MonitorsView: React.FC = () => {
             // parked until the replay lands (or a successor prompt takes
             // the slot past it in the actual queue).
             // Still parked: its trust prompt is showing (or replaying) for it.
+          } else if (exactParkedIds.has(monitorId) && activeSource.kind === 'workshop'
+            && (await isApplicationTrusted(activeSource.wallpaperId).catch(() => false)) === true) {
+            // Confirmed-replay fallback: the exact occupant was confirmed
+            // (trust recorded BEFORE its replay apply), so its replay is
+            // in flight occupant-less while a successor prompt may hold
+            // or queue behind the slot — queue membership alone cannot
+            // see it. Trust recorded proves the confirm happened (a
+            // dismissed park leaves it untrusted), so this display stays
+            // parked until the replay lands instead of counting failed.
           } else {
             // Prompt settled/dismissed during the loop (or never parked):
             // clear the park so it counts (and reports) as failed now.

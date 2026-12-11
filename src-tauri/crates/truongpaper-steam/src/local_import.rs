@@ -390,18 +390,38 @@ fn remove_entry_tree(path: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Removes a crash-marker entry at its exact path: a real (non-symlink)
+/// directory planted at the marker path is removed as a tree — its
+/// contents are untrusted, but the marker path lives inside the item
+/// staging parent this code owns and the name is exactly the marker
+/// name, so deleting that tree is the intended marker semantics;
+/// anything else goes through [`remove_file_no_follow`] (never following
+/// a final symlink). Without the directory arm, a stray
+/// `.<folder>.installing` DIRECTORY made every reimport fail at marker
+/// write and the orphan pass could never clear it. The non-symlink
+/// check is on the entry itself (`symlink_metadata`), so a symlinked
+/// directory is unlinked as a link, never traversed.
+fn remove_marker_path(path: &Path) -> std::io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => fs::remove_dir_all(path),
+        Ok(_) => remove_file_no_follow(path),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
 /// Writes the crash marker without ever truncating through a symlink: any
 /// existing entry is first unlinked WITHOUT following it (`remove_file`
 /// on a symlink removes the link itself, never its target; a directory
 /// symlink on Windows goes through `unlink_link_no_follow`'s
 /// `remove_dir` fallback, which removes the reparse point itself; a
-/// real directory fails, failing the install closed before anything is
-/// moved), then the marker is created with `create_new` — a symlink
-/// planted in the unlink/create gap makes the create fail instead of
-/// truncating its target.
+/// real directory at the exact marker path is removed as a tree via
+/// [`remove_marker_path`]), then the marker is created with
+/// `create_new` — a symlink planted in the unlink/create gap makes the
+/// create fail instead of truncating its target.
 fn write_marker_no_follow(marker: &Path) -> Result<()> {
     use std::io::Write as _;
-    remove_file_no_follow(marker)?;
+    remove_marker_path(marker)?;
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1105,7 +1125,7 @@ pub fn scan_local_root(local_root: &Path) -> Vec<DiscoveredWorkshopWallpaper> {
                     );
                 }
                 if !keep_marker {
-                    let _ = remove_file_no_follow(&marker);
+                    let _ = remove_marker_path(&marker);
                 }
             }
             // Clear orphaned markers whose install finished without leaving a `.previous`.
@@ -1136,8 +1156,19 @@ pub fn scan_local_root(local_root: &Path) -> Vec<DiscoveredWorkshopWallpaper> {
                     let aside_present =
                         fs::symlink_metadata(local_root.join(format!(".{folder}.previous")))
                             .is_ok();
-                    if dest_present || !aside_present {
-                        let _ = remove_file_no_follow(&entry.path());
+                    // Clear only when the recovery classification says the
+                    // marker is truly orphaned: no aside copy to restore,
+                    // or a dest that is present AND valid (`finish` ok).
+                    // A present-but-BROKEN dest with a surviving aside
+                    // copy must retain the marker: the recovery pass above
+                    // deliberately keeps it when removing the broken dest
+                    // (or restoring the aside) failed, and clearing it
+                    // here would strand the only good copy as an unmarked
+                    // aside that later scans never retry restoring.
+                    let dest_valid =
+                        dest_present && dest_path.exists() && finish(&dest_path, folder).is_ok();
+                    if !aside_present || dest_valid {
+                        let _ = remove_marker_path(&entry.path());
                     }
                 }
             }
@@ -1271,6 +1302,76 @@ mod tests {
         assert!(aside_root.is_dir(), "invalid aside left untouched");
         assert!(root.join("...installing").exists(), "marker left untouched");
         assert!(root.join("..installing").exists(), "marker left untouched");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn marker_path_that_is_a_real_directory_is_replaced() {
+        // A stray real directory at the exact marker path (inside the
+        // staging parent this code owns) is removed as a tree so the
+        // marker write and the orphan clear can proceed; previously
+        // every reimport failed at marker write.
+        let base = tmp("markerdir");
+        let marker = base.join(".item.installing");
+        fs::create_dir_all(marker.join("nested")).unwrap();
+        fs::write(marker.join("nested/junk.bin"), b"junk").unwrap();
+        write_marker_no_follow(&marker).unwrap();
+        assert!(marker.is_file());
+        assert_eq!(fs::read(&marker).unwrap(), b"installing");
+        // A symlinked directory at the marker path is unlinked as a
+        // link, never traversed into its target.
+        let target = base.join("target-dir");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("keep.txt"), b"keep").unwrap();
+        let link = base.join(".linked.installing");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(&target, &link).unwrap();
+        write_marker_no_follow(&link).unwrap();
+        assert!(link.is_file());
+        assert_eq!(fs::read(target.join("keep.txt")).unwrap(), b"keep");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn orphan_pass_retains_marker_when_broken_dest_restore_failed() {
+        // Recovery keeps the marker when removing the broken dest fails
+        // (here: the library root is read-only, so the broken dest
+        // cannot be unlinked). The orphan pass must not then clear it:
+        // a later scan (root writable again) retries the restore.
+        use std::os::unix::fs::PermissionsExt;
+        let base = tmp("orphanretain");
+        let root = base.join("local");
+        fs::create_dir_all(&root).unwrap();
+        // Broken dest: a folder with no readable project.json.
+        let dest = root.join("Broken");
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(dest.join("junk.bin"), b"junk").unwrap();
+        // Aside copy: the only surviving good copy.
+        let aside = root.join(".Broken.previous");
+        fs::create_dir_all(&aside).unwrap();
+        fs::write(
+            aside.join("project.json"),
+            r#"{"title":"Good","type":"scene"}"#,
+        )
+        .unwrap();
+        let marker = root.join(".Broken.installing");
+        fs::write(&marker, b"installing").unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o555)).unwrap();
+        let _ = scan_local_root(&root);
+        assert!(
+            marker.exists(),
+            "marker kept by recovery must survive the orphan pass"
+        );
+        assert!(aside.is_dir(), "aside copy must survive the failed restore");
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+        // With the root writable again the retry restores the good copy.
+        let found = scan_local_root(&root);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].title, "Good");
+        assert!(!marker.exists());
         let _ = fs::remove_dir_all(&base);
     }
 

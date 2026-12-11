@@ -139,7 +139,11 @@ fn prompt_shaped_marker(lower: &str, markers: &[&str]) -> Option<(usize, usize)>
             // `": "`), and it must sit on the marker's line.
             let mut colon_idx_found: Option<usize> = None;
             let mut search_from = 0usize;
-            for _ in 0..8 {
+            // Not just the first colon, and not an arbitrary small count
+            // either: try EVERY colon within the bounded window (an
+            // address can carry several colons; the 512-byte bound above
+            // is the real limit).
+            while search_from < limit {
                 let Some(rel) = after[search_from..limit].find(':') else {
                     break;
                 };
@@ -401,12 +405,19 @@ fn stdout_line_is_file_progress(line: &str) -> bool {
         }
     }
     let lower = trimmed.to_ascii_lowercase();
+    // Verb-led per-file shapes DepotDownloader 3.4.0 prints with the
+    // untrusted file path (verified in the pinned binary's strings):
+    // `Pre-allocating {0}`, `Validating {0}` and `Deleted {0}` fire for
+    // EVERY new file, alongside the download/save verbs.
     [
         "downloading ",
         "downloaded ",
         "saving ",
         "writing ",
         "extracting ",
+        "pre-allocating ",
+        "validating ",
+        "deleted ",
     ]
     .iter()
     .any(|prefix| lower.starts_with(prefix))
@@ -2473,6 +2484,25 @@ where
     Ok(out?.or(err))
 }
 
+/// The spawn argument list with a unique Steam LogonID guaranteed:
+/// when the caller did not set `-loginid` (in either `-loginid <n>` or
+/// `-loginid=<n>` form), a fresh [`crate::commands::generate_login_id`]
+/// pair is appended, so concurrent runs never share DepotDownloader's
+/// default LogonID and kick each other off Steam. A caller-set login id
+/// is passed through untouched.
+fn args_with_unique_login_id(args: &[String]) -> Vec<String> {
+    if args
+        .iter()
+        .any(|a| a == "-loginid" || a.starts_with("-loginid="))
+    {
+        return args.to_vec();
+    }
+    let mut out = args.to_vec();
+    out.push("-loginid".to_string());
+    out.push(crate::commands::generate_login_id().to_string());
+    out
+}
+
 /// Spawns `sidecar_bin` with `args`, streams events, and errors on a non-zero exit.
 ///
 /// `password` is answered on stdin when DepotDownloader asks for it, so it never appears in the
@@ -2495,9 +2525,10 @@ pub async fn run_depot_downloader_sidecar(
     // during the `create_dir_all` await may have registered a pending
     // kill that the entry await above already passed.
     await_pending_kills().await;
+    let owned_args = args_with_unique_login_id(args);
     let mut cmd = Command::new(sidecar_bin);
     cmd.current_dir(working_dir)
-        .args(args)
+        .args(&owned_args)
         // Stdin is piped whenever something must be written to it — a 2FA code OR the
         // account password. (Piping only for 2FA silently discarded passwords on runs
         // without a 2FA receiver.)
@@ -2827,6 +2858,34 @@ mod tests {
         let p = detect_2fa_prompt(buf).expect("prompt with colon in address");
         assert_eq!(p.kind, "email");
         assert!(p.prompt.ends_with("b@steam.example:"), "{}", p.prompt);
+        // More colons inside the address than any small fixed try-count:
+        // every colon in the bounded window is tried, not just the first
+        // few.
+        let buf = b"STEAM GUARD! Please enter the auth code sent to the email at a:b:c:d:e:f:g:h:i:j:k@steam.example: ";
+        let p = detect_2fa_prompt(buf).expect("prompt with many colons in address");
+        assert_eq!(p.kind, "email");
+        assert!(p.prompt.ends_with("k@steam.example:"), "{}", p.prompt);
+    }
+
+    #[test]
+    fn spawn_args_gain_unique_login_id_unless_caller_set() {
+        let with = args_with_unique_login_id(&["-app".to_string(), "431960".to_string()]);
+        assert_eq!(&with[..2], ["-app", "431960"]);
+        assert_eq!(with[2], "-loginid");
+        let id: u32 = with[3].parse().unwrap();
+        assert_ne!(id, 0);
+        // A second call draws a different id.
+        let again = args_with_unique_login_id(&["-app".to_string()]);
+        assert_ne!(again[again.len() - 1], with[3]);
+        // Caller-set forms pass through untouched (no duplicate pair).
+        let caller = vec![
+            "-app".to_string(),
+            "-loginid".to_string(),
+            "12345".to_string(),
+        ];
+        assert_eq!(args_with_unique_login_id(&caller), caller);
+        let caller_eq = vec!["-loginid=678".to_string()];
+        assert_eq!(args_with_unique_login_id(&caller_eq), caller_eq);
     }
 
     #[test]
@@ -2839,6 +2898,17 @@ mod tests {
         assert!(stdout_line_is_file_progress(
             "Downloading depots/no valid depot key/file.bin"
         ));
+        // DepotDownloader 3.4.0 per-file verbs (pinned-binary strings):
+        // every new file is Pre-allocated and Validated by path.
+        assert!(stdout_line_is_file_progress(
+            "Pre-allocating depots/no valid depot key/file.bin"
+        ));
+        assert!(stdout_line_is_file_progress(
+            "Validating depots/missing public subsection or manifest section/x.bin"
+        ));
+        assert!(stdout_line_is_file_progress(
+            "Deleted depots/no valid depot key/stale.bin"
+        ));
         assert!(!stdout_line_is_file_progress(
             "No valid depot key for 431961, unable to download."
         ));
@@ -2847,7 +2917,7 @@ mod tests {
     #[tokio::test]
     async fn pump_stdout_ignores_failure_phrase_in_progress_path() {
         let (events, mut received) = mpsc::channel(8);
-        let stdout = " 42.68% depots/no valid depot key/file.bin\nDownloading depots/missing public subsection or manifest section/x.bin\n";
+        let stdout = " 42.68% depots/no valid depot key/file.bin\nPre-allocating depots/no valid depot key/file.bin\nValidating depots/no valid depot key/file.bin\nDeleted depots/no valid depot key/stale.bin\nDownloading depots/missing public subsection or manifest section/x.bin\n";
         let failure = pump_stdout(stdout.as_bytes(), &events, None, &sink())
             .await
             .unwrap();

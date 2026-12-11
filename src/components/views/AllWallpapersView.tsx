@@ -317,7 +317,16 @@ export const AllWallpapersView: React.FC<{
     document.addEventListener('scroll', clearIfOutside, true);
     document.addEventListener('scroll', awayIfOutside, true);
     document.addEventListener('keydown', onScrollKey, true);
-    document.addEventListener('focusin', clearIfOutside, true);
+    // A focus return to a download card clears THAT card's stale away
+    // record from a prior flight: without it, a later natural completion
+    // reads the retained away flag and strands focus on <body>.
+    const onDownloadFocusIn = (event: Event) => {
+      clearIfOutside(event);
+      const cardEl = event.target instanceof Element ? event.target.closest('.wallpaper-card.is-downloading') : null;
+      const id = cardEl?.getAttribute?.('data-workshop-id');
+      if (id) downloadAwayByIdRef.current.delete(id);
+    };
+    document.addEventListener('focusin', onDownloadFocusIn, true);
     return () => {
       document.removeEventListener('pointerdown', clearIfOutside, true);
       document.removeEventListener('pointerdown', awayIfOutside, true);
@@ -328,7 +337,7 @@ export const AllWallpapersView: React.FC<{
       document.removeEventListener('scroll', clearIfOutside, true);
       document.removeEventListener('scroll', awayIfOutside, true);
       document.removeEventListener('keydown', onScrollKey, true);
-      document.removeEventListener('focusin', clearIfOutside, true);
+      document.removeEventListener('focusin', onDownloadFocusIn, true);
     };
   }, []);
   useEffect(() => {
@@ -341,7 +350,15 @@ export const AllWallpapersView: React.FC<{
     // the recovery), mirroring SteamWorkshopView's DownloadsList.
     const eligible = settlingIds.some((id) => {
       if (downloadAwayByIdRef.current.get(id)) return false;
-      const focusedId = focusedDownloadIdRef.current;
+      let focusedId = focusedDownloadIdRef.current;
+      // Validate the focused id is still a mounted card: completed (or
+      // gone) downloads have no card (the DownloadCard unmount clear below
+      // normally handles this, but a settle in the same commit as the
+      // unmount must not let the stale id block another card's recovery).
+      if (focusedId && focusedId !== id && (!downloadsById[focusedId] || downloadsById[focusedId].state === 'completed')) {
+        focusedDownloadIdRef.current = null;
+        focusedId = null;
+      }
       if (focusedId && focusedId !== id) return false;
       for (const other of downloadInFlightRef.current) {
         if (!settlingIds.includes(other) && !downloadAwayByIdRef.current.get(other)) return false;
@@ -683,13 +700,20 @@ export const AllWallpapersView: React.FC<{
     if (loaded && !loadFailed && gateOk && filter !== selectedFilter) setFilter(filter);
   }, [loaded, loadFailed, playlistsLoaded, filter, selectedFilter]);
 
+  // A download card unmounting (completed, filtered out, windowed away)
+  // clears the focused-id record for THAT card: a stale id would block a
+  // different card's settle recovery (focusedId !== settling id).
+  const handleDownloadCardUnmount = useCallback((workshopId: string) => {
+    if (focusedDownloadIdRef.current === workshopId) focusedDownloadIdRef.current = null;
+  }, []);
+
   // Stable across renders that don't change what a tile shows, so memoized cards can skip.
   const renderEntry = useCallback((entry: Entry, cell: { index: number; tabIndex: 0 | -1 }) => entry.kind === 'download' ? (
     <DownloadCard workshopId={entry.download.workshopId} title={entry.download.title || `Workshop item ${entry.download.workshopId}`}
       preview={entry.download.previewUrl} percent={entry.download.progressPercent}
       failed={entry.download.state === 'error'} error={entry.download.error}
       cancelling={cancelling.has(entry.download.workshopId)} retrying={retryingDownloads.has(entry.download.workshopId)} tabIndex={cell.tabIndex}
-      onCancel={cancelDownload} onRetry={retryDownload} onDismiss={dismissDownloadCard} />
+      onCancel={cancelDownload} onRetry={retryDownload} onDismiss={dismissDownloadCard} onCardUnmount={handleDownloadCardUnmount} />
   ) : entry.kind === 'playlist' ? (
     <WallpaperCard id={entry.id} title={entry.playlist.name} preview={playlistPreviews.get(entry.playlist.playlistId)}
       kind={`Playlist · ${plural(entry.playlist.items.length, 'item')}`}
@@ -707,13 +731,15 @@ export const AllWallpapersView: React.FC<{
       active={activeSource?.kind === 'workshop' && activeSource.wallpaperId === entry.id}
       canApply={canApply} applying={applying === entry.id} tabIndex={cell.tabIndex}
       onApply={apply} onDetails={details} onFavorite={favorite} />
-  ), [activeSource, applying, canApply, cancelling, cancelDownload, details, dismissDownloadCard, favorite, apply, photoPreview, playlistPreviews, retryDownload, retryingDownloads]);
+  ), [activeSource, applying, canApply, cancelling, cancelDownload, details, dismissDownloadCard, favorite, apply, photoPreview, playlistPreviews, retryDownload, retryingDownloads, handleDownloadCardUnmount]);
 
   return (
     <div onFocusCapture={(event) => {
       const card = (event.target as HTMLElement).closest?.('.wallpaper-card.is-downloading');
       downloadCardHadFocusRef.current = !!card;
       focusedDownloadIdRef.current = card?.getAttribute?.('data-workshop-id') ?? null;
+      // Focus returning to this card clears its retained away record.
+      if (focusedDownloadIdRef.current) downloadAwayByIdRef.current.delete(focusedDownloadIdRef.current);
     }}>
       <ViewHeader title="Library" subtitle="Your wallpapers, all in one place."
         actions={<LocalImport onStatus={(m) => { if (m && !/^Copying/.test(m)) toast.info(m); }} onError={(m) => toast.error(m)} onImported={() => { setQuery(''); setFilter('all'); }} />} />

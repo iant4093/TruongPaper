@@ -509,7 +509,7 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
         <div className="view-loading" role="status">Loading…</div>
       )}
       {items.length === 0 && (loaded || loadFailed) && (
-        <div className="empty-state" role="alert" data-focus-block="load-retry" onFocusCapture={() => { loadRetryHadFocusRef.current = true; }}>
+        <div className="empty-state" role={loadFailed && workshopCount === 0 ? 'alert' : 'status'} data-focus-block="load-retry" onFocusCapture={() => { loadRetryHadFocusRef.current = true; }}>
           {/* Key off the unfiltered count: a stale list exists but the
               filter/search excludes all of it — that is a no-match state,
               not a load failure (the banner above carries the refresh

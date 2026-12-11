@@ -18,6 +18,63 @@ fn s(v: impl Into<String>) -> String {
     v.into()
 }
 
+/// DepotDownloader's default Steam LogonID when `-loginid` is unspecified:
+/// every concurrent run then presents the SAME login id and Steam kicks
+/// the older session (the runs stall/fail each other). Our generated ids
+/// must never equal it (or zero).
+const DEFAULT_LOGIN_ID: u32 = 0x53_4B32;
+
+/// Per-process counter feeding [`generate_login_id`], seeded once from
+/// the clock + pid so two app processes also (with overwhelming
+/// probability) pick disjoint ranges.
+static LOGIN_ID_COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn login_id_base() -> u32 {
+    static BASE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BASE.get_or_init(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x2545_F491_4F6C_DD1D);
+        let mut x = nanos ^ ((u64::from(std::process::id())) << 32) ^ 0x9E37_79B9_7F4A_7C15;
+        // splitmix64 finalizer: decorrelate neighbouring seeds.
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^= x >> 31;
+        let v = (x & 0xFFFF_FFFF) as u32;
+        if v == 0 || v == DEFAULT_LOGIN_ID {
+            v.wrapping_add(1)
+        } else {
+            v
+        }
+    })
+}
+
+/// A fresh nonzero Steam LogonID for one DepotDownloader run. Sequential
+/// per process (distinct for every concurrent run in this process,
+/// which is where the kick-each-other collision happened), never zero
+/// and never DepotDownloader's shared default. Rendered in DECIMAL:
+/// the pinned binary's `-loginid <#>` help text specifies "a unique
+/// 32-bit integer Steam LogonID in decimal".
+pub fn generate_login_id() -> u32 {
+    loop {
+        let v = LOGIN_ID_COUNTER
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .wrapping_add(login_id_base());
+        if v != 0 && v != DEFAULT_LOGIN_ID {
+            return v;
+        }
+    }
+}
+
+/// Appends a fresh `-loginid <decimal>` pair to a builder's argument
+/// list, so concurrent runs present distinct Steam LogonIDs.
+fn with_login_id(mut args: Vec<String>) -> Vec<String> {
+    args.push(s("-loginid"));
+    args.push(generate_login_id().to_string());
+    args
+}
+
 fn validate_username(user: &str) -> Result<&str> {
     let user = user.trim();
     // Control/format characters (ESC, NUL, bidi overrides U+202A-202E, zero-width chars) can
@@ -53,13 +110,13 @@ fn path_arg(p: &Path) -> Result<String> {
 
 /// `-app 431960 -qr -remember-password -manifest-only`
 pub fn qr_login_args() -> Vec<String> {
-    vec![
+    with_login_id(vec![
         s("-app"),
         s(WALLPAPER_ENGINE_APP_ID.to_string()),
         s("-qr"),
         s("-remember-password"),
         s("-manifest-only"),
-    ]
+    ])
 }
 
 /// Checks a password before it is written to the child's stdin.
@@ -79,7 +136,7 @@ pub fn validate_password(password: &str) -> Result<()> {
 /// prompts for it on stdin and the sidecar runner answers.
 pub fn password_login_args(username: &str) -> Result<Vec<String>> {
     let username = validate_username(username)?;
-    Ok(vec![
+    Ok(with_login_id(vec![
         s("-app"),
         s(WALLPAPER_ENGINE_APP_ID.to_string()),
         s("-username"),
@@ -87,7 +144,7 @@ pub fn password_login_args(username: &str) -> Result<Vec<String>> {
         s("-remember-password"),
         s("-no-mobile"),
         s("-manifest-only"),
-    ])
+    ]))
 }
 
 /// `-app 431960 -pubfile <ID> -username <USER> -remember-password -dir <DIR> -max-downloads 8`
@@ -106,7 +163,7 @@ pub fn pubfile_download_args(
         );
     };
     let username = validate_username(saved_username)?;
-    Ok(vec![
+    Ok(with_login_id(vec![
         s("-app"),
         s(WALLPAPER_ENGINE_APP_ID.to_string()),
         s("-pubfile"),
@@ -118,7 +175,7 @@ pub fn pubfile_download_args(
         path_arg(out_dir)?,
         s("-max-downloads"),
         s(max_downloads.max(1).to_string()),
-    ])
+    ]))
 }
 
 /// First-run Wallpaper Engine core assets bootstrap:
@@ -129,7 +186,7 @@ pub fn core_assets_bootstrap_args(
     out_dir: &Path,
 ) -> Result<Vec<String>> {
     let username = validate_username(saved_username)?;
-    Ok(vec![
+    Ok(with_login_id(vec![
         s("-app"),
         s(WALLPAPER_ENGINE_APP_ID.to_string()),
         s("-depot"),
@@ -141,7 +198,7 @@ pub fn core_assets_bootstrap_args(
         s("-remember-password"),
         s("-dir"),
         path_arg(out_dir)?,
-    ])
+    ]))
 }
 
 /// Writes `assets_only.txt` into `dir` (created if missing) and returns its path.
@@ -289,10 +346,24 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    /// Splits the trailing `-loginid <decimal>` pair off a builder's
+    /// args, asserting it is a fresh nonzero decimal id (never zero,
+    /// never DepotDownloader's shared default), and returns the rest.
+    fn split_login_id(mut args: Vec<String>) -> Vec<String> {
+        let n = args.len();
+        assert!(n >= 2, "builder args must carry a -loginid pair: {args:?}");
+        assert_eq!(args[n - 2], "-loginid");
+        let id: u32 = args[n - 1].parse().expect("loginid is decimal");
+        assert_ne!(id, 0);
+        assert_ne!(id, DEFAULT_LOGIN_ID);
+        args.truncate(n - 2);
+        args
+    }
+
     #[test]
     fn qr_args() {
         assert_eq!(
-            qr_login_args(),
+            split_login_id(qr_login_args()),
             [
                 "-app",
                 "431960",
@@ -301,11 +372,17 @@ mod tests {
                 "-manifest-only"
             ]
         );
+        // Each run gets a UNIQUE login id: concurrent runs must not
+        // present the same LogonID and kick each other off Steam.
+        let first = qr_login_args();
+        let second = qr_login_args();
+        assert_ne!(first, second, "login ids must differ per run");
+        assert_ne!(generate_login_id(), generate_login_id());
     }
 
     #[test]
     fn password_args_and_validation() {
-        let a = password_login_args("ian").unwrap();
+        let a = split_login_id(password_login_args("ian").unwrap());
         assert_eq!(
             a,
             [
@@ -338,7 +415,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            a,
+            split_login_id(a),
             [
                 "-app",
                 "431960",
@@ -365,7 +442,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            a,
+            split_login_id(a),
             [
                 "-app",
                 "431960",

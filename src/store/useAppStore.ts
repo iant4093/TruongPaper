@@ -327,22 +327,56 @@ function emitSelectedMonitorSelection(monitorId: string): void {
   }
 }
 
+/** SQLite `COLLATE NOCASE` comparison: ASCII-only case folding (A–Z), everything
+ *  else by code unit — mirrors the mock's `compareNoCase`. (NOT `localeCompare`
+ *  with base sensitivity: that folds accents/case Unicode-wide, so e.g. `Éclair`
+ *  would sort next to `e…` locally while the backend's ASCII fold puts it after
+ *  `z`, and the order would jump on every refresh.) */
+function compareNoCaseAscii(a: string, b: string): number {
+  const aa = a.replace(/[A-Z]/g, (c) => c.toLowerCase());
+  const bb = b.replace(/[A-Z]/g, (c) => c.toLowerCase());
+  return aa < bb ? -1 : aa > bb ? 1 : 0;
+}
+
+/** BINARY (code-unit) id tie-break, mirroring the backend id-column order. */
+function compareIdsCodeUnit(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 /** Backend list order for the library (`ORDER BY title COLLATE NOCASE, wallpaper_id`). */
 export function compareWallpapers(a: WallpaperItem, b: WallpaperItem): number {
-  return (a.title ?? '').localeCompare(b.title ?? '', undefined, { sensitivity: 'base' })
-    || (a.wallpaperId ?? '').localeCompare(b.wallpaperId ?? '');
+  return compareNoCaseAscii(a.title ?? '', b.title ?? '')
+    || compareIdsCodeUnit(a.wallpaperId ?? '', b.wallpaperId ?? '');
 }
 
 /** Backend list order for playlists (`ORDER BY name COLLATE NOCASE, playlist_id`). */
 export function comparePlaylists(a: Playlist, b: Playlist): number {
-  return (a.name ?? '').localeCompare(b.name ?? '', undefined, { sensitivity: 'base' })
-    || (a.playlistId ?? '').localeCompare(b.playlistId ?? '');
+  return compareNoCaseAscii(a.name ?? '', b.name ?? '')
+    || compareIdsCodeUnit(a.playlistId ?? '', b.playlistId ?? '');
 }
 
 /** Backend list order for albums (`ORDER BY added_at, album_slug`, oldest first). */
 export function compareSavedAlbums(a: SavedAlbum, b: SavedAlbum): number {
   return (a.addedAt ?? 0) - (b.addedAt ?? 0)
     || (a.albumSlug ?? '').localeCompare(b.albumSlug ?? '');
+}
+
+/** Structural equality for JSON-shaped settings values (key order ignored). */
+function jsonValueEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return Array.isArray(a) && Array.isArray(b)
+      && a.length === b.length
+      && a.every((item, i) => jsonValueEqual(item, b[i]));
+  }
+  if (a && b && typeof a === 'object' && typeof b === 'object') {
+    const aKeys = Object.keys(a);
+    const bKeys = Object.keys(b);
+    return aKeys.length === bKeys.length
+      && aKeys.every((key) => Object.hasOwn(b, key)
+        && jsonValueEqual((a as Record<string, unknown>)[key], (b as Record<string, unknown>)[key]));
+  }
+  return false;
 }
 
 /**
@@ -463,11 +497,16 @@ export function presetsFrom(raw: unknown): Record<string, WallpaperPreset[]> {
  * up enabled. Including it re-runs the add + disable toggle until it lands.
  */
 export function legacyAlbumsToMigrate(local: SavedAlbum[], backend: SavedAlbum[]): SavedAlbum[] {
+  // A malformed legacy payload (a non-array JSON value in localStorage) must
+  // migrate as empty, never throw on `.filter` — the caller runs void from
+  // `loadAll`, so a throw there is an unhandled rejection on every launch.
+  const localList = Array.isArray(local) ? local : [];
+  const backendList = Array.isArray(backend) ? backend : [];
   const backendBySlug = new Map<string, SavedAlbum>();
-  for (const a of backend) {
+  for (const a of backendList) {
     if (a && typeof a.albumSlug === 'string') backendBySlug.set(a.albumSlug, a);
   }
-  return local.filter((a) => {
+  return localList.filter((a) => {
     if (!a || typeof a.albumSlug !== 'string') return false;
     const backendAlbum = backendBySlug.get(a.albumSlug);
     if (!backendAlbum) return true;
@@ -1039,39 +1078,60 @@ export const useAppStore = create<AppState>((set, get) => {
   };
   const runMigration = async (backendAlbums: SavedAlbum[]) => {
     if (readJson<boolean>(MIGRATED_KEY, false)) return;
-    const legacy = legacyAlbumsToMigrate(readJson<SavedAlbum[]>(LEGACY_ALBUMS_KEY, []), backendAlbums);
-    let failed = false;
-    for (const album of legacy) {
-      try {
-        await invoke<SavedAlbum>('photo_add_album', { urlOrSlug: album.albumSlug, displayName: album.displayName });
-        if (album.isEnabled === false) await invoke('photo_toggle_album', { albumSlug: album.albumSlug, enabled: false });
-      } catch (error) {
-        // An album deleted upstream will never succeed, so it must not block the flag.
-        if (!/not found/i.test(errorMessage(error))) failed = true; // offline or budget reached: try next launch
-      }
-    }
-    if (failed) return;
-    writeJson(MIGRATED_KEY, true);
-    // Presets need no import: older builds saved each one through `wallpaper_save_preset`
-    // (the backend table) and only mirrored it into localStorage, so the key is a stale copy.
     try {
-      if (typeof localStorage !== 'undefined') {
-        localStorage.removeItem(LEGACY_ALBUMS_KEY);
-        localStorage.removeItem(LEGACY_PRESETS_KEY);
+      // Validate the stored payload: `readJson` returns whatever JSON was
+      // stored (an older/corrupt build may have written a non-array), and a
+      // non-array must migrate as empty instead of throwing in the filter.
+      const rawLegacy = readJson<unknown>(LEGACY_ALBUMS_KEY, []);
+      const legacyStored = Array.isArray(rawLegacy) ? (rawLegacy as SavedAlbum[]) : [];
+      const legacy = legacyAlbumsToMigrate(legacyStored, backendAlbums);
+      let failed = false;
+      for (const album of legacy) {
+        try {
+          await invoke<SavedAlbum>('photo_add_album', { urlOrSlug: album.albumSlug, displayName: album.displayName });
+          if (album.isEnabled === false) await invoke('photo_toggle_album', { albumSlug: album.albumSlug, enabled: false });
+        } catch (error) {
+          // An album deleted upstream will never succeed, so it must not block the flag.
+          if (!/not found/i.test(errorMessage(error))) failed = true; // offline or budget reached: try next launch
+        }
       }
-    } catch { /* storage unavailable */ }
-    if (legacy.length > 0) {
-      // Guarded landing like `loadAll`'s albums slice: capture `albumsSeq` at
-      // fetch start and DISCARD the snapshot if an add/toggle/remove landed
-      // during the flight (its local list is fresher than this pre-action
-      // read and must not be overwritten by it). The migration's own adds do
-      // not bump the seq (no local landing in the loop above), so only a
-      // genuine user action during the flight trips the guard.
-      const startAlbumsSeq = albumsSeq;
+      if (failed) return;
+      writeJson(MIGRATED_KEY, true);
+      // Presets need no import: older builds saved each one through `wallpaper_save_preset`
+      // (the backend table) and only mirrored it into localStorage, so the key is a stale copy.
       try {
-        const listedAlbums = await invoke<SavedAlbum[]>('photo_list_albums');
-        if (albumsSeq === startAlbumsSeq) setSavedAlbums(listedAlbums);
-      } catch { /* next refresh */ }
+        if (typeof localStorage !== 'undefined') {
+          localStorage.removeItem(LEGACY_ALBUMS_KEY);
+          localStorage.removeItem(LEGACY_PRESETS_KEY);
+        }
+      } catch { /* storage unavailable */ }
+      if (legacy.length > 0) {
+        // Guarded landing like `loadAll`'s albums slice: capture `albumsSeq` at
+        // fetch start and DISCARD the snapshot if an add/toggle/remove landed
+        // during the flight (its local list is fresher than this pre-action
+        // read and must not be overwritten by it). The migration's own adds do
+        // not bump the seq (no local landing in the loop above), so only a
+        // genuine user action during the flight trips the guard.
+        const startAlbumsSeq = albumsSeq;
+        try {
+          const listedAlbums = await invoke<SavedAlbum[]>('photo_list_albums');
+          if (albumsSeq === startAlbumsSeq) setSavedAlbums(listedAlbums);
+        } catch { /* next refresh */ }
+      }
+    } catch {
+      // Any other migration error (a payload/argument shape the guards above
+      // did not absorb) must never surface as the unhandled rejection of the
+      // void `migrateLegacyLists` call in `loadAll` — and it must not retry
+      // every launch forever: clean the legacy keys and mark done, exactly
+      // like the success path. Per-album failures do NOT reach here (they set
+      // `failed` and keep the keys/flag unset for the next-launch retry).
+      writeJson(MIGRATED_KEY, true);
+      try {
+        if (typeof localStorage !== 'undefined') {
+          localStorage.removeItem(LEGACY_ALBUMS_KEY);
+          localStorage.removeItem(LEGACY_PRESETS_KEY);
+        }
+      } catch { /* storage unavailable */ }
     }
   };
 
@@ -2076,6 +2136,10 @@ export const useAppStore = create<AppState>((set, get) => {
           const prog = event.payload;
           if (isCancelledDownload(prog)) {
             // The user stopped it: forget the card instead of showing a failure.
+            // Drop the cached preview too (like the completed/error path
+            // below): a stale preview would otherwise resurface on a later
+            // preview-less download reusing this workshop id.
+            downloadPreviews.delete(prog.workshopId);
             set((state) => {
               const { [prog.workshopId]: _gone, ...rest } = state.downloadsById;
               return { downloadsById: rest };
@@ -3114,7 +3178,11 @@ export const useAppStore = create<AppState>((set, get) => {
         try { await showList(); } catch { /* keep the old list */ }
         throw error;
       }
-      await showList();
+      // The backend apply already landed: a `monitors_list` refresh failure
+      // must not reject the whole apply (the confirm/trust replay would
+      // falsely report failure for an apply that succeeded). Best-effort,
+      // mirroring the failure path above — the status catches up later.
+      try { await showList(); } catch { /* landed apply still resolves; keep the old list */ }
     },
 
     updateWallpaperProperty: async (wallpaperId, propKey, propValue) => {
@@ -3350,6 +3418,10 @@ export const useAppStore = create<AppState>((set, get) => {
           set({ settings });
         }
       } catch (error) {
+        // Set when the rollback re-read proves this write actually landed:
+        // `settings_update` succeeded and only the verifying `settings_get`
+        // failed, so the write must resolve, not throw a false failure.
+        let rollbackShowsIntended = false;
         if (seq === settingsSeq) {
           try {
             const settings = await invoke<AppSettings>('settings_get');
@@ -3357,6 +3429,12 @@ export const useAppStore = create<AppState>((set, get) => {
             // after a newer write's confirmed read and must not overwrite it.
             noteConfirmedSettings(seq, settings);
             settingsWriteConfirmedSeq = Math.max(settingsWriteConfirmedSeq, seq);
+            // The re-read carries every intended (patched) value: the update
+            // landed backend-side and only the first verification read
+            // failed — resolve below instead of throwing.
+            rollbackShowsIntended = Object.entries(partial).every(([key, intended]) =>
+              intended === undefined
+              || jsonValueEqual((settings as unknown as Record<string, unknown>)[key], intended));
             // Recheck AFTER the re-read resolves: a newer write that started while
             // this rollback read was in flight owns the settings now, and publishing
             // this stale rollback would overwrite its (newer) optimistic value.
@@ -3371,6 +3449,7 @@ export const useAppStore = create<AppState>((set, get) => {
             if (seq === settingsSeq && rollbackSettings) { settingsLandedSeq += 1; set({ settings: rollbackSettings }); }
           }
         }
+        if (rollbackShowsIntended) return;
         throw error;
       } finally {
         settingsInFlight--;

@@ -35,7 +35,12 @@
   window.__truongpaper_reveal = () => {
     const root = document.documentElement;
     if (revealedFor && revealedFor.document === document && revealedFor.root === root) return;
-    revealedFor = { document, root };
+    // Latch only AFTER the fallible sequence below succeeds: setting it
+    // first meant a throw (a null root's `animate`, a throwing
+    // `matchMedia`/`cover.remove`) skipped the `revealed` dispatch yet
+    // blocked every retry for this document/root, leaving the page
+    // concealed. A throw here propagates with no latch recorded, so
+    // the host's retry re-runs the whole reveal and dispatches once.
     cover.remove();
     if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
       root.animate([{ opacity: 0 }, { opacity: getComputedStyle(root).opacity }], {
@@ -44,6 +49,7 @@
         easing: 'ease-out',
       });
     }
+    revealedFor = { document, root };
     window.dispatchEvent(new Event('truongpaper:revealed'));
   };
 })();

@@ -661,12 +661,26 @@ impl MaterialPassSpec {
     }
 }
 
+/// Case-insensitive prefix strip (the remainder keeps its spelling).
+fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    s.get(..prefix.len())
+        .filter(|head| head.eq_ignore_ascii_case(prefix))
+        .map(|_| &s[prefix.len()..])
+}
+
 /// Maps a material texture name to its VFS path: `"bg"` -> `"materials/bg.tex"`. Names that
 /// already carry the `.tex` extension or a `materials/` prefix are kept as given.
+/// Backslashes normalize to forward slashes and the prefix match is
+/// case-insensitive (`Materials\bg`, `materials\bg` are already
+/// prefixed; the old exact `materials/` check doubled the prefix and
+/// missed in the VFS).
 pub fn material_texture_path(name: &str) -> String {
-    let trimmed = name.trim().trim_start_matches(['/', '\\']);
-    let with_dir = if trimmed.starts_with("materials/") {
-        trimmed.to_string()
+    let trimmed = name
+        .trim()
+        .trim_start_matches(['/', '\\'])
+        .replace('\\', "/");
+    let with_dir = if strip_prefix_ci(&trimmed, "materials/").is_some() {
+        trimmed.clone()
     } else {
         format!("materials/{trimmed}")
     };
@@ -679,9 +693,14 @@ pub fn material_texture_path(name: &str) -> String {
 
 /// Maps a material `shader` name to its two VFS paths: `"genericimage2"` ->
 /// `("shaders/genericimage2.vert", "shaders/genericimage2.frag")`.
+/// Backslashes normalize to forward slashes and the `shaders/` prefix
+/// strip is case-insensitive (`Shaders\foo` does not double-prefix).
 pub fn shader_stage_paths(shader: &str) -> (String, String) {
-    let base = shader.trim().trim_start_matches(['/', '\\']);
-    let base = base.strip_prefix("shaders/").unwrap_or(base);
+    let normalized = shader
+        .trim()
+        .trim_start_matches(['/', '\\'])
+        .replace('\\', "/");
+    let base = strip_prefix_ci(&normalized, "shaders/").unwrap_or(&normalized);
     (
         format!("shaders/{base}.vert"),
         format!("shaders/{base}.frag"),
@@ -816,6 +835,44 @@ mod tests {
             .unwrap();
         assert_eq!(m.width, Some(200));
         assert_eq!(m.height, Some(25));
+    }
+
+    #[test]
+    fn round22_asset_prefixes_are_case_and_slash_insensitive() {
+        // (39) Prefixed names in any case/slash spelling are kept
+        // (not doubled); unprefixed names gain the canonical prefix.
+        assert_eq!(material_texture_path("bg"), "materials/bg.tex");
+        assert_eq!(material_texture_path("Materials/bg"), "Materials/bg.tex");
+        assert_eq!(material_texture_path("materials\\bg"), "materials/bg.tex");
+        assert_eq!(
+            material_texture_path("MATERIALS\\sub\\bg.tex"),
+            "MATERIALS/sub/bg.tex"
+        );
+        assert_eq!(
+            material_texture_path("materials2/bg"),
+            "materials/materials2/bg.tex"
+        );
+        assert_eq!(
+            shader_stage_paths("Shaders/foo"),
+            (
+                "shaders/foo.vert".to_string(),
+                "shaders/foo.frag".to_string()
+            )
+        );
+        assert_eq!(
+            shader_stage_paths("shaders\\foo"),
+            (
+                "shaders/foo.vert".to_string(),
+                "shaders/foo.frag".to_string()
+            )
+        );
+        assert_eq!(
+            shader_stage_paths("foo"),
+            (
+                "shaders/foo.vert".to_string(),
+                "shaders/foo.frag".to_string()
+            )
+        );
     }
 
     #[test]

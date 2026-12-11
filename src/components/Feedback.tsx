@@ -567,8 +567,28 @@ const UntrustedApplicationPromptContent: React.FC<{
       useAppStore.setState((state) => {
         try {
           const cur = snapshotPending(state.pendingUntrustedApplication);
-          return !cur || trustIdentity(cur) === trustIdentity(pending)
-            ? { pendingUntrustedApplication: null } : state;
+          if (cur && trustIdentity(cur) !== trustIdentity(pending)) return state;
+          // Mirror the store's dismiss promotion: clearing the slot must
+          // surface the next QUEUED park, not strand it behind an empty
+          // slot until some unrelated landing promotes it. The queue is
+          // module-local to the store, so when it is exposed in state (the
+          // seeded-store shape) replicate the queue-head promotion here:
+          // first valid entry for a DIFFERENT identity becomes the slot,
+          // and the queue splices it out. When no queue is exposed there
+          // is nothing reachable to promote, so the slot simply clears.
+          const rawQueue = (state as unknown as { queuedUntrustedApplications?: unknown }).queuedUntrustedApplications;
+          if (Array.isArray(rawQueue)) {
+            for (let qi = 0; qi < rawQueue.length; qi += 1) {
+              const entry = rawQueue[qi] as { pending?: unknown } | null;
+              const head = snapshotPending(entry && typeof entry === 'object' && 'pending' in entry ? entry.pending : entry);
+              if (!head || trustIdentity(head) === trustIdentity(pending)) continue;
+              return {
+                pendingUntrustedApplication: head,
+                queuedUntrustedApplications: rawQueue.filter((_, i) => i !== qi),
+              } as unknown as typeof state;
+            }
+          }
+          return { pendingUntrustedApplication: null };
         } catch { return { pendingUntrustedApplication: null }; }
       });
     } catch { /* fallback dismissal guarded */ }
@@ -777,7 +797,15 @@ export const FeedbackHost: React.FC<{ floatingToasts?: boolean }> = ({ floatingT
  */
 export const StatusBanner: React.FC = () => {
   const toastsRaw = useFeedback(selectFeedback((s) => s.toasts, [] as Toast[]));
-  const toasts = useMemo(() => safeToasts(toastsRaw), [toastsRaw]);
+  // Locally dismissed ids (identity fallback when the store dismiss is
+  // missing/throws/no-ops): filtered out of every derived list below so a
+  // banner the store refuses to drop still leaves, its timer re-arms
+  // against the successor instead of firing into the void forever.
+  const [locallyDismissedIds, setLocallyDismissedIds] = useState<ReadonlySet<number>>(new Set());
+  const toasts = useMemo(
+    () => safeToasts(toastsRaw).filter((t) => !locallyDismissedIds.has(t.id)),
+    [toastsRaw, locallyDismissedIds],
+  );
   const latest = toasts[toasts.length - 1];
   // Whether focus was inside the banner when it last had focus, shared across
   // a supersession remount: the keyed inner div unmounts the focused
@@ -798,7 +826,11 @@ export const StatusBanner: React.FC = () => {
   // Safe-call wrapper: read `dismiss` fresh through guarded getState(); a
   // foreign/non-function dismiss (or one that throws) must never escape
   // into timer/click handlers.
-  const dismiss = useCallback((id: number) => {
+  // Returns whether the banner is actually GONE afterwards (store removed
+  // it, or the local identity fallback dismissed it): Undo success only
+  // clears its in-flight latch then, so a banner that somehow remains
+  // stays disabled against a double-run instead of re-enabling Undo.
+  const dismiss = useCallback((id: number): boolean => {
     // Only clear the held-focus record if it is still held for THIS
     // toast/banner generation.
     if (bannerFocusHeldForRef.current === id) {
@@ -808,7 +840,26 @@ export const StatusBanner: React.FC = () => {
     try {
       const fresh = safeFeedbackState()?.dismiss;
       if (typeof fresh === 'function') fresh(id);
-    } catch { /* dismiss guarded */ }
+    } catch { /* dismiss guarded: fall through to the local fallback */ }
+    let gone = false;
+    try {
+      gone = !safeToasts(safeFeedbackState()?.toasts).some((t) => t.id === id);
+    } catch { gone = false; }
+    if (!gone) {
+      // Local fallback dismissal (identity splice, mirroring ToastItem):
+      // record the id so the derived toast lists drop it even when the
+      // store dismiss never fires.
+      try {
+        setLocallyDismissedIds((prev) => {
+          if (prev.has(id)) return prev;
+          const next = new Set(prev);
+          next.add(id);
+          return next;
+        });
+        gone = true;
+      } catch { gone = false; }
+    }
+    return gone;
   }, []);
   // Undoing is keyed by toast id: a single boolean reset on shownId change (or a
   // stale catch from the previous toast) must not clear the new toast's state.
@@ -974,13 +1025,11 @@ export const StatusBanner: React.FC = () => {
                 setUndoingId(myId);
                 try {
                   await shown.undo();
-                  dismiss(myId);
-                  // Local fallback (mirror the confirm fallback): if the
-                  // store dismiss threw/no-opped, the banner never left and
-                  // undoingId would pin Undo/Close disabled with auto-
-                  // dismiss paused forever. Clear it on settle regardless
-                  // (id-keyed, so a successor's state is untouched).
-                  setUndoingId((cur) => (cur === myId ? null : cur));
+                  // Clear the undoing latch ONLY when the banner actually
+                  // dismissed: clearing it while the (still failing to
+                  // dismiss) banner remains would re-enable Undo for a
+                  // double-run of an already-applied undo.
+                  if (dismiss(myId)) setUndoingId((cur) => (cur === myId ? null : cur));
                 }
                 catch (err) {
                   setUndoingId((cur) => (cur === myId ? null : cur));

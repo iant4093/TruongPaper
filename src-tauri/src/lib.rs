@@ -359,12 +359,22 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     app.manage(state);
     app.manage(photo);
     controls::listen_selected_monitor(app.handle());
-    // Rewrite an existing login item so it carries `--autostart` (older builds registered it
-    // without, which opened Studio at every sign-in).
-    if settings.lock().launch_at_login {
+    // Sync the login item to the stored setting, both ways: enabling
+    // rewrites an existing item so it carries `--autostart` (older builds
+    // registered it without, which opened Studio at every sign-in), and
+    // disabling removes a stale item left behind by a crash between the
+    // settings update's OS apply and its persist (the stored `false` must
+    // win — startup previously only ever enabled, leaving such an item
+    // enabled invisibly forever).
+    {
         use tauri_plugin_autostart::ManagerExt;
-        if let Err(err) = app.autolaunch().enable() {
-            tracing::debug!("could not refresh the login item: {err}");
+        let autolaunch = app.autolaunch();
+        if settings.lock().launch_at_login {
+            if let Err(err) = autolaunch.enable() {
+                tracing::debug!("could not refresh the login item: {err}");
+            }
+        } else if let Err(err) = autolaunch.disable() {
+            tracing::debug!("could not remove the stale login item: {err}");
         }
     }
     clock.mark("state restored");

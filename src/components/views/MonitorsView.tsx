@@ -508,12 +508,10 @@ export const MonitorsView: React.FC = () => {
           } catch { return false; }
         });
       };
-      // Why an inferred park is still pending: the occupant this display
-      // queued BEHIND when its park was first inferred. Inference from "some
-      // occupant matches this source" alone miscounts once that occupant is
-      // dismissed/promoted past (the next occupant also matches): the
-      // display is then no longer pending at all, and must recheck as such.
-      const inferredBasisByMonitor = new Map<string, string>();
+      // Parked displays in clone-apply order — the store's trust queue is
+      // FIFO in exactly this order, so position vs the CURRENT occupant
+      // re-derives still-pending per verify (see isParkedFor).
+      const parkedOrder: string[] = [];
       const isParkedFor = (monitorId: string): boolean => {
         const slot = useAppStore.getState().pendingUntrustedApplication;
         if (!slot || typeof slot !== 'object') return false;
@@ -529,16 +527,24 @@ export const MonitorsView: React.FC = () => {
         // than failing. An occupant from outside this clone does not qualify.
         if (queuedParkList() !== null) return hasQueuedEntry(monitorId);
         if (seq !== showsSeq.current || !parkedIds.has(slot.monitorId)) return false;
-        // Recheck still-pending for THIS display: it queued behind the basis
-        // occupant recorded at inference time. While that SAME occupant
-        // still holds the slot it is still queued behind it; once the slot
-        // moves to anyone else (basis dismissed, or this display promoted
-        // and settled/dismissed, or a later display's prompt promoted), the
-        // inference no longer proves THIS display is pending.
-        const basis = inferredBasisByMonitor.get(monitorId);
-        if (basis !== undefined) return slot.monitorId === basis;
-        inferredBasisByMonitor.set(monitorId, slot.monitorId);
-        return true;
+        // Re-derive the basis per verify from queue ORDER for THIS display,
+        // not from a captured occupant identity: the occupant settles
+        // mid-loop (dismissed/promoted past), and a captured basis then
+        // miscounts both ways — a display queued behind the dismissed
+        // occupant is still waiting behind the NEXT occupant (captured
+        // basis said failed), while a display already promoted-and-
+        // dismissed has no basis recorded / adopts the new occupant
+        // (captured basis said waiting). FIFO order decides: a display
+        // parked AFTER the current occupant is still queued behind it; a
+        // display parked BEFORE it was promoted and settled already.
+        const occupantPos = parkedOrder.indexOf(slot.monitorId);
+        if (occupantPos === -1) return false;
+        const myPos = parkedOrder.indexOf(monitorId);
+        // Not yet recorded (apply-time inference — the caller adds this
+        // display to the parked set only after this returns true): it is
+        // queueing now, behind every existing parked entry incl. occupant.
+        if (myPos === -1) return true;
+        return myPos > occupantPos;
       };
       // Still-pending recheck for the verify pass: a queued entry only
       // counts while a prompt is actually pending for this display — behind
@@ -576,6 +582,7 @@ export const MonitorsView: React.FC = () => {
           catch (err) {
             if (err instanceof CancelledError && isParkedFor(monitorId)) {
               parkedIds.add(monitorId);
+              if (!parkedOrder.includes(monitorId)) parkedOrder.push(monitorId);
               if (useAppStore.getState().pendingUntrustedApplication?.monitorId === monitorId) exactParkedIds.add(monitorId);
             }
             else {

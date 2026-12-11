@@ -266,10 +266,16 @@ mod imp {
 
     /// Whether the entry `display_id` actually draws (the renderer's
     /// span/pin decision, [`crate::host::WallpaperHost::routed_entry_id`])
-    /// currently holds `item`: the `wallpaper_id` field *and* an active
-    /// runtime of the kind the item's type installs must match — a stale
-    /// `wallpaper_id` left on a Photo/Webview entry by an earlier apply is
-    /// not this wallpaper being drawn.
+    /// currently holds `item`: the `wallpaper_id` field, the landed-runtime
+    /// stamp, *and* an active runtime of the kind the item's type installs
+    /// must match — a stale `wallpaper_id` left on a Photo/Webview entry by
+    /// an earlier apply is not this wallpaper being drawn, and neither is a
+    /// *pending* paired `set_source` that already overwrote `wallpaper_id`
+    /// for the incoming wallpaper while the previous same-kind runtime is
+    /// still installed (`runtime_wallpaper_id` still names the landed one
+    /// until its paired runtime lands). Crediting the incoming scheme on
+    /// id+kind alone broadcast it over the old runtime and recorded it as
+    /// the on-screen color even when the apply then aborted.
     fn drawn_entry_holds_wallpaper(
         state: &AppState,
         display_id: &str,
@@ -278,6 +284,9 @@ mod imp {
         let drawn = state.host.routed_entry_id(display_id);
         state.host.monitor(&drawn).is_some_and(|rt| {
             if rt.wallpaper_id.as_deref() != Some(item.wallpaper_id.as_str()) {
+                return false;
+            }
+            if rt.runtime_wallpaper_id.as_deref() != Some(item.wallpaper_id.as_str()) {
                 return false;
             }
             use truongpaper_renderer::WallpaperRuntimeKind;
@@ -359,7 +368,8 @@ mod imp {
         // entry there is span-eligible too, but its stale `wallpaper_id`
         // field is not this Scene apply landing.
         (matches!(rt.active, ActiveRuntime::Scene(_))
-            && rt.wallpaper_id.as_deref() == Some(item.wallpaper_id.as_str()))
+            && rt.wallpaper_id.as_deref() == Some(item.wallpaper_id.as_str())
+            && rt.runtime_wallpaper_id.as_deref() == Some(item.wallpaper_id.as_str()))
         .then_some(routed)
     }
 
@@ -704,6 +714,11 @@ mod imp {
                 && first_drawn == second_drawn
                 && first.active == second.active
                 && first.wallpaper_id == second.wallpaper_id
+                // The landed pairing must be stable too: a runtime landing
+                // between the reads changes generation/stamp even when the
+                // incoming id and same-kind active happen to compare equal.
+                && first.generation == second.generation
+                && first.runtime_wallpaper_id == second.runtime_wallpaper_id
             {
                 break second;
             }
@@ -728,10 +743,11 @@ mod imp {
         // onto the span-source entry *before* its runtime lands, so the
         // snapshot's `wallpaper_id` alone does not prove the drawn runtime is
         // that wallpaper. Verify the drawn entry actually holds this item
-        // (id + runtime kind) before broadcasting its scheme and recording it
-        // as the on-screen color in `LAST` — otherwise the wrong scheme is
-        // broadcast, recorded, and stranded there when the real apply's
-        // early-return path declines to supersede it.
+        // (id + landed-runtime stamp + runtime kind) before broadcasting its
+        // scheme and recording it as the on-screen color in `LAST` —
+        // otherwise the wrong scheme is broadcast, recorded, and stranded
+        // there when the real apply's early-return path declines to
+        // supersede it.
         if !drawn_entry_holds_wallpaper(&state, &primary.id, &item) {
             supersede_queued_broadcasts_gated(Some(seq));
             return;

@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 // tests/contextMenu.test.tsx — the app's own right-click menu.
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { useState } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ContextMenu, contextMenuItems } from '../src/components/ContextMenu';
 import { popEscapeLayer, pushEscapeLayer } from '../src/lib/escapeStack';
@@ -845,5 +846,52 @@ describe('context menu', () => {
       }
     }
     delete (document as unknown as Record<string, unknown>).execCommand;
+  });
+
+  it('number paste on a REAL React controlled field updates React STATE via the native-setter path (round-20 #95)', async () => {
+    // The plain-DOM leg above cannot distinguish the native setter from a
+    // tracked `field.value =` write: both set the DOM value and fire one
+    // input event. Under React's value tracking, an ordinary setter write
+    // updates the tracker, so the bubbling input event reads "unchanged"
+    // and onChange never fires — the pasted number is lost on the next
+    // render. Only the native-setter bypass lets React observe the change.
+    // A rendered controlled component with a state mirror is the witness:
+    // the mirror (pure React state) must flip to the pasted text.
+    const exec = vi.fn(() => false);
+    Object.defineProperty(document, 'execCommand', { configurable: true, value: exec });
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: vi.fn(async () => {}), readText: vi.fn(async () => '99') } });
+    const onChangeSpy = vi.fn();
+    const ControlledNumberField = () => {
+      const [value, setValue] = useState('42');
+      return (
+        <>
+          <input
+            type="number"
+            aria-label="Controlled number"
+            value={value}
+            onChange={(e) => { onChangeSpy(e.target.value); setValue(e.target.value); }}
+          />
+          <output data-testid="number-mirror">{value}</output>
+        </>
+      );
+    };
+    try {
+      render(<ControlledNumberField />);
+      const field = screen.getByLabelText('Controlled number') as HTMLInputElement;
+      expect(field.value).toBe('42');
+      expect(screen.getByTestId('number-mirror').textContent).toBe('42');
+      field.focus();
+      const items = contextMenuItems(field, actions());
+      await act(async () => { await items.find((i) => i.label === 'Paste')!.run(); });
+      expect(exec).toHaveBeenCalledWith('insertText', false, '99');
+      // React STATE updated (onChange fired exactly once with the pasted
+      // text) — the mirror proves it is not merely the DOM node that moved.
+      expect(onChangeSpy).toHaveBeenCalledTimes(1);
+      expect(onChangeSpy).toHaveBeenCalledWith('99');
+      expect(screen.getByTestId('number-mirror').textContent).toBe('99');
+      expect(field.value).toBe('99');
+    } finally {
+      delete (document as unknown as Record<string, unknown>).execCommand;
+    }
   });
 });

@@ -888,6 +888,76 @@ fn round12_zero_step_swap_is_kept_for_successors() {
 }
 
 #[test]
+fn round20_dead_pass_refs_do_not_activate_gated_fbo() {
+    // Pass 0 never executes (its material file is missing): its bind and
+    // override combos must not activate the gated FBO that the live
+    // pass 1 (GG=0 context) samples — that pass must roll back instead
+    // of reading a stale cleared target.
+    let t = TempDir::new("fx-dead20");
+    let (vfs, g) = load(
+        &t,
+        r#"[ { "file": "effects/dead/effect.json",
+              "passes": [ { "combos": { "GG": 1 } }, { "combos": { "GG": 0 } } ] } ]"#,
+        None,
+    );
+    t.write(
+        "effects/dead/effect.json",
+        r#"{ "fbos": [ { "name": "_rt_Gated", "conditions": [ { "GG": 1 } ] } ],
+             "passes": [
+                 { "material": "materials/fx/missing.json",
+                   "bind": [ { "name": "_rt_Gated", "index": 1 } ] },
+                 { "material": "materials/fx/a1.json",
+                   "bind": [ { "name": "_rt_Gated", "index": 1 } ] }
+             ] }"#,
+    );
+    let p = EffectChainPlan::build(&vfs, &g.layers[0], &g.user_props);
+    assert_eq!(p.passes().count(), 0, "{:?}", p.diagnostics);
+    assert!(
+        p.fbos.is_empty(),
+        "{:?}",
+        p.fbos.iter().map(|f| &f.id).collect::<Vec<_>>()
+    );
+    assert!(
+        p.diagnostics
+            .iter()
+            .any(|d| d.contains("unknown render target '_rt_Gated'")),
+        "{:?}",
+        p.diagnostics
+    );
+}
+
+#[test]
+fn round20_nonunique_spelling_does_not_activate_gated_fbo() {
+    // The `<fbo>_<kind>_<id>` spelling only aliases a declared-unique
+    // FBO: a non-unique gated FBO referenced by that spelling in a GG=1
+    // pass must not become active for the GG=0 pass binding it exactly.
+    let t = TempDir::new("fx-unique20");
+    let (vfs, g) = load(
+        &t,
+        r#"[ { "file": "effects/unq/effect.json",
+              "passes": [ { "combos": { "GG": 1 } }, { "combos": { "GG": 0 } } ] } ]"#,
+        None,
+    );
+    t.write(
+        "effects/unq/effect.json",
+        r#"{ "fbos": [ { "name": "_rt_G", "conditions": [ { "GG": 1 } ] } ],
+             "passes": [
+                 { "material": "materials/fx/a1.json",
+                   "bind": [ { "name": "_rt_G_fullscreen_90", "index": 1 } ] },
+                 { "material": "materials/fx/a2.json",
+                   "bind": [ { "name": "_rt_G", "index": 1 } ] }
+             ] }"#,
+    );
+    let p = EffectChainPlan::build(&vfs, &g.layers[0], &g.user_props);
+    assert_eq!(p.passes().count(), 0, "{:?}", p.diagnostics);
+    assert!(
+        p.fbos.is_empty(),
+        "{:?}",
+        p.fbos.iter().map(|f| &f.id).collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn round16_unknown_fbo_format_and_blend_warn_in_plan() {
     let t = TempDir::new("fx-warnings16");
     setup(&t);

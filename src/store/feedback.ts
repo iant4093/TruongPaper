@@ -525,35 +525,48 @@ export const useFeedback = create<FeedbackState>((set, get) => {
     // Guarded: a throwing subscriber must not reject the push (state was applied
     // before notification). Foreign null/throwing entries already in the list are
     // filtered per entry so the eviction scan never dereferences one.
-    safeSet(() => set((state) => {
-      const existing: Toast[] = [];
-      for (const candidate of safeArraySnapshot(safeToastsOf(state))) {
-        const kept = safeToast(candidate);
-        if (kept) existing.push(kept);
-      }
-      const toasts = [...existing, entry];
-      // Evict the oldest plain toasts first, but never the toast just pushed: it is the
-      // newest entry and evicting it would return a phantom id the caller cannot dismiss.
-      // An Undo toast is skipped while any older plain toast is evictable; when every
-      // older toast carries Undo the list may exceed MAX_TOASTS (the new toast stays),
-      // up to a hard cap where the oldest toast overall is evicted, Undo or not.
-      while (toasts.length > MAX_TOASTS) {
-        const at = toasts.findIndex((t, i) => {
-          if (i >= toasts.length - 1) return false;
-          try { return !t.undo; } catch { return false; }
-        });
-        if (at === -1) break;
-        toasts.splice(at, 1);
-      }
-      while (toasts.length > HARD_MAX_TOASTS) toasts.splice(0, 1);
-      return { toasts };
-    }));
-    // The id is returned only when the entry actually landed in state.
-    const landed = safeGetState();
-    if (landed) {
+    const entryLanded = (): boolean => {
+      const landed = safeGetState();
+      if (!landed) return false;
       for (const candidate of safeArraySnapshot(safeToastsOf(landed))) {
-        if (safeEntryId(candidate) === id) return id;
+        if (safeEntryId(candidate) === id) return true;
       }
+      return false;
+    };
+    // Publish with the same version recheck/retry as the confirm paths: a
+    // reentrant push (or seed) landing while the updater filters/evicts bumps
+    // `confirmStateVersion`, and returning the list computed from the
+    // pre-nested snapshot would overwrite (lose) that nested toast. Abort the
+    // attempt (`{}`) on a moved version and recompute from the then-current
+    // state; the still-present verify after each publish decides success.
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      safeSet(() => set((state) => {
+        const versionAtUpdater = confirmStateVersion;
+        const existing: Toast[] = [];
+        for (const candidate of safeArraySnapshot(safeToastsOf(state))) {
+          const kept = safeToast(candidate);
+          if (kept) existing.push(kept);
+        }
+        const toasts = [...existing, entry];
+        // Evict the oldest plain toasts first, but never the toast just pushed: it is the
+        // newest entry and evicting it would return a phantom id the caller cannot dismiss.
+        // An Undo toast is skipped while any older plain toast is evictable; when every
+        // older toast carries Undo the list may exceed MAX_TOASTS (the new toast stays),
+        // up to a hard cap where the oldest toast overall is evicted, Undo or not.
+        while (toasts.length > MAX_TOASTS) {
+          const at = toasts.findIndex((t, i) => {
+            if (i >= toasts.length - 1) return false;
+            try { return !t.undo; } catch { return false; }
+          });
+          if (at === -1) break;
+          toasts.splice(at, 1);
+        }
+        while (toasts.length > HARD_MAX_TOASTS) toasts.splice(0, 1);
+        if (confirmStateVersion !== versionAtUpdater) return {};
+        return { toasts };
+      }));
+      // The id is returned only when the entry actually landed in state.
+      if (entryLanded()) return id;
     }
     return 0;
   },
@@ -561,17 +574,32 @@ export const useFeedback = create<FeedbackState>((set, get) => {
   // reset) is reset to `[]` instead of throwing on `.filter`, null/throwing
   // entries are skipped, and one throwing subscriber cannot break the rest.
   dismiss: (id) => {
-    safeSet(() => set((state) => {
-      let raw: unknown;
-      try { raw = state.toasts; } catch { return { toasts: [] }; }
-      if (!Array.isArray(raw)) return { toasts: [] };
-      const toasts: Toast[] = [];
-      for (const candidate of safeArraySnapshot(raw)) {
-        const kept = safeToastWithId(candidate);
-        if (kept && kept.id !== id) toasts.push(kept.toast);
+    // Same version recheck/retry as `push`: a reentrant push landing while the
+    // updater filters must not be overwritten by the list computed from the
+    // pre-nested snapshot. Abort (`{}`) on a moved version and recompute; the
+    // still-present verify after each attempt decides completion.
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      safeSet(() => set((state) => {
+        const versionAtUpdater = confirmStateVersion;
+        let raw: unknown;
+        try { raw = state.toasts; } catch { return confirmStateVersion !== versionAtUpdater ? {} : { toasts: [] }; }
+        if (!Array.isArray(raw)) return confirmStateVersion !== versionAtUpdater ? {} : { toasts: [] };
+        const toasts: Toast[] = [];
+        for (const candidate of safeArraySnapshot(raw)) {
+          const kept = safeToastWithId(candidate);
+          if (kept && kept.id !== id) toasts.push(kept.toast);
+        }
+        if (confirmStateVersion !== versionAtUpdater) return {};
+        return { toasts };
+      }));
+      const after = safeGetState();
+      if (!after) return;
+      let stillPresent = false;
+      for (const candidate of safeArraySnapshot(safeToastsOf(after))) {
+        if (safeEntryId(candidate) === id) { stillPresent = true; break; }
       }
-      return { toasts };
-    }));
+      if (!stillPresent) return;
+    }
   },
   ask: (request) => new Promise<boolean>((rawResolve) => {
     let id: number | null = null;
@@ -667,6 +695,10 @@ export const useFeedback = create<FeedbackState>((set, get) => {
   }),
   answer: (ok, id) => {
     try {
+      // The targeted entry/token from the latest attempt that DID snapshot the
+      // addressed prompt (identity only — no entry getters are re-read), kept
+      // so retry exhaustion can still settle instead of hanging the promise.
+      let lastTarget: { entry: ConfirmRequest; targetId: number; token: object | undefined } | null = null;
       for (let attempt = 0; attempt < 10; attempt += 1) {
         const versionAtCompute = confirmStateVersion;
         const state = safeGetState();
@@ -674,6 +706,11 @@ export const useFeedback = create<FeedbackState>((set, get) => {
         // Single-read snapshot of the visible entry + its id (never re-read).
         const currentSnap = (() => { try { return safeEntryWithId<ConfirmRequest>(state.confirm); } catch { return null; } })();
         if (!currentSnap || id !== currentSnap.id) return;
+        lastTarget = {
+          entry: currentSnap.entry,
+          targetId: currentSnap.id,
+          token: tokenForConfirmEntryStrict(currentSnap.entry),
+        };
         // A reentrant change during the snapshot reads: recompute from the
         // then-current state instead of answering against a stale view.
         if (confirmStateVersion !== versionAtCompute) continue;
@@ -692,12 +729,28 @@ export const useFeedback = create<FeedbackState>((set, get) => {
         // foreign: strict mode evicts exactly that entry object (promoting
         // the queue behind it) and settles nothing.
         settlePublishedConfirm(
-          tokenForConfirmEntryStrict(currentSnap.entry),
+          lastTarget.token,
           currentSnap.id,
           ok,
           { foreignEntry: currentSnap.entry },
         );
         return;
+      }
+      // Retry exhaustion (the version kept moving under every snapshot): never
+      // drop the answer silently — its promise would hang forever. Settle the
+      // targeted entry false, mirroring `publishAskConfirm`'s exhaustion path:
+      // by its captured identity token when it has one (the token map needs no
+      // further entry reads), else through the strict foreign-entry eviction
+      // for exactly the captured entry object.
+      if (lastTarget) {
+        if (lastTarget.token) {
+          // Settle by token first (guaranteed, no entry reads), then let the
+          // published-settle path evict/promote past the settled entry.
+          settleConfirmByToken(lastTarget.token, false);
+          settlePublishedConfirm(lastTarget.token, lastTarget.targetId, false, { foreignEntry: lastTarget.entry });
+        } else {
+          settlePublishedConfirm(undefined, lastTarget.targetId, false, { foreignEntry: lastTarget.entry });
+        }
       }
     } catch { /* an answer never throws to its caller (click / Enter / Escape) */ }
   },
@@ -889,6 +942,10 @@ export const confirmAction = (title: string, confirmLabel: string, message?: str
     if (typeof ask !== 'function') return Promise.resolve(false);
     const result: unknown = (ask as FeedbackState['ask'])({ title, confirmLabel, message });
     if (!result || typeof (result as { then?: unknown }).then !== 'function') return Promise.resolve(false);
-    return (result as Promise<boolean>).then((ok) => ok === true, () => false);
+    // Wrap in a native promise: a non-native thenable's `.then(...)` may return
+    // undefined (or a non-promise), which would leak out of this Promise<boolean>
+    // API — `await` would read it as cancel and `.then` callers would throw.
+    // `Promise.resolve` assimilates the thenable into a real promise instead.
+    return Promise.resolve(result as Promise<boolean>).then((ok) => ok === true, () => false);
   } catch { return Promise.resolve(false); }
 };

@@ -31,7 +31,11 @@ pub enum SidecarEvent {
 /// (verified against the pinned binary's strings: `STEAM GUARD! Please enter
 /// your 2-factor auth code from your authenticator app: ` and `STEAM GUARD!
 /// Please enter the auth code sent to the email at <address>: `). The legacy
-/// spellings are kept as fallbacks for older builds.
+/// spellings are kept as fallbacks for older builds. The same binary also
+/// contains the incorrect-code WARNING `The previous 2-factor auth code you
+/// have provided is incorrect.`, which contains the TOTP marker text but is
+/// NOT a prompt: a marker alone must never be treated as a prompt (see
+/// [`detect_2fa_prompt`]'s prompt-shape requirement).
 const TOTP_MARKERS: [&str; 2] = ["2-factor auth code", "2 factor auth code"];
 const EMAIL_MARKERS: [&str; 2] = [
     "auth code sent to the email at",
@@ -89,20 +93,97 @@ pub struct TwoFaPrompt {
     pub prompt: String,
 }
 
+/// Finds the first marker occurrence in `lower` that has PROMPT shape,
+/// returning `(marker_idx, colon_idx)` (byte offsets into `lower`/`text`):
+/// the marker's own line (text since the last newline) contains a
+/// `please enter` before the marker, and a `:` follows the marker on the
+/// SAME line — within a bounded distance — at the end of the buffer, or
+/// followed by a space/newline (the pinned prompts end `": "` with no
+/// newline; the colon may be the last byte of a chunk split mid-prompt,
+/// in which case the scanner's retained window coalesces the next read
+/// before this fires on a later pass — or fires on the colon itself,
+/// which is already the complete prompt text). The incorrect-code
+/// warning (`The previous 2-factor auth code you have provided is
+/// incorrect.`) has no `please enter` before its marker and no colon
+/// after it on the line, so it never qualifies — neither alone nor
+/// coalesced in one read with the real prompt that follows it (the real
+/// prompt's own occurrence qualifies and is used, unmangled).
+fn prompt_shaped_marker(lower: &str, markers: &[&str]) -> Option<(usize, usize)> {
+    // Prompt lines are short single lines; the email address between the
+    // marker and its colon is the only variable part. Bound the search so
+    // a colon far later in unrelated output cannot qualify a marker.
+    const MAX_MARKER_TO_COLON: usize = 512;
+    let mut best: Option<(usize, usize)> = None;
+    for marker in markers {
+        let mut from = 0usize;
+        while let Some(rel) = lower[from..].find(marker) {
+            let idx = from + rel;
+            from = idx + marker.len();
+            let line_start = lower[..idx].rfind('\n').map(|p| p + 1).unwrap_or(0);
+            if !lower[line_start..idx].contains("please enter") {
+                continue;
+            }
+            let after_start = idx + marker.len();
+            let after = &lower[after_start..];
+            let mut limit = after.len().min(MAX_MARKER_TO_COLON);
+            while limit > 0 && !after.is_char_boundary(limit) {
+                limit -= 1;
+            }
+            let Some(colon_rel) = after[..limit].find(':') else {
+                continue;
+            };
+            // The colon must be on the marker's line: no newline between
+            // the marker and the colon (a warning line followed by a
+            // prompt line must not lend the warning a colon).
+            if after[..colon_rel].contains('\n') {
+                continue;
+            }
+            let colon_idx = after_start + colon_rel;
+            let after_colon = lower.get(colon_idx + 1..).unwrap_or("");
+            let shape_ok = after_colon.is_empty()
+                || after_colon.starts_with(' ')
+                || after_colon.starts_with('\n')
+                || after_colon.starts_with('\r');
+            if !shape_ok {
+                continue;
+            }
+            if best.is_none_or(|(b, _)| idx < b) {
+                best = Some((idx, colon_idx));
+            }
+            break; // first qualifying occurrence for this marker
+        }
+    }
+    best
+}
+
 /// Detects a `DepotDownloader` 2FA prompt in a raw stderr byte buffer.
+///
+/// Only prompt-shaped occurrences count (see [`prompt_shaped_marker`]):
+/// the incorrect-code warning that precedes a re-prompt contains a marker
+/// substring but is not a prompt, and treating it as one emitted a
+/// phantom wrong-kind prompt, queued the real prompt behind it as a
+/// duplicate, and mangled the coalesced prompt text when warning and
+/// prompt landed in one read.
 pub fn detect_2fa_prompt(buf: &[u8]) -> Option<TwoFaPrompt> {
     let text = String::from_utf8_lossy(buf).into_owned();
     let lower = text.to_ascii_lowercase();
-    let email_idx = EMAIL_MARKERS.iter().filter_map(|m| lower.find(m)).min();
-    let totp_idx = TOTP_MARKERS.iter().filter_map(|m| lower.find(m)).min();
-    let (idx, kind) = match (email_idx, totp_idx) {
-        (Some(i), _) => (i, "email"),
-        (None, Some(i)) => (i, "totp"),
+    let email = prompt_shaped_marker(&lower, &EMAIL_MARKERS);
+    let totp = prompt_shaped_marker(&lower, &TOTP_MARKERS);
+    let ((idx, colon_idx), kind) = match (email, totp) {
+        (Some(e), _) => (e, "email"),
+        (None, Some(t)) => (t, "totp"),
         (None, None) => return None,
     };
-    // Keep the "STEAM GUARD!" prefix when present.
-    let start = lower[..idx].rfind("steam guard").unwrap_or(idx);
-    let prompt = text[start..].trim().to_string();
+    // Keep the "STEAM GUARD!" prefix when present on the prompt line, and
+    // end the prompt AT its colon: output coalesced after the prompt in
+    // the same read (including a preceding warning on an earlier line)
+    // must not mangle the text shown to the user.
+    let line_start = lower[..idx].rfind('\n').map(|p| p + 1).unwrap_or(0);
+    let start = lower[line_start..idx]
+        .rfind("steam guard")
+        .map(|p| line_start + p)
+        .unwrap_or(idx);
+    let prompt = text[start..=colon_idx].trim().to_string();
     Some(TwoFaPrompt { kind, prompt })
 }
 
@@ -2648,6 +2729,35 @@ mod tests {
         )
         .unwrap();
         assert_eq!(email.kind, "email");
+    }
+
+    #[test]
+    fn incorrect_code_warning_is_not_a_prompt_and_does_not_mangle_the_reprompt() {
+        // Exact warning string from the pinned 3.4.0 binary: it contains
+        // the TOTP marker substring but is not a prompt.
+        let warning = "The previous 2-factor auth code you have provided is incorrect.";
+        assert_eq!(detect_2fa_prompt(warning.as_bytes()), None);
+        // Coalesced in one read with the re-prompt that follows it: the
+        // detected prompt is the real (second) prompt, cleanly cut at its
+        // colon — no warning text mangled into it.
+        let coalesced = format!(
+            "{warning}\nSTEAM GUARD! Please enter your 2-factor auth code from your authenticator app: "
+        );
+        let p = detect_2fa_prompt(coalesced.as_bytes()).unwrap();
+        assert_eq!(p.kind, "totp");
+        assert!(p.prompt.starts_with("STEAM GUARD!"), "{}", p.prompt);
+        assert!(!p.prompt.contains("previous"), "{}", p.prompt);
+        assert!(!p.prompt.contains("incorrect"), "{}", p.prompt);
+        // Split across reads: the warning read emits nothing; the prompt
+        // read coalesces in the retained window and emits exactly once.
+        let mut s = StderrPromptScanner::new();
+        assert_eq!(s.push(warning.as_bytes()), None);
+        let p2 = s
+            .push(b"\nSTEAM GUARD! Please enter your 2-factor auth code from your authenticator app: ")
+            .unwrap();
+        assert_eq!(p2.kind, "totp");
+        assert!(!p2.prompt.contains("previous"), "{}", p2.prompt);
+        assert_eq!(s.push(b"more output"), None);
     }
 
     #[test]

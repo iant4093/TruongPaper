@@ -109,6 +109,34 @@ fn find_tag(bytes: &[u8], tag: &[u8; 4], from: usize) -> Option<usize> {
         .map(|p| p + from)
 }
 
+/// Whether a structured `MDLS` skeleton header sits at `pos`: the
+/// `MDLS` tag, exactly four version digits, a NUL terminator (the version
+/// is a C string, `MDLS0003\0`), and room for the fixed fields that
+/// follow it (u32 size + u16 bone count + u16 unknown). Bare `MDLS` byte
+/// sequences inside material names or vertex data do not qualify.
+fn mdls_header_at(bytes: &[u8], pos: usize) -> bool {
+    let Some(rest) = bytes.get(pos..) else {
+        return false;
+    };
+    rest.len() >= 4 + 4 + 1 + 8
+        && &rest[..4] == b"MDLS"
+        && rest[4..8].iter().all(u8::is_ascii_digit)
+        && rest[8] == 0
+}
+
+/// All structured-`MDLS` candidate positions at or after `from`, ascending.
+fn mdls_candidates(bytes: &[u8], from: usize) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut search_from = from;
+    while let Some(pos) = find_tag(bytes, b"MDLS", search_from) {
+        if mdls_header_at(bytes, pos) {
+            out.push(pos);
+        }
+        search_from = pos + 4;
+    }
+    out
+}
+
 /// Collects `MDLS`/`MDLA` tags that are followed by four ASCII digits (e.g. `MDLS0003`).
 fn find_sections(bytes: &[u8], from: usize) -> Vec<MdlSection> {
     let mut out = Vec::new();
@@ -144,15 +172,28 @@ pub fn parse_mdl(bytes: &[u8], layer_size: [f32; 2]) -> IoResult<ParsedMdlMesh> 
     /// See `index_budget` below.
     const MAX_INDEX_CHECKS: usize = 16 * 1024 * 1024;
 
-    // The mesh block ends where the "MDLS" skeleton section begins (if any).
-    let scan_limit = find_tag(bytes, b"MDLS", 9).unwrap_or(bytes.len());
-
-    let offsets = 9..scan_limit.saturating_sub(16);
+    // The mesh block ends where the "MDLS" skeleton section begins (if
+    // any). Bare `MDLS` bytes inside material/vertex data must not
+    // truncate the mesh block: candidate ends are the positions of
+    // STRUCTURED MDLS headers (see `mdls_header_at`), tried in order,
+    // with the full length as the final candidate (unskinned meshes
+    // have no MDLS at all). A candidate that is too early (a false
+    // header inside the mesh data before the index block ends) simply
+    // fails its attempt and the search continues with the next
+    // candidate. Attempts are capped so a file stuffed with structured
+    // lookalikes cannot force a rescan per candidate; the shared index
+    // budget below bounds the total index work across all attempts.
+    const MAX_MDLS_ATTEMPTS: usize = 7;
+    let mut scan_limits: Vec<usize> = mdls_candidates(bytes, 9)
+        .into_iter()
+        .take(MAX_MDLS_ATTEMPTS)
+        .collect();
+    scan_limits.push(bytes.len());
     // Indices checked across every candidate offset. Real files match on the first candidate;
     // a crafted file could make each offset check a long index run (quadratic: minutes for a
     // few MB on the render thread).
     let index_budget = std::cell::Cell::new(MAX_INDEX_CHECKS);
-    let find_block = |offset: usize, layout: VertexLayout| {
+    let find_block = |offset: usize, layout: VertexLayout, limit: usize| {
         let v_start = offset + 8;
         let v_bytes = read_u32(bytes, offset + 4)?;
         if v_bytes == 0 || v_bytes % layout.stride() != 0 {
@@ -162,7 +203,7 @@ pub fn parse_mdl(bytes: &[u8], layer_size: [f32; 2]) -> IoResult<ParsedMdlMesh> 
         let i_bytes = read_u32(bytes, i_start - 4)?;
         if i_bytes == 0
             || i_bytes % MDL_TRIANGLE_BYTES != 0
-            || i_start.checked_add(i_bytes)? > scan_limit
+            || i_start.checked_add(i_bytes)? > limit
         {
             return None;
         }
@@ -187,33 +228,40 @@ pub fn parse_mdl(bytes: &[u8], layer_size: [f32; 2]) -> IoResult<ParsedMdlMesh> 
         }
         Some((v_start, v_bytes, i_bytes, layout))
     };
-    let found_block = offsets
-        .clone()
-        .find_map(|offset| {
-            let layout = match read_u32(bytes, offset)? {
-                STANDARD_MESH_MARKER => VertexLayout::Standard,
-                EXTENDED_MESH_MARKER => VertexLayout::Extended,
-                WIDE_MESH_MARKER => VertexLayout::Wide,
-                FLAT_MESH_MARKER => VertexLayout::Flat,
-                _ => return None,
-            };
-            find_block(offset, layout)
-        })
-        .or_else(|| {
-            offsets
-                .clone()
-                .find_map(|offset| find_block(offset, VertexLayout::Padded))
-        })
-        .or_else(|| {
-            offsets
-                .clone()
-                .find_map(|offset| find_block(offset, VertexLayout::Standard))
-        })
-        .or_else(|| {
-            offsets
-                .clone()
-                .find_map(|offset| find_block(offset, VertexLayout::Wide))
-        });
+    let mut found_block = None;
+    for &limit in &scan_limits {
+        let offsets = 9..limit.saturating_sub(16);
+        found_block = offsets
+            .clone()
+            .find_map(|offset| {
+                let layout = match read_u32(bytes, offset)? {
+                    STANDARD_MESH_MARKER => VertexLayout::Standard,
+                    EXTENDED_MESH_MARKER => VertexLayout::Extended,
+                    WIDE_MESH_MARKER => VertexLayout::Wide,
+                    FLAT_MESH_MARKER => VertexLayout::Flat,
+                    _ => return None,
+                };
+                find_block(offset, layout, limit)
+            })
+            .or_else(|| {
+                offsets
+                    .clone()
+                    .find_map(|offset| find_block(offset, VertexLayout::Padded, limit))
+            })
+            .or_else(|| {
+                offsets
+                    .clone()
+                    .find_map(|offset| find_block(offset, VertexLayout::Standard, limit))
+            })
+            .or_else(|| {
+                offsets
+                    .clone()
+                    .find_map(|offset| find_block(offset, VertexLayout::Wide, limit))
+            });
+        if found_block.is_some() {
+            break;
+        }
+    }
 
     let (v_start, v_bytes, i_bytes, layout) = found_block.ok_or_else(|| {
         Error::new(
@@ -490,6 +538,43 @@ mod tests {
         let a = mdl.section("MDLA").unwrap();
         assert_eq!(a.version, "MDLA0004");
         assert!(a.offset > s.offset);
+    }
+
+    #[test]
+    fn false_mdls_bytes_in_material_name_do_not_truncate_the_mesh_block() {
+        // A bare `MDLS` and even a structured-looking `MDLS0001\0` inside
+        // the material name sit before the mesh block; neither may become
+        // the scan limit that truncates the real index block. The search
+        // must move on to the real MDLS0003 section after the indices.
+        let mut b = b"MDLV0023\0".to_vec();
+        b.extend(b"materials/MDLS-scratch-MDLS0001\0padpadpad");
+        b.extend(1u32.to_le_bytes());
+        b.extend((2 * 80u32).to_le_bytes());
+        b.extend(vertex(
+            [10.0, 4.0, 1.0],
+            [1, 2, 3, 4],
+            [0.5, 0.5, 0.0, 0.0],
+            [0.25, 0.75],
+        ));
+        b.extend(vertex(
+            [-10.0, -4.0, 2.0],
+            [0, 0, 0, 0],
+            [1.0, 0.0, 0.0, 0.0],
+            [1.0, 0.0],
+        ));
+        b.extend(6u32.to_le_bytes());
+        for i in [0u16, 1, 0] {
+            b.extend(i.to_le_bytes());
+        }
+        let real_mdls = b.len();
+        b.extend(b"MDLS0003\0");
+        b.extend([0u8; 16]);
+        let mdl = parse_mdl(&b, [200.0, 100.0]).unwrap();
+        assert_eq!(mdl.vertices.len(), 2);
+        assert_eq!(mdl.indices, vec![0, 1, 0]);
+        let s = mdl.section("MDLS").unwrap();
+        assert_eq!(s.version, "MDLS0003");
+        assert_eq!(s.offset, real_mdls);
     }
 
     #[test]

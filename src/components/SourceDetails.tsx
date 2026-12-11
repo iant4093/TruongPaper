@@ -185,6 +185,25 @@ export const PhotoSourceSettings: React.FC<{ onMore: () => void }> = ({ onMore }
   // PhotoTransitionControls above. Fake defaults (1800s, Fill + hint,
   // orientation checked) must not be editable while settings are null.
   const loading = settings === null;
+  // "Photos from" settle refocus: the dropdown's own saving bump (and the
+  // backup-import / refilling gates) disable its trigger, dropping a
+  // focused trigger's focus to <body> with no recovery. Record focus on
+  // the trigger (the Dropdown refocuses it after a pick, so a keyboard
+  // pick is captured here) and hand it back when the dropdown re-enables.
+  const photosFromDisabled = !hasPhotoStatus || backupImporting || settingsSavePending || photoRefilling;
+  const photosFromWrapRef = useRef<HTMLDivElement>(null);
+  const photosFromHadFocusRef = useRef(false);
+  const photosFromDisabledRenderRef = useRef(photosFromDisabled);
+  photosFromDisabledRenderRef.current = photosFromDisabled;
+  const prevPhotosFromDisabledRef = useRef(photosFromDisabled);
+  useEffect(() => {
+    const wasDisabled = prevPhotosFromDisabledRef.current;
+    prevPhotosFromDisabledRef.current = photosFromDisabled;
+    if (!wasDisabled || photosFromDisabled || !photosFromHadFocusRef.current) return;
+    photosFromHadFocusRef.current = false;
+    if (document.activeElement !== document.body) return;
+    photosFromWrapRef.current?.querySelector<HTMLElement>('.dropdown-trigger:not(:disabled)')?.focus();
+  }, [photosFromDisabled]);
   const fit = settings?.defaultFitMode && FIT_MODE_LABEL[settings.defaultFitMode] ? settings.defaultFitMode : 'fill';
   const rotationSeconds = settings?.rotationIntervalSeconds ?? 1800;
   const rotationOptions = PHOTO_ROTATION_INTERVALS.some((r) => r.seconds === rotationSeconds)
@@ -192,10 +211,18 @@ export const PhotoSourceSettings: React.FC<{ onMore: () => void }> = ({ onMore }
     : [...PHOTO_ROTATION_INTERVALS, { seconds: rotationSeconds, label: `${rotationSeconds}s` }];
   return (
     <div className="source-settings">
-      <div className="settings-field">
+      <div className="settings-field" ref={photosFromWrapRef}
+        onFocusCapture={(event) => {
+          if ((event.target as HTMLElement).closest?.('.dropdown-trigger')) photosFromHadFocusRef.current = true;
+        }}
+        onBlurCapture={(event) => {
+          if (photosFromDisabledRenderRef.current) return;
+          const next = event.relatedTarget as Node | null;
+          if (!(next instanceof Node && photosFromWrapRef.current?.contains(next))) photosFromHadFocusRef.current = false;
+        }}>
         <span>Photos from</span>
         {/* A dropdown: three long labels wrap unevenly as buttons in the narrow drawer. */}
-        <Dropdown<FilterMode> label="Photos from" value={mode} options={PHOTO_POOL_OPTIONS} disabled={!hasPhotoStatus || backupImporting || settingsSavePending || photoRefilling}
+        <Dropdown<FilterMode> label="Photos from" value={mode} options={PHOTO_POOL_OPTIONS} disabled={photosFromDisabled}
           onChange={(next) => { if (backupImporting || photoRefilling) return; void saved(savePhotoFilter(next, storedAlbumsFeaturedOnly() ?? albumsFeaturedOnly)); }} />
         {mode === 'albums' && (
           <span className="view-subtitle">{albumCount ? plural(albumCount, 'album') + ' turned on.' : 'No albums turned on yet.'}</span>
@@ -283,6 +310,22 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     if (btn && !btn.disabled) btn.focus();
     else focusNameInput();
   }, [nextPending, panelDisabled]);
+  // External playingHere flip: the Next button unmounts (another surface
+  // rotated this playlist off the display) dropping its focus to <body> —
+  // no disable/settle transition fires. Refocus the editor's name field /
+  // view heading when the flip takes the button away from under focus.
+  const prevPlayingHereRef = useRef(playingHere);
+  useEffect(() => {
+    const wasPlaying = prevPlayingHereRef.current;
+    prevPlayingHereRef.current = playingHere;
+    if (!wasPlaying || playingHere || !nextHadFocusRef.current) return;
+    nextHadFocusRef.current = false;
+    if (document.activeElement !== document.body) return;
+    focusNameInput();
+    if (document.activeElement === document.body) {
+      document.querySelector<HTMLElement>('.view-content h2[tabindex="-1"]')?.focus();
+    }
+  }, [playingHere]);
   const prevDeleteDisabledRef = useRef(false);
   useEffect(() => {
     const wasDisabled = prevDeleteDisabledRef.current;
@@ -421,7 +464,9 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     const submittedDraft = draft;
     let succeeded = false;
     try {
-      const returned = await savePlaylist(submittedDraft);
+      // Trimmed only at SAVE time (the draft keeps raw typed text while
+      // editing); the returned playlist carries the trimmed name.
+      const returned = await savePlaylist({ ...submittedDraft, name: rustTrim(submittedDraft.name) });
       succeeded = true;
       // Consume the normalized returned playlist: the edit-base token moves
       // to the RETURNED copy, so the post-settle exact-match (draft equals
@@ -430,7 +475,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
       // draft adopts it outright (trimmed name, normalized items).
       baseJsonRef.current = JSON.stringify(returned);
       if (JSON.stringify(draftRef.current) === JSON.stringify(submittedDraft)) setDraft(returned);
-      toast.success(`Saved “${submittedDraft.name}”`);
+      toast.success(`Saved “${returned.name}”`);
     }
     catch (err) { toast.error(err, 'Could not save the playlist'); }
     finally {
@@ -554,6 +599,11 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
           onFocus={() => { nextHadFocusRef.current = true; }}
           onBlur={(event) => {
             if (nextDisabledRenderRef.current) return;
+            // Blur to <body> (relatedTarget null) is focus LOST to the
+            // playingHere-flip unmount — keep the record so the flip
+            // effect above can refocus; a blur INTO another element is a
+            // deliberate move away and clears it.
+            if (event.relatedTarget === null) return;
             if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) nextHadFocusRef.current = false;
           }}
           onClick={() => {

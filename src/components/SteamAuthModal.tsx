@@ -106,7 +106,17 @@ export const SteamAuthModal: React.FC = () => {
   // swap can reuse the password input's DOM node (same type/position), so
   // React's mount-only `autoFocus` never fires there; focus explicitly
   // after the prompt commits.
-  useEffect(() => { if (need2Fa) twoFaInputRef.current?.focus(); }, [need2Fa]);
+  useEffect(() => {
+    if (!need2Fa) return;
+    // Only take focus when it is stranded (body / heading park / the token
+    // fields themselves): a deliberately focused enabled control (Close,
+    // focused mid-flight) must not be stolen from when the prompt lands.
+    const activeEl = document.activeElement;
+    if (activeEl === document.body || activeEl === titleRef.current
+      || activeEl === twoFaInputRef.current || activeEl === passwordInputRef.current) {
+      twoFaInputRef.current?.focus();
+    }
+  }, [need2Fa]);
   // The local starting flag only needs to cover the window until the store
   // publishes steamSigningIn (which then disables the tabs itself); clearing
   // it there keeps it from outliving the attempt (e.g. tabs re-enabled after
@@ -117,23 +127,30 @@ export const SteamAuthModal: React.FC = () => {
   // dropping focus to <body> mid-sign-in. Land on the modal heading while
   // signing in so keyboard users keep their place inside the dialog.
   useEffect(() => {
-    if (tab === 'qr' && steamSigningIn && !qrMatrix && qrButtonHadFocusRef.current && document.activeElement === document.body) {
+    // Park whenever the tab control's disabling drops focus to <body> at
+    // signing-in start while the dialog is open — not only when the Show
+    // QR button had keyboard focus (a WKWebView mouse click never focuses
+    // it, so the had-focus gate left focus stranded on <body>).
+    if (authModalOpen && tab === 'qr' && steamSigningIn && !qrMatrix && document.activeElement === document.body) {
       qrButtonHadFocusRef.current = false;
       headingLandedRef.current = true;
       titleRef.current?.focus();
     }
-  }, [steamSigningIn, qrMatrix, tab]);
+  }, [steamSigningIn, qrMatrix, tab, authModalOpen]);
   // Password mid-flight heading fallback (mirror of the QR effect above):
   // submitting disables the password form at signing-in START, dropping
   // its focused control to <body> for the whole flight — land on the
   // heading at start, not only at settle.
   useEffect(() => {
-    if (tab === 'password' && steamSigningIn && !need2Fa && passwordHadFocusRef.current && document.activeElement === document.body) {
+    // Same unconditional park as the QR effect (autofilled credentials +
+    // mouse submit never focus a form control, so a had-focus gate missed
+    // exactly that flight): focus on <body> at signing-in start → heading.
+    if (authModalOpen && tab === 'password' && steamSigningIn && !need2Fa && document.activeElement === document.body) {
       passwordHadFocusRef.current = false;
       headingLandedRef.current = true;
       titleRef.current?.focus();
     }
-  }, [steamSigningIn, need2Fa, tab]);
+  }, [steamSigningIn, need2Fa, tab, authModalOpen]);
   // 2FA acked/cleared while the dialog stays open: the 2FA form unmounts,
   // dropping its focused input to <body>. Re-park on the heading (and keep
   // the heading record armed) when focus was in that form — or already
@@ -150,6 +167,24 @@ export const SteamAuthModal: React.FC = () => {
     headingLandedRef.current = true;
     (titleRef.current ?? closeBtnRef.current)?.focus();
   }, [need2Fa, authModalOpen]);
+
+  // Tab-switch refocus: a WKWebView mouse switch does not focus the
+  // clicked tab, and the outgoing panel's focused control unmounts,
+  // dropping focus to <body>. On a genuine tab change with focus stranded
+  // on <body>, land on the new panel's first control (or the heading when
+  // the QR panel has no button to take it).
+  const prevTabRef = useRef(tab);
+  useEffect(() => {
+    const prevTab = prevTabRef.current;
+    prevTabRef.current = tab;
+    if (prevTab === tab || !authModalOpen) return;
+    if (document.activeElement !== document.body) return;
+    const target = tab === 'qr'
+      ? qrButtonRef.current
+      : dialogRef.current?.querySelector<HTMLElement>('input:not(:disabled)');
+    const el = target && !(target as HTMLInputElement).disabled ? target : titleRef.current;
+    el?.focus();
+  }, [tab, authModalOpen]);
 
   useEffect(() => {
     const canvas = qrCanvasRef.current;

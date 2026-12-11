@@ -1747,9 +1747,10 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     const __setAdd = (s, k) => __reflectApply(__SetProtoAdd, s, [k]);
     const __setHas = (s, k) => __reflectApply(__SetProtoHas, s, [k]);
     const __setDelete = (s, k) => __reflectApply(__SetProtoDelete, s, [k]);
-    const __StrProtoStartsWith = g.String.prototype.startsWith, __StrProtoEndsWith = g.String.prototype.endsWith;
+    const __StrProtoStartsWith = g.String.prototype.startsWith, __StrProtoEndsWith = g.String.prototype.endsWith, __StrProtoCharCodeAt = g.String.prototype.charCodeAt;
     const __strStartsWith = (s, prefix) => __reflectApply(__StrProtoStartsWith, s, [prefix]);
     const __strEndsWith = (s, suffix) => __reflectApply(__StrProtoEndsWith, s, [suffix]);
+    const __strCharCodeAt = (s, i) => __reflectApply(__StrProtoCharCodeAt, s, [i]);
     const __ArrProtoIncludes = g.Array.prototype.includes;
     const __arrIncludes = (a, v) => __reflectApply(__ArrProtoIncludes, a, [v]);
     // Captured intrinsic FUNCTIONS (not just objects): a script replacing
@@ -1929,15 +1930,24 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     // Skipped on a wedged registry (its ownKeys trap could hang under
     // an innocent slot; the holder probe already reports wedges).
     // Fingerprint of the last full ghost scan (registry identity +
-    // key count + first/last key): an unchanged fingerprint means the
-    // name set is unchanged (any add appends a new last key, any
-    // delete changes the count or an end key), so per-slot notings by
-    // later innocent slots skip the full scan — only the enumeration
+    // key count + first/last key + a full key-set hash): an unchanged
+    // fingerprint means the name set is unchanged, so per-slot notings
+    // by later innocent slots skip the full scan — only the enumeration
     // needed for the fingerprint itself runs, never a set rebuild.
+    // Count+first/last alone were NOT enough (round-20 slice-79 #4):
+    // deleting a middle ghost and planting an integer-named ghost in
+    // the same run keeps count and both end keys identical (integer
+    // keys sort numerically first, so the new key lands at the front
+    // segment the ends cannot see), and the scan was skipped forever —
+    // the new ghost's creator was never recorded and the deleted
+    // ghost's stale creator record was retained. The hash folds every
+    // enumerated key (bounded by the key set itself, the same order of
+    // work as the enumeration), so ANY add/remove/reorder changes it.
     let lastGhostScanObj = undefined;
     let lastGhostScanCount = -1;
     let lastGhostScanFirst = undefined;
     let lastGhostScanLast = undefined;
+    let lastGhostScanHash = 0;
     const noteGhostCreations = (slotKey) => {
         try {
             if (typeof slotKey !== 'string' || !layersHealthy) return;
@@ -1946,8 +1956,24 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             const scanKeys = __objKeys(layersObj);
             const firstKey = scanKeys[0];
             const lastKey = scanKeys[scanKeys.length - 1];
+            // Full key-set hash over the enumerated keys in canonical
+            // `__objKeys` order: length + every char code, separator per
+            // key, 32-bit rolling mix via captured-intrinsic-free
+            // arithmetic (shifts/OR on small ints only). Any key
+            // add/remove/reorder — integer-index segment included —
+            // changes the hash.
+            let scanHash = 0;
+            for (const k of scanKeys) {
+                const ks = typeof k === 'string' ? k : '';
+                scanHash = (((scanHash << 5) - scanHash) + ks.length) | 0;
+                for (let j = 0; j < ks.length; j++) {
+                    scanHash = (((scanHash << 5) - scanHash) + __strCharCodeAt(ks, j)) | 0;
+                }
+                scanHash = (((scanHash << 5) - scanHash) + 1) | 0;
+            }
             if (layersObj === lastGhostScanObj && scanKeys.length === lastGhostScanCount
-                && firstKey === lastGhostScanFirst && lastKey === lastGhostScanLast) return;
+                && firstKey === lastGhostScanFirst && lastKey === lastGhostScanLast
+                && scanHash === lastGhostScanHash) return;
             const current = new __Set();
             for (const k of scanKeys) {
                 if (__setHas(hostLayerNames, k)) continue;
@@ -1965,6 +1991,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             lastGhostScanCount = scanKeys.length;
             lastGhostScanFirst = firstKey;
             lastGhostScanLast = lastKey;
+            lastGhostScanHash = scanHash;
         } catch {}
     };
     const noteHostLayerName = (name) => {
@@ -2316,7 +2343,8 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         if (t === 'string') { const v = __NumberFn(n); return __NumberIsFinite(v) ? v : 0; }
         return 0;
     };
-    // Layer state last exchanged with the host (sent or received), keyed by layer name.
+    // Layer state last exchanged with the host (sent or received), keyed by
+    // the stable `__layers` registry key (never the mutable layer name).
     const snaps = new __Map();
     // Staged collect results (round-19 #1): `collect` writes new layer
     // snapshots HERE, not into `snaps`, and Rust commits them only
@@ -2325,6 +2353,24 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     // instead of falsely marking them sent, and the next collect
     // re-sends them.
     const pendingSnaps = new __Map();
+    // Snapshots are keyed by the stable layer identity — the `__layers`
+    // registry key (round-20 slice-79 #2) — NEVER by `thisLayer.name`: a
+    // script can rotate that string every frame (optionally huge), and
+    // keying by it leaked one committed Map entry per fresh name for the
+    // lifetime of the runtime. The name stays display-only (the value
+    // sent to the host). Entries for layers no longer present in the
+    // registry are pruned at collect/commit so committed snapshots stay
+    // bounded by the live layer set.
+    const pruneStaleSnaps = (presentKeys) => {
+        try {
+            const present = new __Set(presentKeys);
+            const doomed = [];
+            for (const [key] of __reflectApply(__MapProtoEntries, snaps, [])) {
+                if (!__setHas(present, key)) doomed.push(key);
+            }
+            for (const key of doomed) __mapDelete(snaps, key);
+        } catch {}
+    };
     const tmp = new __Arr(16).fill(0);
     const readLayer = (l, a) => {
         const o = own(l, 'origin'), s = own(l, 'scale'), r = own(l, 'angles'), z = own(l, 'size'), c = own(l, 'color');
@@ -2469,7 +2515,11 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         // below): no strike lands on the last-running slot for a layer with
         // no resolved owner; callers ignore the flag.
         let unattributed = false;
-        for (const k of __objKeys(getLayersObj())) {
+        const layerKeys = __objKeys(getLayersObj());
+        // Prune committed snapshots for layers no longer present (the
+        // registry keys are the snapshot identities; see `snaps`).
+        pruneStaleSnaps(layerKeys);
+        for (const k of layerKeys) {
             // Tracked ghost (non-configurable script-inserted entry that
             // survived the collect-time delete): skip BEFORE any owner
             // filtering, so a disabled creator's ghosts cost one map
@@ -2553,11 +2603,15 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             // last-running slot as CURRENT (`restoreLastSlot`), so an
             // ownerless read must explicitly clear BOTH current and last
             // before touching the layer — otherwise an uncatchable hang
-            // here is blamed on the last-running slot. The prior slot is
-            // restored after a successful read (and after a catchable
-            // throw, in the catch below); on an uncatchable hang the
-            // finally block runs with the read incomplete and leaves the
-            // cleared state in place, so the Rust blame read finds nobody.
+            // here is blamed on the last-running slot. And after a
+            // COMPLETED ownerless read the current slot stays CLEARED
+            // (round-20 slice-79 #3): restoring the last-running slot as
+            // current would leak into the guarded drain after
+            // `__step`/`__collectLayers` returns, attributing unstamped
+            // await-resume timers/hangs to that (possibly unrelated)
+            // slot instead of leaving them neutral/dropped. Restore
+            // applies only to owned reads' scan bookkeeping, never to
+            // the exit state of an ownerless completion.
             // The registry resolution above runs BEFORE any layer access.
             attrOwner = owner;
             if (attrOwner !== undefined) g.__setCurSlot(__tk, attrOwner);
@@ -2573,15 +2627,19 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             readLayer(l, tmp);
             const text = textOf(l);
             collectCompleted = true;
-            if (attrOwner !== undefined) g.__setCurSlot(__tk, undefined);
-            else restoreLastSlot(prevLastCollect);
+            // Owned and ownerless completions alike leave no slot
+            // current (ownerless: current+last were cleared before the
+            // read and stay cleared — never restore the last-running
+            // slot as current here).
+            g.__setCurSlot(__tk, undefined);
             if (ranClean && attrOwner !== undefined && !__arrIncludes(ranClean, attrOwner)) ranClean.push(attrOwner);
             // Stage into `pendingSnaps` (see its declaration): the
             // committed snapshot is untouched until Rust confirms host
             // receipt, so a later layer's hang in this same collect
-            // cannot discard this layer's change.
-            const stagedSn = __mapGet(pendingSnaps, name);
-            const sn = stagedSn !== undefined ? stagedSn : __mapGet(snaps, name);
+            // cannot discard this layer's change. Keyed by the registry
+            // key `k` (stable identity), not the mutable display `name`.
+            const stagedSn = __mapGet(pendingSnaps, k);
+            const sn = stagedSn !== undefined ? stagedSn : __mapGet(snaps, k);
             if (sn !== undefined && sn.text === text) {
                 let same = true;
                 for (let i = 0; i < 16; i++) if (sn.a[i] !== tmp[i]) { same = false; break; }
@@ -2589,7 +2647,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             }
             const stagedA = new __Arr(16);
             for (let i = 0; i < 16; i++) stagedA[i] = tmp[i];
-            __mapSet(pendingSnaps, name, { a: stagedA, text });
+            __mapSet(pendingSnaps, k, { a: stagedA, text });
             for (let i = 0; i < 16; i++) nums.push(tmp[i]);
             strs.push(name, text);
             } catch (err) {
@@ -2605,14 +2663,16 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
                 if (wedger !== undefined) strikeTarget = wedger;
                 if (strikeTarget !== undefined) noteStruck(strikeTarget);
                 else unattributed = true;
-                // Catchable ownerless failure: restore the prior
-                // last-running slot now that the unattributed read is
-                // over (an uncatchable hang skips this catch entirely
-                // and stays cleared via the finally below).
-                if (attrOwner === undefined && ownerResolved) restoreLastSlot(prevLastCollect);
+                // Catchable ownerless failure: the unattributed read is
+                // over; leave current cleared (an uncatchable hang skips
+                // this catch entirely and stays cleared via the finally
+                // below). Never restore the last-running slot as current
+                // on an ownerless path — it would leak into the guarded
+                // drain after this collect returns.
+                if (attrOwner === undefined && ownerResolved) g.__setCurSlot(__tk, undefined);
             } finally {
                 if (attrOwner !== undefined) g.__setCurSlot(__tk, undefined);
-                else if (collectCompleted) restoreLastSlot(prevLastCollect);
+                else if (collectCompleted) g.__setCurSlot(__tk, undefined);
                 // Ownerless incomplete read (throw handled above, or
                 // uncatchable hang): leave current+last cleared so no
                 // blame lands on the last-running slot.
@@ -2630,6 +2690,14 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             for (const w of pendingGhostStruck) noteStruck(w);
             pendingGhostStruck.length = 0;
         }
+        // Collect never returns with a slot current: callers (`__step`,
+        // `__collectLayers`) hand straight back to the guarded drain,
+        // which must see no current slot so unstamped await-resume jobs
+        // (timers they create, hangs) stay neutral instead of being
+        // attributed to the last-running slot. Owned reads already
+        // clear; this covers ownerless completions and every skip path
+        // (disabled owner, ghost eviction, tracked ghost, empty set).
+        g.__setCurSlot(__tk, undefined);
         return unattributed;
     };
     g.__collectLayers = function (tk, keys) {
@@ -2638,7 +2706,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         // Fourth element: unattributed-failure flag (ownerless traps struck
         // nobody); the Rust caller ignores it. Fifth: owners whose layer
         // read completed cleanly in this collect (their consecutive
-        // handler strikes clear on the Rust side).
+        // READ-path strikes clear on the Rust side).
         const unattributed = collect(nums, strs, keys, struck, ranClean) === true;
         return [nums, strs, struck, unattributed, ranClean];
     };
@@ -2756,7 +2824,8 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         // the Rust caller can strike the attributed owner — never
         // swallowed silently (only the log line remains for context).
         // Returns [struck, ranClean]: owners whose sync completed here
-        // clear their consecutive handler strikes on the Rust side.
+        // clear their consecutive SYNC-path strikes on the Rust side
+        // (path-scoped: no other path's success clears them).
         const struck = [], ranClean = [];
         for (let i = 0, n = strs.length / 2; i < n; i++) {
             const name = strs[2 * i];
@@ -2795,6 +2864,17 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             // failure pushes its owner onto `struck` (see the catch).
             const attrOwner = owner;
             if (attrOwner !== undefined) g.__setCurSlot(__tk, attrOwner);
+            else {
+                // Ownerless sync runs UNATTRIBUTED (mirrors `collect`):
+                // clear BOTH current and last before touching the layer
+                // — the scan restore above left the last-running slot as
+                // current, and neither a trap/hang here nor the guarded
+                // drain after this sync may attribute the write (or
+                // unstamped jobs drained after it) to that slot.
+                const clr = own(g, '__clearLastSlot');
+                if (typeof clr === 'function') __callVia(clr, undefined, [__tk]);
+                else g.__setCurSlot(__tk, undefined);
+            }
             try {
                 const b = i * 16;
                 setField(l, 'origin', new __Vec3(nums[b], nums[b + 1], nums[b + 2]));
@@ -2816,7 +2896,9 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
                 const strikeTarget = wedger !== undefined ? wedger : attrOwner;
                 if (strikeTarget !== undefined && !__arrIncludes(struck, strikeTarget)) struck.push(strikeTarget);
             } finally {
-                if (attrOwner !== undefined) g.__setCurSlot(__tk, undefined);
+                // No slot stays current after a sync of this layer,
+                // owned or ownerless (see the pre-clear above).
+                g.__setCurSlot(__tk, undefined);
             }
         }
         // Drain wholesale-registry wedgers recorded by `defineLayerEntry`
@@ -2833,6 +2915,10 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             }
             pendingGhostStruck.length = 0;
         }
+        // `__sync` never returns with a slot current (the scan restore
+        // and every skip path above must not leak one into the guarded
+        // drain that follows `sync_layer_states`).
+        g.__setCurSlot(__tk, undefined);
         return [struck, ranClean];
     };
     // Creates layer objects from packed states.
@@ -3123,8 +3209,14 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     // touch only closure-private plain data (no script traps).
     g.__commitCollected = function (tk) {
         if (tk !== __tk) return;
-        for (const [name, sn] of __reflectApply(__MapProtoEntries, pendingSnaps, [])) __mapSet(snaps, name, sn);
+        // Commit replaces by stable registry-key identity; names are
+        // mutable display only and never key a snapshot.
+        for (const [key, sn] of __reflectApply(__MapProtoEntries, pendingSnaps, [])) __mapSet(snaps, key, sn);
         __mapClear(pendingSnaps);
+        // Prune snapshots for layers no longer present in the registry
+        // (renamed layers keep their identity entry; vanished layers
+        // must not leak theirs for the runtime's lifetime).
+        try { pruneStaleSnaps(__objKeys(getLayersObj())); } catch {}
     };
     g.__discardCollected = function (tk) { if (tk === __tk) __mapClear(pendingSnaps); };
     g.__disable = function (tk, k, stopTimers) {
@@ -3434,7 +3526,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         try {
             const stateObj = layerStateObject(name, l);
             // Resolved owner rides along (ignored by the LayerState
-            // shape) so Rust can clear this slot's consecutive handler
+            // shape) so Rust can clear this slot's consecutive READ-path
             // strikes on a successful read, mirroring the failure path.
             if (attrOwner !== undefined) stateObj.__owner = attrOwner;
             const out = __JSONStringify(stateObj);
@@ -4012,11 +4104,37 @@ struct Breaker {
     /// Slots that already got a cursor strike since the last frame: Move, Up and Click of one
     /// click count once.
     cursor_struck: std::collections::HashSet<String>,
-    /// Consecutive cursor/`applyUserProperties` handler failures per slot.
+    /// Consecutive `applyUserProperties` handler failures per slot.
     /// Cleared per slot by that path's success (`handler_ok`) and on
     /// (re-)registration (`clear_slot_strikes`), never by unrelated
     /// successes — the consecutive-failure policy of the slow maps.
+    /// Path-scoped (round-20 slice-79 #1): every host path class keeps
+    /// its OWN consecutive counter (`*_error_strikes` below), so a
+    /// success on one path never forgives failures recorded by another —
+    /// a clean read-back of a frozen-but-readable layer must not erase
+    /// the sync strikes its writer accumulated, and a succeeding
+    /// slot-value write must not erase sync-field failures either.
     handler_error_strikes: HashMap<String, u32>,
+    /// Consecutive layer-read failures per slot (`layer_state` /
+    /// `layer_states` / collect): cleared only by a clean read of that
+    /// slot's layer on those paths.
+    read_error_strikes: HashMap<String, u32>,
+    /// Consecutive `__sync` setField failures per slot: cleared only by
+    /// a clean sync of that slot's layer.
+    sync_error_strikes: HashMap<String, u32>,
+    /// Consecutive slot-value write failures per slot
+    /// (`set_slot_value`/`set_slot_bool` via `write_slot_value`).
+    slot_write_error_strikes: HashMap<String, u32>,
+    /// Consecutive `scriptProperties` merge-write failures per slot.
+    props_write_error_strikes: HashMap<String, u32>,
+    /// Consecutive input-state write failures attributed per slot.
+    input_write_error_strikes: HashMap<String, u32>,
+    /// Consecutive hierarchy-write wedges attributed per slot.
+    hierarchy_error_strikes: HashMap<String, u32>,
+    /// Consecutive cursor-handler probe failures attributed per slot.
+    /// Probe success names no slot to clear, so these clear only on
+    /// (re-)registration — cumulative probe traps disable, as before.
+    probe_error_strikes: HashMap<String, u32>,
     /// Consecutive CURSOR handler failures per slot, kept apart from
     /// `handler_error_strikes`: a clean cursor event clears only these
     /// (`cursor_ok`), while sync/layer/apply handler strikes in the other
@@ -4038,6 +4156,22 @@ struct Breaker {
     disabled: Vec<String>,
     /// Slots disabled for throwing on every frame.
     failed: Vec<String>,
+}
+
+/// Host path class for consecutive handler-error strikes (round-20
+/// slice-79 #1): each class owns a separate counter map, and a success
+/// clears only its own class's strikes for that slot. `HandlerCall` is
+/// the legacy default (`handler_failed`/`handler_ok`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HandlerPath {
+    HandlerCall,
+    Read,
+    Sync,
+    SlotWrite,
+    PropsWrite,
+    InputWrite,
+    Hierarchy,
+    Probe,
 }
 
 impl Breaker {
@@ -4125,7 +4259,7 @@ impl Breaker {
     /// THESE slots' CURSOR strike kinds (overrun + handler-error). Other
     /// slots' cursor strikes persist — a clean handler for slot A must not
     /// forgive slot B, which may not even have a cursor handler. The
-    /// shared `handler_error_strikes` map (sync/layer/apply failures) is
+    /// path-scoped handler-error maps (sync/layer/apply failures) are
     /// NOT touched either — those strikes persist until their own host
     /// paths report success for that slot.
     fn cursor_ok(&mut self, slots: &[String]) {
@@ -4153,16 +4287,34 @@ impl Breaker {
         }
     }
 
-    /// Records a throwing cursor/`applyUserProperties` handler by `slot`; returns `true` when
+    /// The consecutive-strike map owned by one host path class.
+    fn path_map(&mut self, path: HandlerPath) -> &mut HashMap<String, u32> {
+        match path {
+            HandlerPath::HandlerCall => &mut self.handler_error_strikes,
+            HandlerPath::Read => &mut self.read_error_strikes,
+            HandlerPath::Sync => &mut self.sync_error_strikes,
+            HandlerPath::SlotWrite => &mut self.slot_write_error_strikes,
+            HandlerPath::PropsWrite => &mut self.props_write_error_strikes,
+            HandlerPath::InputWrite => &mut self.input_write_error_strikes,
+            HandlerPath::Hierarchy => &mut self.hierarchy_error_strikes,
+            HandlerPath::Probe => &mut self.probe_error_strikes,
+        }
+    }
+
+    /// Records a throwing `applyUserProperties` handler by `slot`; returns `true` when
     /// it just reached [`HANDLER_ERROR_STRIKES`].
     fn handler_failed(&mut self, slot: &str) -> bool {
-        let n = self
-            .handler_error_strikes
-            .entry(slot.to_string())
-            .or_insert(0);
+        self.handler_failed_on(HandlerPath::HandlerCall, slot)
+    }
+
+    /// Path-scoped [`Self::handler_failed`]: the failure counts only
+    /// against `path`'s own consecutive counter.
+    fn handler_failed_on(&mut self, path: HandlerPath, slot: &str) -> bool {
+        let map = self.path_map(path);
+        let n = map.entry(slot.to_string()).or_insert(0);
         *n += 1;
         if *n >= HANDLER_ERROR_STRIKES {
-            self.handler_error_strikes.remove(slot);
+            map.remove(slot);
             self.disabled.push(slot.to_string());
             true
         } else {
@@ -4170,12 +4322,20 @@ impl Breaker {
         }
     }
 
-    /// A host handler path for `slot` succeeded: its consecutive
-    /// handler-error strikes are forgiven (round-19 #3). Only the path
-    /// that succeeded clears its own slot — mirroring `cursor_ok` and
-    /// the slow-strike retain semantics — never an unrelated context.
+    /// An `applyUserProperties` handler for `slot` succeeded: its
+    /// consecutive handler-error strikes are forgiven (round-19 #3).
     fn handler_ok(&mut self, slot: &str) {
-        self.handler_error_strikes.remove(slot);
+        self.handler_ok_on(HandlerPath::HandlerCall, slot);
+    }
+
+    /// Path-scoped [`Self::handler_ok`] (round-20 slice-79 #1): only a
+    /// success on the SAME host path that recorded the strikes clears
+    /// them — mirroring `cursor_ok` and the slow-strike retain
+    /// semantics, never an unrelated context. A clean layer read-back
+    /// therefore cannot erase sync-path strikes, a clean slot-value
+    /// write cannot erase sync-field strikes, and so on per class.
+    fn handler_ok_on(&mut self, path: HandlerPath, slot: &str) {
+        self.path_map(path).remove(slot);
     }
 
     /// Fresh registration / re-enablement: every consecutive-strike
@@ -4186,6 +4346,13 @@ impl Breaker {
         self.cursor_strikes.remove(slot);
         self.cursor_struck.remove(slot);
         self.handler_error_strikes.remove(slot);
+        self.read_error_strikes.remove(slot);
+        self.sync_error_strikes.remove(slot);
+        self.slot_write_error_strikes.remove(slot);
+        self.props_write_error_strikes.remove(slot);
+        self.input_write_error_strikes.remove(slot);
+        self.hierarchy_error_strikes.remove(slot);
+        self.probe_error_strikes.remove(slot);
         self.cursor_error_strikes.remove(slot);
         self.media_strikes.remove(slot);
         self.media_error_strikes.remove(slot);
@@ -5009,7 +5176,11 @@ impl SceneScriptEngine {
         })?;
         // Wedged `__parents` keys strike the attributed installer slot.
         for slot in &struck {
-            if self.breaker.borrow_mut().handler_failed(slot) {
+            if self
+                .breaker
+                .borrow_mut()
+                .handler_failed_on(HandlerPath::Hierarchy, slot)
+            {
                 tracing::warn!(
                     target: "scenescript",
                     "script '{slot}' wedged the layer hierarchy; disabled"
@@ -5021,10 +5192,12 @@ impl SceneScriptEngine {
             anyhow::bail!("could not set layer hierarchy");
         }
         // Successful hierarchy write for the installer: forgive its
-        // consecutive handler strikes (round-19 #3).
+        // consecutive hierarchy-path strikes only (round-19 #3).
         if let Some(slot) = &installer {
             if !struck.contains(slot) {
-                self.breaker.borrow_mut().handler_ok(slot);
+                self.breaker
+                    .borrow_mut()
+                    .handler_ok_on(HandlerPath::Hierarchy, slot);
             }
         }
         Ok(())
@@ -5075,7 +5248,11 @@ impl SceneScriptEngine {
             Ok((ok, struck, installer))
         })?;
         for slot in &struck {
-            if self.breaker.borrow_mut().handler_failed(slot) {
+            if self
+                .breaker
+                .borrow_mut()
+                .handler_failed_on(HandlerPath::Hierarchy, slot)
+            {
                 tracing::warn!(
                     target: "scenescript",
                     "script '{slot}' wedged the layer hierarchy; disabled"
@@ -5088,7 +5265,9 @@ impl SceneScriptEngine {
         }
         if let Some(slot) = &installer {
             if !struck.contains(slot) {
-                self.breaker.borrow_mut().handler_ok(slot);
+                self.breaker
+                    .borrow_mut()
+                    .handler_ok_on(HandlerPath::Hierarchy, slot);
             }
         }
         Ok(())
@@ -5146,11 +5325,16 @@ impl SceneScriptEngine {
                     .map(str::to_string);
                 let state: Option<LayerState> = serde_json::from_value(value)?;
                 // Successful owned read forgives that owner's
-                // consecutive handler strikes (round-19 #3), unless the
-                // read burned the whole budget.
+                // consecutive READ-path strikes only (round-19 #3,
+                // path-scoped round-20 slice-79 #1), unless the read
+                // burned the whole budget. A clean read-back of a
+                // frozen-but-readable layer must never erase the
+                // sync-path strikes its writer is accumulating.
                 if started.elapsed() < FRAME_BUDGET {
                     if let Some(slot) = owner {
-                        self.breaker.borrow_mut().handler_ok(&slot);
+                        self.breaker
+                            .borrow_mut()
+                            .handler_ok_on(HandlerPath::Read, &slot);
                     }
                 }
                 Ok(state)
@@ -5164,7 +5348,11 @@ impl SceneScriptEngine {
                 if started.elapsed() >= FRAME_BUDGET {
                     self.record_overrun_explicit();
                 } else if let Some(slot) = self.blamed_slot_explicit() {
-                    if self.breaker.borrow_mut().handler_failed(&slot) {
+                    if self
+                        .breaker
+                        .borrow_mut()
+                        .handler_failed_on(HandlerPath::Read, &slot)
+                    {
                         tracing::warn!(
                             target: "scenescript",
                             "script '{slot}' layer_state read threw {HANDLER_ERROR_STRIKES} calls in a row; disabled"
@@ -5203,7 +5391,11 @@ impl SceneScriptEngine {
                 // Per-layer collect isolation: layers whose reads threw struck their
                 // owners (returned here); the other layers still came back above.
                 for slot in &struck {
-                    if self.breaker.borrow_mut().handler_failed(slot) {
+                    if self
+                        .breaker
+                        .borrow_mut()
+                        .handler_failed_on(HandlerPath::Read, slot)
+                    {
                         tracing::warn!(
                             target: "scenescript",
                             "script '{slot}' wedged a layer collect; disabled"
@@ -5213,7 +5405,9 @@ impl SceneScriptEngine {
                 }
                 for slot in &ran_clean {
                     if !struck.contains(slot) {
-                        self.breaker.borrow_mut().handler_ok(slot);
+                        self.breaker
+                            .borrow_mut()
+                            .handler_ok_on(HandlerPath::Read, slot);
                     }
                 }
                 Ok(layers)
@@ -5251,7 +5445,9 @@ impl SceneScriptEngine {
                 let states: Vec<LayerState> = serde_json::from_value(value)?;
                 if started.elapsed() < FRAME_BUDGET {
                     for slot in &owners {
-                        self.breaker.borrow_mut().handler_ok(slot);
+                        self.breaker
+                            .borrow_mut()
+                            .handler_ok_on(HandlerPath::Read, slot);
                     }
                 }
                 Ok(states)
@@ -5262,7 +5458,11 @@ impl SceneScriptEngine {
                 if started.elapsed() >= FRAME_BUDGET {
                     self.record_overrun_explicit();
                 } else if let Some(slot) = self.blamed_slot_explicit() {
-                    if self.breaker.borrow_mut().handler_failed(&slot) {
+                    if self
+                        .breaker
+                        .borrow_mut()
+                        .handler_failed_on(HandlerPath::Read, &slot)
+                    {
                         tracing::warn!(
                             target: "scenescript",
                             "script '{slot}' layer_states read threw {HANDLER_ERROR_STRIKES} calls in a row; disabled"
@@ -5303,7 +5503,11 @@ impl SceneScriptEngine {
         // Per-layer setField failures surface here as struck owners (the
         // JS side records them instead of swallowing them silently).
         for slot in &struck {
-            if self.breaker.borrow_mut().handler_failed(slot) {
+            if self
+                .breaker
+                .borrow_mut()
+                .handler_failed_on(HandlerPath::Sync, slot)
+            {
                 tracing::warn!(
                     target: "scenescript",
                     "script '{slot}' wedged a layer sync; disabled"
@@ -5313,7 +5517,9 @@ impl SceneScriptEngine {
         }
         for slot in &ran_clean {
             if !struck.contains(slot) {
-                self.breaker.borrow_mut().handler_ok(slot);
+                self.breaker
+                    .borrow_mut()
+                    .handler_ok_on(HandlerPath::Sync, slot);
             }
         }
         Ok(())
@@ -5552,7 +5758,11 @@ impl SceneScriptEngine {
         if res.is_err() {
             if started.elapsed() >= INIT_BUDGET {
                 self.record_overrun();
-            } else if self.breaker.borrow_mut().handler_failed(slot_key) {
+            } else if self
+                .breaker
+                .borrow_mut()
+                .handler_failed_on(HandlerPath::SlotWrite, slot_key)
+            {
                 tracing::warn!(
                     target: "scenescript",
                     "script '{slot_key}' set_slot_value threw {HANDLER_ERROR_STRIKES} calls in a row; disabled"
@@ -5560,7 +5770,12 @@ impl SceneScriptEngine {
                 self.disable_slot(slot_key, false);
             }
         } else if started.elapsed() < INIT_BUDGET {
-            self.breaker.borrow_mut().handler_ok(slot_key);
+            // Slot-value writes are their own path (round-20 slice-79 #1):
+            // a succeeding write forgives only slot-write strikes, never
+            // sync-field (or any other path's) strikes.
+            self.breaker
+                .borrow_mut()
+                .handler_ok_on(HandlerPath::SlotWrite, slot_key);
         }
         res
     }
@@ -5586,7 +5801,11 @@ impl SceneScriptEngine {
                 // Hang/overrun while touching this slot's properties: strike it via
                 // the generic overrun breaker (curSlot/lastSlot attribute here).
                 self.record_overrun();
-            } else if self.breaker.borrow_mut().handler_failed(slot_key) {
+            } else if self
+                .breaker
+                .borrow_mut()
+                .handler_failed_on(HandlerPath::PropsWrite, slot_key)
+            {
                 tracing::warn!(
                     target: "scenescript",
                     "script '{slot_key}' update_script_properties threw {HANDLER_ERROR_STRIKES} calls in a row; disabled"
@@ -5594,7 +5813,9 @@ impl SceneScriptEngine {
                 self.disable_slot(slot_key, false);
             }
         } else if started.elapsed() < INIT_BUDGET {
-            self.breaker.borrow_mut().handler_ok(slot_key);
+            self.breaker
+                .borrow_mut()
+                .handler_ok_on(HandlerPath::PropsWrite, slot_key);
         }
         res
     }
@@ -5611,7 +5832,7 @@ impl SceneScriptEngine {
         let res = self.guarded(INIT_BUDGET, |ctx| {
             // Input owner snapshot BEFORE the call (the JS helper reads
             // the same last-running slot at entry): a successful write
-            // forgives exactly this slot's consecutive handler strikes.
+            // forgives exactly this slot's consecutive input-path strikes.
             let owner: Option<String> = host_fn(ctx, "__getLastSlot")
                 .ok()
                 .and_then(|f| f.call::<_, Option<String>>((token.clone(),)).ok())
@@ -5629,7 +5850,9 @@ impl SceneScriptEngine {
         });
         if let Ok(Some(slot)) = &res {
             if started.elapsed() < INIT_BUDGET {
-                self.breaker.borrow_mut().handler_ok(slot);
+                self.breaker
+                    .borrow_mut()
+                    .handler_ok_on(HandlerPath::InputWrite, slot);
             }
         }
         if res.is_err() {
@@ -5639,7 +5862,11 @@ impl SceneScriptEngine {
             if started.elapsed() >= INIT_BUDGET {
                 self.record_overrun();
             } else if let Some(slot) = self.blamed_slot() {
-                if self.breaker.borrow_mut().handler_failed(&slot) {
+                if self
+                    .breaker
+                    .borrow_mut()
+                    .handler_failed_on(HandlerPath::InputWrite, &slot)
+                {
                     tracing::warn!(
                         target: "scenescript",
                         "script '{slot}' set_input_state threw {HANDLER_ERROR_STRIKES} calls in a row; disabled"
@@ -5682,7 +5909,11 @@ impl SceneScriptEngine {
                 if started.elapsed() >= INIT_BUDGET {
                     self.record_overrun();
                 } else if let Some(slot) = self.blamed_slot() {
-                    if self.breaker.borrow_mut().handler_failed(&slot) {
+                    if self
+                        .breaker
+                        .borrow_mut()
+                        .handler_failed_on(HandlerPath::Probe, &slot)
+                    {
                         tracing::warn!(
                             target: "scenescript",
                             "script '{slot}' cursor-handler probe threw {HANDLER_ERROR_STRIKES} calls in a row; disabled"
@@ -8844,6 +9075,63 @@ export function update(v) { return v; }",
     }
 
     #[test]
+    fn handler_strikes_are_path_scoped() {
+        // Round-20 slice-79 #1 (unit): a success clears only its own
+        // path's consecutive strikes for that slot — read-back/slot-write
+        // successes never forgive sync strikes, sync successes never
+        // forgive read strikes, and the legacy handler-call path clears
+        // only itself. The same path's success still resets (round-19 #3
+        // semantics, per path).
+        let mut b = Breaker::default();
+        for _ in 0..HANDLER_ERROR_STRIKES - 1 {
+            assert!(!b.handler_failed_on(HandlerPath::Sync, "s"));
+        }
+        b.handler_ok_on(HandlerPath::Read, "s");
+        b.handler_ok_on(HandlerPath::SlotWrite, "s");
+        b.handler_ok("s");
+        assert!(
+            b.handler_failed_on(HandlerPath::Sync, "s"),
+            "10th consecutive sync failure trips despite other paths' successes"
+        );
+        let mut b = Breaker::default();
+        for _ in 0..HANDLER_ERROR_STRIKES - 1 {
+            assert!(!b.handler_failed_on(HandlerPath::Read, "s"));
+        }
+        b.handler_ok_on(HandlerPath::Sync, "s");
+        assert!(
+            b.handler_failed_on(HandlerPath::Read, "s"),
+            "read strikes persist across a sync success"
+        );
+        let mut b = Breaker::default();
+        for path in [
+            HandlerPath::HandlerCall,
+            HandlerPath::Read,
+            HandlerPath::Sync,
+            HandlerPath::SlotWrite,
+            HandlerPath::PropsWrite,
+            HandlerPath::InputWrite,
+            HandlerPath::Hierarchy,
+            HandlerPath::Probe,
+        ] {
+            for _ in 0..HANDLER_ERROR_STRIKES - 1 {
+                assert!(!b.handler_failed_on(path, "s"), "{path:?}");
+            }
+            b.handler_ok_on(path, "s");
+            assert!(
+                !b.handler_failed_on(path, "s"),
+                "{path:?} success resets its own consecutive count"
+            );
+        }
+        // Re-registration clears every path's counter for the slot.
+        let mut b = Breaker::default();
+        for _ in 0..HANDLER_ERROR_STRIKES - 1 {
+            assert!(!b.handler_failed_on(HandlerPath::Sync, "s"));
+        }
+        b.clear_slot_strikes("s");
+        assert!(!b.handler_failed_on(HandlerPath::Sync, "s"));
+    }
+
+    #[test]
     fn handler_success_via_apply_clears_consecutive_strikes() {
         // Round-19 #3 (integration): 9 throwing applies, 1 clean apply,
         // then 9 more throws must not disable; the 10th consecutive does.
@@ -9070,5 +9358,178 @@ export function update(v) { return v; }",
             .step_frame(0.016, 0.1, [99.0, 88.0, 0.0], &Z64, &Z64)
             .unwrap();
         assert_eq!(second["t"], "99,88");
+    }
+
+    #[test]
+    fn sync_strikes_survive_clean_readback_and_slot_value_writes() {
+        // Round-20 slice-79 #1: a self-freezing slot's `__sync` setField
+        // failures strike its sync path every frame. The host read-back
+        // (`layer_state`, frozen but readable) and a succeeding
+        // slot-value write are DIFFERENT paths: neither may clear the
+        // sync strikes, or the wedger is never disabled and `push_layers`
+        // bails identically every frame.
+        let e = engine();
+        e.register_layer("self", [0.0; 3], [1.0; 3], [0.0; 3], 1.0, true)
+            .unwrap();
+        e.register_property_script(
+            "self/text",
+            "self",
+            r#"let done = false;
+               export function update(v) {
+                 if (!done) { done = true; Object.freeze(thisLayer); }
+                 return v;
+               }"#,
+            "0",
+        )
+        .unwrap();
+        step(&e); // slot freezes its own layer
+        let state = LayerState {
+            name: "self".into(),
+            ..Default::default()
+        };
+        for _ in 0..HANDLER_ERROR_STRIKES {
+            // `__sync` catches the per-layer setField failure (Ok overall,
+            // struck owner inside), the read-back succeeds, and the
+            // slot-value write succeeds.
+            e.sync_layer_states(std::slice::from_ref(&state)).unwrap();
+            // Read-back itself succeeds (frozen layer is readable; on
+            // the disabling iteration the tombstoned owner reports the
+            // layer absent instead — still an Ok read).
+            let _ = e.layer_state("self").unwrap();
+            e.set_slot_bool("self/text", true).unwrap();
+        }
+        let disabled = e.take_disabled_slots();
+        assert!(
+            disabled.iter().any(|s| s == "self/text"),
+            "sync strikes must accumulate across read/slot-write successes, got {disabled:?}"
+        );
+    }
+
+    #[test]
+    fn rotating_layer_name_neither_resends_nor_leaks_snapshots() {
+        // Round-20 slice-79 #2: snapshots are keyed by the stable layer
+        // identity (the registry key), not by the script-overridable
+        // `thisLayer.name`. Rotating the name every frame with otherwise
+        // unchanged state must not re-send the layer (nor accumulate one
+        // snapshot entry per fresh name).
+        let e = engine();
+        e.register_layer("L", [0.0; 3], [1.0; 3], [0.0; 3], 1.0, true)
+            .unwrap();
+        e.register_property_script(
+            "s",
+            "L",
+            r#"let n = 0;
+               export function update(v) {
+                 thisLayer.name = 'rot' + (n++) + 'x'.repeat(2000);
+                 return v;
+               }"#,
+            "0",
+        )
+        .unwrap();
+        let first = e.step_frame_diff(&frame(&Z64, &Z64, 0.0)).unwrap();
+        assert_eq!(first.layers.len(), 1, "first collect reports the layer");
+        for i in 1..5 {
+            let out = e
+                .step_frame_diff(&frame(&Z64, &Z64, 0.1 * i as f32))
+                .unwrap();
+            assert!(
+                out.layers.is_empty(),
+                "rename-only frame {i} must not resend the layer: {:?}",
+                out.layers.iter().map(|l| &l.name).collect::<Vec<_>>()
+            );
+            assert!(e.changed_layers().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn ownerless_completed_collect_leaves_no_current_slot_for_the_drain() {
+        // Round-20 slice-79 #3: an ownerless layer that completes the
+        // collect must leave NO slot current when `__step` returns, so
+        // the guarded drain attributes unstamped await-resume work (here
+        // a timer creation) to nobody — never to the last-running slot.
+        let e = engine();
+        e.register_layer("readerL", [0.0; 3], [1.0; 3], [0.0; 3], 1.0, true)
+            .unwrap();
+        e.register_layer("orphan", [0.0; 3], [1.0; 3], [0.0; 3], 1.0, true)
+            .unwrap();
+        e.register_property_script(
+            "reader",
+            "readerL",
+            "export function update(v) { return shared.hit ? 'hit' : 'unset'; }",
+            "0",
+        )
+        .unwrap();
+        e.register_property_script(
+            "async",
+            "L",
+            "export async function update(v) { await Promise.resolve(); \
+             engine.setTimeout(() => { shared.hit = true; }, 0); return v; }",
+            "0",
+        )
+        .unwrap();
+        for _ in 0..3 {
+            step(&e);
+        }
+        assert_eq!(
+            step(&e)["reader"],
+            "unset",
+            "unstamped await-resume timer must be dropped, not stamped on the last-running slot"
+        );
+        assert!(
+            e.take_disabled_slots().is_empty(),
+            "no slot may be struck for the neutral drained timer"
+        );
+    }
+
+    #[test]
+    fn ghost_fingerprint_detects_integer_key_swap() {
+        // Round-20 slice-79 #4: deleting a middle ghost and planting an
+        // integer-named ghost in the same run keeps count+first+last
+        // identical (integer keys sort first). The fingerprint must
+        // still change so the new ghost's creator is recorded (and the
+        // deleted ghost's stale record pruned): the persistent integer
+        // ghost then strikes its planter every collect until disabled.
+        let e = engine();
+        e.register_property_script(
+            "planter",
+            "L",
+            r#"let n = 0;
+               export function update(v) {
+                 n++;
+                 if (n === 1) {
+                   __layers['0'] = {}; __layers['mid'] = {}; __layers['zz'] = {};
+                 } else if (n === 2) {
+                   __layers['0'] = {};
+                   Object.defineProperty(__layers, '1', {
+                     value: {}, enumerable: true, configurable: false, writable: true,
+                   });
+                   __layers['zz'] = {};
+                 } else {
+                   __layers['0'] = {}; __layers['zz'] = {};
+                 }
+                 return v;
+               }"#,
+            "0",
+        )
+        .unwrap();
+        e.register_property_script(
+            "innocent",
+            "L",
+            "export function update(v) { return 'ok'; }",
+            "0",
+        )
+        .unwrap();
+        for _ in 0..35 {
+            assert_eq!(step(&e)["innocent"], "ok");
+        }
+        let disabled = e.take_disabled_slots();
+        assert!(
+            disabled.iter().any(|s| s == "planter"),
+            "integer-ghost creator must be recorded and struck until disabled, got {disabled:?}"
+        );
+        assert!(
+            !disabled.iter().any(|s| s == "innocent"),
+            "innocent must not absorb ghost strikes, got {disabled:?}"
+        );
     }
 }

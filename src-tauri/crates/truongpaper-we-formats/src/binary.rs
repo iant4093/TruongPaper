@@ -2017,16 +2017,328 @@ fn embedded_iccp_profile_len(chunk_data: &[u8]) -> Option<u64> {
     }
 }
 
-/// Extra retained bytes an embedded PNG/JPEG holds beyond its native +
+/// Retained i16 coefficient-block bytes for a progressive (SOF2) JPEG
+/// frame — the same derivation as photo-api's `progressive_coeff_bytes`:
+/// per component `ceil(comp_w/8) * ceil(comp_h/8)` DCT blocks at 128
+/// B/block, component dims scaled by the SOF2 sampling factors (~3 B/px
+/// at 4:2:0, ~6 B/px at 4:4:4). A zero sampling nibble is malformed:
+/// fail closed at the cap.
+fn embedded_progressive_coeff_bytes(w: u32, h: u32, sampling: &[(u32, u32)]) -> u64 {
+    const CAP: u64 = 512 * 1024 * 1024;
+    if sampling.is_empty() {
+        return 0;
+    }
+    let h_max = sampling.iter().map(|c| c.0).max().unwrap_or(0);
+    let v_max = sampling.iter().map(|c| c.1).max().unwrap_or(0);
+    if h_max == 0 || v_max == 0 {
+        return CAP;
+    }
+    let mut total = 0u64;
+    for &(hs, vs) in sampling {
+        if hs == 0 || vs == 0 {
+            return CAP;
+        }
+        let comp_w = (u64::from(w) * u64::from(hs)).div_ceil(u64::from(h_max));
+        let comp_h = (u64::from(h) * u64::from(vs)).div_ceil(u64::from(v_max));
+        let blocks = comp_w.div_ceil(8).saturating_mul(comp_h.div_ceil(8));
+        total = total.saturating_add(blocks.saturating_mul(128));
+        if total >= CAP {
+            return CAP;
+        }
+    }
+    total
+}
+
+/// Retained bytes for an embedded JPEG beyond its native + RGBA buffers,
+/// mirroring photo-api's prescan: the whole-input copy (`read_to_end`
+/// at decoder construction, retained for the decode), the APP segment
+/// copies zune-jpeg makes during header decode and retains in its info
+/// struct through `decode_into` (APP1 Exif/XMP/Extended-XMP — the
+/// extended form is copied twice, segment + reassembled Vec — APP2
+/// ICC/gain-map/MPF, APP13 IPTC), and for a progressive (SOF2) frame
+/// the retained i16 coefficient blocks. The segment walk is bounded
+/// (256 segments, like photo-api); not reaching SOS/EOI fails closed
+/// at the cap (uncounted APP segments might still be copied).
+fn embedded_jpeg_retained_bound(raw: &[u8]) -> u64 {
+    const CAP: u64 = 512 * 1024 * 1024;
+    const SOF_MARKERS: [u8; 13] = [
+        0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF,
+    ];
+    const XMP_PREFIX: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
+    const EXT_XMP_PREFIX: &[u8] = b"http://ns.adobe.com/xmp/extension/\0";
+    const HDR_META_PREFIX: &[u8] = b"urn:iso:std:iso:ts:21496:-1\0";
+    const IPTC_PREFIX: &[u8] = b"Photoshop 3.0\0";
+    let mut header_metadata: u64 = 0;
+    let mut coeff_bytes: u64 = 0;
+    let mut sof_seen = false;
+    let mut finished = false;
+    let mut pos = 2usize; // past SOI
+    for _ in 0..256 {
+        // Marker: skip any 0xFF padding (bounded), then the marker byte.
+        let marker: u8 = {
+            let mut padding = 0usize;
+            loop {
+                let Some(&b) = raw.get(pos) else {
+                    return CAP;
+                };
+                pos += 1;
+                if b == 0xFF {
+                    padding += 1;
+                    if padding > 1024 {
+                        return CAP;
+                    }
+                    continue;
+                }
+                break b;
+            }
+        };
+        match marker {
+            0xD8 => continue,
+            0xD9 | 0xDA => {
+                finished = true;
+                break;
+            }
+            0x01 | 0xD0..=0xD7 => continue,
+            _ => {}
+        }
+        let Some(len_bytes) = raw.get(pos..pos + 2) else {
+            return CAP;
+        };
+        let seg_len = u64::from(u16::from_be_bytes([len_bytes[0], len_bytes[1]]));
+        if seg_len < 2 {
+            return CAP;
+        }
+        pos += 2;
+        let payload_len = (seg_len - 2) as usize;
+        let payload_start = pos;
+        let payload_end = payload_start.saturating_add(payload_len);
+        let peek = |n: usize| -> &[u8] {
+            let end = payload_start
+                .saturating_add(n)
+                .min(payload_end)
+                .min(raw.len());
+            &raw[payload_start..end]
+        };
+        match marker {
+            0xE1 => {
+                let copy = if peek(6).starts_with(b"Exif\0\0") {
+                    (payload_len as u64).saturating_sub(6)
+                } else if peek(EXT_XMP_PREFIX.len()).starts_with(EXT_XMP_PREFIX) {
+                    (payload_len as u64).saturating_sub(EXT_XMP_PREFIX.len() as u64)
+                } else if peek(XMP_PREFIX.len()).starts_with(XMP_PREFIX) {
+                    (payload_len as u64).saturating_sub(XMP_PREFIX.len() as u64)
+                } else {
+                    0
+                };
+                header_metadata = header_metadata.saturating_add(copy);
+                if peek(EXT_XMP_PREFIX.len()).starts_with(EXT_XMP_PREFIX) {
+                    // Reassembled Extended-XMP Vec: a second retained copy.
+                    header_metadata = header_metadata.saturating_add(
+                        (payload_len as u64).saturating_sub(EXT_XMP_PREFIX.len() as u64),
+                    );
+                }
+            }
+            0xE2 => {
+                let extra = if peek(14).starts_with(b"ICC_PROFILE\0") {
+                    (payload_len as u64).saturating_sub(14)
+                } else if peek(HDR_META_PREFIX.len()).starts_with(HDR_META_PREFIX) {
+                    (payload_len as u64).saturating_sub(HDR_META_PREFIX.len() as u64)
+                } else if peek(4).starts_with(b"MPF\0") {
+                    (payload_len as u64).saturating_sub(4)
+                } else {
+                    0
+                };
+                header_metadata = header_metadata.saturating_add(extra);
+            }
+            0xED => {
+                if peek(IPTC_PREFIX.len()).starts_with(IPTC_PREFIX) {
+                    header_metadata = header_metadata.saturating_add(
+                        (payload_len as u64).saturating_sub(IPTC_PREFIX.len() as u64),
+                    );
+                }
+            }
+            _ => {}
+        }
+        if SOF_MARKERS.contains(&marker) && !sof_seen {
+            sof_seen = true;
+            if payload_len >= 6 {
+                if let Some(sof) = raw.get(payload_start..payload_start + 6) {
+                    let height = u32::from(u16::from_be_bytes([sof[1], sof[2]]));
+                    let width = u32::from(u16::from_be_bytes([sof[3], sof[4]]));
+                    if marker == 0xC2 {
+                        let num_components = sof[5] as usize;
+                        let want = (num_components * 3).min(payload_len.saturating_sub(6));
+                        if let Some(comps) = raw.get(payload_start + 6..payload_start + 6 + want) {
+                            let sampling: Vec<(u32, u32)> = comps
+                                .chunks_exact(3)
+                                .map(|c| (u32::from(c[1] >> 4), u32::from(c[1] & 0x0F)))
+                                .collect();
+                            coeff_bytes =
+                                embedded_progressive_coeff_bytes(width, height, &sampling);
+                        }
+                    }
+                }
+            }
+        }
+        if payload_end > raw.len() {
+            return CAP;
+        }
+        pos = payload_end;
+    }
+    if !finished {
+        return CAP;
+    }
+    (raw.len() as u64)
+        .saturating_add(header_metadata)
+        .saturating_add(coeff_bytes)
+        .min(CAP)
+}
+
+/// Retained bytes for an embedded GIF beyond its native + RGBA buffers,
+/// mirroring photo-api's GIF prescan: for the first frame, the image
+/// crate's temporary subframe buffer (4 B/px) when the frame cannot be
+/// written directly into the canvas, plus the gif crate
+/// `PixelConverter`'s indexed staging (whole frame at 1 B/px for a
+/// non-interlaced frame — direct-write frames included — one row for
+/// an interlaced frame); plus the XMP/ICC application-extension Vecs
+/// accumulated at `read_info` and retained through the decode (each
+/// capped at the gif crate's 50,000,000-byte per-Vec limit).
+fn embedded_gif_retained_bound(raw: &[u8]) -> u64 {
+    const CAP: u64 = 512 * 1024 * 1024;
+    const GIF_VEC_CAP: u64 = 50_000_000;
+    const XMP_APP_ID: &[u8] = b"XMP DataXMP";
+    const ICC_APP_ID: &[u8] = b"ICCRGBG1012";
+    let Some(lsd) = raw.get(6..11) else {
+        return 0;
+    };
+    let canvas_w = u64::from(u16::from_le_bytes([lsd[0], lsd[1]]));
+    let canvas_h = u64::from(u16::from_le_bytes([lsd[2], lsd[3]]));
+    let mut rel = 13usize;
+    if lsd[4] & 0x80 != 0 {
+        rel = rel.saturating_add(3 * (1usize << ((lsd[4] & 0x07) + 1)));
+    }
+    let mut xmp_peak = 0u64;
+    let mut icc_peak = 0u64;
+    let extension_total = |xmp_peak: u64, icc_peak: u64| -> u64 {
+        xmp_peak
+            .min(GIF_VEC_CAP)
+            .saturating_add(icc_peak.min(GIF_VEC_CAP))
+    };
+    let mut budget = 1usize << 20;
+    loop {
+        if budget == 0 {
+            return CAP;
+        }
+        budget -= 1;
+        let Some(&sep) = raw.get(rel) else {
+            return extension_total(xmp_peak, icc_peak).min(CAP);
+        };
+        rel += 1;
+        match sep {
+            0x3B => return extension_total(xmp_peak, icc_peak).min(CAP),
+            0x21 => {
+                let Some(&label) = raw.get(rel) else {
+                    return extension_total(xmp_peak, icc_peak).min(CAP);
+                };
+                rel += 1;
+                let is_app = label == 0xFF;
+                #[derive(Clone, Copy, PartialEq)]
+                enum AppKind {
+                    Xmp,
+                    Icc,
+                }
+                let mut app_kind: Option<AppKind> = None;
+                let mut xmp_cur = 0u64;
+                let mut icc_cur = 0u64;
+                let mut first_sub_block = true;
+                loop {
+                    if budget == 0 {
+                        return CAP;
+                    }
+                    budget -= 1;
+                    let Some(&sz) = raw.get(rel) else {
+                        return extension_total(xmp_peak, icc_peak).min(CAP);
+                    };
+                    rel += 1;
+                    if sz == 0 {
+                        break;
+                    }
+                    if is_app && first_sub_block {
+                        first_sub_block = false;
+                        if sz == 11 {
+                            if let Some(ident) = raw.get(rel..rel + 11) {
+                                if ident == XMP_APP_ID {
+                                    app_kind = Some(AppKind::Xmp);
+                                    xmp_cur = 0;
+                                } else if ident == ICC_APP_ID {
+                                    app_kind = Some(AppKind::Icc);
+                                    icc_cur = 0;
+                                }
+                            }
+                        }
+                    } else if let Some(kind) = app_kind {
+                        match kind {
+                            AppKind::Xmp => {
+                                xmp_cur = xmp_cur
+                                    .saturating_add(1)
+                                    .saturating_add(u64::from(sz))
+                                    .min(GIF_VEC_CAP);
+                                xmp_peak = xmp_peak.max(xmp_cur);
+                            }
+                            AppKind::Icc => {
+                                icc_cur = icc_cur.saturating_add(u64::from(sz)).min(GIF_VEC_CAP);
+                                icc_peak = icc_peak.max(icc_cur);
+                            }
+                        }
+                    }
+                    rel = rel.saturating_add(usize::from(sz));
+                }
+            }
+            0x2C => {
+                let Some(desc) = raw.get(rel..rel + 9) else {
+                    return extension_total(xmp_peak, icc_peak).min(CAP);
+                };
+                let left = u64::from(u16::from_le_bytes([desc[0], desc[1]]));
+                let top = u64::from(u16::from_le_bytes([desc[2], desc[3]]));
+                let w = u64::from(u16::from_le_bytes([desc[4], desc[5]]));
+                let h = u64::from(u16::from_le_bytes([desc[6], desc[7]]));
+                let interlaced = desc[8] & 0x40 != 0;
+                let direct = left == 0 && w == canvas_w && top.saturating_add(h) <= canvas_h;
+                let frame_px = w.saturating_mul(h);
+                let indexed = if interlaced { w } else { frame_px };
+                let subframe = if direct {
+                    indexed
+                } else {
+                    frame_px.saturating_mul(4).saturating_add(indexed)
+                };
+                return subframe
+                    .saturating_add(extension_total(xmp_peak, icc_peak))
+                    .min(CAP);
+            }
+            _ => return extension_total(xmp_peak, icc_peak).min(CAP),
+        }
+    }
+}
+
+/// Extra retained bytes an embedded PNG/JPEG/GIF holds beyond its native +
 /// RGBA buffers, mirroring photo-api's decoder prescan (same 512 MiB
-/// ceiling): a JPEG's whole-input copy (`read_to_end` at decoder
-/// construction, retained for the decode), and a PNG's PRE-IDAT ancillary
-/// retention (`iCCP` at decompressed profile size, `zTXt`/`iTXt` at
-/// compressed length, `tEXt`/`eXIf` at 2x). `0` for other formats.
+/// ceiling): a JPEG's whole-input copy plus APP metadata copies and
+/// progressive coefficients (see `embedded_jpeg_retained_bound`), a
+/// GIF's subframe/converter staging plus XMP/ICC extension Vecs (see
+/// `embedded_gif_retained_bound`), and a PNG's PRE-IDAT ancillary
+/// retention measured like photo-api: `iCCP` at compressed +
+/// decompressed profile size (the compressed chunk buffer coexists
+/// with the retained profile), `zTXt`/`iTXt` at 2x compressed length
+/// (raw chunk buffer + retained compressed copy), `tEXt` at 3x
+/// (raw bytes + retained text, up to 2 B/byte), `eXIf` at 2x (raw
+/// bytes + cloned retained copy). `0` for other formats.
 fn embedded_retained_bound(raw: &[u8]) -> u64 {
     const CAP: u64 = 512 * 1024 * 1024;
     if raw.starts_with(b"\xFF\xD8") {
-        return raw.len() as u64;
+        return embedded_jpeg_retained_bound(raw);
+    }
+    if raw.starts_with(b"GIF87a") || raw.starts_with(b"GIF89a") {
+        return embedded_gif_retained_bound(raw);
     }
     if !raw.starts_with(b"\x89PNG\r\n\x1a\n") {
         return 0;
@@ -2042,10 +2354,18 @@ fn embedded_retained_bound(raw: &[u8]) -> u64 {
         let data_start = rel + 8;
         let data_end = data_start.saturating_add(chunk_len as usize).min(raw.len());
         let extra = match ty {
-            b"iCCP" => embedded_iccp_profile_len(&raw[data_start..data_end])
-                .unwrap_or_else(|| u64::from(chunk_len)),
-            b"zTXt" | b"iTXt" => u64::from(chunk_len),
-            b"tEXt" | b"eXIf" => u64::from(chunk_len).saturating_mul(2),
+            // Compressed chunk buffer + decompressed retained profile
+            // coexist through the decode; a malformed profile charges
+            // only the compressed buffer (no profile is retained then).
+            b"iCCP" => u64::from(chunk_len)
+                .saturating_add(embedded_iccp_profile_len(&raw[data_start..data_end]).unwrap_or(0)),
+            // Raw chunk buffer + retained compressed copy (capacity
+            // retained through the decode): 2x compressed length.
+            b"zTXt" | b"iTXt" => u64::from(chunk_len).saturating_mul(2),
+            // Raw bytes + retained text (up to 2 B/byte as UTF-8): 3x.
+            b"tEXt" => u64::from(chunk_len).saturating_mul(3),
+            // Raw bytes + cloned retained buffer: 2x.
+            b"eXIf" => u64::from(chunk_len).saturating_mul(2),
             _ => 0,
         };
         bound = bound.saturating_add(extra);
@@ -3129,11 +3449,62 @@ mod tests {
 
     #[test]
     fn embedded_retained_bound_covers_jpeg_copy_and_png_iccp() {
-        // JPEG: whole-input copy.
-        let mut jpeg = vec![0xFF, 0xD8];
-        jpeg.resize(4096, 0);
+        fn seg(out: &mut Vec<u8>, marker: u8, payload: &[u8]) {
+            out.extend_from_slice(&[0xFF, marker]);
+            out.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+            out.extend_from_slice(payload);
+        }
+        // JPEG: whole-input copy (SOS-terminated 4096-byte input).
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0];
+        jpeg.extend_from_slice(&4090u16.to_be_bytes());
+        jpeg.resize(jpeg.len() + 4088, 0);
+        jpeg.extend_from_slice(&[0xFF, 0xDA]);
+        assert_eq!(jpeg.len(), 4096);
         assert_eq!(embedded_retained_bound(&jpeg), 4096);
-        // PNG: iCCP at decompressed size + zTXt compressed, pre-IDAT only.
+        // Progressive JPEG: input copy + APP13 IPTC copy + SOF2
+        // coefficient blocks (800x800 4:2:0 -> 15000 blocks * 128 B).
+        let mut prog = vec![0xFF, 0xD8];
+        let mut app13 = b"Photoshop 3.0\0".to_vec();
+        app13.extend_from_slice(&vec![b'z'; 500]);
+        seg(&mut prog, 0xED, &app13);
+        seg(
+            &mut prog,
+            0xC2,
+            &[
+                8u8, 0x03, 0x20, 0x03, 0x20, 3, 1, 0x22, 0, 2, 0x11, 0, 3, 0x11, 0,
+            ],
+        );
+        prog.extend_from_slice(&[0xFF, 0xDA]);
+        assert_eq!(
+            embedded_retained_bound(&prog),
+            prog.len() as u64 + 500 + 15_000 * 128
+        );
+        // GIF: direct non-interlaced frame charges whole-frame indexed
+        // staging (1 B/px) plus XMP (11+21) and ICC (30) extension bytes.
+        let mut gif = b"GIF89a".to_vec();
+        gif.extend_from_slice(&100u16.to_le_bytes());
+        gif.extend_from_slice(&100u16.to_le_bytes());
+        gif.extend_from_slice(&[0, 0, 0]);
+        gif.extend_from_slice(&[0x21, 0xFF, 11]);
+        gif.extend_from_slice(b"XMP DataXMP");
+        gif.extend_from_slice(&[10]);
+        gif.extend_from_slice(&[b'x'; 10]);
+        gif.extend_from_slice(&[20]);
+        gif.extend_from_slice(&[b'x'; 20]);
+        gif.push(0);
+        gif.extend_from_slice(&[0x21, 0xFF, 11]);
+        gif.extend_from_slice(b"ICCRGBG1012");
+        gif.extend_from_slice(&[30]);
+        gif.extend_from_slice(&[b'y'; 30]);
+        gif.push(0);
+        gif.push(0x2C);
+        gif.extend_from_slice(&0u16.to_le_bytes());
+        gif.extend_from_slice(&0u16.to_le_bytes());
+        gif.extend_from_slice(&100u16.to_le_bytes());
+        gif.extend_from_slice(&100u16.to_le_bytes());
+        gif.push(0);
+        assert_eq!(embedded_retained_bound(&gif), 100 * 100 + 32 + 30);
+        // PNG: iCCP at compressed + decompressed, zTXt at 2x, pre-IDAT only.
         fn chunk(out: &mut Vec<u8>, ty: &[u8; 4], data: &[u8]) {
             out.extend_from_slice(&(data.len() as u32).to_be_bytes());
             out.extend_from_slice(ty);
@@ -3153,7 +3524,11 @@ mod tests {
         chunk(&mut png, b"zTXt", &vec![b'z'; 1234]);
         chunk(&mut png, b"IDAT", &[]);
         chunk(&mut png, b"tEXt", &vec![b't'; 9999]); // post-IDAT: not counted
-        assert_eq!(embedded_retained_bound(&png), 50_000 + 1234);
+        assert_eq!(
+            embedded_retained_bound(&png),
+            iccp.len() as u64 + 50_000 + 1234 * 2,
+            "iCCP compressed+decompressed, zTXt doubled, post-IDAT ignored"
+        );
         // Other formats charge nothing here.
         assert_eq!(embedded_retained_bound(b"RIFF....WEBP"), 0);
     }

@@ -170,8 +170,70 @@ pub fn mark_core_assets_bootstrapped(dir: &Path) -> std::io::Result<()> {
     std::fs::write(dir.join(CORE_ASSETS_COMPLETE_MARKER), b"complete")
 }
 
-/// Whether `sub` contains at least one regular file with a nonzero length
-/// anywhere beneath it (bounded walk; symlinks are not followed).
+/// Whether `path` (a regular file of length `len`) holds any nonzero byte.
+///
+/// DepotDownloader pre-allocates each file at its full length before the
+/// chunks land, so an interrupted bootstrap leaves nonzero-length files
+/// that are entirely zero-filled placeholders — length alone cannot tell
+/// them from real downloads. Sample the head (up to 1 MiB) and, for
+/// larger files, the tail: a real asset virtually always has a nonzero
+/// byte in those samples, while a never-written placeholder is all zero
+/// throughout. A file whose samples are all zero does not count (the
+/// bootstrap is retried, which is safe/idempotent); files with no read
+/// errors and any nonzero sampled byte count.
+fn file_has_nonzero_byte(path: &Path, len: u64) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    const HEAD_SAMPLE: u64 = 1024 * 1024;
+    const TAIL_SAMPLE: u64 = 64 * 1024;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let head = len.min(HEAD_SAMPLE);
+    let mut buf = vec![0u8; head.min(64 * 1024) as usize];
+    let mut remaining = head;
+    while remaining > 0 {
+        let want = remaining.min(buf.len() as u64) as usize;
+        match file.read(&mut buf[..want]) {
+            Ok(0) => break,
+            Ok(n) => {
+                if buf[..n].iter().any(|&b| b != 0) {
+                    return true;
+                }
+                remaining -= n as u64;
+            }
+            Err(_) => return false,
+        }
+    }
+    if len <= HEAD_SAMPLE {
+        return false;
+    }
+    // Larger file: also sample the tail before calling it a placeholder
+    // (a long leading zero run in a real file still has real data later).
+    let tail_start = len.saturating_sub(TAIL_SAMPLE);
+    if file.seek(SeekFrom::Start(tail_start)).is_err() {
+        return false;
+    }
+    let mut remaining = len - tail_start;
+    while remaining > 0 {
+        let want = remaining.min(buf.len() as u64) as usize;
+        match file.read(&mut buf[..want]) {
+            Ok(0) => break,
+            Ok(n) => {
+                if buf[..n].iter().any(|&b| b != 0) {
+                    return true;
+                }
+                remaining -= n as u64;
+            }
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+/// Whether `sub` contains at least one regular file with real (nonzero)
+/// content anywhere beneath it (bounded walk; symlinks are not followed).
+/// Zero-filled pre-allocated placeholders do not count (see
+/// [`file_has_nonzero_byte`]).
 fn has_nonempty_regular_file(sub: &Path) -> bool {
     // Bounded so a huge or self-referential tree cannot spin the check:
     // past the budget, whatever was (or was not) found decides.
@@ -192,7 +254,10 @@ fn has_nonempty_regular_file(sub: &Path) -> bool {
             };
             if meta.is_dir() && !entry.file_type().is_ok_and(|t| t.is_symlink()) {
                 stack.push(entry.path());
-            } else if meta.is_file() && meta.len() > 0 {
+            } else if meta.is_file()
+                && meta.len() > 0
+                && file_has_nonzero_byte(&entry.path(), meta.len())
+            {
                 return true;
             }
         }
@@ -202,11 +267,13 @@ fn has_nonempty_regular_file(sub: &Path) -> bool {
 
 /// True when a previous bootstrap COMPLETED: either the completion marker
 /// written after a successful run is present, or every expected `assets/`
-/// subdirectory holds at least one nonempty regular file. Directory
-/// existence alone is not enough — DepotDownloader pre-creates the filtered
-/// directories before downloading file chunks, so an interrupted bootstrap
-/// would otherwise leave empty dirs that look like a finished sentinel and
-/// the missing assets would never be retried.
+/// subdirectory holds at least one regular file with real content.
+/// Directory existence alone is not enough — DepotDownloader pre-creates the
+/// filtered directories before downloading file chunks, and pre-allocates
+/// each file at full length — so an interrupted bootstrap would otherwise
+/// leave empty dirs / zero-filled files that look like a finished sentinel
+/// and the missing assets would never be retried. All-zero files are
+/// treated as the placeholders they are (see [`file_has_nonzero_byte`]).
 pub fn core_assets_bootstrapped(dir: &Path) -> bool {
     if dir.join(CORE_ASSETS_COMPLETE_MARKER).is_file() {
         return true;
@@ -336,7 +403,18 @@ mod tests {
         // A zero-length file is a truncated download, not completion.
         std::fs::write(dir.join("assets/shaders/empty.frag"), b"").unwrap();
         assert!(!core_assets_bootstrapped(&dir));
-        // One nonempty file in every expected subdirectory counts.
+        // Zero-FILLED full-length files (DepotDownloader pre-allocates at
+        // final size before chunks land) are placeholders too: one in
+        // every subdirectory must still not count as bootstrapped.
+        for sub in ["shaders", "materials", "effects", "models"] {
+            std::fs::write(
+                dir.join(format!("assets/{sub}/placeholder.bin")),
+                vec![0u8; 4096],
+            )
+            .unwrap();
+        }
+        assert!(!core_assets_bootstrapped(&dir));
+        // One file with real content in every expected subdirectory counts.
         for sub in ["shaders", "materials", "effects", "models"] {
             std::fs::write(dir.join(format!("assets/{sub}/sample.bin")), b"x").unwrap();
         }

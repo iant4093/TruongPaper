@@ -676,7 +676,7 @@ fn active_camera_inner(
                 .fov
                 .as_ref()
                 .and_then(|f| fov_value(f, props))
-                .filter(|f| *f > 1.0 && *f < 179.0),
+                .filter(|f| *f > 0.0 && *f < 180.0),
             view_matrix,
         })
     })

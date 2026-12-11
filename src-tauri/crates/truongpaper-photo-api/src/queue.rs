@@ -883,12 +883,16 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
                 });
             }
             let requeued = reset_history(db, filter, currently_displayed_ids)?;
-            // Empty/all-excluded deck (`eligible == 0`) with nothing
-            // requeued by the reset: there is nothing to show, and mapping
-            // this to `FilterExhaustedAndReset { 0 }` would skip the quiet
-            // period — the caller would sweep and re-run this reset on
-            // every rotation forever. Report the exhausted small pool.
-            if eligible == 0 && requeued == 0 {
+            // Nothing requeued by the reset: there is nothing to show, and
+            // mapping this to `FilterExhaustedAndReset { 0 }` would skip
+            // the quiet period — the caller would sweep and re-run this
+            // reset on every rotation forever. This covers the empty /
+            // all-excluded deck (`eligible == 0`) AND the case where
+            // eligible photos exist only via the `monitor_assignments`
+            // union inside the reset (history preserved for an assigned
+            // photo absent from the caller's displayed snapshot), which
+            // also requeues nothing. Report the exhausted small pool.
+            if requeued == 0 {
                 return Ok(RefillOutcome::SmallPoolFullyQueued { unused_count: 0 });
             }
             // Union, don't replace: photos rejected during this same call stay skipped.
@@ -2999,6 +3003,32 @@ mod tests {
         )
         .await
         .unwrap();
+        assert_eq!(out, RefillOutcome::SmallPoolFullyQueued { unused_count: 0 });
+    }
+
+    #[tokio::test]
+    async fn reset_requeueing_nothing_with_assignment_only_eligible_is_small_pool_not_reset() {
+        // Eligible > 0 (the deck photo counts as eligible: the caller's
+        // displayed snapshot is empty), but the history reset requeues
+        // nothing because `monitor_assignments` preserves the assigned
+        // photo's history inside the reset. That zero-requeue reset is
+        // the exhausted small pool (quiet period), not
+        // FilterExhaustedAndReset { 0 } (which would re-sweep/re-reset
+        // every rotation) — exactly like the eligible == 0 guard.
+        let dir = TempDir::new();
+        let db = new_db();
+        let (t, _) = deck_api(|_| 1);
+        let f = filter(&[]);
+        let _ = deck_refill(&t, &db, &dir.0, &f, &[]).await;
+        mark_photo_shown(&mut db.lock(), "d0").unwrap();
+        db.lock()
+            .execute(
+                "INSERT INTO monitor_assignments (monitor_id, source_json, current_photo_id, updated_at) \
+                 VALUES (?1, ?2, ?3, 0)",
+                rusqlite::params!["m1", "{}", "d0"],
+            )
+            .unwrap();
+        let out = deck_refill(&t, &db, &dir.0, &f, &[]).await;
         assert_eq!(out, RefillOutcome::SmallPoolFullyQueued { unused_count: 0 });
     }
 

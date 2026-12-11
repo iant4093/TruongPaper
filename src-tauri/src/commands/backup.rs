@@ -85,6 +85,16 @@ pub struct SavedAlbumBackup {
     pub category: Option<String>,
     #[serde(default)]
     pub cover_thumbnail_url: Option<String>,
+    /// Cover blurhash paired with `cover_thumbnail_url`. Older backups
+    /// lack it (and `added_at`); import then keeps the destination
+    /// album's blurhash / stamps import time respectively.
+    #[serde(default)]
+    pub cover_blurhash: Option<String>,
+    /// Original `saved_albums.added_at` (epoch ms), so a restore keeps
+    /// the saved album order instead of re-stamping every album with
+    /// import time (which collapsed the order to slug-alphabetical).
+    #[serde(default)]
+    pub added_at: Option<i64>,
     #[serde(default)]
     pub image_count: Option<u32>,
     #[serde(default = "default_true")]
@@ -143,6 +153,8 @@ fn album_backup(row: &SavedAlbumRow) -> SavedAlbumBackup {
         description: row.description.clone(),
         category: row.category.clone(),
         cover_thumbnail_url: row.cover_thumbnail_url.clone(),
+        cover_blurhash: row.cover_blurhash.clone(),
+        added_at: Some(row.added_at),
         image_count: row.image_count,
         is_enabled: row.is_enabled,
     }
@@ -808,6 +820,21 @@ pub fn apply_backup(
     // stored slug per album under the DB lock — O(n²) on a 10k-album
     // backup, hanging the import while blocking the DB.
     let mut pending_albums: Vec<(SavedAlbumUpsert, bool)> = Vec::new();
+    // Destination albums snapshot (canonical slug -> row): an existing
+    // album keeps its stored blurhash when the backup carries none (older
+    // backups, or a cover-less entry), instead of the upsert wiping it
+    // whenever the backup carries a cover URL. Keyed canonically so a
+    // legacy non-canonical stored slug still matches.
+    let existing_albums: std::collections::HashMap<String, SavedAlbumRow> =
+        truongpaper_core::list_saved_albums(conn)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|row| {
+                let key = truongpaper_core::parse_album_slug(&row.album_slug)
+                    .unwrap_or_else(|| row.album_slug.clone());
+                (key, row)
+            })
+            .collect();
     let mut invalid_album_slugs = 0usize;
     let mut overlong_album_entries = 0usize;
     let mut albums_truncated = false;
@@ -851,6 +878,26 @@ pub fn apply_backup(
             url.len() <= MAX_IMPORT_ALBUM_COVER_URL_BYTES
                 && truongpaper_photo_api::is_allowed_image_url(url)
         });
+        let existing_album = existing_albums.get(&slug);
+        // Blurhash pairing: the backup's own (validated, capped like the
+        // cover URL) wins; an existing destination album's blurhash is
+        // kept when the backup carries none — including when the backup
+        // carries a cover but no blurhash (older backups), which used to
+        // wipe the destination blurhash through the upsert's cover branch.
+        let cover_blurhash = album
+            .cover_blurhash
+            .clone()
+            .filter(|h| !h.is_empty() && h.len() <= MAX_IMPORT_ALBUM_COVER_URL_BYTES)
+            .or_else(|| existing_album.and_then(|row| row.cover_blurhash.clone()));
+        // `added_at`: the backup's original timestamp (positive) restores
+        // the saved order; missing/invalid stamps fall back to the
+        // existing destination row's, then import time. (The upsert's
+        // conflict path preserves a stored row's `added_at` regardless.)
+        let added_at = album
+            .added_at
+            .filter(|v| *v > 0)
+            .or_else(|| existing_album.map(|row| row.added_at))
+            .unwrap_or_else(now_ms);
         // First occurrence wins (duplicates are skipped above). The bulk
         // store below applies the upsert and the enabled flag together per
         // album, so a stored album never transiently keeps a previous
@@ -864,9 +911,9 @@ pub fn apply_backup(
                 category: album.category.clone(),
                 album_url: format!("https://iantruongphotography.com/album/{slug}"),
                 cover_thumbnail_url: cover,
-                cover_blurhash: None,
+                cover_blurhash,
                 image_count: album.image_count,
-                added_at: now_ms(),
+                added_at,
             },
             album.is_enabled,
         ));
@@ -1419,37 +1466,39 @@ pub async fn backup_import(
                     "backup import: settings section has no known keys; nothing applied"
                 );
             } else {
-                let attempts: [(&str, Value, &[&str]); 4] = [
-                    ("full", Value::Object(effective.clone()), &[]),
-                    (
-                        "without pause hotkey",
-                        {
-                            let mut s = effective.clone();
-                            s.remove("pauseHotkey");
-                            Value::Object(s)
-                        },
-                        &["pauseHotkey"],
-                    ),
-                    (
-                        "without next hotkey",
-                        {
-                            let mut s = effective.clone();
-                            s.remove("nextHotkey");
-                            Value::Object(s)
-                        },
-                        &["nextHotkey"],
-                    ),
-                    (
-                        "without hotkeys",
-                        {
-                            let mut s = effective.clone();
-                            s.remove("nextHotkey");
-                            s.remove("pauseHotkey");
-                            Value::Object(s)
-                        },
-                        &["nextHotkey", "pauseHotkey"],
-                    ),
+                // Progressive degradation: hotkeys first (each independently,
+                // then both), then the launch-at-login key — its OS
+                // autostart registration can fail on its own (permission,
+                // platform quirks) and `settings_update` rejects the WHOLE
+                // update on that failure, so without dropping it too every
+                // backed-up setting would be discarded even though only
+                // the autostart entry failed. All subsets of the three
+                // fragile keys are tried, most-trying first.
+                let drop_sets: [&[&str]; 8] = [
+                    &[],
+                    &["pauseHotkey"],
+                    &["nextHotkey"],
+                    &["nextHotkey", "pauseHotkey"],
+                    &["launchAtLogin"],
+                    &["pauseHotkey", "launchAtLogin"],
+                    &["nextHotkey", "launchAtLogin"],
+                    &["nextHotkey", "pauseHotkey", "launchAtLogin"],
                 ];
+                let attempts: Vec<(String, Value, Vec<&str>)> = drop_sets
+                    .iter()
+                    .map(|dropped| {
+                        let label = if dropped.is_empty() {
+                            "full".to_string()
+                        } else {
+                            format!("without {}", dropped.join(" + "))
+                        };
+                        let mut s = effective.clone();
+                        for key in *dropped {
+                            s.remove(*key);
+                        }
+                        (label, Value::Object(s), dropped.to_vec())
+                    })
+                    .collect();
                 let mut last_err = String::new();
                 for (label, value, dropped) in attempts {
                     // A retry that dropped every effective key would send an empty object:
@@ -1991,6 +2040,8 @@ mod tests {
             description,
             category: None,
             cover_thumbnail_url: None,
+            cover_blurhash: None,
+            added_at: None,
             image_count: None,
             is_enabled: true,
         };
@@ -2014,5 +2065,68 @@ mod tests {
         let slugs: Vec<&str> = rows.iter().map(|r| r.album_slug.as_str()).collect();
         assert_eq!(slugs, vec!["ok-album"]);
         assert_eq!(rows[0].description.as_deref(), Some("fine"));
+    }
+
+    #[test]
+    fn saved_album_import_preserves_added_at_and_dest_blurhash() {
+        let dst = test_db();
+        // Existing destination album with its own blurhash + added_at.
+        truongpaper_core::upsert_saved_album(
+            &dst,
+            &SavedAlbumUpsert {
+                album_slug: "kept".into(),
+                title: "Kept".into(),
+                description: None,
+                category: None,
+                album_url: "https://iantruongphotography.com/album/kept".into(),
+                cover_thumbnail_url: Some("https://iantruongphotography.com/old.jpg".into()),
+                cover_blurhash: Some("desthash".into()),
+                image_count: None,
+                added_at: 111,
+            },
+        )
+        .unwrap();
+        let mut backup = parse_backup(r#"{"format":"truongpaper-backup","version":1}"#).unwrap();
+        backup.saved_albums = vec![
+            // Backup carries a cover but NO blurhash (older backup): the
+            // destination blurhash must survive, not be wiped by the
+            // upsert's cover branch.
+            SavedAlbumBackup {
+                album_slug: "kept".into(),
+                title: "Kept".into(),
+                album_url: "https://iantruongphotography.com/album/kept".into(),
+                description: None,
+                category: None,
+                cover_thumbnail_url: Some("https://iantruongphotography.com/new.jpg".into()),
+                cover_blurhash: None,
+                added_at: Some(999),
+                image_count: None,
+                is_enabled: true,
+            },
+            // New album: exported added_at + blurhash round-trip.
+            SavedAlbumBackup {
+                album_slug: "fresh".into(),
+                title: "Fresh".into(),
+                album_url: "https://iantruongphotography.com/album/fresh".into(),
+                description: None,
+                category: None,
+                cover_thumbnail_url: Some("https://iantruongphotography.com/f.jpg".into()),
+                cover_blurhash: Some("backuphash".into()),
+                added_at: Some(222),
+                image_count: None,
+                is_enabled: true,
+            },
+        ];
+        apply_backup(&dst, &backup).unwrap();
+        let rows = truongpaper_core::list_saved_albums(&dst).unwrap();
+        let kept = rows.iter().find(|r| r.album_slug == "kept").unwrap();
+        assert_eq!(kept.cover_blurhash.as_deref(), Some("desthash"));
+        assert_eq!(kept.added_at, 111, "existing album keeps dest added_at");
+        let fresh = rows.iter().find(|r| r.album_slug == "fresh").unwrap();
+        assert_eq!(fresh.cover_blurhash.as_deref(), Some("backuphash"));
+        assert_eq!(fresh.added_at, 222, "new album keeps backup added_at");
+        // Order is the saved added_at order, not slug-alphabetical.
+        assert_eq!(rows[0].album_slug, "kept");
+        assert_eq!(rows[1].album_slug, "fresh");
     }
 }

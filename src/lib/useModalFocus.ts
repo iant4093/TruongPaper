@@ -1,7 +1,7 @@
 // src/lib/useModalFocus.ts
 // Keyboard behaviour shared by modal dialogs: focus moves in, Tab stays inside,
 // Escape closes, and focus returns to the opener.
-import { useEffect, useRef, type RefObject } from 'react';
+import { useEffect, useLayoutEffect, useRef, type RefObject } from 'react';
 import { hasNewerEscapeLayer, isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from './escapeStack';
 
 const FOCUSABLE =
@@ -149,10 +149,22 @@ function stripImportantPriority(value: string): string {
 function isReadingFlowContainer(el: Element): boolean {
   try {
     const styleAttr = (el as HTMLElement).getAttribute?.('style') ?? '';
-    if (/reading-flow\s*:\s*([^;]+)/i.test(styleAttr)) {
-      const value = stripImportantPriority(/reading-flow\s*:\s*([^;]+)/i.exec(styleAttr)?.[1] ?? '');
-      if (value && value !== 'normal') return true;
+    // Parse declarations properly: only a real `reading-flow` property at a
+    // declaration boundary counts (a `--reading-flow` custom property must
+    // not match), and among duplicate declarations the last one of the
+    // winning priority wins (!important beats normal, as in the cascade) —
+    // a first-match regex misclassified both duplicates and customs.
+    let chosen: string | null = null;
+    let chosenImportant = false;
+    for (const match of styleAttr.matchAll(/(?:^|;)\s*reading-flow\s*:\s*([^;]*)/gi)) {
+      const rawValue = match[1] ?? '';
+      const important = /!\s*important\s*$/i.test(rawValue);
+      if (chosen === null || important === chosenImportant || (important && !chosenImportant)) {
+        chosen = stripImportantPriority(rawValue);
+        chosenImportant = important;
+      }
     }
+    if (chosen !== null) return chosen !== '' && chosen !== 'normal';
   } catch { /* fall through to computed style */ }
   try {
     if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
@@ -393,6 +405,13 @@ function findPopoverTrigger(popover: Element, preferredCandidates: Iterable<Elem
 function focusScopeOwner(el: Element, startNode: Element | null = el): object {
   let node: Element | null = startNode;
   const seen = new Set<Element>();
+  // The innermost shadow host is only a CANDIDATE: it is deferred while the
+  // walk continues to the top of the composed tree, so a slot/popover/
+  // reading-flow ancestor BEYOND the host's immediate parent (in the outer
+  // tree) still wins — returning the host at the first parent in the same
+  // tree missed those ancestors and put the shadow items in the wrong
+  // scope/order. Only when no such boundary exists up to the top does the
+  // innermost shadow host own the scope.
   let shadowCandidate: object | null = null;
   while (node && !seen.has(node)) {
     seen.add(node);
@@ -403,10 +422,8 @@ function focusScopeOwner(el: Element, startNode: Element | null = el): object {
         if (isReadingFlowContainer(node)) return node;
       } catch { /* keep walking */ }
     }
-    if (shadowCandidate && node === shadowCandidate) return shadowCandidate;
     const root = shadowRootOf(node);
-    if (root) {
-      if (shadowCandidate) return shadowCandidate;
+    if (root && !shadowCandidate) {
       shadowCandidate = root.host ?? (root as unknown as object);
       if (node === el && shadowCandidate === el) return shadowCandidate;
     }
@@ -705,7 +722,13 @@ function isTabbable(el: HTMLElement): boolean {
   // carries its own valid explicit tabindex (0/positive). The NEAREST VALID
   // ancestor state decides (invalid values inherit past themselves): a nearer
   // `"false"` island breaks the host and re-enables its descendants.
-  if (hasEditingHostAncestor(el) && !(parsedTab !== null && parsedTab >= 0)) return false;
+  // The `contenteditable="false"` island ROOT itself is not a host
+  // descendant (only its descendants are governed by the island): the
+  // nearest-valid-state ancestor walk would still see the host above it,
+  // so exempt the root itself — its own tabbability then decides (natural
+  // tabbability or an explicit tabindex, both already checked).
+  if (specifiedContentEditableState(el) !== 'false'
+    && hasEditingHostAncestor(el) && !(parsedTab !== null && parsedTab >= 0)) return false;
   if (invalidTabIndex) {
     // An invalid `tabindex` (`""`, `"abc"`, `"1.5"`) counts as absent: only an
     // element tabbable by nature passes (an href-less `<a tabindex="">` is not,
@@ -1279,10 +1302,26 @@ export function useModalFocus(
   // Read through a ref so a caller's inline function never re-runs the effect (and steals focus).
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
+  // The escape layer is pushed in a LAYOUT effect (during the commit,
+  // before any passive-effect layers of same-commit descendants — a
+  // passive push let a nested same-commit child's layer land first and
+  // this (parent) dialog wrongly end up on top of the escape stack).
+  // Everything else (initial focus, listeners, pop + opener restore) stays
+  // in the passive effect below: a layout-effect cleanup's focus restore
+  // is overridden by React's post-commit focus restoration to the
+  // pre-commit element, while the passive cleanup's restore sticks. The
+  // layout effect therefore does NOT pop on cleanup — the passive cleanup
+  // pops the token it captured (the stack order the layout push earned is
+  // preserved until then, and hasNewer checks see the still-present token).
+  const layerRef = useRef<symbol | null>(null);
+  useLayoutEffect(() => {
+    if (!active) return;
+    layerRef.current = pushEscapeLayer();
+  }, [active, dialogRef, initialFocusRef]);
   useEffect(() => {
     if (!active) return;
     const previous = deepActiveElement(document) as HTMLElement | null;
-    const layer = pushEscapeLayer();
+    const layer = layerRef.current ?? pushEscapeLayer();
     const focusable = () => (dialogRef.current ? tabbableIn(dialogRef.current) : []);
     const initial = initialFocusRef?.current;
     // The initial-focus path applies the same grouping/visibility rules as Tab
@@ -1294,6 +1333,10 @@ export function useModalFocus(
     const onKey = (event: KeyboardEvent, iframeElement?: HTMLIFrameElement) => {
       // Capture phase + stopImmediatePropagation: one Escape closes only the top layer.
       if (event.key === 'Escape') {
+        // Held-Escape auto-repeat: ignore repeats entirely. The first press
+        // already closed the top layer; a repeat reaching THIS (underlying)
+        // modal is the same held press and must not close it too.
+        if (event.repeat) return;
         // An Escape that ends (or is swallowed by) an IME composition must not
         // close the dialog out from under the composing user (keyCode 229 is the
         // composition keydown in engines that do not set isComposing). Shield
@@ -1315,7 +1358,11 @@ export function useModalFocus(
         // their own tab order until the first/last one, where the trap takes
         // over — moving to the item after/before the iframe (wrapping at the
         // dialog edges) instead of letting focus escape the dialog.
-        if (items.length === 0) { event.preventDefault(); return; }
+        // Delegate to the inner document FIRST even when the outer dialog
+        // has no tabbable items (e.g. only a tabindex=-1 iframe): the
+        // previous empty-outer early return preventDefaulted every Tab
+        // before inner handling and froze focus inside the frame. The
+        // boundary exit below still traps at the frame edges.
         let innerItems: HTMLElement[] = [];
         let innerActive: Element | null = null;
         try {

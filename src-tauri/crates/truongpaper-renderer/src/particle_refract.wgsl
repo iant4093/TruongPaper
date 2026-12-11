@@ -97,7 +97,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // coordinates index it directly; only the offset magnitude needs
     // the dest/backdrop ratio.
     let dest_dims = max(rp.dest_dims, vec2<f32>(1.0));
-    let pix = clamp(in.position.xy + off * dest_dims, vec2<f32>(0.0), dims - vec2<f32>(1.0));
+    // Clamp to the smaller of backdrop/dest dims: a smaller group dest
+    // must not sample stale scratch past its own edge in the backdrop.
+    let lim = max(min(dims, dest_dims) - vec2<f32>(1.0), vec2<f32>(0.0));
+    let pix = clamp(in.position.xy + off * dest_dims, vec2<f32>(0.0), lim);
     let scene = textureLoad(scene_backdrop, vec2<i32>(pix), 0);
     // Sanitise the backdrop: a non-finite HDR pixel (inf/NaN in the
     // half-float scene copy) must not pass through as the refracted

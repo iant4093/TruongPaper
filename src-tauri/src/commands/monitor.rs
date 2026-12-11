@@ -156,7 +156,19 @@ pub fn live_monitors(app: &AppHandle) -> Vec<LiveMonitor> {
                 .is_some_and(|p| p.position() == m.position() && p.size() == m.size()),
         })
         .collect();
-    if !out.is_empty() && !out.iter().any(|m| m.is_primary) {
+    // Exactly one primary: mirrored displays share position+size, so every
+    // match would otherwise be flagged primary (duplicate badge, ambiguous
+    // primary lookups). First match in enumeration order wins; when no
+    // monitor matches the OS primary, the first entry is the fallback.
+    let mut primary_assigned = false;
+    for monitor in &mut out {
+        if monitor.is_primary && !primary_assigned {
+            primary_assigned = true;
+        } else {
+            monitor.is_primary = false;
+        }
+    }
+    if !out.is_empty() && !primary_assigned {
         out[0].is_primary = true;
     }
     out
@@ -273,6 +285,20 @@ fn pending_apply_monitors(wallpaper_id: &str) -> Vec<String> {
         .filter(|(_, id)| id.as_str() == wallpaper_id)
         .map(|(monitor, _)| monitor.clone())
         .collect()
+}
+
+/// Monitors with an apply in flight for any of `wallpaper_ids` (deduped,
+/// sorted). Used by playlist deletion's second pass to visit displays
+/// whose first-time playlist apply registered a pending entry but had not
+/// yet persisted/installed the playlist source when the delete snapshot
+/// was taken — locking that monitor waits the apply out, after which the
+/// under-lock recheck sees the resurrected deleted source.
+pub(crate) fn pending_apply_monitors_for_wallpapers(wallpaper_ids: &[String]) -> Vec<String> {
+    let mut monitors: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for wallpaper_id in wallpaper_ids {
+        monitors.extend(pending_apply_monitors(wallpaper_id));
+    }
+    monitors.into_iter().collect()
 }
 
 /// Every monitor a `wallpaper_id` write must serialize with right now: the ones already
@@ -1070,8 +1096,12 @@ fn is_loadable_companion_name(name: &str) -> bool {
 
 /// Whether `name` names a sibling executable by extension (Windows
 /// .exe/.com helpers and the script extensions a main process can hand to a
-/// script host: .bat/.cmd batch, .ps1 PowerShell, .vbs/.vbe and .js/.jse
-/// Windows Script Host, .wsf/.wsh WSH files, and .hta HTML applications).
+/// script host: .bat/.cmd batch, .ps1 PowerShell scripts plus the module
+/// system around them — .psm1 module scripts, .psd1 module manifests (whose
+/// `RootModule` key can redirect loading to a module script/binary, so the
+/// manifest text itself is fingerprint-bound), .ps1xml type/format data and
+/// .psc1 script catalogs — .vbs/.vbe and .js/.jse Windows Script Host,
+/// .wsf/.wsh WSH files, and .hta HTML applications).
 /// Every name classified here is both hashed into the fingerprint by the
 /// companion walk and fail-closed when found under a skipped folder by the
 /// skipped-dir probe — the two call sites share this one classification.
@@ -1082,6 +1112,10 @@ fn is_executable_companion_name(name: &str) -> bool {
         || lower.ends_with(".bat")
         || lower.ends_with(".cmd")
         || lower.ends_with(".ps1")
+        || lower.ends_with(".psm1")
+        || lower.ends_with(".psd1")
+        || lower.ends_with(".ps1xml")
+        || lower.ends_with(".psc1")
         || lower.ends_with(".vbs")
         || lower.ends_with(".vbe")
         || lower.ends_with(".js")
@@ -1128,9 +1162,10 @@ fn file_has_loadable_magic(path: &Path) -> bool {
     // synchronous open. Unix opens `O_NOFOLLOW | O_NONBLOCK` (the caller
     // passes a canonical target for symlinks, so the no-follow final
     // component is safe) and refuses anything that is not a regular file
-    // from the opened handle; Windows probes with a `FILE_FLAG_OVERLAPPED`
-    // open only, verifies regular-file attributes on that handle, then
-    // sync-reopens for the read.
+    // from the opened handle; Windows uses the crate's no-follow helper
+    // (`open_no_follow_sync`: reparse/device attributes refused pre- and
+    // post-open, final path verified) on the canonical target, so no plain
+    // sync open on unverified attributes remains anywhere in the probe.
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
@@ -1166,32 +1201,28 @@ fn file_has_loadable_magic(path: &Path) -> bool {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
         let Ok(meta) = std::fs::symlink_metadata(path) else {
             return false;
         };
         if meta.file_type().is_symlink() || !meta.is_file() || meta.len() == 0 {
             return false;
         }
-        // Overlapped probe open only (never a blocking sync open on
-        // unverified attributes): a pipe/device swapped onto the path
-        // opens non-blocking here, then fails the regular-file check.
-        let Ok(probe) = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(FILE_FLAG_OVERLAPPED)
-            .open(path)
-        else {
+        // No plain `File::open` (and no probe-drop-then-reopen either): a
+        // pipe/device swapped onto the path between any check and a sync
+        // open would block the fingerprint/spawn indefinitely. Use the
+        // crate's no-follow helper on the canonical target: it refuses
+        // reparse-point/device attributes before opening, opens with
+        // `FILE_FLAG_OPEN_REPARSE_POINT` so a swapped-in symlink opens as
+        // itself (then refused), rechecks the handle attributes, and
+        // verifies the handle's final path — a non-regular swap never
+        // reaches a blocking read.
+        let Ok(canon) = path.canonicalize() else {
             return false;
         };
-        if !probe.metadata().is_ok_and(|m| m.is_file()) {
-            return false;
-        }
-        drop(probe);
-        let Ok(mut file) = std::fs::File::open(path) else {
+        let Ok(mut file) = crate::photo_preview::open_no_follow_sync(&canon) else {
             return false;
         };
-        if !file.metadata().is_ok_and(|m| m.is_file()) {
+        if !file.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
             return false;
         }
         let mut buf = [0u8; 64];
@@ -1688,14 +1719,28 @@ fn companion_listing_key(candidates: &[CompanionCandidate]) -> String {
                     // candidate's handle. Candidates are regular files (symlink
                     // companions were refused/skipped at enumeration); an open
                     // or info failure folds its error into the key so it cannot
-                    // match a key computed from a readable file.
-                    match std::fs::File::open(&candidate.path)
-                        .map_err(|e| e.to_string())
-                        .and_then(|file| {
-                            windows_file_index(&file).map(|(volume_serial, file_index)| {
-                                format!("{}:{nanos}:{volume_serial}:{file_index}", meta.len())
+                    // match a key computed from a readable file. Never a plain
+                    // `File::open`: a named-pipe/device symlink swapped onto
+                    // the candidate path would block the fingerprint
+                    // indefinitely on a sync open. The no-follow helper on
+                    // the canonical hash path refuses reparse/device
+                    // attributes and non-regular handles instead; a symlink
+                    // already swapped in at `path` fails closed here too.
+                    let opened = if meta.file_type().is_symlink() || !meta.is_file() {
+                        Err("not a regular file".to_string())
+                    } else {
+                        crate::photo_preview::open_no_follow_sync(&candidate.hash_path)
+                            .map_err(|e| e.to_string())
+                            .and_then(|file| {
+                                if !file.metadata().is_ok_and(|m| m.is_file()) {
+                                    return Err("not a regular file".to_string());
+                                }
+                                windows_file_index(&file).map(|(volume_serial, file_index)| {
+                                    format!("{}:{nanos}:{volume_serial}:{file_index}", meta.len())
+                                })
                             })
-                        }) {
+                    };
+                    match opened {
                         Ok(identity) => identity,
                         Err(err) => format!("{}:{nanos}:err:{err}", meta.len()),
                     }
@@ -2581,13 +2626,34 @@ fn directory_files_js(
             continue;
         };
         let rel_path = Path::new(rel);
-        if !rel_path
-            .components()
-            .all(|c| matches!(c, std::path::Component::Normal(_)))
-        {
+        // `.`/`./` (and `./sub`) name the install root / a subfolder of it:
+        // `CurDir` segments are dropped, `Normal` segments kept, anything
+        // else (`..`, root, prefix) fails closed. An all-`CurDir` value is
+        // the root itself — the install-root picker default — mapped to
+        // the root listing below instead of failing the all-Normal check.
+        let mut normal_parts: Vec<std::ffi::OsString> = Vec::new();
+        let mut rel_valid = !rel.trim().is_empty();
+        let mut saw_component = false;
+        for component in rel_path.components() {
+            saw_component = true;
+            match component {
+                std::path::Component::Normal(part) => normal_parts.push(part.to_os_string()),
+                std::path::Component::CurDir => {}
+                _ => {
+                    rel_valid = false;
+                    break;
+                }
+            }
+        }
+        if !rel_valid || !saw_component {
             continue;
         }
-        let dir = install_dir.join(rel_path);
+        let is_root_rel = normal_parts.is_empty();
+        let mut effective_rel = PathBuf::new();
+        for part in &normal_parts {
+            effective_rel.push(part);
+        }
+        let dir = install_dir.join(&effective_rel);
         // A symlinked/junctioned folder inside the install dir must not be followed out
         // of it: canonical containment is what authorizes enumerating the folder. The
         // canonical check alone is not enough — `read_dir` on the lexical path would
@@ -2600,7 +2666,10 @@ fn directory_files_js(
         else {
             continue;
         };
-        if canon_dir == canon_parent || !canon_dir.starts_with(&canon_parent) {
+        // Equality with the install root is the explicit `.` picker case
+        // above; a *named* subfolder resolving to the root (symlink/junction
+        // swap) still fails closed, as does anything escaping the root.
+        if (canon_dir == canon_parent && !is_root_rel) || !canon_dir.starts_with(&canon_parent) {
             continue;
         }
         // Unix: capture the directory identity from the canonical path
@@ -2638,10 +2707,24 @@ fn directory_files_js(
         if canon_dir.canonicalize().ok() != Some(canon_dir.clone()) {
             continue;
         }
-        let base = rel.trim_end_matches('/');
+        // Returned paths are relative to the install root with `/`
+        // separators: a root listing returns bare names, a subfolder
+        // listing its `<sub>/…` prefix (the effective segments, so a
+        // `./sub` value returns `sub/<name>`, matching the plain-`sub` form).
+        let base = normal_parts
+            .iter()
+            .map(|part| part.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/");
         let files: Vec<Value> = names
             .into_iter()
-            .map(|name| Value::String(format!("{base}/{name}")))
+            .map(|name| {
+                Value::String(if base.is_empty() {
+                    name
+                } else {
+                    format!("{base}/{name}")
+                })
+            })
             .collect();
         if !files.is_empty() {
             map.insert(key.clone(), Value::Array(files));
@@ -2878,6 +2961,17 @@ async fn start_wallpaper_runtime(
                 if final_current != trusted {
                     return Err(
                         "Application wallpaper executable changed since it was trusted".to_string(),
+                    );
+                }
+                // The final hash above is a second long read: recheck
+                // shutdown immediately before the spawn, not only before
+                // it — a shutdown opening during the hash must not spawn
+                // even briefly (the resumed activate gate would kill it,
+                // but only after it had already run).
+                if crate::commands::updater::updater_shutdown_requested() {
+                    return Err(
+                        "TruongPaper is shutting down to install an update; please try again after it restarts"
+                            .to_string(),
                     );
                 }
                 truongpaper_platform::application::ApplicationWallpaperProcess::spawn(
@@ -3178,11 +3272,45 @@ pub(crate) fn forward_adjustments(
     adjustments: &UniversalAdjustments,
     transition: IpcTransitionType,
 ) {
+    // Snapshot showing entries first: their per-entry transition (install
+    // semantics, see `transition_for`) must survive this forward. The bulk
+    // host update below writes ONE uniforms block (with the global
+    // `transition` handed in) onto every entry showing this wallpaper —
+    // including entries shown via a playlist carrying its own transition
+    // type, whose `transition_secs` stays playlist-owned while the type
+    // would silently switch to the global one mid-transition.
+    let showing_before = state.host.monitors_showing(wallpaper_id);
     state.host.update_adjustments_for_wallpaper(
         wallpaper_id,
         *adjustments,
         adjustments.compositor_uniforms(transition),
     );
+    // Restore each divergent entry's install-time transition mode (only
+    // the uniforms' transition differs; adjustments already landed above).
+    // Entries whose install semantics resolve to the global type —
+    // non-playlist sources and playlists without their own transition —
+    // already received exactly that from the bulk update. Generation +
+    // wallpaper rechecked so a concurrent apply that replaced the runtime
+    // meanwhile is never clobbered by the fixup.
+    for (monitor_id, before) in &showing_before {
+        let (entry_transition, _) = transition_for(state, &before.source);
+        if entry_transition == transition {
+            continue;
+        }
+        let Some(now) = state.host.monitor(monitor_id) else {
+            continue;
+        };
+        if now.wallpaper_id.as_deref() != Some(wallpaper_id) || now.generation != before.generation
+        {
+            continue;
+        }
+        state.host.set_source(
+            monitor_id,
+            now.source.clone(),
+            now.wallpaper_id.clone(),
+            adjustments.compositor_uniforms(entry_transition),
+        );
+    }
     // Web / Video sound (volume, mute, playback speed) is pushed by the webview bridge from the
     // host state updated above, so the sound owner and display volume rules always apply.
 }
@@ -3375,9 +3503,28 @@ pub(crate) async fn show_photo(
                 }
                 // Persist the source captured at rotate entry (above), not a
                 // runtime re-read after the failed rotate rewrote the host
-                // source fields via `set_photo_host_source`.
+                // source fields via `set_photo_host_source`. A previous
+                // source naming a playlist that no longer exists (deleted
+                // while this show was drawing) must not be rolled back
+                // into persistence — that would resurrect the deleted
+                // playlist as a dangling source no apply can resolve;
+                // persist the safe PhotoApi fallback instead (the error
+                // still surfaces, so callers/scheduler can retry).
                 if let Some(previous) = previous_before_rotate {
-                    db::set_monitor_source(&state.db.lock(), monitor_id, &previous.source)?;
+                    let rollback_source = match &previous.source {
+                        WallpaperSource::Playlist { playlist_id } => {
+                            let playlist_exists = db::get_playlist(&state.db.lock(), playlist_id)
+                                .map(|playlist| playlist.is_some())
+                                .unwrap_or(true);
+                            if playlist_exists {
+                                previous.source.clone()
+                            } else {
+                                WallpaperSource::PhotoApi
+                            }
+                        }
+                        other => other.clone(),
+                    };
+                    db::set_monitor_source(&state.db.lock(), monitor_id, &rollback_source)?;
                     return Err(err);
                 }
                 let source = set_photo_host_source(state, monitor_id)?;
@@ -4030,6 +4177,42 @@ mod tests {
     }
 
     #[test]
+    fn directory_property_dot_and_dot_sub_map_to_root_and_sub_listings() {
+        let root = std::env::temp_dir().join(format!("truongpaper-dirprop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("index.html"), b"x").unwrap();
+        std::fs::write(root.join("sub/pic.png"), b"x").unwrap();
+        let item = crate::models::WallpaperItem {
+            wallpaper_id: "web:test".into(),
+            workshop_id: None,
+            title: "t".into(),
+            wallpaper_type: "web".into(),
+            preview_path: String::new(),
+            install_dir: root.to_string_lossy().into_owned(),
+            bytes: 0,
+            audio_reactive: false,
+            windows_only: false,
+            project_json: serde_json::json!({
+                "general": { "properties": {
+                    "rootdir": { "type": "directory" },
+                    "subdir": { "type": "directory" }
+                }}
+            }),
+            user_properties: Map::new(),
+            adjustments: crate::models::UniversalAdjustments::default(),
+            is_favorite: false,
+        };
+        let mut props = Map::new();
+        props.insert("rootdir".into(), Value::String(".".into()));
+        props.insert("subdir".into(), Value::String("./sub".into()));
+        let js = directory_files_js(&item, &root, &props).expect("dot directory props list files");
+        assert!(js.contains("\"rootdir\":[\"index.html\"]"), "{js}");
+        assert!(js.contains("\"subdir\":[\"sub/pic.png\"]"), "{js}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn monitor_id_validation() {
         assert!(validate_monitor_id("DISPLAY-1").is_ok());
         assert!(validate_monitor_id(" ").is_err());
@@ -4329,11 +4512,15 @@ mod tests {
         std::fs::write(root.join("helper.bat"), b"bat-v1").unwrap();
         // Script-host companions (launchable via powershell/wscript/cscript/
         // mshta by the main process) are bound the same way.
-        for ext in ["ps1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta"] {
+        for ext in [
+            "ps1", "psm1", "psd1", "ps1xml", "psc1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta",
+        ] {
             std::fs::write(root.join(format!("script.{ext}")), b"script-v1").unwrap();
         }
         let with_scripts = application_fingerprint_for_exe(&file).unwrap();
-        for ext in ["ps1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta"] {
+        for ext in [
+            "ps1", "psm1", "psd1", "ps1xml", "psc1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta",
+        ] {
             assert!(
                 with_scripts.contains(&format!("script.{ext}=")),
                 "script-host companion .{ext} bound: {with_scripts}"

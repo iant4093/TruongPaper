@@ -1,6 +1,6 @@
 // tests/mockTauri.test.ts — the browser-preview mock must implement every IPC command
 // (`src/types/ipc.ts`; the Rust tests check that list against the registered commands).
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createMockBackend } from '../src/dev/mockTauri';
 import { IPC_COMMANDS } from '../src/types/ipc';
 
@@ -136,6 +136,56 @@ describe('createMockBackend (browser preview)', () => {
     expect(volume('DISPLAY-1')).not.toBe(before1);
   });
 
+  it('monitor_apply_wallpaper / monitor_set_volume Invalid-monitor-id ORDERING pins (source → id → volume → liveness)', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    const blankIds = ['', '   ', '  '];
+    // --- monitor_apply_wallpaper: source shape is judged BEFORE the id ---
+    // Blank id + invalid source surfaces the SOURCE error, never the id one.
+    for (const blank of blankIds) {
+      expect(() => backend.handle('monitor_apply_wallpaper', { monitorId: blank, source: { kind: 'bogus' } }), JSON.stringify(blank))
+        .toThrow(/Invalid wallpaper source/);
+    }
+    // Non-string id is the serde type rejection, before source parsing too.
+    expect(() => backend.handle('monitor_apply_wallpaper', { monitorId: 42, source: { kind: 'bogus' } }))
+      .toThrow(/monitorId must be a string/);
+    // With a VALID source, blank/>256-BYTE ids are Invalid — never "not
+    // connected" (the liveness lookup would miss them either way). Exactly
+    // 256 bytes passes the length gate and fails only liveness.
+    for (const blank of blankIds) {
+      expect(() => backend.handle('monitor_apply_wallpaper', { monitorId: blank, source: { kind: 'none' } }), JSON.stringify(blank))
+        .toThrow(/^Invalid monitor id$/);
+    }
+    expect(() => backend.handle('monitor_apply_wallpaper', { monitorId: 'x'.repeat(257), source: { kind: 'none' } }))
+      .toThrow(/^Invalid monitor id$/);
+    expect(() => backend.handle('monitor_apply_wallpaper', { monitorId: 'é'.repeat(129), source: { kind: 'none' } }))
+      .toThrow(/^Invalid monitor id$/); // 258 bytes in 129 chars: byte-counted
+    expect(() => backend.handle('monitor_apply_wallpaper', { monitorId: 'x'.repeat(256), source: { kind: 'none' } }))
+      .toThrow(/is not connected/);
+    expect(() => backend.handle('monitor_apply_wallpaper', { monitorId: 'DISPLAY-UNKNOWN', source: { kind: 'none' } }))
+      .toThrow(/Monitor 'DISPLAY-UNKNOWN' is not connected/);
+    // --- monitor_set_volume: id validated FIRST, then volume, then liveness ---
+    // Blank/>256-byte id + a volume that is BOTH wrong-typed and out of
+    // bounds still surfaces Invalid monitor id — volume never gets a say.
+    for (const blank of [...blankIds, 'x'.repeat(257), 'é'.repeat(129)]) {
+      expect(() => backend.handle('monitor_set_volume', { monitorId: blank, volume: 'loud' }), JSON.stringify(blank).slice(0, 24))
+        .toThrow(/^Invalid monitor id$/);
+      expect(() => backend.handle('monitor_set_volume', { monitorId: blank, volume: 99 }), JSON.stringify(blank).slice(0, 24))
+        .toThrow(/^Invalid monitor id$/);
+    }
+    // A well-shaped but UNKNOWN id with a bad volume surfaces the VOLUME
+    // error, proving bounds are judged before the liveness lookup…
+    expect(() => backend.handle('monitor_set_volume', { monitorId: 'DISPLAY-UNKNOWN', volume: 2 }))
+      .toThrow(/Volume must be between 0 and 1/);
+    expect(() => backend.handle('monitor_set_volume', { monitorId: 'DISPLAY-UNKNOWN', volume: 'loud' }))
+      .toThrow(/volume must be a number/);
+    // …and only once id + volume are both valid does liveness report.
+    expect(() => backend.handle('monitor_set_volume', { monitorId: 'DISPLAY-UNKNOWN', volume: 0.5 }))
+      .toThrow(/Monitor 'DISPLAY-UNKNOWN' is not connected/);
+    // Non-string id is the serde type rejection, ahead of every other check.
+    expect(() => backend.handle('monitor_set_volume', { monitorId: 42, volume: 'loud' }))
+      .toThrow(/monitorId must be a string/);
+  });
+
   it('wallpaper_set_lock_screen rejects blank, >256-BYTE and unconnected ids and a display with no still; accepts connected stills', () => {
     const backend = createMockBackend(() => {}, () => {});
     // Positive: DISPLAY-2 shows a workshop wallpaper with a preview still.
@@ -226,9 +276,13 @@ describe('createMockBackend (browser preview)', () => {
     });
     // Blank-path rejects carry the backend's own per-command messages
     // (Rust-trimmed: whitespace-only is blank), distinct from type rejects.
+    // Backend parity (round-20 concurrent mock changes): export rejects
+    // blank with 'Choose a file for the backup'; import has NO blank
+    // check — opening a blank path fails as a read error naming the path.
     for (const blank of ['', '   ']) {
-      expect(() => backend.handle('backup_export', { path: blank }), `export ${JSON.stringify(blank)}`).toThrow(/Choose where to save the backup\./);
-      expect(() => backend.handle('backup_import', { path: blank }), `import ${JSON.stringify(blank)}`).toThrow(/Choose a backup file\./);
+      expect(() => backend.handle('backup_export', { path: blank }), `export ${JSON.stringify(blank)}`).toThrow(/Choose a file for the backup/);
+      expect(() => backend.handle('backup_import', { path: blank }), `import ${JSON.stringify(blank)}`)
+        .toThrow(new RegExp(`Could not read ${blank === '' ? '' : '   '}: No such file or directory`));
     }
     expect(() => backend.handle('backup_export', { path: 42 })).toThrow(/path must be a string/);
     expect(() => backend.handle('backup_import', {})).toThrow(/path must be a string/);
@@ -2608,7 +2662,10 @@ describe('createMockBackend (browser preview)', () => {
     });
     const countsBeforeRefill = orientationCounts();
     // Exhaust the daily download budget: 1/day, one triggered refill spends it.
-    backend.handle('settings_update', { settings: { photoDownloadsPerDay: 1 } });
+    // exhaustionAutoReset is OFF for this leg (round-20): with it on, the
+    // mock's refill auto-resets the shown history at zero budget and the
+    // pool fallback below would never run — this pin isolates pool order.
+    backend.handle('settings_update', { settings: { photoDownloadsPerDay: 1, exhaustionAutoReset: false } });
     backend.handle('photo_trigger_refill');
     for (const step of queued.splice(0)) step();
     expect(status().downloadsToday).toBeGreaterThan(0);
@@ -2708,8 +2765,10 @@ describe('createMockBackend (browser preview)', () => {
     expect(backend.handle('photo_blacklist_and_skip', { photoId: pooledId })).toBeNull();
     expect(status().blacklistCount).toBe(1);
     expect(status().favoritePhotos.map((p) => p.id)).not.toContain(pooledId);
-    // Gone from queue/current/pool/favorites and blacklisted: re-favoriting fails.
-    expect(() => backend.handle('photo_set_favorite', { photoId: pooledId, favorite: true })).toThrow(/not downloaded/);
+    // Gone from queue/current/pool/favorites and blacklisted: re-favoriting
+    // fails with the BLACKLIST message (backend checks blacklist before
+    // file-presence — round-20 mock parity change).
+    expect(() => backend.handle('photo_set_favorite', { photoId: pooledId, favorite: true })).toThrow(/is blacklisted; cannot favorite it/);
     // Blacklisting the same id again is a distinct-id no-op (count stays 1).
     expect(backend.handle('photo_blacklist_and_skip', { photoId: pooledId })).toBeNull();
     expect(status().blacklistCount).toBe(1);
@@ -3101,6 +3160,30 @@ describe('createMockBackend (browser preview)', () => {
     expect(() => backend.handle('photo_add_album', { urlOrSlug: 'not a slug!' })).toThrow();
     const album = backend.handle('photo_add_album', { urlOrSlug: 'cape-horn-11-7' }) as { displayName: string };
     expect(album.displayName).toBe('Cape Horn 11/7');
+  });
+
+  it('photo_add_album RE-ADD returns the STORED row: original addedAt survives (never the fresh timestamp), no duplicate', () => {
+    const backend = createMockBackend();
+    let now = 1_700_000_000_000;
+    const dateSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    try {
+      const first = backend.handle('photo_add_album', { urlOrSlug: 'cape-horn-11-7' }) as { albumSlug: string; addedAt: number };
+      expect(first.addedAt).toBe(1_700_000_000_000);
+      // Re-add much later (a different display name must not matter either):
+      // the backend upsert never touches added_at and RETURNS the stored
+      // row, so the caller sees the original time despite `created`
+      // carrying the fresh clock value internally (mockTauri.ts:1381-1394).
+      now = 1_800_000_000_000;
+      const again = backend.handle('photo_add_album', { urlOrSlug: 'cape-horn-11-7', displayName: 'Cape Horn 11/7' }) as { albumSlug: string; addedAt: number };
+      expect(again.addedAt).toBe(first.addedAt);
+      expect(again.addedAt).not.toBe(1_800_000_000_000);
+      const listed = backend.handle('photo_list_albums') as Array<{ albumSlug: string; addedAt: number }>;
+      const rows = listed.filter((a) => a.albumSlug === 'cape-horn-11-7');
+      expect(rows).toHaveLength(1);
+      expect(rows[0].addedAt).toBe(first.addedAt);
+    } finally {
+      dateSpy.mockRestore();
+    }
   });
 
   it('accepts URL, query, hash, padded and multi-slash photo_add_album forms (Rust parse_album_slug)', () => {

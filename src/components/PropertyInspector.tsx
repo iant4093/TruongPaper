@@ -149,6 +149,13 @@ function conditionEquals(a: ConditionValue, b: ConditionValue): boolean {
     if (typeof other === 'number' && primBool !== null) return (primBool ? 1 : 0) === other;
     if (typeof other === 'boolean') return Number(prim) === (other ? 1 : 0);
     if (typeof other === 'number') return Number(prim) === other;
+    // Same bool normalization as the scalar path: a split result joined to
+    // 'true'/'1' is bool-encoded, so compare through asBool on BOTH sides
+    // (['true'] == '1' is true, like scalar true == 1) instead of falling
+    // through to a raw string compare that said false while the relational
+    // operators (which normalize) said true.
+    const otherBool = asBool(other);
+    if (primBool !== null && otherBool !== null) return primBool === otherBool;
     return prim === String(other);
   }
   const ab = asBool(a);
@@ -963,12 +970,29 @@ function markdownLinkHref(rawUrl: string): string | null {
   const url = rawUrl.trim();
   if (/^https?:\/\/[^\s)]+$/i.test(url)) return url;
   if (/^www\.[^\s)]+$/i.test(url)) return `https://${url}`;
-  if (/^mailto:[^@\s,;]+@[^@\s,;]+$/i.test(url)) return url;
+  // Single recipient only, literally: no query (`?cc=`/subject headers),
+  // no percent-encoded separators (`%40`/`%2C`/`%3F`… decode to a second
+  // recipient or a query once opened), no separators or slashes at all.
+  if (/^mailto:[^@\s,;?%\/\\#]+@[^@\s,;?%\/\\#]+$/i.test(url)) return url;
   if (/^steam:\/\/url\/CommunityFilePage\/\d+$/i.test(url)) return url;
   return null;
 }
 
-function renderMarkdownLite(text: string): React.ReactNode {
+/** Bounds for the markdown-lite renderer: past the length cap the text
+ *  degrades to plain text, recursion (nested emphasis/links) is depth-
+ *  capped, and every closer search is windowed — without these, repeated
+ *  `[` rescanned the whole suffix per char (quadratic freeze) and deep
+ *  nesting overflowed the stack on crafted project.json text. */
+const MARKDOWN_MAX_LENGTH = 4096;
+const MARKDOWN_MAX_DEPTH = 8;
+const MARKDOWN_SCAN_WINDOW = 1024;
+
+function renderMarkdownLite(text: string, depth = 0): React.ReactNode {
+  if (depth > MARKDOWN_MAX_DEPTH || text.length > MARKDOWN_MAX_LENGTH) return <>{text}</>;
+  const findClose = (needle: string, from: number): number => {
+    const rel = text.slice(from, from + MARKDOWN_SCAN_WINDOW).indexOf(needle);
+    return rel === -1 ? -1 : from + rel;
+  };
   const nodes: React.ReactNode[] = [];
   let buffer = '';
   let key = 0;
@@ -985,27 +1009,27 @@ function renderMarkdownLite(text: string): React.ReactNode {
       continue;
     }
     if (text.startsWith('**', i)) {
-      const close = text.indexOf('**', i + 2);
-      if (close > i + 2) { flush(); nodes.push(<strong key={key++}>{renderMarkdownLite(text.slice(i + 2, close))}</strong>); i = close + 2; continue; }
+      const close = findClose('**', i + 2);
+      if (close > i + 2) { flush(); nodes.push(<strong key={key++}>{renderMarkdownLite(text.slice(i + 2, close), depth + 1)}</strong>); i = close + 2; continue; }
     }
     if (text.startsWith('~~', i)) {
-      const close = text.indexOf('~~', i + 2);
-      if (close > i + 2) { flush(); nodes.push(<del key={key++}>{renderMarkdownLite(text.slice(i + 2, close))}</del>); i = close + 2; continue; }
+      const close = findClose('~~', i + 2);
+      if (close > i + 2) { flush(); nodes.push(<del key={key++}>{renderMarkdownLite(text.slice(i + 2, close), depth + 1)}</del>); i = close + 2; continue; }
     }
     if (ch === '*') {
-      const close = text.indexOf('*', i + 1);
-      if (close > i + 1 && text[close + 1] !== '*') { flush(); nodes.push(<em key={key++}>{renderMarkdownLite(text.slice(i + 1, close))}</em>); i = close + 1; continue; }
+      const close = findClose('*', i + 1);
+      if (close > i + 1 && text[close + 1] !== '*') { flush(); nodes.push(<em key={key++}>{renderMarkdownLite(text.slice(i + 1, close), depth + 1)}</em>); i = close + 1; continue; }
     }
     if (ch === '[') {
-      const labelEnd = text.indexOf(']', i + 1);
+      const labelEnd = findClose(']', i + 1);
       if (labelEnd > i && text[labelEnd + 1] === '(') {
-        const urlEnd = text.indexOf(')', labelEnd + 2);
+        const urlEnd = findClose(')', labelEnd + 2);
         if (urlEnd > labelEnd) {
           const href = markdownLinkHref(text.slice(labelEnd + 2, urlEnd));
           const inner = text.slice(i + 1, labelEnd);
           flush();
-          if (href) nodes.push(<a key={key++} href={href} target="_blank" rel="noreferrer">{renderMarkdownLite(inner)}</a>);
-          else nodes.push(<React.Fragment key={key++}>{renderMarkdownLite(inner)}</React.Fragment>);
+          if (href) nodes.push(<a key={key++} href={href} target="_blank" rel="noreferrer">{renderMarkdownLite(inner, depth + 1)}</a>);
+          else nodes.push(<React.Fragment key={key++}>{renderMarkdownLite(inner, depth + 1)}</React.Fragment>);
           i = urlEnd + 1;
           continue;
         }
@@ -1048,7 +1072,10 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
   const sortedProperties = useMemo(() => {
     const propsMap = project.general?.properties ?? {};
     return Object.entries(propsMap)
-      .map(([key, prop]) => ({ key, ...prop }))
+      // Spread FIRST, explicit key LAST: a crafted prop's own `key` field
+      // must not overwrite the authoritative map key (wrong read/write key
+      // and duplicate React keys downstream).
+      .map(([key, prop]) => ({ ...prop, key }))
       .sort((a, b) => (a.order ?? 999) - (b.order ?? 999));
   }, [project]);
 
@@ -1105,6 +1132,31 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
 
   const onWriteErrorRef = useRef(onWriteError);
   onWriteErrorRef.current = onWriteError;
+  // Coalesced-write error reporting, deduped per rejection batch: every
+  // slider/text tick attaches to its own schedule() promise, but the queue
+  // coalesces them into ONE final write whose failure rejects all their
+  // waiters with the SAME error — reporting per tick fired onWriteError
+  // once per keystroke (a recovery re-list per tick). Report once per
+  // (key, error) batch; the batch marker clears in a microtask queued
+  // behind the already-enqueued duplicate handlers, so a later distinct
+  // failure (even with a reused error object) reports again.
+  const reportedWriteErrorsRef = useRef(new Map<string, Set<unknown>>());
+  const attachWriteError = (writeKey: string, promise: Promise<void>) => {
+    promise.catch((error) => {
+      let reported = reportedWriteErrorsRef.current.get(writeKey);
+      if (!reported) { reported = new Set(); reportedWriteErrorsRef.current.set(writeKey, reported); }
+      if (reported.has(error)) return;
+      reported.add(error);
+      const batch = reported;
+      queueMicrotask(() => {
+        batch.delete(error);
+        if (batch.size === 0 && reportedWriteErrorsRef.current.get(writeKey) === batch) {
+          reportedWriteErrorsRef.current.delete(writeKey);
+        }
+      });
+      onWriteErrorRef.current?.(error);
+    });
+  };
   // The usershortcut property currently capturing a key assignment, if any.
   const [capturingShortcutKey, setCapturingShortcutKey] = useState<string | null>(null);
   const adjustmentsRef = useRef(adjustments);
@@ -1126,9 +1178,8 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
   const handleChange = (key: string, val: string | number | boolean, immediate = true) => {
     onPropertyChange(key, val);
     const writeKey = propertyWriteKey(wallpaperId, key);
-    wallpaperWrites
-      .schedule(writeKey, () => invoke('monitor_update_property', { wallpaperId, propKey: key, propValue: val }))
-      .catch((error) => onWriteErrorRef.current?.(error));
+    attachWriteError(writeKey, wallpaperWrites
+      .schedule(writeKey, () => invoke('monitor_update_property', { wallpaperId, propKey: key, propValue: val })));
     if (immediate) wallpaperWrites.flush(writeKey);
   };
 
@@ -1138,9 +1189,8 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
     adjustmentsRef.current = next;
     onAdjustmentChange(next);
     const writeKey = adjustmentWriteKey(wallpaperId);
-    wallpaperWrites
-      .schedule(writeKey, () => invoke('monitor_update_adjustments', { wallpaperId, adjustments: next }))
-      .catch((error) => onWriteErrorRef.current?.(error));
+    attachWriteError(writeKey, wallpaperWrites
+      .schedule(writeKey, () => invoke('monitor_update_adjustments', { wallpaperId, adjustments: next })));
     if (immediate) wallpaperWrites.flush(writeKey);
   };
 

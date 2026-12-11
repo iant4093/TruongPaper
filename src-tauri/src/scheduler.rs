@@ -397,6 +397,7 @@ impl RotationScheduler {
             // The rotation that advanced this monitor's playlist position never landed:
             // roll the in-memory and persisted positions back to the pre-advance item.
             if let Some(prev) = self.position_prev.remove(&plan.monitor_id) {
+                LIVE_POSITION_PREV.lock().remove(&plan.monitor_id);
                 let still_on_playlist = self.monitors.get(&plan.monitor_id).is_some_and(|s| {
                     matches!(
                         &s.source,
@@ -484,6 +485,7 @@ impl RotationScheduler {
         // The advance that produced the current position has been shown; it is no longer
         // eligible for rollback on a later, unrelated failure.
         self.position_prev.remove(&plan.monitor_id);
+        LIVE_POSITION_PREV.lock().remove(&plan.monitor_id);
         // Executed success releases any deferred revision-stamped position
         // changes for persistence (`run_tick` drains them right after).
         self.revision_deferred_positions.remove(&plan.monitor_id);
@@ -503,6 +505,7 @@ impl RotationScheduler {
         let monitor_id = &plan.monitor_id;
         self.retries.retain(|(p, _)| &p.monitor_id != monitor_id);
         self.failures.remove(monitor_id);
+        LIVE_POSITION_PREV.lock().remove(monitor_id);
         self.discard_deferred_position(monitor_id);
         if let Some(prev) = self.position_prev.remove(monitor_id) {
             let still_on_playlist = self.monitors.get(monitor_id).is_some_and(|s| {
@@ -1600,6 +1603,11 @@ impl RotationScheduler {
             }
             drop(live);
             *LIVE_PENDING_PLAYLIST_RESTARTS.lock() = self.pending_playlist_restarts.clone();
+            *LIVE_POSITION_PREV.lock() = self
+                .position_prev
+                .iter()
+                .map(|(id, prev)| (id.clone(), prev.clone()))
+                .collect();
         }
         out
     }
@@ -1770,6 +1778,17 @@ static LIVE_SCHEDULES: Mutex<std::collections::BTreeMap<String, LiveScheduleMirr
 static LIVE_PENDING_PLAYLIST_RESTARTS: Mutex<std::collections::BTreeSet<String>> =
     parking_lot::const_mutex(std::collections::BTreeSet::new());
 
+/// Mirrored `position_prev` rollback bases (displayed index before the
+/// latest unconfirmed advance), for `controls`' forced-Next simulation: a
+/// queued non-restart manual note reverts the entry to this index when the
+/// next tick drains it, so the simulation must start from it rather than
+/// the mirror's advanced (unshown) index. Re-mirrored wholesale at the end
+/// of every `plan` and cleared by the outcome-time consumers that drop the
+/// scheduler's own `position_prev` outside `plan` (recorded success,
+/// superseded discard, retry-exhaustion rollback).
+static LIVE_POSITION_PREV: Mutex<std::collections::BTreeMap<String, (String, usize)>> =
+    parking_lot::const_mutex(std::collections::BTreeMap::new());
+
 fn mirror_live_schedule_locked(
     live: &mut std::collections::BTreeMap<String, LiveScheduleMirror>,
     monitor_id: &str,
@@ -1869,16 +1888,50 @@ pub(crate) struct LiveResetSnapshot {
     pub entryless_playlist_restart_pending: bool,
     /// A restart note still queued in `MANUAL_NOTES`, not yet drained.
     pub queued_playlist_restart_pending: bool,
+    /// Index a queued manual note will revert this entry to when drained
+    /// (`position_prev`, the displayed rollback base): a non-restart note
+    /// for this monitor, or any note for a routed sibling sharing its
+    /// entry (a sibling restart resets only the noted monitor, so for this
+    /// monitor the note's only index effect is the revert — mirroring
+    /// `plan`'s manual handling). `None` when no such note is queued or no
+    /// rollback base exists for the current playlist.
+    pub manual_revert_index: Option<usize>,
 }
 
 /// Snapshot of `monitor_id`'s pending-reset state (see [`LiveResetSnapshot`]).
 pub(crate) fn live_reset_snapshot(
+    host: &crate::host::WallpaperHost,
     monitor_id: &str,
     current_source: &WallpaperSource,
 ) -> LiveResetSnapshot {
+    // The routed group first, under host locks alone (never nested inside
+    // the scheduler statics below): this monitor plus every candidate —
+    // host entries and queued-note ids — routed to the same entry.
+    let routed = routed_entry_for_group(host, monitor_id);
+    let mut routed_group: Vec<String> = vec![monitor_id.to_string(), routed.clone()];
+    let mut group_candidates: Vec<String> = host
+        .monitors_snapshot()
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    for id in MANUAL_NOTES
+        .lock()
+        .iter()
+        .filter_map(|note| note.monitor_id.clone())
+    {
+        if !group_candidates.contains(&id) {
+            group_candidates.push(id);
+        }
+    }
+    for id in group_candidates {
+        if routed_entry_for_group(host, &id) == routed && !routed_group.contains(&id) {
+            routed_group.push(id);
+        }
+    }
     let live = LIVE_SCHEDULES.lock();
     let entryless = LIVE_PENDING_PLAYLIST_RESTARTS.lock();
     let queued = MANUAL_NOTES.lock();
+    let position_prev = LIVE_POSITION_PREV.lock();
     let live_state = live.get(monitor_id).map(|mirror| LiveScheduleState {
         playlist_index: mirror.playlist_index,
         source_changed: mirror.source != *current_source,
@@ -1889,10 +1942,32 @@ pub(crate) fn live_reset_snapshot(
     let queued_playlist_restart_pending = queued
         .iter()
         .any(|note| note.restart_playlist && note.monitor_id.as_deref() == Some(monitor_id));
+    let revert_note_queued = queued.iter().any(|note| match &note.monitor_id {
+        // Own non-restart note: reverts (an own restart note resets to the
+        // first item instead, handled by the caller via the restart flags).
+        Some(id) if id == monitor_id => !note.restart_playlist,
+        // Routed sibling note: reverts this monitor too (its restart
+        // applies only to the noted monitor).
+        Some(id) => routed_group.iter().any(|member| member == id),
+        // Global notes match Photo API monitors only in `plan`.
+        None => false,
+    });
+    let manual_revert_index = revert_note_queued.then(|| {
+        position_prev
+            .get(monitor_id)
+            .and_then(|(playlist_id, index)| match current_source {
+                WallpaperSource::Playlist {
+                    playlist_id: current,
+                } if current == playlist_id => Some(*index),
+                _ => None,
+            })
+    });
+    let manual_revert_index = manual_revert_index.flatten();
     LiveResetSnapshot {
         live: live_state,
         entryless_playlist_restart_pending,
         queued_playlist_restart_pending,
+        manual_revert_index,
     }
 }
 
@@ -1908,22 +1983,29 @@ pub fn live_playlist_restart_pending(monitor_id: &str) -> bool {
 /// fresh scheduler with no entries, so both kinds seed through its
 /// entry-less set (consumed at first seed in `plan`) — copying only the
 /// entry-less set lost restarts deferred on monitors that already had a
-/// schedule entry. Lock order `LIVE_SCHEDULES` ->
+/// schedule entry. The union is also written *back* into
+/// `LIVE_PENDING_PLAYLIST_RESTARTS` before the mirrors are cleared:
+/// otherwise entry-ful restarts exist only in the fresh scheduler's
+/// in-memory seed between the clear and its first `plan` — controls
+/// reading the statics are blind to them, and a second panic before that
+/// first plan loses them permanently (the mirrors being their only other
+/// record are already gone). Lock order `LIVE_SCHEDULES` ->
 /// `LIVE_PENDING_PLAYLIST_RESTARTS`, matching [`live_reset_snapshot`];
 /// callers read this *before* [`clear_live_playlist_indices`].
 fn supervisor_pending_playlist_restarts() -> std::collections::BTreeSet<String> {
     let live = LIVE_SCHEDULES.lock();
-    let mut pending = LIVE_PENDING_PLAYLIST_RESTARTS.lock().clone();
+    let mut pending = LIVE_PENDING_PLAYLIST_RESTARTS.lock();
     for (monitor_id, mirror) in live.iter() {
         if mirror.restart_playlist_pending {
             pending.insert(monitor_id.clone());
         }
     }
-    pending
+    pending.clone()
 }
 
 fn clear_live_playlist_indices() {
     LIVE_SCHEDULES.lock().clear();
+    LIVE_POSITION_PREV.lock().clear();
     // `LIVE_PENDING_PLAYLIST_RESTARTS` is deliberately preserved across a
     // supervisor restart: the new scheduler seeds its deferred restarts
     // from it (see `run_loop`), and clearing it would lose restarts the
@@ -3022,15 +3104,18 @@ fn note_outcome(
     if outcome.still_running {
         return;
     }
-    if outcome.revision_dropped {
+    if outcome.revision_dropped && manual_current {
         // The playlist was edited after this plan's snapshot, so the plan
-        // never executed (or, post-install, a manual generation moved).
-        // Record it like a failure (retry with the edited playlist,
-        // `position_prev` kept as the rollback base instead of being
-        // cleared as on success) rather than as a success: the advanced
-        // index was never shown and must not be confirmed. The retry is
-        // due immediately — the stale item must be replaced on the next
-        // tick, not after `RETRY_DELAY`.
+        // never executed. Record it like a failure (retry with the edited
+        // playlist, `position_prev` kept as the rollback base instead of
+        // being cleared as on success) rather than as a success: the
+        // advanced index was never shown and must not be confirmed. The
+        // retry is due immediately — the stale item must be replaced on
+        // the next tick, not after `RETRY_DELAY`.
+        // A revision drop with `manual_current` false is the post-install
+        // manual-supersede case (see `execute_plan`): it falls into the
+        // discard branch below instead — queueing its immediate retry
+        // would re-stamp it post-manual and overwrite the manual wallpaper.
         scheduler.note_failed_with_delay(plan, now, Duration::ZERO);
     } else if outcome.superseded || !manual_current {
         // Dropped without executing because a manual/source change (or
@@ -3072,9 +3157,11 @@ struct PlanOutcome {
     /// Dropped because the playlist was edited after this plan's snapshot
     /// (revision mismatch), or — post-install only — because a manual
     /// generation (own, routed group, or global) moved while installing.
-    /// Never confirmed: retried immediately against the edited playlist /
-    /// post-manual state, with `position_prev` kept and deferred positions
-    /// unpersisted (see [`note_outcome`]).
+    /// Never confirmed. With the manual generation still current it is the
+    /// playlist-edit case: retried immediately against the edited playlist,
+    /// with `position_prev` kept and deferred positions unpersisted. When a
+    /// manual action superseded it, `note_outcome` discards it instead (no
+    /// retry that could overwrite the manual wallpaper — see there).
     revision_dropped: bool,
     /// Dropped without executing because a manual rotation, a source
     /// change, or shutdown superseded it. Neither a success (the advance
@@ -5228,9 +5315,22 @@ mod tests {
             "entry-less deferred restart kept"
         );
         assert!(!pending.contains("SUP-NONE"));
+        // The union is written back before the mirrors clear, so the
+        // entry-ful restart stays visible to controls (and survives a
+        // second panic before the fresh scheduler's first plan).
         LIVE_SCHEDULES.lock().remove("SUP-FULL");
         LIVE_SCHEDULES.lock().remove("SUP-NONE");
         LIVE_PENDING_PLAYLIST_RESTARTS.lock().remove("SUP-EMPTY");
+        assert!(
+            live_playlist_restart_pending("SUP-FULL"),
+            "entry-ful restart written back to the entry-less set"
+        );
+        clear_live_playlist_indices();
+        assert!(
+            live_playlist_restart_pending("SUP-FULL"),
+            "restart survives the mirror clear"
+        );
+        LIVE_PENDING_PLAYLIST_RESTARTS.lock().remove("SUP-FULL");
     }
 
     #[test]
@@ -5617,6 +5717,42 @@ mod tests {
     }
 
     #[test]
+    fn revision_dropped_after_manual_supersede_is_discarded_not_retried() {
+        let _guard = MANUAL_NOTES_TEST_LOCK.lock();
+        let t0 = Instant::now();
+        let p = playlist(PlaylistMode::Mixed, vec![ws("a"), ws("b"), ws("c")]);
+        let ticks = [playlist_tick("A", &p)];
+        let mut sch = RotationScheduler::new(0);
+        sch.plan(t0, &ticks, 0, false); // launch advance 0 -> 1
+        sch.take_position_changes();
+        sch.note_force_next("A");
+        let plans = sch.plan(secs(t0, 1), &ticks, 0, false); // advance 1 -> 2
+        assert_eq!(sch.position_prev.get("A"), Some(&("p1".to_string(), 1)));
+        // Post-install manual supersede reports the same revision-dropped
+        // outcome, but `manual_current` is false: discard the advance (no
+        // immediate retry re-stamped over the manual wallpaper), reverting
+        // the in-memory index to the displayed rollback base.
+        note_outcome(
+            &mut sch,
+            plans[0].clone(),
+            PLAN_REVISION_DROPPED,
+            secs(t0, 2),
+            false,
+        );
+        assert!(
+            sch.retries.is_empty(),
+            "a manual-superseded revision drop must not queue a retry: {:?}",
+            sch.retries
+        );
+        assert!(!sch.failures.contains_key("A"));
+        assert!(
+            !sch.position_prev.contains_key("A"),
+            "the rollback base is consumed by the discard"
+        );
+        assert_eq!(sch.playlist_index("A"), Some(1));
+    }
+
+    #[test]
     fn confirmation_after_playlist_edit_does_not_confirm_success() {
         let _guard = MANUAL_NOTES_TEST_LOCK.lock();
         let t0 = Instant::now();
@@ -5880,7 +6016,11 @@ mod tests {
         let id = "SNAPSHOT-RESTART-MON";
         // Queued (un-drained) restart note: only the queued flag is set.
         note_manual_rotation(Some(id), true);
-        let snap = live_reset_snapshot(id, &WallpaperSource::PhotoApi);
+        let snap = live_reset_snapshot(
+            &crate::host::WallpaperHost::new(),
+            id,
+            &WallpaperSource::PhotoApi,
+        );
         assert!(snap.live.is_none());
         assert!(snap.queued_playlist_restart_pending);
         assert!(!snap.entryless_playlist_restart_pending);
@@ -5891,10 +6031,41 @@ mod tests {
         for note in notes.iter().filter(|n| n.monitor_id.as_deref() == Some(id)) {
             mirror_drained_manual_note(note);
         }
-        let snap = live_reset_snapshot(id, &WallpaperSource::PhotoApi);
+        let snap = live_reset_snapshot(
+            &crate::host::WallpaperHost::new(),
+            id,
+            &WallpaperSource::PhotoApi,
+        );
         assert!(!snap.queued_playlist_restart_pending);
         assert!(snap.entryless_playlist_restart_pending);
         LIVE_PENDING_PLAYLIST_RESTARTS.lock().remove(id);
+    }
+
+    #[test]
+    fn live_reset_snapshot_reports_queued_manual_revert_index() {
+        let _guard = MANUAL_NOTES_TEST_LOCK.lock();
+        let id = "SNAPSHOT-REVERT-MON";
+        let source = WallpaperSource::Playlist {
+            playlist_id: "p1".to_string(),
+        };
+        LIVE_POSITION_PREV
+            .lock()
+            .insert(id.to_string(), ("p1".to_string(), 1));
+        // No queued note: no revert applies.
+        let snap = live_reset_snapshot(&crate::host::WallpaperHost::new(), id, &source);
+        assert_eq!(snap.manual_revert_index, None);
+        // A queued non-restart own note reverts to the displayed base.
+        note_manual_rotation(Some(id), false);
+        let snap = live_reset_snapshot(&crate::host::WallpaperHost::new(), id, &source);
+        assert_eq!(snap.manual_revert_index, Some(1));
+        // A rollback base for a different playlist does not apply.
+        let other = WallpaperSource::Playlist {
+            playlist_id: "p2".to_string(),
+        };
+        let snap = live_reset_snapshot(&crate::host::WallpaperHost::new(), id, &other);
+        assert_eq!(snap.manual_revert_index, None);
+        LIVE_POSITION_PREV.lock().remove(id);
+        let _ = take_manual_notes_with_snapshot();
     }
 
     #[test]

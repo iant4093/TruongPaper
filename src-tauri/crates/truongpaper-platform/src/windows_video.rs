@@ -51,7 +51,7 @@ use windows::Win32::Media::MediaFoundation::{
     MFCreateAttributes, MFCreateDXGIDeviceManager, MFShutdown, MFStartup, MFARGB, MFSTARTUP_FULL,
     MF_MEDIA_ENGINE_CALLBACK, MF_MEDIA_ENGINE_DXGI_MANAGER, MF_MEDIA_ENGINE_EVENT_ERROR,
     MF_MEDIA_ENGINE_EVENT_FORMATCHANGE, MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA,
-    MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, MF_VERSION,
+    MF_MEDIA_ENGINE_EVENT_RESOURCELOST, MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, MF_VERSION,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
@@ -430,7 +430,16 @@ struct Engine {
     engine: IMFMediaEngine,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
-    _manager: IMFDXGIDeviceManager,
+    manager: IMFDXGIDeviceManager,
+    /// DXGI device-manager reset token handed to `MFCreateDXGIDeviceManager`
+    /// at creation. Kept (instead of dropped after the initial
+    /// `ResetDevice`) so a `RESOURCELOST` recreation can `ResetDevice` the
+    /// same manager onto a fresh D3D11 device with the original token.
+    reset_token: u32,
+    /// Clone of the event channel sender given to the notify callback, so
+    /// a recreated engine's callback reports into the same channel the run
+    /// loop is draining.
+    events: Sender<EngineEvent>,
     targets: Option<RenderTargets>,
     /// A format-change (or frame tick) reported a video stream whose
     /// native size could not yet be read (zero/failed query). While set,
@@ -508,7 +517,7 @@ impl Engine {
             .context("IMFDXGIDeviceManager::ResetDevice")?;
 
         let notify: IMFMediaEngineNotify = EngineNotify {
-            events: Mutex::new(events),
+            events: Mutex::new(events.clone()),
         }
         .into();
         let mut attributes: Option<IMFAttributes> = None;
@@ -543,10 +552,79 @@ impl Engine {
             engine,
             device,
             context,
-            _manager: manager,
+            manager,
+            reset_token,
+            events,
             targets: None,
             video_size_pending: false,
         })
+    }
+
+    /// Recreates the D3D11 device and media engine after
+    /// `MF_MEDIA_ENGINE_EVENT_RESOURCELOST` (the GPU device was lost, e.g.
+    /// a driver TDR reset): the old device/engine are dead, so the run
+    /// loop's frame transfers would only fail until the strike latch froze
+    /// the last frame forever. Creates a fresh device, resets the existing
+    /// DXGI device manager onto it with the original reset token kept from
+    /// creation, and builds a fresh engine (looping, autoplay off — the
+    /// caller reapplies mute/volume/rate and resumes playback). The new
+    /// engine starts muted at rate 1 like [`Engine::create`].
+    ///
+    /// # Safety
+    /// COM and Media Foundation must be initialized on the calling thread,
+    /// and every method of the returned engine must be called from that
+    /// thread (same contract as [`Engine::create`]).
+    unsafe fn recreate_after_resource_lost(&mut self, path: &Path) -> Result<()> {
+        // Release the dead engine (and its callback/device references)
+        // before replacing the device it was bound to.
+        let _ = self.engine.Shutdown();
+        self.targets = None;
+        let (device, context) = create_device()?;
+        let _ = device
+            .cast::<ID3D11Multithread>()
+            .context("ID3D11Multithread")?
+            .SetMultithreadProtected(true);
+        self.manager
+            .ResetDevice(&device, self.reset_token)
+            .context("IMFDXGIDeviceManager::ResetDevice after RESOURCELOST")?;
+
+        let notify: IMFMediaEngineNotify = EngineNotify {
+            events: Mutex::new(self.events.clone()),
+        }
+        .into();
+        let mut attributes: Option<IMFAttributes> = None;
+        MFCreateAttributes(&mut attributes, 3).context("MFCreateAttributes")?;
+        let attributes = attributes.ok_or_else(|| anyhow!("MFCreateAttributes returned null"))?;
+        attributes.SetUnknown(&MF_MEDIA_ENGINE_CALLBACK, &notify)?;
+        attributes.SetUnknown(&MF_MEDIA_ENGINE_DXGI_MANAGER, &self.manager)?;
+        attributes.SetUINT32(
+            &MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT,
+            DXGI_FORMAT_B8G8R8A8_UNORM.0 as u32,
+        )?;
+
+        let factory: IMFMediaEngineClassFactory =
+            CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER)
+                .context("CoCreateInstance(MFMediaEngineClassFactory)")?;
+        let engine = factory
+            .CreateInstance(0, &attributes)
+            .context("IMFMediaEngineClassFactory::CreateInstance")?;
+
+        let configure = || -> windows::core::Result<()> {
+            engine.SetAutoPlay(false)?;
+            engine.SetLoop(true)?;
+            engine.SetMuted(true)?;
+            engine.SetSource(&BSTR::from(path.as_os_str().to_string_lossy().as_ref()))
+        };
+        if let Err(err) = configure() {
+            let _ = engine.Shutdown();
+            return Err(anyhow!(err).context("configure recreated media engine"));
+        }
+        self.engine = engine;
+        self.device = device;
+        self.context = context;
+        self.targets = None;
+        self.video_size_pending = false;
+        Ok(())
     }
 
     fn run(
@@ -561,6 +639,11 @@ impl Engine {
         let mut failed = false;
         let mut frame_errors: u32 = 0;
         let mut backoff_until: Option<Instant> = None;
+        // Last mute/volume applied to the engine (created muted at the
+        // default volume in `Engine::create`): reapplied to a recreated
+        // engine after RESOURCELOST so recovery preserves the mix.
+        let mut muted = true;
+        let mut volume = 1.0f32;
         let mut back: Vec<u8> = Vec::new();
         loop {
             let timeout = if failed || (paused && delivered) {
@@ -578,6 +661,11 @@ impl Engine {
                 Err(RecvTimeoutError::Disconnected) => break,
             };
             while let Some(cmd) = next {
+                match &cmd {
+                    Command::Muted(m) => muted = *m,
+                    Command::Volume(v) => volume = *v,
+                    _ => {}
+                }
                 if !self.apply(cmd, &mut paused, shared) {
                     return;
                 }
@@ -585,6 +673,67 @@ impl Engine {
             }
 
             while let Ok((event, param1, param2)) = events.try_recv() {
+                if event == MF_MEDIA_ENGINE_EVENT_RESOURCELOST.0 as u32 {
+                    // The D3D11 device behind the engine is dead (GPU TDR):
+                    // frame transfers would fail until the strike latch
+                    // froze the last frame for the decoder's lifetime.
+                    // Recreate device+engine (manager reset onto the new
+                    // device with the kept token), reset the strike latch/
+                    // backoff, reapply mute/volume/rate, and resume — fail
+                    // closed to `Failed` only when recreation itself fails.
+                    // SAFETY: engine recreation on its own thread.
+                    match unsafe { self.recreate_after_resource_lost(path) } {
+                        Ok(()) => {
+                            failed = false;
+                            frame_errors = 0;
+                            backoff_until = None;
+                            // The fresh engine must re-report its size
+                            // (metadata event, or the size re-query pending
+                            // path) before it can be `Ready` again.
+                            self.video_size_pending = true;
+                            *shared.status.lock() = WinVideoStatus::Loading;
+                            let _ = self.apply(Command::Muted(muted), &mut paused, shared);
+                            let _ = self.apply(Command::Volume(volume), &mut paused, shared);
+                            let applied_rate = *shared.applied_rate.lock();
+                            if applied_rate != 1.0 {
+                                let _ =
+                                    self.apply(Command::Rate(applied_rate), &mut paused, shared);
+                            }
+                            if !paused {
+                                // SAFETY: engine call on its own thread.
+                                if let Err(err) = unsafe { self.engine.Play() } {
+                                    tracing::debug!(
+                                        "resuming recreated media engine for {}: {err}",
+                                        path.display()
+                                    );
+                                }
+                            }
+                            tracing::warn!(
+                                "embedded video {} lost its D3D11 device \
+                                 (MF_MEDIA_ENGINE_EVENT_RESOURCELOST); recreated \
+                                 device and media engine",
+                                path.display()
+                            );
+                        }
+                        Err(err) => {
+                            if !failed {
+                                tracing::warn!(
+                                    "embedded video {} stays on its placeholder: \
+                                     D3D11 device lost and recreation failed: {err:#}",
+                                    path.display()
+                                );
+                            }
+                            failed = true;
+                            self.video_size_pending = false;
+                            *shared.status.lock() = WinVideoStatus::Failed(format!(
+                                "D3D11 device lost (RESOURCELOST) and media engine \
+                                 recreation failed: {err:#}"
+                            ));
+                            break;
+                        }
+                    }
+                    continue;
+                }
                 if let Some(status) = self.status_for_event(event, param1, param2) {
                     if let WinVideoStatus::Failed(reason) = &status {
                         if !failed {
@@ -770,6 +919,12 @@ impl Engine {
         param1: usize,
         param2: u32,
     ) -> Option<WinVideoStatus> {
+        if event == MF_MEDIA_ENGINE_EVENT_RESOURCELOST.0 as u32 {
+            // Handled by the run loop (device/engine recreation), never as
+            // a status: the dead device would otherwise fall through here
+            // and freeze the last frame behind the strike latch forever.
+            return None;
+        }
         if event == MF_MEDIA_ENGINE_EVENT_ERROR.0 as u32 {
             // Terminal engine error: no size re-query may resurrect it.
             self.video_size_pending = false;
@@ -1100,6 +1255,15 @@ mod tests {
         assert!(!copy_rows_opaque(&mut dst, &src, 2, 2, 7));
         assert!(!copy_rows_opaque(&mut dst, &src, 0, 2, 12));
         assert!(!copy_rows_opaque(&mut dst, &src, 2, 0, 12));
+    }
+
+    #[test]
+    fn resource_lost_event_has_the_vendored_value() {
+        // MF_MEDIA_ENGINE_EVENT_RESOURCELOST is 1012 in the vendored
+        // Media Foundation headers: the run loop matches this event to
+        // recreate the D3D11 device/engine instead of freezing the last
+        // frame behind the transfer-strike latch.
+        assert_eq!(MF_MEDIA_ENGINE_EVENT_RESOURCELOST.0, 1012);
     }
 
     #[test]

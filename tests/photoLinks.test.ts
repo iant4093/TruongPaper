@@ -91,6 +91,25 @@ describe('photo album helpers', () => {
       plugins: { shell: { open: string } };
     };
     const shellOpen = new RegExp(conf.plugins.shell.open);
+    // NEGATIVE CONTROL (round-20 #96): the positives below pass under ANY
+    // loosened pattern (even `.*`), so pin the pattern STRICTLY as read
+    // from config AND prove it still rejects non-canonical URLs. Loosening
+    // or dropping the conf regex fails here even if every positive passes.
+    expect(conf.plugins.shell.open).toBe("^https://iantruongphotography\\.com/album/[A-Za-z0-9\\-._~%!'()*]*/?$");
+    for (const rejected of [
+      'https://evil.example/album/a',
+      'http://iantruongphotography.com/album/a',
+      'https://sub.iantruongphotography.com/album/a',
+      'https://iantruongphotography.com/other/a',
+      'https://iantruongphotography.com/album/a?x=1',
+      'https://iantruongphotography.com/album/a#y',
+      'https://iantruongphotography.com/album/a b',
+      'https://iantruongphotography.com/album/a/extra',
+      'https://iantruongphotography.com.evil.example/album/a',
+      'javascript:alert(1)',
+    ]) {
+      expect(shellOpen.test(rejected), rejected).toBe(false);
+    }
     const slugs = ['cape-horn-11-7', 'a', "it's", 'a!b', 'a(b)', '*star*', 'a~b_1.2', 'a b', '100%', '.', '..'];
     for (const albumSlug of slugs) {
       const url = safeAlbumUrl({ albumSlug, albumUrl: 'not a url' });

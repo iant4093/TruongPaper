@@ -670,6 +670,15 @@ export const useAppStore = create<AppState>((set, get) => {
     }
   };
 
+  /** Best-effort status refresh for the photo mutation wrappers: the mutation
+   *  already succeeded, so a failing `photo_get_status` must not reject the
+   *  wrapper (a retry would re-execute the mutation — e.g. rotate/blacklist
+   *  advancing twice). The status catches up through the next live event or
+   *  refresh instead. Only true mutation errors surface to the caller. */
+  const refreshPhotoStatusBestEffort = async () => {
+    try { await refreshPhotoStatus(); } catch { /* mutation already landed */ }
+  };
+
   /** QR/2FA events belong to the live attempt only: modal open, signing in, and the
    *  store attempt token matching the active attempt (or 0 when no attempt was ever
    *  started through the actions but state was externally seeded signing-in). */
@@ -2165,7 +2174,7 @@ export const useAppStore = create<AppState>((set, get) => {
 
     rotateNextPhoto: async (monitorId) => {
       await invoke<PhotoItem>('photo_rotate_next', { monitorId });
-      await refreshPhotoStatus();
+      await refreshPhotoStatusBestEffort();
     },
 
     triggerPhotoRefill: async () => {
@@ -2174,7 +2183,7 @@ export const useAppStore = create<AppState>((set, get) => {
 
     retryPhotoNow: async () => {
       await invoke('photo_retry_now');
-      await refreshPhotoStatus();
+      await refreshPhotoStatusBestEffort();
     },
 
     fetchPublicCatalog: async () => {
@@ -2223,37 +2232,37 @@ export const useAppStore = create<AppState>((set, get) => {
 
     setPhotoFilter: async (mode, featuredOnly) => {
       await invoke('photo_set_filter', { mode, featuredOnly });
-      await refreshPhotoStatus();
+      await refreshPhotoStatusBestEffort();
     },
 
     setPhotoFavorite: async (photoId, favorite) => {
       await invoke('photo_set_favorite', { photoId, favorite });
-      await refreshPhotoStatus();
+      await refreshPhotoStatusBestEffort();
     },
 
     applyFavoritePhoto: async (monitorId, photoId) => {
       await invoke('photo_apply_favorite', { monitorId, photoId });
-      await refreshPhotoStatus();
+      await refreshPhotoStatusBestEffort();
     },
 
     blacklistAndSkipPhoto: async (photoId) => {
       await invoke('photo_blacklist_and_skip', { photoId });
-      await refreshPhotoStatus();
+      await refreshPhotoStatusBestEffort();
     },
 
     setCacheLimit: async (maxBytes) => {
       await invoke('photo_set_cache_limit', { maxBytes });
-      await refreshPhotoStatus();
+      await refreshPhotoStatusBestEffort();
     },
 
     clearPhotoCache: async () => {
       await invoke('photo_clear_cache');
-      await refreshPhotoStatus();
+      await refreshPhotoStatusBestEffort();
     },
 
     resetPhotoHistory: async (albumSlug) => {
       await invoke('photo_reset_history', { albumSlug });
-      await refreshPhotoStatus();
+      await refreshPhotoStatusBestEffort();
     },
 
     inspectWorkshopUrl: async (urlOrId) => {
@@ -3023,6 +3032,12 @@ export const useAppStore = create<AppState>((set, get) => {
           };
         });
         emitSelectedMonitorRepairIfChanged(selectedBeforeLanding, selectedWasKnownBeforeLanding);
+        // Same landing rule as `loadAll`/`refreshLive`: this apply's landing may
+        // have removed the monitor a trust prompt is parked for, or a newer
+        // same-window apply may have superseded the occupant during the flight —
+        // evict the dead occupant and promote the queue so a stale prompt never
+        // blocks the queued ones.
+        promoteQueuedUntrustedApplication();
       };
       // Recheck the apply seq AFTER every library-fetch/trust await and BEFORE the
       // backend apply: a newer apply for this display superseded this one meanwhile,

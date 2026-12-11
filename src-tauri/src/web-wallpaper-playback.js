@@ -21,6 +21,76 @@
   // kept queued while host-paused, rescheduled at thaw.
   const idleCallbacks = new Map();
   const playingMedia = new Set();
+  // Resume intent for DOM media removed (or moved) while host-paused:
+  // elements that WERE connected, lost their connection while carrying a
+  // deferred/host-paused play, and may be reinserted before the thaw.
+  // Keeping the intent here (out of `playingMedia`/`activeMedia`, so the
+  // thaw cannot replay a still-detached ghost) lets a reinsertion restore
+  // it. Never-connected media (a detached `new Audio()` / library pool
+  // voice, disconnected by design) never enters this set — see
+  // `everConnectedMedia`/`pruneDetachedMedia` below. Entries are
+  // WeakRefs (like `masterContexts` below): parked intent must not keep
+  // a removed element alive by itself, and dead refs are pruned on every
+  // sweep that walks the set.
+  const detachedResumeMedia = new Set();
+  function detachedResumeRef(element) {
+    return typeof WeakRef === 'function' ? new WeakRef(element) : element;
+  }
+  function derefDetachedResume(ref) {
+    try { return ref && typeof ref.deref === 'function' ? ref.deref() : ref; } catch { return undefined; }
+  }
+  function liveDetachedResumes() {
+    const live = [];
+    for (const ref of [...detachedResumeMedia]) {
+      const element = derefDetachedResume(ref);
+      if (!element) {
+        detachedResumeMedia.delete(ref);
+        continue;
+      }
+      live.push(element);
+    }
+    return live;
+  }
+  function parkDetachedResume(element) {
+    if (!element) return;
+    for (const ref of [...detachedResumeMedia]) {
+      const live = derefDetachedResume(ref);
+      if (!live) {
+        detachedResumeMedia.delete(ref);
+        continue;
+      }
+      if (live === element) return;
+    }
+    detachedResumeMedia.add(detachedResumeRef(element));
+  }
+  function unparkDetachedResume(element) {
+    for (const ref of [...detachedResumeMedia]) {
+      if (derefDetachedResume(ref) === element) detachedResumeMedia.delete(ref);
+    }
+  }
+  function hasDetachedResume(element) {
+    for (const ref of detachedResumeMedia) {
+      if (derefDetachedResume(ref) === element) return true;
+    }
+    return false;
+  }
+  // Elements observed connected at some point (WeakSet: membership only,
+  // never iterated; entries die with their elements). This is the line
+  // between pool audio (never connected: always keep tracking) and DOM
+  // media (was connected, now detached: prune into `detachedResumeMedia`).
+  const everConnectedMedia = new WeakSet();
+  function noteMediaConnected(element) {
+    try { if (element && element.isConnected === true) everConnectedMedia.add(element); } catch {}
+  }
+  // Drop every form of deferred/carried play intent for an element (the
+  // wrapped `pause()` and every resource reset): a page pause/reset wins
+  // over both a live `playingMedia` entry and a detached-resume intent.
+  // The host's own pauses bypass the wrappers (native pause directly), so
+  // they never clear the intent they just recorded.
+  function clearDeferredPlay(element) {
+    playingMedia.delete(element);
+    unparkDetachedResume(element);
+  }
   const runningAnimations = new Set();
   const activeMedia = new Set();
   const trackedMedia = new WeakSet();
@@ -255,6 +325,7 @@
   });
 
   function trackMedia(element) {
+    noteMediaConnected(element);
     if (!trackedMedia.has(element)) {
       trackedMedia.add(element);
       for (const event of ['pause', 'ended', 'emptied']) {
@@ -262,7 +333,10 @@
           if (element.paused || element.ended) activeMedia.delete(element);
           // A load()/src reset while paused discards the deferred play:
           // resume must not replay the new resource as if it were playing.
-          if (paused && ev && ev.type === 'emptied') playingMedia.delete(element);
+          // (A plain `pause` event must NOT do this: the host's own pause
+          // fires it right after recording the intent. The page's pause
+          // wrapper below clears intent instead.)
+          if (paused && ev && ev.type === 'emptied') clearDeferredPlay(element);
         });
       }
     }
@@ -270,15 +344,23 @@
     syncMedia(element);
   }
   // Removal of the media element itself (not just a `<source>` child):
-  // a tracked element removed from the document while host-paused must
-  // leave both resume sets, or the thaw replays a detached ghost (audio
-  // keeps looping from an element that is no longer in the page).
+  // a tracked DOM element removed from the document while it carries a
+  // deferred/host-paused play must leave both resume sets, or the thaw
+  // replays a detached ghost (audio keeps looping from an element that
+  // is no longer in the page) — but the intent is not lost: it moves to
+  // `detachedResumeMedia` and a reinsertion (a page move: remove +
+  // append elsewhere, possibly while still paused) restores it via
+  // `restoreDetachedMediaNodes`/`pruneDetachedMedia` below. An element
+  // removed with no such intent simply leaves tracking, as before.
   // `dropRemovedMediaNodes` walks each removed subtree (the element
   // itself, descendants, and shadow-tree content) for tracked media;
-  // `pruneDetachedMedia` drops any tracked element whose `isConnected`
-  // has gone false by sweep/thaw time. Elements merely being moved
-  // re-enter through a fresh `play()`/`trackMedia` if the page plays
-  // them again while paused.
+  // `pruneDetachedMedia` catches disconnections no record delivered by
+  // sweep/thaw time. Never-connected media (detached `new Audio()` /
+  // pool voices) is in neither path's business: it was never marked
+  // `everConnectedMedia`, so every prune keeps it tracked (the pause
+  // sweep and the thaw must still reach it — it sounds by design while
+  // disconnected, and dropping it let it sound straight through a pause
+  // or lose its resume).
   function dropRemovedMediaNodes(nodes) {
     if (!nodes) return;
     const seen = new Set();
@@ -292,8 +374,15 @@
         const isMedia = (typeof HTMLMediaElement !== 'undefined' && cur instanceof HTMLMediaElement)
           || playingMedia.has(cur) || activeMedia.has(cur);
         if (isMedia) {
+          // Removal from an observed tree proves DOM membership even
+          // where `isConnected` was never observed true (test doubles,
+          // shadow content): mark it so later prunes treat it as DOM
+          // media, then park any paused intent for a reinsertion.
+          try { everConnectedMedia.add(cur); } catch {}
+          const hadIntent = playingMedia.has(cur);
           playingMedia.delete(cur);
           activeMedia.delete(cur);
+          if (hadIntent) parkDetachedResume(cur);
         }
       } catch {}
       try { if (cur.shadowRoot) stack.push(cur.shadowRoot); } catch {}
@@ -303,22 +392,89 @@
       } catch {}
     }
   }
+  // A detached-resume element is back in a tree: re-track it and restore
+  // its intent. While still host-paused that means rejoining
+  // `playingMedia` for the thaw; if the thaw already passed while it was
+  // detached (it is still in the host-paused state), resume it now.
+  // An ended element's intent is spent either way.
+  function reattachDetachedMedia(element) {
+    unparkDetachedResume(element);
+    noteMediaConnected(element);
+    try { everConnectedMedia.add(element); } catch {}
+    trackMedia(element);
+    try {
+      if (element.ended) {
+        clearDeferredPlay(element);
+        return;
+      }
+      if (paused) {
+        playingMedia.add(element);
+      } else if (element.paused) {
+        try {
+          element.play()?.catch(() => { if (element.paused) activeMedia.delete(element); });
+        } catch {
+          activeMedia.delete(element);
+        }
+      }
+    } catch {}
+  }
+  // Reinsertion records: walk each added subtree for parked media.
+  function restoreDetachedMediaNodes(nodes) {
+    if (!nodes) return;
+    const seen = new Set();
+    const stack = [];
+    try { for (const node of nodes) stack.push(node); } catch { return; }
+    while (stack.length) {
+      const cur = stack.pop();
+      if (!cur || (typeof cur !== 'object' && typeof cur !== 'function') || seen.has(cur)) continue;
+      seen.add(cur);
+      try { if (hasDetachedResume(cur)) reattachDetachedMedia(cur); } catch {}
+      try { if (cur.shadowRoot) stack.push(cur.shadowRoot); } catch {}
+      try {
+        const kids = cur.children ?? cur.childNodes;
+        if (kids) for (const kid of kids) stack.push(kid);
+      } catch {}
+    }
+  }
   function pruneDetachedMedia() {
+    // Parked intents whose element is connected again (a move whose
+    // records were drained/missed): reattach before pruning the rest.
+    for (const element of liveDetachedResumes()) {
+      try {
+        if (element && element.isConnected === true) reattachDetachedMedia(element);
+      } catch {}
+    }
     for (const set of [playingMedia, activeMedia]) {
       for (const element of [...set]) {
-        try { if (element && element.isConnected === false) set.delete(element); } catch {}
+        try {
+          if (!element) continue;
+          if (element.isConnected === true) {
+            everConnectedMedia.add(element);
+            continue;
+          }
+          // Only elements that WERE connected (tracked-as-DOM) and are
+          // now detached are pruned. Never-connected media keeps its
+          // tracking no matter how often sweeps run before the pause
+          // sweep or the thaw reaches it.
+          if (element.isConnected === false && everConnectedMedia.has(element)) {
+            const hadIntent = playingMedia.has(element);
+            playingMedia.delete(element);
+            activeMedia.delete(element);
+            if (hadIntent) parkDetachedResume(element);
+          }
+        } catch {}
       }
     }
   }
   const { play, pause } = media;
   media.pause = function () {
-    playingMedia.delete(this);
+    clearDeferredPlay(this);
     return pause.call(this);
   };
   if (typeof media.load === 'function') {
     const loadMedia = media.load;
     media.load = function () {
-      if (paused) playingMedia.delete(this);
+      if (paused) clearDeferredPlay(this);
       return loadMedia.call(this);
     };
   }
@@ -331,7 +487,7 @@
       Object.defineProperty(media, 'src', {
         ...srcDesc,
         set(value) {
-          if (paused) playingMedia.delete(this);
+          if (paused) clearDeferredPlay(this);
           return nativeSrcSet.call(this, value);
         },
       });
@@ -346,7 +502,7 @@
       Object.defineProperty(media, 'srcObject', {
         ...srcObjectDesc,
         set(value) {
-          if (paused) playingMedia.delete(this);
+          if (paused) clearDeferredPlay(this);
           return nativeSrcObjectSet.call(this, value);
         },
       });
@@ -361,7 +517,7 @@
       const nativeRemoveAttribute = media.removeAttribute;
       media.removeAttribute = function (name) {
         const attr = String(name).toLowerCase();
-        if (paused && (attr === 'src' || attr === 'srcobject')) playingMedia.delete(this);
+        if (paused && (attr === 'src' || attr === 'srcobject')) clearDeferredPlay(this);
         return nativeRemoveAttribute.call(this, name);
       };
     }
@@ -369,7 +525,7 @@
       const nativeSetAttribute = media.setAttribute;
       media.setAttribute = function (name, value) {
         const attr = String(name).toLowerCase();
-        if (paused && (attr === 'src' || attr === 'srcobject')) playingMedia.delete(this);
+        if (paused && (attr === 'src' || attr === 'srcobject')) clearDeferredPlay(this);
         return nativeSetAttribute.call(this, name, value);
       };
     }
@@ -386,14 +542,14 @@
     if (typeof media.setAttributeNode === 'function') {
       const nativeSetAttributeNode = media.setAttributeNode;
       media.setAttributeNode = function (attr) {
-        if (paused && attrResets(attr)) playingMedia.delete(this);
+        if (paused && attrResets(attr)) clearDeferredPlay(this);
         return nativeSetAttributeNode.call(this, attr);
       };
     }
     if (typeof media.removeAttributeNode === 'function') {
       const nativeRemoveAttributeNode = media.removeAttributeNode;
       media.removeAttributeNode = function (attr) {
-        if (paused && attrResets(attr)) playingMedia.delete(this);
+        if (paused && attrResets(attr)) clearDeferredPlay(this);
         return nativeRemoveAttributeNode.call(this, attr);
       };
     }
@@ -420,7 +576,7 @@
                   if (parent instanceof HTMLMediaElement) mediaOwner = parent;
                 }
                 if (mediaOwner && (attrName === 'src' || attrName === 'srcobject')) {
-                  playingMedia.delete(mediaOwner);
+                  clearDeferredPlay(mediaOwner);
                 }
               } catch {}
             }
@@ -441,7 +597,7 @@
             if (paused) {
               try {
                 const parent = this.parentNode;
-                if (parent instanceof HTMLMediaElement) playingMedia.delete(parent);
+                if (parent instanceof HTMLMediaElement) clearDeferredPlay(parent);
               } catch {}
             }
             return nativeSourceSrcSet.call(this, value);
@@ -462,7 +618,7 @@
         if (!paused) return;
         try {
           const parent = el.parentNode;
-          if (parent instanceof HTMLMediaElement) playingMedia.delete(parent);
+          if (parent instanceof HTMLMediaElement) clearDeferredPlay(parent);
         } catch {}
       };
       if (typeof sourceProto.setAttribute === 'function') {
@@ -675,24 +831,84 @@
   // entry natively, which supplies a genuine `IdleDeadline`. Cancelling
   // removes the queued entry (and its native handle, when scheduled).
   // Without a native pair, queued entries flush through the captured
-  // native rAF with a synthetic deadline.
-  function makeIdleDeadline() {
+  // native rAF with a synthetic deadline. The deadline is the frame's own
+  // budget: `timeRemaining()` counts down from the frame timestamp (the
+  // rAF callback argument, same timeline as the native performance clock)
+  // plus a 50ms budget, so a `while (deadline.timeRemaining() > 0)` work
+  // loop terminates against real elapsed time instead of spinning on a
+  // constant 50. The fallback also honors `options.timeout`: a timer
+  // armed at schedule time delivers with `didTimeout` set if no frame
+  // arrives first (a throttled rAF must not starve the callback forever).
+  // The timer is the native one (captured with the page-timer natives
+  // below): the wrapped page timers freeze/scale with the page clock,
+  // which would distort the timeout budget. Host pause unschedules the
+  // entry (timer cleared), and the thaw re-arms it, so a paused stretch
+  // does not consume the budget — matching the native path above.
+  function makeIdleDeadline(frameTime, didTimeout = false) {
+    let start = frameTime;
+    if (typeof start !== 'number' || !Number.isFinite(start)) {
+      try { start = realPerfNow(); } catch { start = 0; }
+    }
+    const deadlineAt = start + 50;
     return {
-      didTimeout: false,
-      timeRemaining() { return 50; },
+      didTimeout: !!didTimeout,
+      timeRemaining() {
+        if (didTimeout) return 0;
+        let now;
+        try { now = realPerfNow(); } catch { return 50; }
+        if (typeof now !== 'number' || !Number.isFinite(now)) return 50;
+        return Math.max(0, Math.min(50, deadlineAt - now));
+      },
     };
+  }
+  // Cancel an entry's fallback timeout (if armed), invalidating any
+  // already-queued timeout task via the generation counter.
+  function clearIdleTimeout(entry) {
+    entry.timeoutGeneration = (entry.timeoutGeneration || 0) + 1;
+    if (entry.timeoutHandle !== null && entry.timeoutHandle !== undefined) {
+      const handle = entry.timeoutHandle;
+      entry.timeoutHandle = null;
+      try { if (typeof realClearTimeout === 'function') realClearTimeout(handle); } catch {}
+    }
   }
   function scheduleIdleViaFrame(id, entry) {
     if (entry.scheduled || paused) return;
     entry.scheduled = true;
     entry.viaFrame = true;
-    entry.handle = requestFrame(() => {
+    entry.handle = requestFrame((time) => {
       entry.scheduled = false;
       entry.handle = null;
+      clearIdleTimeout(entry); // the frame won the race with the timeout
       if (paused) return; // stale delivery: stay queued for the thaw
       if (!idleCallbacks.delete(id)) return;
-      entry.callback.call(window, makeIdleDeadline());
+      entry.callback.call(window, makeIdleDeadline(time, false));
     });
+    let timeoutMs = null;
+    try {
+      const t = entry.options ? Number(entry.options.timeout) : NaN;
+      if (Number.isFinite(t) && t >= 0) timeoutMs = t;
+    } catch {}
+    let hasRealTimer = false;
+    try { hasRealTimer = typeof realSetTimeout === 'function'; } catch {}
+    if (timeoutMs !== null && hasRealTimer) {
+      const generation = (entry.timeoutGeneration = (entry.timeoutGeneration || 0) + 1);
+      try {
+        entry.timeoutHandle = realSetTimeout(() => {
+          if (entry.timeoutGeneration !== generation) return; // stale/superseded
+          entry.timeoutHandle = null;
+          entry.scheduled = false;
+          if (entry.handle !== null && entry.handle !== undefined) {
+            try { cancelFrame(entry.handle); } catch {}
+          }
+          entry.handle = null;
+          if (paused) return; // stay queued: the thaw reschedules + re-arms
+          if (!idleCallbacks.delete(id)) return;
+          entry.callback.call(window, makeIdleDeadline(undefined, true));
+        }, timeoutMs);
+      } catch {
+        entry.timeoutHandle = null;
+      }
+    }
   }
   function scheduleIdle(id, entry) {
     if (entry.scheduled || paused) return;
@@ -717,6 +933,7 @@
     }
   }
   function unscheduleIdle(entry) {
+    clearIdleTimeout(entry);
     if (!entry.scheduled) return;
     entry.scheduled = false;
     const handle = entry.handle;
@@ -736,7 +953,7 @@
       throw new TypeError("Failed to execute 'requestIdleCallback' on 'Window': parameter 1 is not of type 'Function'.");
     }
     const id = ++nextIdleId;
-    const entry = { callback, options, handle: null, scheduled: false, viaFrame: false };
+    const entry = { callback, options, handle: null, scheduled: false, viaFrame: false, timeoutHandle: null, timeoutGeneration: 0 };
     idleCallbacks.set(id, entry);
     if (!paused) scheduleIdle(id, entry);
     return id;
@@ -750,6 +967,7 @@
   };
 
   function pauseMedia(element) {
+    noteMediaConnected(element);
     if (element.paused || element.ended) return;
     playingMedia.add(element);
     pause.call(element);
@@ -839,9 +1057,12 @@
           if (paused && typeof HTMLSourceElement !== 'undefined'
               && record.target instanceof HTMLMediaElement) {
             for (const node of [...(record.addedNodes ?? []), ...(record.removedNodes ?? [])]) {
-              if (node instanceof HTMLSourceElement) playingMedia.delete(record.target);
+              if (node instanceof HTMLSourceElement) clearDeferredPlay(record.target);
             }
           }
+          // A reinsertion drained here restores parked resume intent
+          // (after this record's removal/source handling, in order).
+          try { restoreDetachedMediaNodes(record.addedNodes); } catch {}
           // Target scan too (see the observer callback): a declarative
           // shadow root attaching to an already-scanned host queues no
           // `addedNodes` under it, so a drain through `addedNodes` alone
@@ -982,6 +1203,16 @@
   // Only timelines the host itself paused are recorded (a page-paused SVG is
   // left alone), mirroring `runningAnimations`.
   const hostPausedSmil = new Map();
+  // Internal token for host-initiated SMIL pauses (mirrors the AudioContext
+  // host-suspend token): `pauseSmilAnimations` calls the (wrapped)
+  // `svg.pauseAnimations()` while host-paused, and the wrap below must not
+  // mistake those host pauses for a PAGE pause clearing the host record.
+  let hostPausingSmil = false;
+  function callHostPauseAnimations(svg) {
+    const previous = hostPausingSmil;
+    hostPausingSmil = true;
+    try { return svg.pauseAnimations(); } finally { hostPausingSmil = previous; }
+  }
   let smilRateHandle = null;
   let smilRateLast = null;
   function collectSmilSvgs() {
@@ -1007,7 +1238,7 @@
               const cur = typeof svg.getCurrentTime === 'function' ? svg.getCurrentTime() : undefined;
               if (typeof cur === 'number' && Number.isFinite(cur)) hostPausedSmil.set(svg, cur);
             } catch {}
-            svg.pauseAnimations();
+            callHostPauseAnimations(svg);
           }
         } catch {}
         continue;
@@ -1016,7 +1247,7 @@
         if (typeof svg.animationsPaused === 'function' && svg.animationsPaused()) continue;
         let svgTime = 0;
         try { svgTime = typeof svg.getCurrentTime === 'function' ? svg.getCurrentTime() : 0; } catch {}
-        svg.pauseAnimations();
+        callHostPauseAnimations(svg);
         hostPausedSmil.set(svg, svgTime);
       } catch {}
     }
@@ -1050,34 +1281,53 @@
   // cleared and its record already dropped, so it passes through.
   // `setCurrentTime` seeks while paused update the record in step, so
   // the thaw resumes from the seeked time (see `resumeSmilAnimations`).
+  // Symmetrically, a page `pauseAnimations()` while host-paused is the
+  // page's own pause intent and wins over the host record: clear it, so
+  // the thaw cannot unpause a timeline the page itself paused (host
+  // pauses go through `callHostPauseAnimations`, never this wrap's
+  // clear). The unpause wrap also re-syncs the SMIL rate stepper: the
+  // stepper self-terminates when every timeline is paused, so a later
+  // page unpause would otherwise run at 1x despite an active host rate.
   try {
     const SvgElementCtor = typeof SVGSVGElement !== 'undefined' ? SVGSVGElement : window.SVGSVGElement;
-    if (SvgElementCtor && SvgElementCtor.prototype
-        && typeof SvgElementCtor.prototype.unpauseAnimations === 'function'
-        && !SvgElementCtor.prototype.unpauseAnimations.__truongpaperWrapped) {
+    if (SvgElementCtor && SvgElementCtor.prototype) {
       const nativePauseAnimations = SvgElementCtor.prototype.pauseAnimations;
       const nativeUnpauseAnimations = SvgElementCtor.prototype.unpauseAnimations;
-      const wrappedUnpauseAnimations = function (...args) {
-        const result = nativeUnpauseAnimations.apply(this, args);
-        if (paused) {
-          try {
-            let currentTime;
+      if (typeof nativeUnpauseAnimations === 'function'
+          && !nativeUnpauseAnimations.__truongpaperWrapped) {
+        const wrappedUnpauseAnimations = function (...args) {
+          const result = nativeUnpauseAnimations.apply(this, args);
+          if (paused) {
             try {
-              currentTime = typeof this.getCurrentTime === 'function' ? this.getCurrentTime() : undefined;
+              let currentTime;
+              try {
+                currentTime = typeof this.getCurrentTime === 'function' ? this.getCurrentTime() : undefined;
+              } catch {}
+              if (typeof nativePauseAnimations === 'function') nativePauseAnimations.apply(this);
+              else if (typeof this.pauseAnimations === 'function') callHostPauseAnimations(this);
+              if (typeof currentTime === 'number' && Number.isFinite(currentTime)) {
+                hostPausedSmil.set(this, currentTime);
+              } else if (!hostPausedSmil.has(this)) {
+                hostPausedSmil.set(this, 0);
+              }
             } catch {}
-            if (typeof nativePauseAnimations === 'function') nativePauseAnimations.apply(this);
-            else if (typeof this.pauseAnimations === 'function') this.pauseAnimations();
-            if (typeof currentTime === 'number' && Number.isFinite(currentTime)) {
-              hostPausedSmil.set(this, currentTime);
-            } else if (!hostPausedSmil.has(this)) {
-              hostPausedSmil.set(this, 0);
-            }
-          } catch {}
-        }
-        return result;
-      };
-      wrappedUnpauseAnimations.__truongpaperWrapped = true;
-      SvgElementCtor.prototype.unpauseAnimations = wrappedUnpauseAnimations;
+          }
+          try { syncSmilRateStepper(); } catch {}
+          return result;
+        };
+        wrappedUnpauseAnimations.__truongpaperWrapped = true;
+        SvgElementCtor.prototype.unpauseAnimations = wrappedUnpauseAnimations;
+      }
+      if (typeof nativePauseAnimations === 'function'
+          && !nativePauseAnimations.__truongpaperWrapped) {
+        const wrappedPauseAnimations = function (...args) {
+          const result = nativePauseAnimations.apply(this, args);
+          if (paused && !hostPausingSmil) hostPausedSmil.delete(this);
+          return result;
+        };
+        wrappedPauseAnimations.__truongpaperWrapped = true;
+        SvgElementCtor.prototype.pauseAnimations = wrappedPauseAnimations;
+      }
       if (typeof SvgElementCtor.prototype.setCurrentTime === 'function'
           && !SvgElementCtor.prototype.setCurrentTime.__truongpaperWrapped) {
         const nativeSetCurrentTime = SvgElementCtor.prototype.setCurrentTime;
@@ -1099,8 +1349,10 @@
   // the step must measure wall time), self-terminating while paused, at
   // rate 1, or when no SMIL SVG remains. Started only when an SVG with SMIL
   // pause support exists; re-checked from the resume path, the rate-change
-  // path in `__truongpaper_apply_web_adjustments`, and the mutation observer
-  // (a newly inserted `<svg>` while a rate is active).
+  // path in `__truongpaper_apply_web_adjustments`, the mutation observer
+  // (a newly inserted `<svg>` while a rate is active), and the page
+  // `unpauseAnimations()` wrap (a page unpause after the stepper
+  // self-terminated on all-paused timelines).
   function syncSmilRateStepper() {
     if (paused || rate === 1) { smilRateLast = null; return; }
     if (smilRateHandle !== null) return;
@@ -1532,9 +1784,16 @@
         for (const record of records) {
           if (!(record.target instanceof HTMLMediaElement)) continue;
           for (const node of [...(record.addedNodes ?? []), ...(record.removedNodes ?? [])]) {
-            if (node instanceof HTMLSourceElement) playingMedia.delete(record.target);
+            if (node instanceof HTMLSourceElement) clearDeferredPlay(record.target);
           }
         }
+      }
+      // Media reinserted in this batch (moved while paused): restore the
+      // resume intent parked by the removal leg above. Runs after the
+      // removal/source legs so a same-batch move nets out to tracked +
+      // deferred instead of a lost intent or a detached ghost.
+      for (const record of records) {
+        try { restoreDetachedMediaNodes(record.addedNodes); } catch {}
       }
       const batchQueued = new Set();
       const batchSeen = new Set();
@@ -1963,7 +2222,7 @@
         try {
           if (!element.ended) element.play()?.catch(() => {});
         } catch {
-          playingMedia.delete(element);
+          clearDeferredPlay(element);
         }
       }
       playingMedia.clear();

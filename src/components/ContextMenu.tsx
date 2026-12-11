@@ -95,7 +95,16 @@ export function contextMenuItems(
   } else if (selected) {
     items.push({
       label: 'Copy', icon: <Copy size={14} />,
-      run: () => { navigator.clipboard.writeText(selected).catch((err) => toast.error(err, 'Could not copy')); },
+      run: async () => {
+        // `navigator.clipboard` may be undefined (WebKitGTK/WKWebView
+        // without the async clipboard API): accessing `.writeText` threw
+        // synchronously and escaped uncaught instead of reaching the
+        // "Could not copy" toast (with the menu already closed).
+        try {
+          if (typeof navigator.clipboard?.writeText !== 'function') throw new Error('Clipboard is unavailable');
+          await navigator.clipboard.writeText(selected);
+        } catch (err) { toast.error(err, 'Could not copy'); }
+      },
     });
   }
   items.push(

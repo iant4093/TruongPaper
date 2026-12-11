@@ -6,7 +6,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Save } from 'lucide-react';
 import { errorMessage, useAppStore } from '../store/useAppStore';
 import { toast } from '../store/feedback';
-import { rustTrim } from '../lib/format';
+import { capTrimmedLength, rustTrim } from '../lib/format';
 import { isAnyPlaylistsBusy, setPlaylistsBusy, usePlaylistsBusy } from './playlistsBusy';
 
 /** Save/apply REGISTER in the shared playlists-busy registry (not only
@@ -252,7 +252,9 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
           disabled={controlsDisabled}
           onFocus={() => { focusedControlRef.current = 'name'; }}
           onBlur={controlBlur}
-          onChange={(e) => setName([...rustTrim(e.target.value)].slice(0, 128).join(''))}
+          // Raw typed text preserved (spaces included); trimming happens
+          // only for validation/save, the cap applies to trimmed length.
+          onChange={(e) => setName(capTrimmedLength(e.target.value, 128))}
           placeholder="Save current as preset…"
           aria-label="Preset name"
           className="button"

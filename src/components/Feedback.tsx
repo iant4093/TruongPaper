@@ -62,11 +62,22 @@ const safeToasts = (list: unknown): Toast[] => {
  *  rejected it (a per-read-varying getter could otherwise pair one read's
  *  id with another read's fields). */
 const snapshotConfirmEntry = (entry: unknown): { snapshot: ConfirmRequest | null; id: number | null } => {
+  // The id is read in its OWN guarded pass and preserved even when a LATER
+  // field getter throws (mirroring the store's safeConfirmSnapshot): losing
+  // it made eviction skip `answer(id)` promotion and identity-clear the
+  // entry instead, settling queued confirms `false` rather than promoting
+  // the queue head. A later-field throw yields the preserved id with a
+  // null snapshot so eviction can still answer by that id.
+  let r: ConfirmRequest;
+  let id: number;
   try {
     if (!entry || typeof entry !== 'object') return { snapshot: null, id: null };
-    const r = entry as ConfirmRequest;
-    const id = r.id;
-    if (typeof id !== 'number' || !Number.isFinite(id)) return { snapshot: null, id: null };
+    r = entry as ConfirmRequest;
+    const readId = r.id;
+    if (typeof readId !== 'number' || !Number.isFinite(readId)) return { snapshot: null, id: null };
+    id = readId;
+  } catch { return { snapshot: null, id: null }; }
+  try {
     const title = r.title;
     const confirmLabel = r.confirmLabel;
     if (typeof title !== 'string' || typeof confirmLabel !== 'string') return { snapshot: null, id };
@@ -74,7 +85,7 @@ const snapshotConfirmEntry = (entry: unknown): { snapshot: ConfirmRequest | null
     if (message !== undefined && typeof message !== 'string') return { snapshot: null, id };
     const resolve = r.resolve;
     return { snapshot: { id, title, message, confirmLabel, resolve: typeof resolve === 'function' ? resolve : () => {} }, id };
-  } catch { return { snapshot: null, id: null }; }
+  } catch { return { snapshot: null, id }; }
 };
 // Strict pending validation, snapshotted: non-empty ids, and a
 // kind-specific source id (workshop sources must name THIS wallpaper;
@@ -223,21 +234,27 @@ function pointerInsideElement(el: HTMLElement, point: { x: number; y: number } |
   return true;
 }
 
-const ToastItem: React.FC<{ toast: Toast; index: number; onDismiss: (index: number) => void }> = ({ toast, index, onDismiss: dismissAtRaw }) => {
+const ToastItem: React.FC<{ toast: Toast; onDismiss: (id: number) => void }> = ({ toast, onDismiss: dismissAtRaw }) => {
   // Snapshot ONCE: every field read below (effect deps/arm, render, Undo)
   // uses this plain copy, so a foreign entry whose getters throw or change
   // shape on re-read can never crash a hook or handler after validation.
   const snap = snapshotToast(toast);
   // Safe-call wrapper: a foreign/non-function dismiss (or one that throws)
   // must never escape into timer/click handlers.
-  const dismissAt = useCallback((i: number) => {
-    try { if (typeof dismissAtRaw === 'function') dismissAtRaw(i); } catch { /* dismiss guarded */ }
+  const dismissAt = useCallback((id: number) => {
+    try { if (typeof dismissAtRaw === 'function') dismissAtRaw(id); } catch { /* dismiss guarded */ }
   }, [dismissAtRaw]);
-  // Index via ref: a dismissal ahead of this toast shifts its index, and
-  // re-running the auto-dismiss effect for that shift would restart its
-  // timer (an 8s error surviving past its deadline).
-  const indexRef = useRef(index);
-  indexRef.current = index;
+  // Dismiss by this toast's ID (via ref, so the auto-dismiss timer never
+  // re-arms on a shift): an index captured at render goes stale when an
+  // earlier toast is dismissed first, and two timers expiring in the same
+  // tick would splice by pre-removal indexes — removing the WRONG toast
+  // while the expired one stayed mounted with its timer already consumed.
+  const idRef = useRef<number | null>(snap?.id ?? null);
+  idRef.current = snap?.id ?? null;
+  const dismissSelf = useCallback(() => {
+    const id = idRef.current;
+    if (id !== null) dismissAt(id);
+  }, [dismissAt]);
   const hovered = useRef(false);
   const focused = useRef(false);
   const rootRef = useRef<HTMLDivElement>(null);
@@ -288,12 +305,12 @@ const ToastItem: React.FC<{ toast: Toast; index: number; onDismiss: (index: numb
       timer = window.setTimeout(() => {
         // Keep it while the pointer is over it (or keyboard focus is inside it —
         // focus sits on Undo while operating it), then give a short grace period.
-        if (hovered.current || focused.current) arm(); else dismissAt(indexRef.current);
+        if (hovered.current || focused.current) arm(); else dismissSelf();
       }, snap?.tone === 'error' ? TOAST_ERROR_MS : TOAST_MS);
     };
     arm();
     return () => window.clearTimeout(timer);
-  }, [snap?.id, snap?.tone, dismissAt, undoing]);
+  }, [snap?.id, snap?.tone, dismissSelf, undoing]);
   // Belt-and-braces shape guard (the host already filters): an invalid
   // entry never renders controls that could throw over its fields.
   if (!snap) return null;
@@ -320,7 +337,7 @@ const ToastItem: React.FC<{ toast: Toast; index: number; onDismiss: (index: numb
             undoAwayRef.current = false;
             undoingRef.current = true;
             setUndoing(true);
-            try { await undoFn(); dismissAt(indexRef.current); }
+            try { await undoFn(); dismissSelf(); }
             catch (err) {
               undoingRef.current = false;
               setUndoing(false);
@@ -344,7 +361,7 @@ const ToastItem: React.FC<{ toast: Toast; index: number; onDismiss: (index: numb
           {undoing ? 'Undoing…' : 'Undo'}
         </button>
       )}
-      <button type="button" className="icon-button toast-close" aria-label="Dismiss message" disabled={undoing} onClick={() => dismissAt(indexRef.current)}><X size={14} /></button>
+      <button type="button" className="icon-button toast-close" aria-label="Dismiss message" disabled={undoing} onClick={() => dismissSelf()}><X size={14} /></button>
     </div>
   );
 };
@@ -451,24 +468,20 @@ const trustIdentity = (p: PendingUntrustedApplication): string => {
   } catch { return 'invalid'; }
 };
 
-/** The fingerprint's own core: the canonical executable path before its
- *  `|lib:<companions>|sha256:<hex>` segments (the format `monitor.rs`
- *  builds: `format!("{}|lib:{companions_segment}|sha256:{hex}", canon)` —
- *  companion names are `%`-escaped, so no raw `|` lives inside the lib
- *  segment). Stripping only the LAST `|`-segment left the lib segment in
- *  the core, so a companion change made the cores differ and a stale held
- *  prompt was never cleared (every retry dead-ended against it). */
-const fingerprintCore = (fingerprint: string): string =>
-  fingerprint.replace(/\|sha256:[^|]*$/, '').replace(/\|lib:[^|]*$/, '');
-
-/** Identity without the fingerprint's changeable segments: same item
- *  re-parked / fingerprint-refreshed (exe path in the core; lib/sha gone). */
+/** Identity without ANY fingerprint segment: same wallpaper/monitor/source
+ *  re-parked after a fingerprint refresh. The backend fingerprint format is
+ *  `<canon path>|lib:<companions>|sha256:<hex>` (monitor.rs), so stripping
+ *  only `|lib:`/`|sha256:` still left the exe PATH in the core — a refreshed
+ *  fingerprint after the exe was renamed/moved (same wallpaper, same bytes)
+ *  read as a different item and the held prompt was never cleared, dead-
+ *  ending every retry against the stale fingerprint. The core is therefore
+ *  wallpaper+monitor+source only; the full identity (with fingerprint)
+ *  still distinguishes the refreshed prompt for a fresh review. */
 const trustCoreIdentity = (p: PendingUntrustedApplication): string => {
   try {
     const source = (p?.source ?? {}) as { kind?: unknown; wallpaperId?: unknown; playlistId?: unknown };
     const extra = 'wallpaperId' in source ? source.wallpaperId : 'playlistId' in source ? source.playlistId : '';
-    const fingerprint = String(p?.fingerprint ?? p?.expectedFingerprint ?? '');
-    return `${p?.wallpaperId ?? ''}|${p?.monitorId ?? ''}|${String(source.kind ?? '')}|${String(extra ?? '')}|${fingerprintCore(fingerprint)}`;
+    return `${p?.wallpaperId ?? ''}|${p?.monitorId ?? ''}|${String(source.kind ?? '')}|${String(extra ?? '')}`;
   } catch { return 'invalid'; }
 };
 
@@ -713,18 +726,18 @@ export const FeedbackHost: React.FC<{ floatingToasts?: boolean }> = ({ floatingT
   const seenRef = useRef(new Set(initialToasts.map((t) => t.id)));
   const queuedRef = useRef(queued);
   queuedRef.current = queued;
-  // Index-based dismiss (splice): works even for an entry whose id is not
-  // usable, where an id-keyed filter could never match/remove it. The
-  // store dismiss still uses the entry's finite id when it has one.
-  const dismissAt = useCallback((index: number) => {
-    const id = safeToastId(queuedRef.current[index]);
-    if (id !== null) { try { useFeedback.getState().dismiss(id); } catch { /* store dismiss guarded */ } }
-    setQueued((prev) => {
-      if (index < 0 || index >= prev.length) return prev;
-      const next = [...prev];
-      next.splice(index, 1);
-      return next;
-    });
+  // Id-based dismiss: every queued entry carries a finite id (safeToasts
+  // guarantees it), and splicing by a render-time INDEX removed the wrong
+  // toast when two dismissals landed before a re-render (same-expiry
+  // timers): the second splice hit whatever had shifted into its index,
+  // leaving the expired toast mounted with its timer consumed and the
+  // queue blocked. Filtering by id removes exactly the intended toast
+  // regardless of dismissal order within the batch.
+  const dismissAt = useCallback((id: number) => {
+    if (typeof id === 'number' && Number.isFinite(id)) {
+      try { useFeedback.getState().dismiss(id); } catch { /* store dismiss guarded */ }
+    }
+    setQueued((prev) => prev.filter((t) => safeToastId(t) !== id));
   }, []);
   useEffect(() => {
     if (!floatingToasts) return;
@@ -747,8 +760,8 @@ export const FeedbackHost: React.FC<{ floatingToasts?: boolean }> = ({ floatingT
     <>
       {floatingToasts && (
         <div className="toast-stack" aria-live="polite">
-          {queued.slice(0, MAX_VISIBLE_TOASTS).map((t, i) => (isValidToast(t)
-            ? <ToastItem key={t.id} toast={t} index={i} onDismiss={dismissAt} />
+          {queued.slice(0, MAX_VISIBLE_TOASTS).map((t) => (isValidToast(t)
+            ? <ToastItem key={t.id} toast={t} onDismiss={dismissAt} />
             : null))}
         </div>
       )}
@@ -775,11 +788,23 @@ export const StatusBanner: React.FC = () => {
   // successful undo (below, via dismiss) and expires when the slot empties,
   // so a later unrelated toast never steals focus through a stale record.
   const bannerFocusHeldRef = useRef(false);
+  // Which banner generation the held-focus record belongs to: a STALE
+  // successful Undo dismissing its old id must not clear the record when a
+  // successor banner has since taken focus during the flight (its focusin
+  // re-tags the record to the successor) — clearing it unconditionally left
+  // the NEXT supersession with no refocus and focus stranded on <body>.
+  const bannerFocusHeldForRef = useRef<number | null>(null);
+  const shownIdRef = useRef<number | null>(null);
   // Safe-call wrapper: read `dismiss` fresh through guarded getState(); a
   // foreign/non-function dismiss (or one that throws) must never escape
   // into timer/click handlers.
   const dismiss = useCallback((id: number) => {
-    bannerFocusHeldRef.current = false;
+    // Only clear the held-focus record if it is still held for THIS
+    // toast/banner generation.
+    if (bannerFocusHeldForRef.current === id) {
+      bannerFocusHeldRef.current = false;
+      bannerFocusHeldForRef.current = null;
+    }
     try {
       const fresh = safeFeedbackState()?.dismiss;
       if (typeof fresh === 'function') fresh(id);
@@ -797,10 +822,17 @@ export const StatusBanner: React.FC = () => {
   useEffect(() => {
     const slot = () => document.querySelector('.status-banner-slot');
     const onFocusIn = (event: FocusEvent) => {
-      bannerFocusHeldRef.current = !!(event.target instanceof Node && slot()?.contains(event.target));
+      const inside = !!(event.target instanceof Node && slot()?.contains(event.target));
+      bannerFocusHeldRef.current = inside;
+      // Tag the record with the banner generation that now holds focus, so
+      // a stale dismiss for an older id cannot clear a successor's record.
+      bannerFocusHeldForRef.current = inside ? shownIdRef.current : null;
     };
     const onPointerDown = (event: Event) => {
-      if (!(event.target instanceof Node && slot()?.contains(event.target))) bannerFocusHeldRef.current = false;
+      if (!(event.target instanceof Node && slot()?.contains(event.target))) {
+        bannerFocusHeldRef.current = false;
+        bannerFocusHeldForRef.current = null;
+      }
     };
     document.addEventListener('focusin', onFocusIn);
     document.addEventListener('pointerdown', onPointerDown, true);
@@ -840,13 +872,14 @@ export const StatusBanner: React.FC = () => {
     }
   }, [toasts, latest, shownId]);
   const shown = shownId !== null ? (toasts.find((t) => t.id === shownId) ?? null) : null;
+  shownIdRef.current = shownId;
   const undoing = shown !== null && undoingId === shown.id;
   // Expire the shared focus-held record when the slot is empty (no toasts
   // at all): the next toast is a fresh episode, not a supersession, and
   // must not inherit focus through the stale record. A transient shown=null
   // with toasts still present (successor selection in flight) keeps it.
   useEffect(() => {
-    if (toasts.length === 0) bannerFocusHeldRef.current = false;
+    if (toasts.length === 0) { bannerFocusHeldRef.current = false; bannerFocusHeldForRef.current = null; }
   }, [toasts.length]);
   // A new banner message gets fresh pause state — but recomputed, not
   // blanket-reset: under a stationary cursor the replacement banner mounts
@@ -928,7 +961,16 @@ export const StatusBanner: React.FC = () => {
                 const myId = shown.id;
                 const hadFocus = document.activeElement === bannerUndoRef.current;
                 setUndoingId(myId);
-                try { await shown.undo(); dismiss(myId); }
+                try {
+                  await shown.undo();
+                  dismiss(myId);
+                  // Local fallback (mirror the confirm fallback): if the
+                  // store dismiss threw/no-opped, the banner never left and
+                  // undoingId would pin Undo/Close disabled with auto-
+                  // dismiss paused forever. Clear it on settle regardless
+                  // (id-keyed, so a successor's state is untouched).
+                  setUndoingId((cur) => (cur === myId ? null : cur));
+                }
                 catch (err) {
                   setUndoingId((cur) => (cur === myId ? null : cur));
                   safeToastError(err, 'Undo failed');

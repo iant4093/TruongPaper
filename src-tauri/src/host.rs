@@ -58,15 +58,47 @@ pub struct SceneDescriptor {
 /// Detect changed/deleted/replaced assets without hashing large media files on the render
 /// thread. Called on a blocking worker when applying a scene. Symlinks are followed for
 /// the revision inputs: a symlinked install root or linked asset contributes its
-/// resolved target's path/size/mtime (and a symlinked directory is traversed), so edits
-/// behind the link change the revision; canonical directories already visited are not
-/// re-traversed, so a symlink cycle cannot loop the walk.
+/// resolved target's path/size/mtime, so edits behind the link change the revision;
+/// canonical directories already visited are not re-traversed, so a symlink cycle
+/// cannot loop the walk.
+///
+/// The walk is bounded and contained, because a directory symlink inside an install
+/// can point at an arbitrarily large external tree: a *directory* symlink is only
+/// traversed when its canonical target resolves inside one of the (canonical) roots
+/// (otherwise the link itself contributes as a plain file), directory depth is capped
+/// ([`REVISION_MAX_DEPTH`]), and total visited entries are capped
+/// ([`REVISION_MAX_ENTRIES`]). Past a cap the revision hashes the bounded sample
+/// plus each root's own link metadata, so root-level changes still bump it coarsely
+/// instead of the walk hanging or growing memory without bound. *File* symlinks
+/// still contribute their resolved target's size/mtime (one stat per link, no walk
+/// amplification), wherever they point.
 pub(crate) fn scene_content_revision(roots: &[PathBuf]) -> std::io::Result<u64> {
     use std::hash::{Hash, Hasher};
+    const REVISION_MAX_DEPTH: u32 = 32;
+    const REVISION_MAX_ENTRIES: usize = 8192;
     let mut files = Vec::new();
-    let mut pending = roots.to_vec();
+    // Canonical forms of the roots themselves: containment for directory
+    // traversal is judged against these, so a symlinked install root still
+    // contains its own (resolved) subtree.
+    let root_canonicals: Vec<PathBuf> = roots
+        .iter()
+        .filter_map(|root| std::fs::canonicalize(root).ok())
+        .collect();
+    let within_roots = |path: &Path| {
+        root_canonicals
+            .iter()
+            .any(|root| path == root || path.starts_with(root))
+    };
+    let mut pending: Vec<(PathBuf, u32)> = roots.iter().map(|root| (root.clone(), 0)).collect();
     let mut visited_dirs = std::collections::HashSet::new();
-    while let Some(path) = pending.pop() {
+    let mut visited = 0usize;
+    let mut capped = false;
+    while let Some((path, depth)) = pending.pop() {
+        visited += 1;
+        if visited > REVISION_MAX_ENTRIES {
+            capped = true;
+            break;
+        }
         let link_metadata = match std::fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
@@ -76,12 +108,20 @@ pub(crate) fn scene_content_revision(roots: &[PathBuf]) -> std::io::Result<u64> 
         // canonical target the OS would open: its identity is hashed below, and a
         // directory target is traversed. An unresolvable link (broken or looping)
         // contributes its own link metadata as a plain file instead of failing the
-        // revision (or looping the walk).
+        // revision (or looping the walk). A directory symlink resolving *outside*
+        // the roots is not traversed (the link itself contributes as a file): the
+        // external tree behind it is never stat-walked.
         let (resolved, metadata) = if link_metadata.file_type().is_symlink() {
             match std::fs::canonicalize(&path)
                 .and_then(|canon| std::fs::metadata(&canon).map(|metadata| (canon, metadata)))
             {
-                Ok(pair) => pair,
+                Ok((canon, metadata)) => {
+                    if metadata.is_dir() && !within_roots(&canon) {
+                        files.push((path, link_metadata.len(), link_metadata.modified().ok()));
+                        continue;
+                    }
+                    (canon, metadata)
+                }
                 Err(_) => {
                     files.push((path, link_metadata.len(), link_metadata.modified().ok()));
                     continue;
@@ -97,16 +137,31 @@ pub(crate) fn scene_content_revision(roots: &[PathBuf]) -> std::io::Result<u64> 
             if !visited_dirs.insert(resolved) {
                 continue;
             }
+            if depth >= REVISION_MAX_DEPTH {
+                capped = true;
+                continue;
+            }
             for entry in std::fs::read_dir(&path)? {
                 let entry = entry?;
                 // Embedded MP4 extraction creates this runtime cache during the first load.
                 if entry.file_name() != ".cache" {
-                    pending.push(entry.path());
+                    pending.push((entry.path(), depth + 1));
                 }
             }
         } else {
             files.push((resolved, metadata.len(), metadata.modified().ok()));
         }
+    }
+    if capped {
+        // Bounded sample plus each root's own link metadata (size/mtime of
+        // the root path as linked): root-level edits still bump the
+        // revision coarsely, and the walk terminates.
+        for root in roots {
+            if let Ok(metadata) = std::fs::symlink_metadata(root) {
+                files.push((root.clone(), metadata.len(), metadata.modified().ok()));
+            }
+        }
+        files.push((PathBuf::from("<revision-cap>"), visited as u64, None));
     }
     files.sort();
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -173,7 +228,17 @@ pub enum RenderEvent {
 pub struct MonitorRuntime {
     pub source: WallpaperSource,
     /// Wallpaper whose adjustments feed `uniforms` (`None` for photo sources).
+    /// Written by `set_source` *before* its paired runtime lands, so it can
+    /// name a wallpaper the current `active` runtime does not belong to yet.
     pub wallpaper_id: Option<String>,
+    /// The `wallpaper_id` the current `active` runtime landed with (stamped
+    /// at the generation-bumping runtime install, where the paired source
+    /// fields are final). Verification that "the drawn entry holds this
+    /// wallpaper" must key on this, not on `wallpaper_id` alone: a pending
+    /// paired `set_source` overwrites `wallpaper_id` while the old runtime
+    /// is still installed, and a same-kind old runtime would otherwise pass
+    /// an id+kind check for the incoming wallpaper.
+    pub runtime_wallpaper_id: Option<String>,
     pub uniforms: CompositorUniforms,
     pub user_paused: bool,
     pub policy: MonitorPlaybackPolicy,
@@ -197,6 +262,7 @@ impl Default for MonitorRuntime {
         Self {
             source: WallpaperSource::PhotoApi,
             wallpaper_id: None,
+            runtime_wallpaper_id: None,
             uniforms: CompositorUniforms::default(),
             user_paused: false,
             policy: MonitorPlaybackPolicy::Playing,
@@ -232,6 +298,10 @@ impl MonitorRuntime {
 struct SpanSourceSnapshot {
     source: WallpaperSource,
     wallpaper_id: Option<String>,
+    /// The wallpaper the snapshot's `active` runtime landed with (see
+    /// `MonitorRuntime::runtime_wallpaper_id`): carried so restores that
+    /// move `wallpaper_id`/`active` together keep the landed pairing.
+    runtime_wallpaper_id: Option<String>,
     uniforms: CompositorUniforms,
     transition_secs: Option<f32>,
     generation: u64,
@@ -249,6 +319,7 @@ impl SpanSourceSnapshot {
         Self {
             source: rt.source.clone(),
             wallpaper_id: rt.wallpaper_id.clone(),
+            runtime_wallpaper_id: rt.runtime_wallpaper_id.clone(),
             uniforms: rt.uniforms,
             transition_secs: rt.transition_secs,
             generation: rt.generation,
@@ -264,6 +335,7 @@ impl SpanSourceSnapshot {
     fn matches_snapshot(&self, other: &SpanSourceSnapshot) -> bool {
         self.source == other.source
             && self.wallpaper_id == other.wallpaper_id
+            && self.runtime_wallpaper_id == other.runtime_wallpaper_id
             && uniforms_equal(&self.uniforms, &other.uniforms)
             && self.transition_secs == other.transition_secs
             && self.generation == other.generation
@@ -358,6 +430,7 @@ fn restore_clobbered_entry(
         Some(previous) => {
             rt.source = previous.source;
             rt.wallpaper_id = previous.wallpaper_id;
+            rt.runtime_wallpaper_id = previous.runtime_wallpaper_id;
             rt.uniforms = previous.uniforms;
             rt.transition_secs = previous.transition_secs;
             rt.adjustments = previous.adjustments;
@@ -372,6 +445,7 @@ fn restore_clobbered_entry(
             let defaults = MonitorRuntime::default();
             rt.source = defaults.source;
             rt.wallpaper_id = defaults.wallpaper_id;
+            rt.runtime_wallpaper_id = defaults.runtime_wallpaper_id;
             rt.uniforms = defaults.uniforms;
             rt.transition_secs = defaults.transition_secs;
             true
@@ -529,18 +603,6 @@ impl WallpaperHost {
 
     /// Remembers the caption of a photo file (drawn while that photo is on screen).
     pub fn set_photo_caption(&self, path: PathBuf, caption: crate::photo_caption::PhotoCaption) {
-        // Photos currently installed (on any entry, incl. a span source) must
-        // not lose their caption to eviction: their overlays are drawn from
-        // this map every frame and would vanish until the photo is shown again.
-        let displayed: std::collections::HashSet<PathBuf> = self
-            .monitors
-            .lock()
-            .values()
-            .filter_map(|rt| match &rt.active {
-                ActiveRuntime::Photo { path: Some(p) } => Some(p.clone()),
-                _ => None,
-            })
-            .collect();
         {
             let mut captions = self.photo_captions.lock();
             if captions.get(&path) == Some(&caption) {
@@ -551,6 +613,27 @@ impl WallpaperHost {
             // growing forever (never the whole map: still-displayed photos on
             // other monitors would lose their overlays until their next show).
             if !captions.contains_key(&path) && captions.len() >= 64 {
+                // Photos currently installed (on any entry, incl. a span
+                // source) must not lose their caption to eviction: their
+                // overlays are drawn from this map every frame and would
+                // vanish until the photo is shown again. Snapshot the
+                // displayed set *inside* the captions lock, just before
+                // choosing the victim: releasing the monitors lock before
+                // taking captions let a photo installed on another entry in
+                // between be absent from the stale set and evicted. While
+                // captions is held, a concurrent install's own caption
+                // insert blocks here and lands right after this eviction,
+                // and an install that already landed is in the snapshot.
+                // Lock order captions -> monitors (no path nests the reverse).
+                let displayed: std::collections::HashSet<PathBuf> = self
+                    .monitors
+                    .lock()
+                    .values()
+                    .filter_map(|rt| match &rt.active {
+                        ActiveRuntime::Photo { path: Some(p) } => Some(p.clone()),
+                        _ => None,
+                    })
+                    .collect();
                 let mut lru = self.photo_caption_lru.lock();
                 lru.retain(|p| captions.contains_key(p));
                 let victim = lru
@@ -765,6 +848,7 @@ impl WallpaperHost {
                             });
                     rt.source = written.source.clone();
                     rt.wallpaper_id = written.wallpaper_id.clone();
+                    rt.runtime_wallpaper_id = written.runtime_wallpaper_id.clone();
                     rt.uniforms = written.uniforms;
                     rt.transition_secs = written.transition_secs;
                 }
@@ -834,6 +918,7 @@ impl WallpaperHost {
             });
         rt.source = written.source.clone();
         rt.wallpaper_id = written.wallpaper_id.clone();
+        rt.runtime_wallpaper_id = written.runtime_wallpaper_id.clone();
         rt.uniforms = written.uniforms;
         rt.transition_secs = written.transition_secs;
         true
@@ -1587,6 +1672,7 @@ impl WallpaperHost {
             // here, instead of leaving the interleaved write's fields under it.
             rt.source = fields.source.clone();
             rt.wallpaper_id = fields.wallpaper_id.clone();
+            rt.runtime_wallpaper_id = fields.runtime_wallpaper_id.clone();
             rt.uniforms = fields.uniforms;
             rt.transition_secs = fields.transition_secs;
         }
@@ -1594,6 +1680,12 @@ impl WallpaperHost {
         rt.adjustments = adjustments;
         rt.audio_reactive = audio_reactive;
         let previous = std::mem::replace(&mut rt.active, active);
+        // Stamp the landed pairing: from here on, this generation's runtime
+        // belongs to the (final, paired-fields-reinstalled) `wallpaper_id`.
+        // A later paired `set_source` overwrites `wallpaper_id` alone; this
+        // stamp keeps naming the wallpaper actually installed until the
+        // next runtime lands.
+        rt.runtime_wallpaper_id = rt.wallpaper_id.clone();
         if let ActiveRuntime::Webview { label, .. } = &previous {
             let same_window =
                 matches!(&rt.active, ActiveRuntime::Webview { label: l, .. } if l == label);
@@ -2848,6 +2940,50 @@ mod tests {
             initial, edited,
             "linked-asset edits are seen through the symlink"
         );
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scene_revision_does_not_traverse_external_dir_links() {
+        use std::os::unix::fs::symlink;
+        let base =
+            std::env::temp_dir().join(format!("truongpaper-revision-ext-{}", std::process::id()));
+        let real = base.join("real");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(real.join("scene.json"), b"{}").unwrap();
+        std::fs::write(outside.join("tex.png"), b"one").unwrap();
+        // A directory link into an external tree: edits behind it must NOT
+        // be walked into the revision (the link itself is the entry).
+        symlink(&outside, real.join("ext-link")).unwrap();
+        let revision = || scene_content_revision(std::slice::from_ref(&real)).unwrap();
+        let initial = revision();
+        assert_eq!(initial, revision());
+        std::fs::write(outside.join("tex.png"), b"one-edited-longer").unwrap();
+        assert_eq!(
+            initial,
+            revision(),
+            "external dir link is not traversed into the revision"
+        );
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn scene_revision_depth_bound_terminates() {
+        let base =
+            std::env::temp_dir().join(format!("truongpaper-revision-deep-{}", std::process::id()));
+        let mut deep = base.clone();
+        for i in 0..40 {
+            deep = deep.join(format!("d{i}"));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("leaf.txt"), b"x").unwrap();
+        std::fs::write(base.join("scene.json"), b"{}").unwrap();
+        let revision = || scene_content_revision(std::slice::from_ref(&base)).unwrap();
+        let initial = revision();
+        assert_eq!(initial, revision(), "bounded walk is stable");
         std::fs::remove_dir_all(&base).unwrap();
     }
 

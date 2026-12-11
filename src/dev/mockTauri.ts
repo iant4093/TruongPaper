@@ -104,7 +104,7 @@ function svgThumb(a: string, b: string, label: string, w = 640, h = 400): string
 }
 
 const DEFAULT_ADJUSTMENTS: UniversalAdjustments = {
-  volume: 0.65,
+  volume: 1.0,
   muted: false,
   audioSensitivity: 1.0,
   playbackSpeed: 1.0,
@@ -443,6 +443,27 @@ export function createMockBackend(
   ];
 
   let wallpapers = initialWallpapers();
+  /** Backend `UniversalAdjustments::from_stored_json` parity: wallpapers the
+   *  backend inserts store `'{}'` adjustments (no `fitMode`), so at READ time a
+   *  missing/invalid stored `fitMode` is filled from the CURRENT
+   *  `settings.defaultFitMode` — never frozen at creation. Seeded/downloaded/
+   *  imported wallpapers are "unset" here; an explicit adjustments write or a
+   *  preset apply stores a real `fitMode` and clears the flag. */
+  const fitModeUnsetWallpaperIds = new Set<string>(wallpapers.map((w) => w.wallpaperId));
+  const FIT_MODES: ReadonlyArray<UniversalAdjustments['fitMode']> = ['fill', 'fit_blur', 'fit_black', 'stretch'];
+  const currentDefaultFitMode = (): UniversalAdjustments['fitMode'] =>
+    (FIT_MODES as ReadonlyArray<string>).includes(settings.defaultFitMode)
+      ? settings.defaultFitMode as UniversalAdjustments['fitMode']
+      : 'fill';
+  const resolveWallpaperForRead = (w: WallpaperItem): WallpaperItem => {
+    const stored = w.adjustments?.fitMode as string | undefined;
+    const fitMode = !fitModeUnsetWallpaperIds.has(w.wallpaperId) && stored !== undefined
+      && FIT_MODES.includes(stored as UniversalAdjustments['fitMode'])
+      ? stored as UniversalAdjustments['fitMode']
+      : currentDefaultFitMode();
+    return fitMode === stored ? w : { ...w, adjustments: { ...w.adjustments, fitMode } };
+  };
+  const wallpapersForRead = (): WallpaperItem[] => wallpapers.map(resolveWallpaperForRead);
   /** Backend trust storage: the FULL fingerprint recorded by
    *  `application_set_trusted`, keyed by the raw wallpaper id. Trust is
    *  never a bare boolean: `application_is_trusted`, playlist playability
@@ -665,7 +686,30 @@ export function createMockBackend(
     matches?: (photo: PhotoItem) => boolean,
   ) => {
     const queuedCount = () => (matches ? queue.filter(matches).length : queue.length);
-    while (queuedCount() < 5 && downloadBudget(matches ?? matchesActivePhotoFilter) > 0) {
+    let didExhaustionReset = false;
+    while (queuedCount() < 5) {
+      if (downloadBudget(matches ?? matchesActivePhotoFilter) <= 0) {
+        // Backend exhaustion auto-reset (`queue.rs` refill +
+        // `refill_for_rotation`'s budget-or-auto-reset gate): at the daily
+        // download limit with EXACTLY nothing unused for this filter and
+        // auto-reset on, the filtered shown history is reset (on-screen
+        // photos keep theirs) and previously-shown cached photos become
+        // unused again — refilling the queue with no downloads. Once per
+        // refill call, like the backend's `did_reset`.
+        if (!didExhaustionReset && settings.exhaustionAutoReset && queuedCount() === 0) {
+          didExhaustionReset = true;
+          const onScreen = onScreenCountByAlbum();
+          historyByAlbum.clear();
+          for (const [slug, count] of onScreen) historyByAlbum.set(slug, count);
+          historyPhotoIds.clear();
+          for (const p of Object.values(currentByMonitor)) {
+            if (p) historyPhotoIds.set(p.id, p.albumSlug);
+          }
+          returnShownPoolToQueue(null);
+          continue;
+        }
+        break;
+      }
       // A null override means the active filter matches nothing (e.g. Albums with no
       // album enabled): the backend refill downloads nothing in that case either.
       const overrides = overridesFor ? overridesFor() : {};
@@ -843,7 +887,10 @@ export function createMockBackend(
       ) ?? [...favorites.values()].find(
         (p) => matchesPhotoFilter(p) && !displayedIds.has(p.id) && p.id !== currentByMonitor[monitorId]?.id,
       );
-      if (!reusable) throw new Error('No monitor is showing the Photos API source');
+      // This display IS a Photos-API (or photo-runtime playlist) target — the
+      // no-monitor error is reserved for the source checks above; with no
+      // reusable photo the backend reports no photo ready for this display.
+      if (!reusable) throw new Error('No photo for this display yet. Try another photo source.');
       next = reusable;
     }
     // The photo this display was showing is rotated away into the previously-shown
@@ -932,10 +979,11 @@ export function createMockBackend(
     // non-string value fails deserialization instead of being String()-coerced
     // into a parseable id.
     if (typeof urlOrId !== 'string') {
-      throw new Error(`Not a Steam Workshop URL or ID: ${String(urlOrId ?? '')}`);
+      throw new Error(`Invalid Steam Workshop URL or ID: ${String(urlOrId ?? '')}`);
     }
     const id = parseSteamWorkshopId(urlOrId);
-    if (!id) throw new Error(`Not a Steam Workshop URL or ID: ${urlOrId}`);
+    // Backend `parse_workshop_url_or_id` reports the JS-trimmed input.
+    if (!id) throw new Error(`Invalid Steam Workshop URL or ID: ${urlOrId.trim()}`);
     return id;
   };
 
@@ -1449,7 +1497,11 @@ export function createMockBackend(
       // (cache-cleared) or blacklisted photo is no longer downloaded, while
       // UNfavoriting one stays allowed.
       if (!photo && !knownPhotoIds.has(id)) throw new Error(`Photo '${id}' is not in the cache`);
-      if (favorite && (!photo || blacklistedIds.has(id))) {
+      // Backend order: the blacklist check comes before the file-present check.
+      if (favorite && blacklistedIds.has(id)) {
+        throw new Error(`Photo '${id}' is blacklisted; cannot favorite it`);
+      }
+      if (favorite && !photo) {
         throw new Error(`Photo '${id}' is not downloaded; cannot favorite it`);
       }
       if (photo && favorite) favorites.set(id, { ...photo, isFavorite: true });
@@ -1808,6 +1860,8 @@ export function createMockBackend(
                 isFavorite: false,
               },
             ];
+            // Stored as '{}' adjustments backend-side: fitMode resolves at read.
+            fitModeUnsetWallpaperIds.add(wallpaperId);
           }
           emitEvent('steam-download://progress', {
             workshopId,
@@ -1921,10 +1975,32 @@ export function createMockBackend(
       });
       return true;
     },
-    gpu_list_adapters: () => [
-      { name: 'AMD Radeon(TM) Graphics', kind: 'integrated', recommended: false, inUse: settings.renderGpu === 'integrated' || settings.renderGpu === 'adapter:AMD Radeon(TM) Graphics' },
-      { name: 'NVIDIA GeForce RTX 4080', kind: 'dedicated', recommended: true, inUse: settings.renderGpu !== 'integrated' && settings.renderGpu !== 'adapter:AMD Radeon(TM) Graphics' },
-    ],
+    gpu_list_adapters: () => {
+      // Mirror backend `rank_adapters` over the two mock adapters (the mock's
+      // displays hang off the NVIDIA card, as `recommended` has always said):
+      // a named adapter matches case-insensitively (trimmed); an unmatched
+      // name falls back to integrated-first, so the AMD card is in use — never
+      // the dedicated one just because the name failed to match.
+      const candidates = [
+        { name: 'AMD Radeon(TM) Graphics', kind: 'integrated' as const },
+        { name: 'NVIDIA GeForce RTX 4080', kind: 'dedicated' as const },
+      ];
+      const prefRaw = rustTrim(settings.renderGpu);
+      const named = prefRaw.startsWith('adapter:') ? rustTrim(prefRaw.slice('adapter:'.length)) : null;
+      const namedIndex = named
+        ? candidates.findIndex((c) => c.name.trim().toLowerCase() === named.toLowerCase())
+        : -1;
+      let inUseIndex: number;
+      if (prefRaw === 'dedicated') inUseIndex = candidates.findIndex((c) => c.kind === 'dedicated');
+      else if (prefRaw === 'integrated') inUseIndex = candidates.findIndex((c) => c.kind === 'integrated');
+      else if (named) inUseIndex = namedIndex >= 0 ? namedIndex : candidates.findIndex((c) => c.kind === 'integrated');
+      else inUseIndex = candidates.findIndex((c) => c.name === 'NVIDIA GeForce RTX 4080'); // auto: display GPU
+      return candidates.map((c, i) => ({
+        ...c,
+        recommended: c.name === 'NVIDIA GeForce RTX 4080',
+        inUse: i === inUseIndex,
+      }));
+    },
     playlist_export: (args) => {
       if (typeof args.path !== 'string') throw new Error('playlist_export: path must be a string');
       if (typeof args.contents !== 'string') throw new Error('playlist_export: contents must be a string');
@@ -1951,8 +2027,8 @@ export function createMockBackend(
       return null;
     },
     steam_account: () => steamAccount,
-    steam_sync_local_folders: () => wallpapers,
-    library_list_wallpapers: () => wallpapers,
+    steam_sync_local_folders: () => wallpapersForRead(),
+    library_list_wallpapers: () => wallpapersForRead(),
     library_import_local: (args) => {
       if (typeof args.path !== 'string') throw new Error('library_import_local: path must be a string');
       const path = args.path;
@@ -1977,7 +2053,9 @@ export function createMockBackend(
         isFavorite: false,
       };
       wallpapers = [...wallpapers.filter((w) => w.wallpaperId !== wallpaperId), item];
-      return item;
+      // Stored as '{}' adjustments backend-side: fitMode resolves at read.
+      fitModeUnsetWallpaperIds.add(wallpaperId);
+      return resolveWallpaperForRead(item);
     },
     library_delete_wallpaper: (args) => {
       if (typeof args.wallpaperId !== 'string') throw new Error('library_delete_wallpaper: wallpaperId must be a string');
@@ -1992,6 +2070,7 @@ export function createMockBackend(
         .filter((m) => m.activeSource.kind === 'playlist' && m.activeWallpaperId === wallpaperId)
         .map((m) => m.monitorId);
       wallpapers = wallpapers.filter((w) => w.wallpaperId !== wallpaperId);
+      fitModeUnsetWallpaperIds.delete(wallpaperId);
       // Presets cascade-delete with the wallpaper (backend deletes the rows in the
       // same transaction), so no orphaned preset survives the delete.
       for (let i = presets.length - 1; i >= 0; i -= 1) {
@@ -2218,6 +2297,8 @@ export function createMockBackend(
       const adjustments = sanitizeAdjustments(args.adjustments);
       const w = findWallpaper(args.wallpaperId);
       wallpapers = wallpapers.map((x) => (x === w ? { ...x, adjustments } : x));
+      // An explicit write stores a real fitMode: reads keep it from now on.
+      fitModeUnsetWallpaperIds.delete(w.wallpaperId);
       return null;
     },
     wallpaper_save_preset: (args) => {
@@ -2233,7 +2314,8 @@ export function createMockBackend(
         wallpaperId: w.wallpaperId,
         name: presetName,
         properties: { ...w.userProperties },
-        adjustments: { ...w.adjustments },
+        // Backend `save_preset` snapshots the read-resolved adjustments.
+        adjustments: { ...resolveWallpaperForRead(w).adjustments },
       };
       presets.push(preset);
       return preset;
@@ -2245,10 +2327,12 @@ export function createMockBackend(
     },
     wallpaper_apply_preset: (args) => {
       const preset = presets.find((p) => p.presetId === args.presetId && p.wallpaperId === args.wallpaperId);
-      if (!preset) throw new Error(`Preset '${String(args.presetId)}' not found for wallpaper '${String(args.wallpaperId)}'`);
+      if (!preset) throw new Error(`Preset '${String(args.presetId)}' not found for '${String(args.wallpaperId)}'`);
       wallpapers = wallpapers.map((x) =>
         x.wallpaperId === preset.wallpaperId ? { ...x, userProperties: { ...preset.properties }, adjustments: { ...preset.adjustments } } : x
       );
+      // The preset's stored adjustments carry an explicit fitMode now.
+      fitModeUnsetWallpaperIds.delete(preset.wallpaperId);
       return null;
     },
     playback_set_paused: (args) => {
@@ -2813,7 +2897,7 @@ export function createMockBackend(
     },
     backup_export: (args): BackupImportSummary => {
       if (typeof args.path !== 'string') throw new Error('backup_export: path must be a string');
-      if (!rustTrim(args.path)) throw new Error('Choose where to save the backup.');
+      if (!rustTrim(args.path)) throw new Error('Choose a file for the backup');
       // Backend `backup_export` returns the summary of what was written:
       // settings included, no hotkeys skipped, and the playlist / wallpaper-
       // favorite / library counts from the exported backup.
@@ -2829,7 +2913,9 @@ export function createMockBackend(
     },
     backup_import: (args): BackupImportSummary => {
       if (typeof args.path !== 'string') throw new Error('backup_import: path must be a string');
-      if (!rustTrim(args.path)) throw new Error('Choose a backup file.');
+      // The backend has NO blank-path check on import: opening a blank path
+      // fails as a read error (`Could not read {path}: {io error}`).
+      if (!rustTrim(args.path)) throw new Error(`Could not read ${args.path}: No such file or directory (os error 2)`);
       return {
         settings: true,
         hotkeysSkipped: false,
@@ -2890,7 +2976,7 @@ export function createMockBackend(
       if (!handler) throw new Error(`[mockTauri] Unhandled command: ${cmd}`);
       return handler(args);
     },
-    state: () => ({ photoStatus: photoStatus(), savedAlbums, wallpapers, monitors, playlists, settings }),
+    state: () => ({ photoStatus: photoStatus(), savedAlbums, wallpapers: wallpapersForRead(), monitors, playlists, settings }),
   };
 }
 

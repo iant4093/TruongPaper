@@ -1112,6 +1112,37 @@ pub struct WebviewSpec {
     pub on_load_scripts: Vec<String>,
 }
 
+/// A consistent `(started, finished, loaded)` snapshot of one window-build's
+/// load atomics, read sequence-lock style: the counters only ever increase
+/// and `loaded` flips around their bumps, so two identical triple reads
+/// cannot straddle a Started/Finished landing. A single non-atomic triple
+/// read could bake in a Started/Finished pair that landed between the
+/// reads (e.g. `loaded=false` recorded before a finish that the started/
+/// finished reads then observe), stranding the window `loaded=false` with
+/// no home retry owed — the bridge neither dispatches nor reloads it.
+fn stable_load_snapshot(
+    started: &std::sync::atomic::AtomicU64,
+    finished: &std::sync::atomic::AtomicU64,
+    loaded: &std::sync::atomic::AtomicBool,
+) -> (u64, u64, bool) {
+    use std::sync::atomic::Ordering;
+    loop {
+        let first = (
+            started.load(Ordering::Acquire),
+            finished.load(Ordering::Acquire),
+            loaded.load(Ordering::Acquire),
+        );
+        let second = (
+            started.load(Ordering::Acquire),
+            finished.load(Ordering::Acquire),
+            loaded.load(Ordering::Acquire),
+        );
+        if first == second {
+            return second;
+        }
+    }
+}
+
 /// Creates (or reuses) the desktop webview window of `spec.monitor_id`. Fails when the monitor is
 /// not connected (the window would otherwise land on another screen); the scheduler restores it
 /// once the monitor is back.
@@ -1846,12 +1877,13 @@ pub async fn show(
     let preview_ready_at = Instant::now();
     // A load that Started before this insert (its handler found no entry)
     // but has not Finished successfully by now is owed a home retry:
-    // derive `awaiting_home` from the atomic started/loaded pair instead
-    // of inserting a clean `false` that strands a hung reload.
-    let inserted_loaded = loaded.load(Ordering::Acquire);
-    let started_before_insert = load_started.load(Ordering::Acquire);
-    let awaiting_home =
-        started_before_insert != load_finished.load(Ordering::Acquire) && !inserted_loaded;
+    // derive `awaiting_home` from a *stable* snapshot of the load atomics
+    // (see `stable_load_snapshot`) instead of inserting a clean `false`
+    // that strands a hung reload — or a torn triple that strands the
+    // window unloaded with no retry owed.
+    let (started_before_insert, finished_before_insert, inserted_loaded) =
+        stable_load_snapshot(&load_started, &load_finished, &loaded);
+    let awaiting_home = started_before_insert != finished_before_insert && !inserted_loaded;
     let _previous = WINDOWS.lock().insert(
         spec.monitor_id.clone(),
         WebWindow {
@@ -1879,37 +1911,39 @@ pub async fn show(
             host_token,
         },
     );
-    // Recheck the started sequence after the insert, under the `WINDOWS`
-    // lock: a load that Started *during* the insert (its handler found no
-    // entry and could only bump the sequence) must not be masked by the
-    // clean snapshot inserted above — a sequence mismatch whose latest
-    // start has not finished marks it awaiting-home here. A Started landing
-    // after this recheck finds the entry and sets the awaiting state itself
-    // (its handler takes the same lock). A start that also Finished during
-    // the insert syncs the entry to the loaded pair instead.
+    // Recheck the whole load triple after the insert, under the `WINDOWS`
+    // lock: a load that Started *and* Finished (either half alone, too)
+    // during the insert (its handler found no entry and could only move
+    // the atomics) must not be masked by the snapshot inserted above.
+    // Any triple differing from the inserted snapshot re-derives the
+    // entry state from the current triple — an unfinished latest start
+    // marks it awaiting-home (with `loaded` cleared), a finished+loaded
+    // triple syncs it to loaded. A change landing after this recheck
+    // finds the entry and sets the state itself (its handler takes the
+    // same lock).
     {
         let mut windows = WINDOWS.lock();
-        let started_now = load_started.load(Ordering::Acquire);
-        let finished_now = load_finished.load(Ordering::Acquire);
-        if started_now != started_before_insert
-            && started_now != finished_now
-            && !loaded.load(Ordering::Acquire)
+        let now = stable_load_snapshot(&load_started, &load_finished, &loaded);
+        if now
+            != (
+                started_before_insert,
+                finished_before_insert,
+                inserted_loaded,
+            )
         {
+            let (started_now, finished_now, loaded_now) = now;
             if let Some(w) = windows.values_mut().find(|w| w.label == label) {
-                w.loaded = false;
-                w.awaiting_home = true;
-                w.home_queued_generation = Some(w.load_generation);
-                w.home_queued_at = Some(Instant::now());
-            }
-        } else if started_now != started_before_insert
-            && started_now == finished_now
-            && loaded.load(Ordering::Acquire)
-        {
-            if let Some(w) = windows.values_mut().find(|w| w.label == label) {
-                w.loaded = true;
-                w.awaiting_home = false;
-                w.home_queued_generation = None;
-                w.home_queued_at = None;
+                if started_now != finished_now {
+                    w.loaded = false;
+                    w.awaiting_home = true;
+                    w.home_queued_generation = Some(w.load_generation);
+                    w.home_queued_at = Some(Instant::now());
+                } else if loaded_now {
+                    w.loaded = true;
+                    w.awaiting_home = false;
+                    w.home_queued_generation = None;
+                    w.home_queued_at = None;
+                }
             }
         }
     }

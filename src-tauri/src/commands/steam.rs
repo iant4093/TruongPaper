@@ -132,9 +132,19 @@ struct SidecarLimits {
 }
 
 /// Total size and newest modification time of the files under `dir` (bounded walk), so a
-/// download that writes without printing still counts as alive.
-fn folder_activity(dir: &Path) -> (u64, Option<std::time::SystemTime>) {
-    const MAX_ENTRIES: usize = 20_000;
+/// download that writes without printing still counts as alive. The third
+/// element flags an *incomplete* walk: the entry cap was hit, so the
+/// returned (bytes, newest) are partial — writes past the cap are
+/// invisible, and stall/sweep decisions must treat a capped walk as
+/// active/unknown (fail safe), never as "nothing changed"/"stale".
+fn folder_activity(dir: &Path) -> (u64, Option<std::time::SystemTime>, bool) {
+    folder_activity_capped(dir, 20_000)
+}
+
+fn folder_activity_capped(
+    dir: &Path,
+    max_entries: usize,
+) -> (u64, Option<std::time::SystemTime>, bool) {
     let (mut bytes, mut newest, mut seen) = (0u64, None, 0usize);
     let mut stack = vec![dir.to_path_buf()];
     while let Some(next) = stack.pop() {
@@ -143,8 +153,8 @@ fn folder_activity(dir: &Path) -> (u64, Option<std::time::SystemTime>) {
         };
         for entry in entries.flatten() {
             seen += 1;
-            if seen > MAX_ENTRIES {
-                return (bytes, newest);
+            if seen > max_entries {
+                return (bytes, newest, true);
             }
             let Ok(kind) = entry.file_type() else {
                 continue;
@@ -164,7 +174,7 @@ fn folder_activity(dir: &Path) -> (u64, Option<std::time::SystemTime>) {
             }
         }
     }
-    (bytes, newest)
+    (bytes, newest, false)
 }
 
 /// How long a GGNetwork guest-download tempdir (`workshop-staging/.guest-*`,
@@ -191,7 +201,13 @@ fn guest_temp_is_stale(newest_activity: Option<std::time::SystemTime>) -> bool {
 /// Whether the `.guest-*` tempdir at `path` is stale enough to sweep: no
 /// file inside it modified within [`GUEST_TEMP_STALE_AGE`].
 fn guest_tempdir_is_stale(path: &Path) -> bool {
-    let newest = folder_activity(path).1.or_else(|| {
+    let (_, newest_inside, incomplete) = folder_activity(path);
+    // A capped walk cannot prove inactivity (active writes past the cap
+    // are invisible): never sweep on partial evidence.
+    if incomplete {
+        return false;
+    }
+    let newest = newest_inside.or_else(|| {
         std::fs::symlink_metadata(path)
             .ok()
             .and_then(|meta| meta.modified().ok())
@@ -200,7 +216,7 @@ fn guest_tempdir_is_stale(path: &Path) -> bool {
 }
 
 /// [`folder_activity`] off the async runtime; `None` without a folder.
-async fn watch_activity(dir: Option<&Path>) -> Option<(u64, Option<std::time::SystemTime>)> {
+async fn watch_activity(dir: Option<&Path>) -> Option<(u64, Option<std::time::SystemTime>, bool)> {
     let dir = dir?.to_path_buf();
     tokio::task::spawn_blocking(move || folder_activity(&dir))
         .await
@@ -896,9 +912,15 @@ async fn run_sidecar(
             Ok(Some(ev)) => ev,
             Ok(None) => break,
             Err(Stalled) => {
-                // Silent but still writing files: keep waiting.
+                // Silent but still writing files: keep waiting. A capped
+                // (incomplete) walk also keeps waiting: writes past the
+                // entry cap are invisible to it, so an unchanged partial
+                // snapshot cannot prove the download stalled — treating
+                // it as active/unknown fails safe (a genuinely hung
+                // sidecar with a >cap folder is never stall-killed on
+                // this evidence; cancellation still works).
                 let now = watch_activity(limits.watch_dir.as_deref()).await;
-                if now.is_some() && now != activity {
+                if now.is_some_and(|cur| cur.2 || Some(cur) != activity) {
                     activity = now;
                     continue;
                 }
@@ -2051,7 +2073,37 @@ fn upsert_synced(
 }
 
 /// Scans `<app_data>/wallpapers/workshop` + local Steam `431960` folders into the library.
+/// Install-leftover recovery pass shared by the download start and
+/// `sync_library`: a crash between the install renames can leave the sole
+/// copy in `workshop-backup/<id>` with the target missing — hidden from
+/// the library until a download of that item happens to run recovery.
+/// Running the same pass before a sync scan restores/discards those
+/// leftovers first. The pending-delete snapshot is taken under the DB
+/// lock here, before the blocking pass; the deleting-set and
+/// completed-generation checks inside the pass freshness-cover deletes
+/// registering/completing after this snapshot. The live-download
+/// recheck is per entry inside the pass.
+async fn recover_install_leftovers_before_scan(state: &AppState) {
+    let root = state.workshop_dir();
+    let session = Arc::clone(&state.steam);
+    let pending_snapshot = {
+        let conn = state.db.lock();
+        db::pending_delete_dirs(&conn).unwrap_or_default()
+    };
+    let _ = tokio::task::spawn_blocking(move || {
+        recover_install_leftovers(
+            &root,
+            |name| session.downloads.lock().contains_key(name),
+            Some(&session.downloads),
+            Some(&session.deleting_folders),
+            Some(&pending_snapshot),
+        )
+    })
+    .await;
+}
+
 pub async fn sync_library(app: &AppHandle, state: &AppState) -> Result<Vec<WallpaperItem>, String> {
+    recover_install_leftovers_before_scan(state).await;
     let (found, local) = scan_library_roots(state).await?;
     // Downloads and Steam updates rewrite project.json files: drop the parsed copies.
     state.library.invalidate_all();
@@ -2217,27 +2269,7 @@ pub async fn steam_download_workshop_item(
     // The recovery task re-checks the live download registry per entry (instead of a
     // snapshot taken here, before the blocking task even starts): a download that begins
     // after this call must not have its staging/backup deleted from under it.
-    let root = state.workshop_dir();
-    let session = Arc::clone(&state.steam);
-    // Pending-delete snapshot for recovery's never-restore-a-user-delete
-    // check (see `recover_install_leftovers`): taken under the DB lock
-    // here, before the blocking pass; the deleting-set and
-    // completed-generation checks inside the pass freshness-cover deletes
-    // registering/completing after this snapshot.
-    let pending_snapshot = {
-        let conn = state.db.lock();
-        db::pending_delete_dirs(&conn).unwrap_or_default()
-    };
-    let _ = tokio::task::spawn_blocking(move || {
-        recover_install_leftovers(
-            &root,
-            |name| session.downloads.lock().contains_key(name),
-            Some(&session.downloads),
-            Some(&session.deleting_folders),
-            Some(&pending_snapshot),
-        )
-    })
-    .await;
+    recover_install_leftovers_before_scan(&state).await;
     let existed = out_dir.exists();
     let staging = staging_dir.clone();
     // A staging folder that cannot be cleared (locked files) must fail the download instead
@@ -3265,14 +3297,33 @@ mod folder_activity_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("depot/sub")).unwrap();
         let empty = folder_activity(&dir);
-        assert_eq!(empty, (0, None));
+        assert_eq!(empty, (0, None, false));
         std::fs::write(dir.join("depot/sub/scene.pkg"), [0u8; 10]).unwrap();
         let first = folder_activity(&dir);
         assert_eq!(first.0, 10);
         assert!(first.1.is_some());
         std::fs::write(dir.join("depot/sub/scene.pkg"), [0u8; 25]).unwrap();
         assert_ne!(folder_activity(&dir), first);
-        assert_eq!(folder_activity(&dir.join("missing")), (0, None));
+        assert_eq!(folder_activity(&dir.join("missing")), (0, None, false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn folder_activity_flags_capped_walk_incomplete() {
+        use super::folder_activity_capped;
+        let dir = std::env::temp_dir().join(format!("tp-activity-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..4 {
+            std::fs::write(dir.join(format!("f{i}")), [0u8; 1]).unwrap();
+        }
+        let (_, _, incomplete) = folder_activity_capped(&dir, 2);
+        assert!(
+            incomplete,
+            "a walk past the entry cap must report incomplete"
+        );
+        let (_, _, complete) = folder_activity_capped(&dir, 100);
+        assert!(!complete);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

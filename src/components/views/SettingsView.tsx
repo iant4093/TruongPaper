@@ -19,6 +19,7 @@ import type { AppSettings, BackupImportSummary, GpuAdapterInfo } from '../../typ
 import { Dropdown } from '../Dropdown';
 import { SectionTitle, SegmentedControl, ToggleRow, ViewHeader } from '../ui';
 import { isAnyPlaylistsBusy, setPlaylistsBusy, usePlaylistsBusy } from '../playlistsBusy';
+import { clearDownloadCancelling } from '../WallpaperCard';
 import { bumpSavingCount, getSettingsBusyState, isBackupImporting, setSettingsBusy, updateBackupSummary, useSettingsBusy } from '../settingsBusy';
 
 const FPS_OPTIONS = [
@@ -76,6 +77,41 @@ const GlobalShortcuts: React.FC<{ nextHotkey: string; pauseHotkey: string; disab
   draftNextRef.current = next;
   const draftPauseRef = useRef(pause);
   draftPauseRef.current = pause;
+  // Settle focus recovery: saving disables the button AND both inputs,
+  // dropping a focused control's focus to <body> with no reclaim. Record
+  // which control held focus (blur during the disabling render must not
+  // clear it) and hand focus back on settle — to the same control, or to
+  // an input when the save button stays disabled (a successful save is
+  // no longer dirty).
+  const nextInputRef = useRef<HTMLInputElement>(null);
+  const pauseInputRef = useRef<HTMLInputElement>(null);
+  const saveShortcutsBtnRef = useRef<HTMLButtonElement>(null);
+  const shortcutFocusKindRef = useRef<'next' | 'pause' | 'save' | null>(null);
+  const shortcutSavingRenderRef = useRef(saving);
+  shortcutSavingRenderRef.current = saving;
+  const prevShortcutSavingRef = useRef(saving);
+  useEffect(() => {
+    const wasSaving = prevShortcutSavingRef.current;
+    prevShortcutSavingRef.current = saving;
+    if (!wasSaving || saving) return;
+    const kind = shortcutFocusKindRef.current;
+    shortcutFocusKindRef.current = null;
+    if (!kind || document.activeElement !== document.body) return;
+    const btn = saveShortcutsBtnRef.current;
+    const nextInput = nextInputRef.current;
+    const pauseInput = pauseInputRef.current;
+    const primary = kind === 'save' ? btn : kind === 'next' ? nextInput : pauseInput;
+    const usable = (el: HTMLElement | null) => !!el && !(el as HTMLInputElement).disabled;
+    const candidates = [primary, nextInput, pauseInput, btn];
+    candidates.find((el) => usable(el))?.focus();
+  }, [saving]);
+  const shortcutBlur = (kind: 'next' | 'pause' | 'save') => (event: React.FocusEvent) => {
+    if (shortcutSavingRenderRef.current) return;
+    if (shortcutFocusKindRef.current === kind
+      && !(event.relatedTarget instanceof Node && (event.currentTarget as HTMLElement).contains(event.relatedTarget))) {
+      shortcutFocusKindRef.current = null;
+    }
+  };
   useEffect(() => {
     // Prev props live in the module registry, not a per-instance ref: a
     // remount re-initializing the ref from current props would call an
@@ -159,17 +195,23 @@ const GlobalShortcuts: React.FC<{ nextHotkey: string; pauseHotkey: string; disab
       <form className="card" style={{ padding: 16 }} onSubmit={(e) => void save(e)}>
         <label className="settings-field">
           <span>Next wallpaper</span>
-          <input type="text" className="button" placeholder={`CmdOrCtrl+Alt+${HOTKEY_SHIFT}Right`} value={next} disabled={saving || disabled} onChange={(e) => setSettingsBusy({ hotkeyDraft: { next: e.target.value, pause }, hotkeyStatus: null })} />
+          <input ref={nextInputRef} type="text" className="button" placeholder={`CmdOrCtrl+Alt+${HOTKEY_SHIFT}Right`} value={next} disabled={saving || disabled}
+            onFocus={() => { shortcutFocusKindRef.current = 'next'; }} onBlur={shortcutBlur('next')}
+            onChange={(e) => setSettingsBusy({ hotkeyDraft: { next: e.target.value, pause }, hotkeyStatus: null })} />
         </label>
         <label className="settings-field">
           <span>Pause / resume</span>
-          <input type="text" className="button" placeholder={`CmdOrCtrl+Alt+${HOTKEY_SHIFT}P`} value={pause} disabled={saving || disabled} onChange={(e) => setSettingsBusy({ hotkeyDraft: { next, pause: e.target.value }, hotkeyStatus: null })} />
+          <input ref={pauseInputRef} type="text" className="button" placeholder={`CmdOrCtrl+Alt+${HOTKEY_SHIFT}P`} value={pause} disabled={saving || disabled}
+            onFocus={() => { shortcutFocusKindRef.current = 'pause'; }} onBlur={shortcutBlur('pause')}
+            onChange={(e) => setSettingsBusy({ hotkeyDraft: { next, pause: e.target.value }, hotkeyStatus: null })} />
         </label>
         <div className="view-subtitle" style={{ marginBottom: 10 }}>
           For example CmdOrCtrl+Alt+{HOTKEY_SHIFT}Right. Leave empty to turn off.
         </div>
         <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
-          <button type="submit" className="button" disabled={!dirty || saving || disabled}>{saving ? 'Saving…' : 'Save shortcuts'}</button>
+          <button type="submit" ref={saveShortcutsBtnRef} className="button" disabled={!dirty || saving || disabled}
+            onFocus={() => { shortcutFocusKindRef.current = 'save'; }} onBlur={shortcutBlur('save')}
+            onClick={() => { shortcutFocusKindRef.current = 'save'; }}>{saving ? 'Saving…' : 'Save shortcuts'}</button>
           {status && <span role={status.error ? 'alert' : 'status'} style={{ fontSize: 12, color: status.error ? '#e3b1b1' : 'var(--text-secondary)' }}>{status.text}</span>}
         </div>
       </form>
@@ -330,6 +372,51 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
   const playlistsBusyAny = playlistsBusyState.savingDraft || playlistsBusyState.importingPlaylists || playlistsBusyState.deletingPlaylist;
   const summary = busyState.backupSummary;
   const setSummary = (next: BackupImportSummary | null) => setSettingsBusy({ backupSummary: next });
+  // Settle focus recovery for the backup buttons: starting an export/import
+  // disables BOTH buttons for the whole operation, dropping focus to
+  // <body>. Record which button held focus and hand it back on settle
+  // (heading fallback when the button unmounts/stays disabled). The
+  // Download-missing button likewise disables for the batch and unmounts
+  // on success — refocus it when it survives, else the heading.
+  const exportBtnRef = useRef<HTMLButtonElement>(null);
+  const importBtnRef = useRef<HTMLButtonElement>(null);
+  const downloadMissingBtnRef = useRef<HTMLButtonElement>(null);
+  const backupFocusKindRef = useRef<'export' | 'import' | 'missing' | null>(null);
+  const backupBusyRenderRef = useRef(false);
+  backupBusyRenderRef.current = busy;
+  const focusSettingsHeading = () => document.querySelector<HTMLElement>('.view-content h2[tabindex="-1"]')?.focus();
+  const prevBusyActionRef = useRef(busyAction);
+  useEffect(() => {
+    const wasBusyAction = prevBusyActionRef.current;
+    prevBusyActionRef.current = busyAction;
+    if (!wasBusyAction || busyAction !== null) return;
+    const kind = backupFocusKindRef.current;
+    if (kind === 'missing') return; // owned by the downloadingMissing settle below
+    backupFocusKindRef.current = null;
+    if (!kind || document.activeElement !== document.body) return;
+    const btn = kind === 'export' ? exportBtnRef.current : importBtnRef.current;
+    if (btn && !btn.disabled) btn.focus();
+    else focusSettingsHeading();
+  }, [busyAction]);
+  const prevDownloadingMissingRef = useRef(downloadingMissing);
+  useEffect(() => {
+    const wasDownloading = prevDownloadingMissingRef.current;
+    prevDownloadingMissingRef.current = downloadingMissing;
+    if (!wasDownloading || downloadingMissing) return;
+    if (backupFocusKindRef.current !== 'missing') return;
+    backupFocusKindRef.current = null;
+    if (document.activeElement !== document.body) return;
+    const btn = downloadMissingBtnRef.current;
+    if (btn && !btn.disabled) btn.focus();
+    else focusSettingsHeading();
+  }, [downloadingMissing]);
+  const backupBtnBlur = (kind: 'export' | 'import' | 'missing') => (event: React.FocusEvent) => {
+    if (backupBusyRenderRef.current) return;
+    if (backupFocusKindRef.current === kind
+      && !(event.relatedTarget instanceof Node && (event.currentTarget as HTMLElement).contains(event.relatedTarget))) {
+      backupFocusKindRef.current = null;
+    }
+  };
   // Reconcile the restore summary against the CURRENT library: a wallpaper
   // downloaded manually since the restore (or completed by a download whose
   // event has landed) is no longer missing, even though the summary still
@@ -402,6 +489,9 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
       // Start them all together: each resolves only when its download finishes, and
       // progress for every one shows in Library meanwhile.
       await Promise.all(missingWorkshopIds.map(async (id) => {
+        // Clear any stale Cancelling mark on download start (a cancel that
+        // settled while no Library/Workshop surface was mounted).
+        clearDownloadCancelling(id);
         try { await downloadWorkshopItem(id); done += 1; downloaded.add(id); }
         catch (err) { if (!isCancelMessage(err)) failure = err; }
       }));
@@ -423,8 +513,12 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
           Settings, playlists and favorites in one file. Wallpaper files are not included.
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          <button type="button" className="button" disabled={busy || downloadingMissing || disabled || playlistsBusyAny} aria-busy={busyAction === 'export'} onClick={() => void doExport()}><Download size={14} /> {busyAction === 'export' ? 'Saving backup…' : 'Save backup…'}</button>
-          <button type="button" className="button" disabled={busy || downloadingMissing || disabled || playlistsBusyAny} aria-busy={busyAction === 'import'} onClick={() => void doImport()}><Upload size={14} /> {busyAction === 'import' ? 'Restoring…' : 'Restore from backup…'}</button>
+          <button type="button" ref={exportBtnRef} className="button" disabled={busy || downloadingMissing || disabled || playlistsBusyAny} aria-busy={busyAction === 'export'}
+            onFocus={() => { backupFocusKindRef.current = 'export'; }} onBlur={backupBtnBlur('export')}
+            onClick={() => { backupFocusKindRef.current = 'export'; void doExport(); }}><Download size={14} /> {busyAction === 'export' ? 'Saving backup…' : 'Save backup…'}</button>
+          <button type="button" ref={importBtnRef} className="button" disabled={busy || downloadingMissing || disabled || playlistsBusyAny} aria-busy={busyAction === 'import'}
+            onFocus={() => { backupFocusKindRef.current = 'import'; }} onBlur={backupBtnBlur('import')}
+            onClick={() => { backupFocusKindRef.current = 'import'; void doImport(); }}><Upload size={14} /> {busyAction === 'import' ? 'Restoring…' : 'Restore from backup…'}</button>
         </div>
         {summary && (
           <div className="backup-summary" role="status">
@@ -435,7 +529,9 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
             {missingWorkshopIds.length > 0 && (
               <div className="backup-missing">
                 <span>{plural(missingWorkshopIds.length, 'Workshop wallpaper')} {missingWorkshopIds.length === 1 ? 'is' : 'are'} not on this computer.</span>
-                <button type="button" className="button button-primary" disabled={downloadingMissing || busy || disabled} onClick={() => void downloadMissing()}>
+                <button type="button" ref={downloadMissingBtnRef} className="button button-primary" disabled={downloadingMissing || busy || disabled}
+                  onFocus={() => { backupFocusKindRef.current = 'missing'; }} onBlur={backupBtnBlur('missing')}
+                  onClick={() => { backupFocusKindRef.current = 'missing'; void downloadMissing(); }}>
                   {downloadingMissing ? 'Downloading…' : `Download missing (${missingWorkshopIds.length})`}
                 </button>
               </div>
@@ -498,6 +594,65 @@ export const SettingsView: React.FC = () => {
   const updateMsg = busyState.updateMsg;
   const checking = busyState.checking;
   const progress = busyState.progress;
+  // Settle focus recovery for Check/Install: activating either disables it
+  // (checking/installing/progress), dropping focus to <body>. Record which
+  // held focus and hand it back on settle (the other update button, then
+  // the heading, when its own stays disabled/unmounted).
+  const checkBtnRef = useRef<HTMLButtonElement>(null);
+  const installBtnRef = useRef<HTMLButtonElement>(null);
+  const updateFocusKindRef = useRef<'check' | 'install' | null>(null);
+  const updateBusyRenderRef = useRef(false);
+  updateBusyRenderRef.current = checking || installing || !!progress;
+  const focusSettingsHeadingMain = () => document.querySelector<HTMLElement>('.view-content h2[tabindex="-1"]')?.focus();
+  const prevCheckingRef = useRef(checking);
+  useEffect(() => {
+    const wasChecking = prevCheckingRef.current;
+    prevCheckingRef.current = checking;
+    if (!wasChecking || checking || updateFocusKindRef.current !== 'check') return;
+    updateFocusKindRef.current = null;
+    if (document.activeElement !== document.body) return;
+    const btn = checkBtnRef.current;
+    if (btn && !btn.disabled) btn.focus();
+    else if (installBtnRef.current && !installBtnRef.current.disabled) installBtnRef.current.focus();
+    else focusSettingsHeadingMain();
+  }, [checking]);
+  const prevInstallBusyRef = useRef(installing || !!progress);
+  useEffect(() => {
+    // Install busy spans installing AND progress: settle is when both clear.
+    const busyNow = installing || !!progress;
+    const wasBusy = prevInstallBusyRef.current;
+    prevInstallBusyRef.current = busyNow;
+    if (!wasBusy || busyNow) return;
+    if (updateFocusKindRef.current !== 'install') return;
+    updateFocusKindRef.current = null;
+    if (document.activeElement !== document.body) return;
+    const btn = installBtnRef.current;
+    if (btn && !btn.disabled) btn.focus();
+    else if (checkBtnRef.current && !checkBtnRef.current.disabled) checkBtnRef.current.focus();
+    else focusSettingsHeadingMain();
+  }, [installing, progress]);
+  const updateBtnBlur = (kind: 'check' | 'install') => (event: React.FocusEvent) => {
+    if (updateBusyRenderRef.current) return;
+    if (updateFocusKindRef.current === kind
+      && !(event.relatedTarget instanceof Node && (event.currentTarget as HTMLElement).contains(event.relatedTarget))) {
+      updateFocusKindRef.current = null;
+    }
+  };
+  // Sign out unmounts on logout: land focus on the Sign in button (its
+  // successor in the same slot) when the focused Sign out disappears.
+  const signInBtnRef = useRef<HTMLButtonElement>(null);
+  const signOutHadFocusRef = useRef(false);
+  const prevSteamAccountRef = useRef(steamAccount);
+  useEffect(() => {
+    const prevAccount = prevSteamAccountRef.current;
+    prevSteamAccountRef.current = steamAccount;
+    if (!prevAccount || steamAccount || !signOutHadFocusRef.current) return;
+    signOutHadFocusRef.current = false;
+    if (document.activeElement !== document.body) return;
+    const btn = signInBtnRef.current;
+    if (btn && !btn.disabled) btn.focus();
+    else focusSettingsHeadingMain();
+  }, [steamAccount]);
 
   useEffect(() => {
     let alive = true;
@@ -629,11 +784,20 @@ export const SettingsView: React.FC = () => {
         <div style={{ flex: '1 1 100%', fontSize: 13, color: 'var(--text-secondary)' }}>
           {steamAccount ? `Signed in as ${steamAccount}.` : 'Not signed in.'}
         </div>
-        <button type="button" className="button" disabled={backupBusy || installing} onClick={openSteamAuthModal}>
+        <button type="button" ref={signInBtnRef} className="button" disabled={backupBusy || installing} onClick={openSteamAuthModal}>
           <LogIn size={14} /> {steamAccount ? 'Switch account' : 'Sign in to Steam'}
         </button>
         {steamAccount && (
-          <button type="button" className="button" disabled={backupBusy || installing} onClick={async () => {
+          <button type="button" className="button" disabled={backupBusy || installing}
+            onFocus={() => { signOutHadFocusRef.current = true; }}
+            onBlur={(event) => {
+              // Null relatedTarget = focus lost to the logout unmount (or
+              // body): keep the record for the steamAccount effect above.
+              if (event.relatedTarget === null) return;
+              if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) signOutHadFocusRef.current = false;
+            }}
+            onClick={async () => {
+            signOutHadFocusRef.current = true;
             if (!await confirmAction('Sign out of Steam?', 'Sign out', 'You will need to sign in again to download Workshop wallpapers.')) return;
             try { await steamLogout(); toast.success('Signed out of Steam'); } catch (err) { toast.error(err); }
           }}>
@@ -645,11 +809,15 @@ export const SettingsView: React.FC = () => {
       <SectionTitle>Updates</SectionTitle>
       <div className="card" style={{ padding: 16 }}>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-          <button type="button" className="button" disabled={checking || backupBusy || installing} onClick={() => void runCheck()}>
+          <button type="button" ref={checkBtnRef} className="button" disabled={checking || backupBusy || installing}
+            onFocus={() => { updateFocusKindRef.current = 'check'; }} onBlur={updateBtnBlur('check')}
+            onClick={() => { updateFocusKindRef.current = 'check'; void runCheck(); }}>
             <RefreshCw size={14} /> {checking ? 'Checking…' : 'Check for Updates'}
           </button>
           {update && (
-            <button type="button" className="button button-primary" disabled={checking || !!progress || backupBusy || installing} onClick={() => void runInstall()}>
+            <button type="button" ref={installBtnRef} className="button button-primary" disabled={checking || !!progress || backupBusy || installing}
+              onFocus={() => { updateFocusKindRef.current = 'install'; }} onBlur={updateBtnBlur('install')}
+              onClick={() => { updateFocusKindRef.current = 'install'; void runInstall(); }}>
               <Download size={14} /> Install {update.version} & Restart
             </button>
           )}

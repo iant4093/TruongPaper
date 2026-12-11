@@ -26,24 +26,32 @@ pub fn clamp_max_cache_bytes(bytes: u64) -> u64 {
 /// Returns `None` when the input is empty or contains characters other than
 /// ASCII letters, digits and `-`.
 pub fn parse_album_slug(input: &str) -> Option<String> {
-    let trimmed = input.trim().trim_end_matches('/');
-    if trimmed.is_empty() {
-        return None;
-    }
-    let slug = if let Some(idx) = trimmed.rfind("/album/") {
-        &trimmed[idx + "/album/".len()..]
-    } else if let Some(idx) = trimmed.rfind('/') {
-        &trimmed[idx + 1..]
-    } else {
-        trimmed
-    };
-    let slug = slug
+    // Cut the query/fragment FIRST: a `/album/<other>` inside `?…`/`#…`
+    // is not the path and must not override the real slug segment.
+    let path = input
+        .trim()
         .split(['?', '#'])
         .next()
         .unwrap_or("")
-        .trim()
-        .to_lowercase();
-    if !slug.is_empty() && slug.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        .trim_end_matches('/');
+    if path.is_empty() {
+        return None;
+    }
+    let slug = if let Some(idx) = path.rfind("/album/") {
+        &path[idx + "/album/".len()..]
+    } else if let Some(idx) = path.rfind('/') {
+        &path[idx + 1..]
+    } else {
+        path
+    };
+    let slug = slug.trim().to_lowercase();
+    // An empty-slug URL (`…/album`, `…/album/`) leaves the literal segment
+    // `album` as the last path component — that is no slug at all, not an
+    // album literally named "album".
+    if slug.is_empty() || slug == "album" {
+        return None;
+    }
+    if slug.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
         Some(slug)
     } else {
         None
@@ -444,6 +452,29 @@ mod tests {
             parse_album_slug("  cape-horn-11-7 "),
             Some("cape-horn-11-7".into())
         );
+        // A query/fragment `/album/<other>` never overrides the path slug.
+        assert_eq!(
+            parse_album_slug("https://iantruongphotography.com/album/real-slug?next=/album/other"),
+            Some("real-slug".into())
+        );
+        assert_eq!(
+            parse_album_slug("https://iantruongphotography.com/album/real-slug#/album/other"),
+            Some("real-slug".into())
+        );
+        // Empty-slug URLs leave only the literal `album` segment: no slug.
+        assert_eq!(
+            parse_album_slug("https://iantruongphotography.com/album"),
+            None
+        );
+        assert_eq!(
+            parse_album_slug("https://iantruongphotography.com/album/"),
+            None
+        );
+        assert_eq!(
+            parse_album_slug("https://iantruongphotography.com/album?x=1"),
+            None
+        );
+        assert_eq!(parse_album_slug("album"), None);
         assert_eq!(parse_album_slug(""), None);
         assert_eq!(parse_album_slug("bad slug!"), None);
         assert_eq!(parse_album_slug("x'; DROP TABLE photos_cache;--"), None);

@@ -242,6 +242,87 @@ describe('services/updates', () => {
     ]);
   });
 
+  it('a THROWING onProgress callback is isolated: every event is attempted, the download/install/restart complete', async () => {
+    const m = await freshModule();
+    const update = fakeUpdate([
+      { event: 'Started', data: { contentLength: 300 } },
+      { event: 'Progress', data: { chunkLength: 100 } },
+      { event: 'Progress', data: { chunkLength: 200 } },
+      { event: 'Finished', data: {} },
+    ]);
+    checkMock.mockResolvedValue(update);
+    await m.checkForUpdate();
+    let attempts = 0;
+    // updates.ts wraps onProgress in try/catch (like notify): the throw must
+    // not escape into the plugin channel — if it did, the fake's event loop
+    // would abort at the first event and the install would never complete.
+    await expect(m.installUpdate(() => { attempts += 1; throw new Error('progress renderer boom'); })).resolves.toBeUndefined();
+    expect(attempts).toBe(4);
+    expect(update.download).toHaveBeenCalledTimes(1);
+    expect(update.install).toHaveBeenCalledTimes(1);
+    expect(invokeMock).toHaveBeenCalledWith('restart_app_after_update');
+  });
+
+  it('a progress callback that SYNCHRONOUSLY re-enters installUpdate shares the single flight (one download)', async () => {
+    const m = await freshModule();
+    const update = fakeUpdate();
+    checkMock.mockResolvedValue(update);
+    await m.checkForUpdate();
+    update.download.mockImplementationOnce(async (cb: (e: unknown) => void) => {
+      cb({ event: 'Started', data: { contentLength: 100 } });
+      cb({ event: 'Progress', data: { chunkLength: 100 } });
+    });
+    let outer: Promise<void> | null = null;
+    let reentrant: Promise<void> | null = null;
+    let progressCalls = 0;
+    let reentrantProgressCalls = 0;
+    outer = m.installUpdate(() => {
+      progressCalls += 1;
+      if (progressCalls === 1) {
+        // Genuine synchronous re-entry from inside the download channel,
+        // before `installing` would land if it were assigned only after
+        // installSnapshot returned (updates.ts:106-112 reserves the slot
+        // synchronously at entry precisely for this).
+        reentrant = m.installUpdate(() => { reentrantProgressCalls += 1; });
+      }
+    });
+    await outer;
+    expect(reentrant).not.toBeNull();
+    expect(reentrant).toBe(outer);
+    await expect(reentrant!).resolves.toBeUndefined();
+    expect(update.download).toHaveBeenCalledTimes(1);
+    expect(update.install).toHaveBeenCalledTimes(1);
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'restart_app_after_update')).toHaveLength(1);
+    // The re-entrant caller's callback is never used: the first install owns progress.
+    expect(reentrantProgressCalls).toBe(0);
+    expect(progressCalls).toBeGreaterThanOrEqual(1);
+  });
+
+  it('missing date/body on the Update summarize to null (not undefined)', async () => {
+    const m = await freshModule();
+    const update = { ...fakeUpdate(), date: undefined, body: undefined };
+    checkMock.mockResolvedValue(update);
+    const info = await m.checkForUpdate();
+    expect(info).toEqual({ version: '1.1.0', currentVersion: '1.0.0', date: null, notes: null });
+    expect(m.availableUpdate()).toEqual(info);
+  });
+
+  it('a Started event without contentLength reports total null through Progress', async () => {
+    const m = await freshModule();
+    const update = fakeUpdate([
+      { event: 'Started', data: {} },
+      { event: 'Progress', data: { chunkLength: 50 } },
+    ]);
+    checkMock.mockResolvedValue(update);
+    await m.checkForUpdate();
+    const progress: Array<[number, number | null]> = [];
+    await m.installUpdate((d, t) => progress.push([d, t]));
+    expect(progress).toEqual([
+      [0, null],
+      [50, null],
+    ]);
+  });
+
   it('relaunches (wallpapers come back) and reports the error when install fails', async () => {
     const m = await freshModule();
     const update = fakeUpdate();
@@ -644,7 +725,13 @@ describe('services/updates', () => {
     invokeMock.mockResolvedValue(undefined);
     update.install.mockRejectedValueOnce(new Error('failed to install the update and to restore the previous app, which was left at /tmp/x'));
     await expect(m.installUpdate(() => {})).rejects.toThrow('restore the previous app');
-    expect(messageMock).toHaveBeenCalledWith(expect.stringContaining('/tmp/x'), expect.anything());
+    // Restore-branch dialog pinned EXACTLY (round-20 #91): full text and the
+    // exact options object — no buttons override, nothing extra.
+    expect(messageMock).toHaveBeenCalledTimes(1);
+    expect(messageMock).toHaveBeenCalledWith(
+      'The update could not be installed: failed to install the update and to restore the previous app, which was left at /tmp/x',
+      { title: 'Update failed', kind: 'error' },
+    );
     expect(invokeMock).not.toHaveBeenCalledWith('restart_app_after_update');
   });
 

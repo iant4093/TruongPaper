@@ -194,7 +194,15 @@ jobs:
       - name: Release notes from commit messages
         shell: bash
         run: |
-          prev=$(git describe --tags --abbrev=0 --match 'v*' HEAD 2>/dev/null || true)
+          # Rerun-safe: GITHUB_RUN_NUMBER is unchanged on a rerun, so a
+          # partially-completed publish may already have created v<version>.
+          # Exclude that current tag from the previous-tag lookup, otherwise
+          # the tag just created (pointing at this same SHA) becomes "prev",
+          # the range is empty, and a retry would rewrite the notes to
+          # "Maintenance release" instead of the real changelog.
+          base=$(node -p "require('./src-tauri/tauri.conf.json').version.split('.').slice(0,2).join('.')")
+          version="${base}.${GITHUB_RUN_NUMBER}"
+          prev=$(git describe --tags --abbrev=0 --match 'v*' --exclude "v${version}" HEAD 2>/dev/null || true)
           range="${prev:+$prev..}HEAD"
           # Capture git output first so a genuine git failure fails the job;
           # grep exit 1 (no kept lines) is the only tolerated non-zero there.
@@ -255,9 +263,26 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "v${VERSION}" release-assets/* \
-            --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" \
-            --title "TruongPaper ${VERSION}" \
-            --notes-file release-body.md \
-            --latest
+          # Idempotent publish: on a rerun after a partial publish the
+          # v<version> release may already exist (same GITHUB_RUN_NUMBER),
+          # and `gh release create` would fail "already exists". Reuse it:
+          # clobber-upload this run's assets and refresh title/notes/latest
+          # so a retry completes the original release instead of failing.
+          if gh release view "v${VERSION}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release v${VERSION} already exists (rerun after partial publish); reusing it with --clobber upload."
+            gh release upload "v${VERSION}" release-assets/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --clobber
+            gh release edit "v${VERSION}" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "TruongPaper ${VERSION}" \
+              --notes-file release-body.md \
+              --latest
+          else
+            gh release create "v${VERSION}" release-assets/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "TruongPaper ${VERSION}" \
+              --notes-file release-body.md \
+              --latest
+          fi

@@ -179,10 +179,18 @@ fn aiff_decoded_bound(bytes: &[u8]) -> Option<u64> {
         let data = &bytes[pos + 8..];
         match &bytes[pos..pos + 4] {
             b"COMM" if data.len() >= 10 => {
-                channels = u64::from(be32(&data[0..4]));
-                frames = u64::from(be32(&data[4..8]));
-                let bits = u64::from(u16::from_be_bytes([data[8], data[9]]));
-                sample_bytes = bits.div_ceil(8);
+                // AIFF COMM layout: numChannels i16 BE @0, numSampleFrames
+                // u32 BE @2, sampleSize i16 BE @6, sampleRate @8 (10 bytes,
+                // unused here). Non-positive channels/bits are malformed.
+                let chans = i16::from_be_bytes([data[0], data[1]]);
+                channels = if chans > 0 { chans as u64 } else { 0 };
+                frames = u64::from(be32(&data[2..6]));
+                let bits = i16::from_be_bytes([data[6], data[7]]);
+                sample_bytes = if bits > 0 {
+                    (bits as u64).div_ceil(8)
+                } else {
+                    0
+                };
             }
             b"SSND" if data.len() >= 8 => {
                 let ssnd_frames = if channels > 0 && sample_bytes > 0 {
@@ -202,25 +210,244 @@ fn aiff_decoded_bound(bytes: &[u8]) -> Option<u64> {
     (frames > 0).then(|| frames.saturating_mul(DECODED_FRAME_BYTES))
 }
 
-fn flac_decoded_bound(bytes: &[u8]) -> Option<u64> {
-    // Streaminfo is the first metadata block (34 bytes after the 4-byte
-    // block header at offset 4): total samples is a 36-bit field packed
-    // at streaminfo bytes 13..18.
+/// CRC-8 (poly 0x07, init 0) over a FLAC frame header, as symphonia's
+/// `Crc8Ccitt` computes it.
+fn flac_crc8(bytes: &[u8]) -> u8 {
+    let mut crc: u8 = 0;
+    for &b in bytes {
+        crc ^= b;
+        for _ in 0..8 {
+            crc = if crc & 0x80 != 0 {
+                (crc << 1) ^ 0x07
+            } else {
+                crc << 1
+            };
+        }
+    }
+    crc
+}
+
+/// Decodes symphonia's extended-UTF8 coded frame sequence number at
+/// `pos`: returns `(value, bytes_consumed)`.
+fn flac_utf8_coded(bytes: &[u8], pos: usize) -> Option<(u64, usize)> {
+    let first = *bytes.get(pos)?;
+    let (mask, extra): (u8, usize) = match first {
+        0x00..=0x7F => return Some((u64::from(first), 1)),
+        0xC0..=0xDF => (0x1F, 1),
+        0xE0..=0xEF => (0x0F, 2),
+        0xF0..=0xF7 => (0x07, 3),
+        0xF8..=0xFB => (0x03, 4),
+        0xFC..=0xFD => (0x01, 5),
+        0xFE => (0x00, 6),
+        _ => return None,
+    };
+    let mut value = u64::from(first & mask);
+    for i in 1..=extra {
+        value = (value << 6) | u64::from(*bytes.get(pos + i)? & 0x3F);
+    }
+    Some((value, extra + 1))
+}
+
+/// Samples in the FLAC frame whose header starts at `pos`, mirroring
+/// symphonia's `read_frame_header` field-by-field (sync, reserved bit,
+/// block-size/sample-rate/channel/bits encodings, coded sequence
+/// number bounds, coded block-size/sample-rate side bytes, CRC-8).
+/// Returns `None` for anything that is not a plausible frame header.
+fn flac_frame_header_samples(bytes: &[u8], pos: usize) -> Option<u64> {
+    if bytes.get(pos) != Some(&0xFF) || bytes.get(pos + 1).map(|b| b & 0xFC) != Some(0xF8) {
+        return None;
+    }
+    let desc_bytes = bytes.get(pos + 2..pos + 4)?;
+    let desc = u16::from_be_bytes([desc_bytes[0], desc_bytes[1]]);
+    if desc & 0x0001 == 1 {
+        return None;
+    }
+    let block_size_enc = (desc & 0xF000) >> 12;
+    let sample_rate_enc = (desc & 0x0F00) >> 8;
+    let channels_enc = (desc & 0x00F0) >> 4;
+    let bits_enc = (desc & 0x000E) >> 1;
+    if sample_rate_enc == 0x0F || channels_enc > 0x0A || !matches!(bits_enc, 0 | 1 | 2 | 4 | 5 | 6)
+    {
+        return None;
+    }
+    let mut cursor = pos + 4;
+    let (sequence, sequence_len) = flac_utf8_coded(bytes, cursor)?;
+    let variable_blocksize = bytes[pos + 1] & 0x01 == 1;
+    if variable_blocksize {
+        if sequence > 0x000F_FFFF_FFFF {
+            return None;
+        }
+    } else if sequence > 0x7FFF_FFFF {
+        return None;
+    }
+    cursor += sequence_len;
+    let block_samples: u64 = match block_size_enc {
+        0x1 => 192,
+        0x2..=0x5 => 576u64 << (block_size_enc - 2),
+        0x6 => {
+            let v = u64::from(*bytes.get(cursor)?) + 1;
+            cursor += 1;
+            v
+        }
+        0x7 => {
+            let coded = u16::from_be_bytes([*bytes.get(cursor)?, *bytes.get(cursor + 1)?]);
+            if coded == 0xFFFF {
+                return None;
+            }
+            cursor += 2;
+            u64::from(coded) + 1
+        }
+        0x8..=0xF => 256u64 << (block_size_enc - 8),
+        _ => return None,
+    };
+    let sample_rate: u64 = match sample_rate_enc {
+        0x0 => 0, // from STREAMINFO; no in-header rate to bound-check
+        0x1 => 88_200,
+        0x2 => 176_400,
+        0x3 => 192_000,
+        0x4 => 8_000,
+        0x5 => 16_000,
+        0x6 => 22_050,
+        0x7 => 24_000,
+        0x8 => 32_000,
+        0x9 => 44_100,
+        0xA => 48_000,
+        0xB => 96_000,
+        0xC => {
+            let v = u64::from(*bytes.get(cursor)?) * 1000;
+            cursor += 1;
+            v
+        }
+        0xD => {
+            let v = u64::from(u16::from_be_bytes([
+                *bytes.get(cursor)?,
+                *bytes.get(cursor + 1)?,
+            ]));
+            cursor += 2;
+            v
+        }
+        0xE => {
+            let v = u64::from(u16::from_be_bytes([
+                *bytes.get(cursor)?,
+                *bytes.get(cursor + 1)?,
+            ])) * 10;
+            cursor += 2;
+            v
+        }
+        _ => return None,
+    };
+    if sample_rate_enc != 0 && !(1..=655_350).contains(&sample_rate) {
+        return None;
+    }
+    let expected_crc = *bytes.get(cursor)?;
+    if flac_crc8(&bytes[pos..cursor]) != expected_crc {
+        return None;
+    }
+    Some(block_samples)
+}
+
+/// Sum of block sizes over every plausible FLAC frame header in the
+/// stream. Scanning every offset (rather than trusting stream position)
+/// means each real frame header is found; false syncs inside compressed
+/// data must additionally pass the field constraints and the header
+/// CRC-8, and any that slip through only OVER-count (the safe direction
+/// for an upper bound).
+fn flac_scanned_samples(bytes: &[u8]) -> u64 {
+    let mut total = 0u64;
+    for pos in 0..bytes.len().saturating_sub(1) {
+        if bytes[pos] == 0xFF && bytes[pos + 1] & 0xFC == 0xF8 {
+            if let Some(samples) = flac_frame_header_samples(bytes, pos) {
+                total = total.saturating_add(samples);
+            }
+        }
+    }
+    total
+}
+
+/// The STREAMINFO-declared total samples, but ONLY when the first
+/// metadata block is verified to BE a STREAMINFO block (type 0, length
+/// 34): bytes at the total-samples offset of any other first block are
+/// attacker-controlled filler, not a declaration. `0` (unknown) yields
+/// `None`.
+fn flac_verified_total(bytes: &[u8]) -> Option<u64> {
+    let header = bytes.get(4..8)?;
+    if header[0] & 0x7F != 0 {
+        return None; // first block is not STREAMINFO (type 0)
+    }
+    let block_len = u32::from_be_bytes([0, header[1], header[2], header[3]]);
+    if block_len != 34 {
+        return None;
+    }
+    // Total samples is a 36-bit field at streaminfo bytes 13..18.
     let data = bytes.get(8..8 + 34)?;
     let total: u64 = (u64::from(data[13] & 0x0F) << 32)
         | u64::from(u32::from_be_bytes([data[14], data[15], data[16], data[17]]));
-    // 0 means "unknown" (streaming); refusing to guess keeps a crafted
-    // endless stream from decoding without any bound.
-    (total > 0).then(|| total.saturating_mul(DECODED_FRAME_BYTES))
+    (total > 0).then_some(total)
+}
+
+/// Offset where FLAC frame data begins: walks the metadata blocks
+/// (4-byte header + length bytes each from offset 4) to the block with
+/// the last-block flag set. `bytes.len()` when the metadata region runs
+/// to (or past) EOF — i.e. there is no frame region.
+fn flac_frames_start(bytes: &[u8]) -> usize {
+    let mut pos = 4usize;
+    loop {
+        let Some(header) = bytes.get(pos..pos + 4) else {
+            return bytes.len();
+        };
+        let last = header[0] & 0x80 != 0;
+        let block_len = u32::from_be_bytes([0, header[1], header[2], header[3]]) as usize;
+        pos = pos.saturating_add(4).saturating_add(block_len);
+        if last || pos >= bytes.len() {
+            return pos.min(bytes.len());
+        }
+    }
+}
+
+fn flac_decoded_bound(bytes: &[u8]) -> Option<u64> {
+    // Symphonia IGNORES the declared total while decoding (it appends
+    // every frame's samples), so a patched-tiny total must never be the
+    // bound. The bound is the max of the verified STREAMINFO total
+    // (when the first block provably is STREAMINFO) and the samples
+    // counted from the actual frame headers in the stream. With
+    // neither (unknown total and no parseable frames) there is no
+    // trustworthy bound: fail closed. The verified total alone is
+    // trusted only when the file has NO frame region at all (a
+    // header-only/truncated stream decodes to no samples); frame bytes
+    // present but no parseable frame header fails closed rather than
+    // falling back to the declaration.
+    let scanned = flac_scanned_samples(bytes);
+    let samples = match (flac_verified_total(bytes), scanned > 0) {
+        (Some(total), true) => total.max(scanned),
+        (Some(total), false) => {
+            if flac_frames_start(bytes) < bytes.len() {
+                return None;
+            }
+            total
+        }
+        (None, true) => scanned,
+        (None, false) => return None,
+    };
+    Some(samples.saturating_mul(DECODED_FRAME_BYTES))
 }
 
 fn ogg_decoded_bound(bytes: &[u8]) -> Option<u64> {
+    // Granule positions are forgeable (a decoder appends packet samples
+    // regardless of granule/trim values), and a page-scan cap must never
+    // turn a partial granule into a trusted bound. The bound therefore
+    // ALSO charges the compressed size at a conservative decoded-ratio
+    // cap (100 decoded bytes per encoded byte): an encoded stream whose
+    // ratio charge alone busts the budget is rejected no matter what
+    // its granules claim, and payload after any scanned prefix is
+    // covered by the same charge. Forged HUGE granules still reject via
+    // the granule term. The scan itself is uncapped (a <=32 MiB sound
+    // holds at most ~1.2M minimum-size pages, each visited once).
+    const DECODED_RATIO_CAP: u64 = 100;
+    let ratio_bound = (bytes.len() as u64).saturating_mul(DECODED_RATIO_CAP);
     let mut pos = 0usize;
     let mut sample_rate: u64 = 0;
     let mut max_granule: u64 = 0;
-    let mut pages = 0usize;
-    while pos + 27 <= bytes.len() && pages < 65_536 {
-        pages += 1;
+    while pos + 27 <= bytes.len() {
         if &bytes[pos..pos + 4] != b"OggS" {
             break;
         }
@@ -251,16 +478,20 @@ fn ogg_decoded_bound(bytes: &[u8]) -> Option<u64> {
             _ => break,
         }
     }
-    if sample_rate == 0 || max_granule == 0 {
-        return None;
-    }
     // Last-page granule (+1s slack for the final partial page) at the
-    // stream's sample rate -- Opus granules are already at 48 kHz.
-    Some(
+    // stream's sample rate -- Opus granules are already at 48 kHz. The
+    // granule term is a floor the ratio charge can only raise: forged
+    // low granules cannot shrink the bound below the compressed-size
+    // charge, and a scan that stopped early (malformed page, trailing
+    // partial page) never yields a trusted partial granule bound.
+    let granule_bound = if sample_rate == 0 || max_granule == 0 {
+        0
+    } else {
         max_granule
             .saturating_add(sample_rate)
-            .saturating_mul(DECODED_FRAME_BYTES),
-    )
+            .saturating_mul(DECODED_FRAME_BYTES)
+    };
+    Some(ratio_bound.max(granule_bound))
 }
 
 fn mp4_decoded_bound(bytes: &[u8]) -> Option<u64> {
@@ -269,14 +500,17 @@ fn mp4_decoded_bound(bytes: &[u8]) -> Option<u64> {
             return None;
         }
         let mut pos = start;
-        while pos + 8 <= end && pos + 8 <= bytes.len() {
+        while pos.saturating_add(8) <= end && pos.saturating_add(8) <= bytes.len() {
             let mut size = be32(&bytes[pos..pos + 4]) as usize;
             let ty = &bytes[pos + 4..pos + 8];
             let header = if size == 1 {
-                if pos + 16 > bytes.len() {
+                if pos.checked_add(16).is_none_or(|h| h > bytes.len()) {
                     return None;
                 }
-                size = u64::from_be_bytes(bytes[pos + 8..pos + 16].try_into().ok()?) as usize;
+                size = usize::try_from(u64::from_be_bytes(
+                    bytes[pos + 8..pos + 16].try_into().ok()?,
+                ))
+                .unwrap_or(usize::MAX);
                 16usize
             } else {
                 8usize
@@ -284,14 +518,25 @@ fn mp4_decoded_bound(bytes: &[u8]) -> Option<u64> {
             if size == 0 {
                 size = bytes.len() - pos;
             }
-            if size < header || pos + size > bytes.len() + 8 {
-                // Clamp a bogus declared size to the available bytes; the
-                // mvhd search below still respects `end`.
-                if pos + header > bytes.len() {
-                    return None;
+            // Malformed size (smaller than the box header): skip this box
+            // by its header and keep searching — never slice a body whose
+            // start lies past its clamped end.
+            if size < header {
+                match pos.checked_add(header) {
+                    Some(next) if next < end.min(bytes.len()) => {
+                        pos = next;
+                        continue;
+                    }
+                    _ => return None,
                 }
             }
-            let body_end = (pos + size).min(end).min(bytes.len());
+            // Checked/clamped box end: saturating add for huge declared
+            // sizes, then clamp to the parent/file bounds; if even the
+            // header does not fit inside the clamped end, skip the box.
+            let body_end = pos.saturating_add(size).min(end).min(bytes.len());
+            if body_end < pos + header {
+                return None;
+            }
             let body = &bytes[pos + header..body_end];
             match ty {
                 b"mvhd" => {
@@ -706,9 +951,14 @@ pub struct SceneSoundPlayer<B: Backend = DefaultBackend> {
     /// counterpart of the encoded cache in `plan_scene_sounds`. Bounded in
     /// aggregate by [`MAX_DECODED_PLAN_BYTES`].
     decoded_cache: HashMap<DecodedKey, (StaticSoundData, u64)>,
-    /// Encoded-arc pointer -> cache key, so repeat plays from the same plan
-    /// arcs skip the content hash.
-    decoded_by_ptr: HashMap<usize, DecodedKey>,
+    /// Encoded-arc pointer -> (weak encoded arc, cache key), so repeat
+    /// plays from the same plan arcs skip the content hash. The weak arc
+    /// is the ABA guard: a freed `Arc` whose address is recycled by a
+    /// different sound must never hit the previous file's entry — the
+    /// weak upgrade + `Arc::ptr_eq` validation (plus path/length match)
+    /// proves the requested arc IS the mapped allocation, and stale
+    /// entries are evicted on sight (and pruned when the map grows).
+    decoded_by_ptr: HashMap<usize, (std::sync::Weak<[u8]>, DecodedKey)>,
     decoded_cache_bytes: u64,
     master_volume: f32,
     paused: bool,
@@ -1038,6 +1288,23 @@ impl<B: Backend> SceneSoundPlayer<B> {
         )
     }
 
+    /// Records the pointer fast-path mapping for a just-resolved decode,
+    /// pruning dead (upgradeless) entries once the map grows large so
+    /// freed-arc entries cannot accumulate across replans.
+    fn remember_decoded_ptr(
+        &mut self,
+        ptr_key: usize,
+        bytes: &std::sync::Arc<[u8]>,
+        key: DecodedKey,
+    ) {
+        if self.decoded_by_ptr.len() >= 1024 {
+            self.decoded_by_ptr
+                .retain(|_, (weak, _)| weak.upgrade().is_some());
+        }
+        self.decoded_by_ptr
+            .insert(ptr_key, (std::sync::Arc::downgrade(bytes), key));
+    }
+
     /// Decodes (or reuses) the shared decoded form of one encoded file:
     /// first the pre-decode size bound ([`decoded_size_bound`]) rejects
     /// over-cap expansions BEFORE any decode allocation, then the cache
@@ -1053,10 +1320,22 @@ impl<B: Backend> SceneSoundPlayer<B> {
         bytes: &std::sync::Arc<[u8]>,
     ) -> Option<StaticSoundData> {
         let ptr_key = bytes.as_ptr() as usize;
-        if let Some(key) = self.decoded_by_ptr.get(&ptr_key) {
-            if let Some((data, _)) = self.decoded_cache.get(key) {
-                return Some(data.clone());
+        if let Some((weak, key)) = self.decoded_by_ptr.get(&ptr_key).cloned() {
+            // Validate the mapping against the LIVE arc: weak upgrade +
+            // pointer identity prove this is the same allocation the
+            // entry was recorded for (a recycled address from a freed
+            // arc fails here), and the key's path/length must match the
+            // request. Anything else is a stale ABA entry: evict it and
+            // fall through to the content-keyed lookup below.
+            let same_arc = weak
+                .upgrade()
+                .is_some_and(|upgraded| std::sync::Arc::ptr_eq(&upgraded, bytes));
+            if same_arc && key.0 == path && key.1 == bytes.len() as u64 {
+                if let Some((data, _)) = self.decoded_cache.get(&key) {
+                    return Some(data.clone());
+                }
             }
+            self.decoded_by_ptr.remove(&ptr_key);
         }
         let bound = decoded_size_bound(bytes);
         if bound > MAX_DECODED_SOUND_BYTES {
@@ -1067,8 +1346,9 @@ impl<B: Backend> SceneSoundPlayer<B> {
         }
         let key: DecodedKey = (path.to_string(), bytes.len() as u64, fnv1a64(bytes));
         if let Some((data, _)) = self.decoded_cache.get(&key) {
-            self.decoded_by_ptr.insert(ptr_key, key);
-            return Some(data.clone());
+            let data = data.clone();
+            self.remember_decoded_ptr(ptr_key, bytes, key);
+            return Some(data);
         }
         let sound_data = match StaticSoundData::from_cursor(Cursor::new(bytes.clone())) {
             Ok(d) => d,
@@ -1097,7 +1377,7 @@ impl<B: Backend> SceneSoundPlayer<B> {
         self.decoded_cache_bytes = self.decoded_cache_bytes.saturating_add(decoded_bytes);
         self.decoded_cache
             .insert(key.clone(), (sound_data.clone(), decoded_bytes));
-        self.decoded_by_ptr.insert(ptr_key, key);
+        self.remember_decoded_ptr(ptr_key, bytes, key);
         Some(sound_data)
     }
 
@@ -1951,6 +2231,191 @@ mod tests {
         mp4.extend_from_slice(b"moov");
         mp4.extend_from_slice(&moov_body);
         assert_eq!(decoded_size_bound(&mp4), 60 * 96_000 * 8);
+    }
+
+    #[test]
+    fn flac_bound_uses_frame_headers_not_patched_streaminfo_total() {
+        fn crc8(bytes: &[u8]) -> u8 {
+            let mut crc: u8 = 0;
+            for &b in bytes {
+                crc ^= b;
+                for _ in 0..8 {
+                    crc = if crc & 0x80 != 0 {
+                        (crc << 1) ^ 0x07
+                    } else {
+                        crc << 1
+                    };
+                }
+            }
+            crc
+        }
+        fn frame(sequence: u8) -> Vec<u8> {
+            // sync FF F8, blocksize enc 0xC (4096 samples), sr enc 9
+            // (44100), channels enc 0, bps enc 4, coded sequence number.
+            let mut f = vec![0xFF, 0xF8, 0xC9, 0x08, sequence];
+            let crc = crc8(&f);
+            f.push(crc);
+            f.extend_from_slice(&[0xAA; 8]);
+            f
+        }
+        fn flac_with(first_block_type: u8, total: u32, frames: usize) -> Vec<u8> {
+            let mut flac = b"fLaC".to_vec();
+            flac.extend_from_slice(&[0x80 | first_block_type, 0, 0, 34]);
+            let mut streaminfo = vec![0u8; 34];
+            streaminfo[14..18].copy_from_slice(&total.to_be_bytes());
+            flac.extend_from_slice(&streaminfo);
+            for i in 0..frames {
+                flac.extend(frame(i as u8));
+            }
+            flac
+        }
+        // Patched-tiny total (10) in a verified STREAMINFO: the frame
+        // headers (3 x 4096 samples) govern the bound, not the total.
+        assert_eq!(decoded_size_bound(&flac_with(0, 10, 3)), 3 * 4096 * 8);
+        // Honest unknown total (0): counted from the frame headers.
+        assert_eq!(decoded_size_bound(&flac_with(0, 0, 3)), 3 * 4096 * 8);
+        // First block is NOT STREAMINFO (type 1): the crafted "total"
+        // bytes are ignored entirely; frames still govern.
+        assert_eq!(decoded_size_bound(&flac_with(1, 10, 3)), 3 * 4096 * 8);
+        // A larger verified total still dominates (declared > scanned).
+        assert_eq!(
+            decoded_size_bound(&flac_with(0, 1_000_000, 3)),
+            1_000_000 * 8
+        );
+        // Header-only with unknown total and no frames: fail closed.
+        assert_eq!(decoded_size_bound(&flac_with(0, 0, 0)), u64::MAX);
+        assert_eq!(decoded_size_bound(&flac_with(1, 0, 0)), u64::MAX);
+        // Header-only with a verified total: no frame region exists, so
+        // the declaration is the bound (the stream decodes to nothing).
+        assert_eq!(decoded_size_bound(&flac_with(0, 10, 0)), 10 * 8);
+        // Frame-region bytes present but no parseable frame header: the
+        // tiny declared total must NOT be trusted as the bound.
+        let mut junk = flac_with(0, 10, 0);
+        junk.extend_from_slice(b"junkjunkjunk");
+        assert_eq!(decoded_size_bound(&junk), u64::MAX);
+    }
+
+    #[test]
+    fn aiff_bound_uses_comm_field_offsets() {
+        // COMM: channels i16 BE @0 = 2, frames u32 BE @2 = 1000,
+        // bits i16 BE @6 = 16, rate @8 (ignored). Bound = 1000 frames * 8.
+        let mut aiff = b"FORM".to_vec();
+        aiff.extend_from_slice(&0u32.to_be_bytes());
+        aiff.extend_from_slice(b"AIFF");
+        aiff.extend_from_slice(b"COMM");
+        aiff.extend_from_slice(&18u32.to_be_bytes());
+        aiff.extend_from_slice(&2i16.to_be_bytes());
+        aiff.extend_from_slice(&1000u32.to_be_bytes());
+        aiff.extend_from_slice(&16i16.to_be_bytes());
+        aiff.extend_from_slice(&[0u8; 10]);
+        // SSND with 500 frames of stereo 16-bit data (under the COMM count).
+        aiff.extend_from_slice(b"SSND");
+        aiff.extend_from_slice(&2008u32.to_be_bytes());
+        aiff.extend_from_slice(&[0u8; 8]);
+        aiff.extend_from_slice(&[0u8; 2000]);
+        assert_eq!(decoded_size_bound(&aiff), 1000 * 8);
+    }
+
+    #[test]
+    fn ogg_bound_charges_compressed_ratio_over_forged_granules() {
+        fn ogg_page(granule: i64, total_len: usize) -> Vec<u8> {
+            let mut body = b"\x01vorbis".to_vec();
+            body.extend_from_slice(&[0u8; 5]);
+            body.extend_from_slice(&44_100u32.to_le_bytes()); // sample rate @12
+            body.extend_from_slice(&[0u8; 14]);
+            let mut page = Vec::new();
+            page.extend_from_slice(b"OggS");
+            page.push(0); // version
+            page.push(0); // header type
+            page.extend_from_slice(&granule.to_le_bytes());
+            page.extend_from_slice(&[0u8; 12]); // serial, sequence, CRC
+            page.push(1); // one segment
+            page.push(body.len() as u8);
+            page.extend_from_slice(&body);
+            page.resize(total_len, 0);
+            page
+        }
+        // Honest granule governs a small stream: (44100 + 44100) * 8.
+        let small = ogg_page(44_100, 58);
+        assert_eq!(decoded_size_bound(&small), 88_200 * 8);
+        // Forged granule of 1 with 100_000 encoded bytes: the ratio
+        // charge (100x) governs — granules cannot shrink the bound.
+        let forged = ogg_page(1, 100_000);
+        assert_eq!(decoded_size_bound(&forged), 100_000 * 100);
+        // Encoded size whose ratio charge busts the decoded cap rejects.
+        let huge = ogg_page(1, 3_000_000);
+        assert!(decoded_size_bound(&huge) > MAX_DECODED_SOUND_BYTES);
+    }
+
+    #[test]
+    fn mp4_bound_survives_malformed_mvhd_box_sizes() {
+        fn mp4_with_moov_children(children: &[u8]) -> Vec<u8> {
+            let mut mp4 = Vec::new();
+            mp4.extend_from_slice(&24u32.to_be_bytes());
+            mp4.extend_from_slice(b"ftyp");
+            mp4.extend_from_slice(&[0u8; 16]);
+            mp4.extend_from_slice(&((children.len() + 8) as u32).to_be_bytes());
+            mp4.extend_from_slice(b"moov");
+            mp4.extend_from_slice(children);
+            mp4
+        }
+        // Declared size smaller than the box header (4 < 8): the old
+        // slice `bytes[pos+8..pos+4]` panicked. Now: skip + fail closed.
+        let mut bad = Vec::new();
+        bad.extend_from_slice(&4u32.to_be_bytes());
+        bad.extend_from_slice(b"mvhd");
+        bad.extend_from_slice(&[0u8; 20]);
+        assert_eq!(decoded_size_bound(&mp4_with_moov_children(&bad)), u64::MAX);
+        // Largesize smaller than the 16-byte extended header.
+        let mut bad64 = Vec::new();
+        bad64.extend_from_slice(&1u32.to_be_bytes());
+        bad64.extend_from_slice(b"mvhd");
+        bad64.extend_from_slice(&8u64.to_be_bytes());
+        bad64.extend_from_slice(&[0u8; 20]);
+        assert_eq!(
+            decoded_size_bound(&mp4_with_moov_children(&bad64)),
+            u64::MAX
+        );
+        // Huge largesize: clamped by saturating arithmetic (no overflow
+        // panic in debug), and the valid mvhd body still yields its bound.
+        let mut huge = Vec::new();
+        huge.extend_from_slice(&1u32.to_be_bytes());
+        huge.extend_from_slice(b"mvhd");
+        huge.extend_from_slice(&u64::MAX.to_be_bytes());
+        let mut mvhd = vec![0u8; 20];
+        mvhd[12..16].copy_from_slice(&1000u32.to_be_bytes());
+        mvhd[16..20].copy_from_slice(&60_000u32.to_be_bytes());
+        huge.extend_from_slice(&mvhd);
+        assert_eq!(
+            decoded_size_bound(&mp4_with_moov_children(&huge)),
+            60 * 96_000 * 8
+        );
+    }
+
+    #[test]
+    fn decoded_ptr_fast_path_validates_arc_identity() {
+        let mut player = mock_player();
+        let a_bytes: std::sync::Arc<[u8]> = std::sync::Arc::from(wav_bytes(32));
+        let a = player.decoded_sound("L", "a.wav", &a_bytes).unwrap();
+        assert_eq!(std::mem::size_of_val(&*a.frames), 32 * 8);
+        // Simulate an ABA collision: B's address now maps (via a planted
+        // stale entry holding A's weak arc + A's key) to A's decode. The
+        // ptr_eq validation must reject it and decode B itself.
+        let b_bytes: std::sync::Arc<[u8]> = std::sync::Arc::from(wav_bytes(64));
+        let a_key: DecodedKey = ("a.wav".to_string(), a_bytes.len() as u64, fnv1a64(&a_bytes));
+        player.decoded_by_ptr.insert(
+            b_bytes.as_ptr() as usize,
+            (std::sync::Arc::downgrade(&a_bytes), a_key),
+        );
+        let b = player.decoded_sound("L", "b.wav", &b_bytes).unwrap();
+        assert_eq!(
+            std::mem::size_of_val(&*b.frames),
+            64 * 8,
+            "a recycled-address entry must never return the previous file's sound"
+        );
+        // The genuine fast path still hits for the mapped arc itself.
+        let a2 = player.decoded_sound("L", "a.wav", &a_bytes).unwrap();
+        assert_eq!(std::mem::size_of_val(&*a2.frames), 32 * 8);
     }
 
     #[test]

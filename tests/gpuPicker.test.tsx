@@ -425,6 +425,16 @@ describe('GpuPicker', () => {
     // that dropped its focus call would pass while focus stayed put).
     combo.blur();
     expect(document.activeElement).not.toBe(combo);
+    // Held-repeat WHILE OPEN (round-20 #95): a repeat Enter arriving with
+    // the menu open must be defaultPrevented on the keydown itself — jsdom
+    // never synthesizes the button's native activation/reopen behind a
+    // missing preventDefault, so the event's own defaultPrevented flag is
+    // the only observable that the guard ran. Menu stays open, no choose.
+    const heldWhileOpenEnter = new KeyboardEvent('keydown', { key: 'Enter', repeat: true, bubbles: true, cancelable: true });
+    await act(async () => { combo.dispatchEvent(heldWhileOpenEnter); });
+    expect(heldWhileOpenEnter.defaultPrevented).toBe(true);
+    expect(onChange).not.toHaveBeenCalled();
+    expect(screen.getByRole('listbox')).toBeTruthy();
     await act(async () => { fireEvent.keyDown(combo, { key: 'Enter' }); });
     // NVIDIA is the recommended GPU, so choosing it stores "auto".
     expect(onChange).toHaveBeenCalledTimes(1);
@@ -435,9 +445,12 @@ describe('GpuPicker', () => {
     // keydowns must neither re-choose nor reopen the menu — the repeat
     // guard (`event.repeat` + the held-choose ref) swallows them. Without
     // it, the repeats would land as fresh Enters on the closed trigger
-    // and reopen/re-choose.
-    await act(async () => { fireEvent.keyDown(combo, { key: 'Enter', repeat: true }); });
-    await act(async () => { fireEvent.keyDown(combo, { key: 'Enter', repeat: true }); });
+    // and reopen/re-choose. Each repeat is defaultPrevented on keydown.
+    for (let i = 0; i < 2; i += 1) {
+      const heldRepeatEnter = new KeyboardEvent('keydown', { key: 'Enter', repeat: true, bubbles: true, cancelable: true });
+      await act(async () => { combo.dispatchEvent(heldRepeatEnter); });
+      expect(heldRepeatEnter.defaultPrevented).toBe(true);
+    }
     expect(onChange).toHaveBeenCalledTimes(1);
     expect(screen.queryByRole('listbox')).toBeNull();
     expect(combo.getAttribute('aria-expanded')).toBe('false');
@@ -516,6 +529,13 @@ describe('GpuPicker', () => {
     // Blur first: Space activation must return focus to the trigger.
     combo.blur();
     expect(document.activeElement).not.toBe(combo);
+    // Held-repeat WHILE OPEN: defaultPrevented on the keydown (round-20
+    // #95, the Space twin of the Enter leg) — no choose, menu stays open.
+    const heldWhileOpenSpace = new KeyboardEvent('keydown', { key: ' ', repeat: true, bubbles: true, cancelable: true });
+    await act(async () => { combo.dispatchEvent(heldWhileOpenSpace); });
+    expect(heldWhileOpenSpace.defaultPrevented).toBe(true);
+    expect(onChange).not.toHaveBeenCalled();
+    expect(screen.getByRole('listbox')).toBeTruthy();
     await act(async () => { fireEvent.keyDown(combo, { key: ' ' }); });
     expect(onChange).toHaveBeenCalledTimes(1);
     expect(onChange).toHaveBeenCalledWith('auto');
@@ -523,9 +543,12 @@ describe('GpuPicker', () => {
     expect(document.activeElement).toBe(combo);
 
     // Held Space: auto-repeat keydowns of the choosing press must neither
-    // re-choose nor reopen…
-    await act(async () => { fireEvent.keyDown(combo, { key: ' ', repeat: true }); });
-    await act(async () => { fireEvent.keyDown(combo, { key: ' ', repeat: true }); });
+    // re-choose nor reopen, each defaultPrevented on the keydown itself…
+    for (let i = 0; i < 2; i += 1) {
+      const heldRepeatSpace = new KeyboardEvent('keydown', { key: ' ', repeat: true, bubbles: true, cancelable: true });
+      await act(async () => { combo.dispatchEvent(heldRepeatSpace); });
+      expect(heldRepeatSpace.defaultPrevented).toBe(true);
+    }
     expect(onChange).toHaveBeenCalledTimes(1);
     expect(screen.queryByRole('listbox')).toBeNull();
     expect(combo.getAttribute('aria-expanded')).toBe('false');
@@ -864,6 +887,14 @@ describe('GpuPicker', () => {
     await act(async () => { await new Promise<void>((resolve) => { requestAnimationFrame(() => resolve()); }); });
     expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
     expect(combo.getAttribute('aria-expanded')).toBe('true');
+    // Horizontal clamp at the right edge (round-20 #95): width is
+    // max(148, rect.width 120) = 148, so left clamps to
+    // innerWidth - 148 - inset(8) — the menu's right edge lands exactly
+    // inset from the viewport edge instead of hanging off it. `right` is
+    // never written by the placement (left-anchored only).
+    await vi.waitFor(() => expect((screen.getByRole('listbox', { name: 'Test' }) as HTMLElement).style.left)
+      .toBe(`${window.innerWidth - 148 - 8}px`));
+    expect((screen.getByRole('listbox', { name: 'Test' }) as HTMLElement).style.right).toBe('');
     // PARTIALLY offscreen at the LEFT edge (left past 0, right still
     // inside): likewise must NOT close.
     combo.getBoundingClientRect = () => rect(10, -60);
@@ -871,6 +902,10 @@ describe('GpuPicker', () => {
     await act(async () => { await new Promise<void>((resolve) => { requestAnimationFrame(() => resolve()); }); });
     expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
     expect(combo.getAttribute('aria-expanded')).toBe('true');
+    // Horizontal clamp at the left edge: rect.left -60 clamps UP to the
+    // inset (8px) — never a negative off-screen left. `right` stays unset.
+    await vi.waitFor(() => expect((screen.getByRole('listbox', { name: 'Test' }) as HTMLElement).style.left).toBe('8px'));
+    expect((screen.getByRole('listbox', { name: 'Test' }) as HTMLElement).style.right).toBe('');
     // PARTIALLY offscreen at the TOP edge (top above the viewport, bottom
     // still inside): still reachable — must NOT close.
     combo.getBoundingClientRect = () => rect(-20);

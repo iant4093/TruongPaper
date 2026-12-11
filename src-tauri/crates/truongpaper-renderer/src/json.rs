@@ -41,6 +41,10 @@ impl std::error::Error for JsonError {}
 impl Value {
     /// Parses a complete JSON document (trailing whitespace allowed).
     pub fn parse(src: &str) -> Result<Value, JsonError> {
+        // A leading UTF-8 BOM (common in WE effect/material/particle
+        // files) is stripped here so every `from_json_str` entry point
+        // accepts it, mirroring the scene lenient path.
+        let src = src.strip_prefix('\u{FEFF}').unwrap_or(src);
         let mut p = Parser {
             bytes: src.as_bytes(),
             pos: 0,
@@ -70,7 +74,16 @@ impl Value {
             Ok(v) => Ok(v),
             Err(e) => {
                 let clamped = clamp_out_of_range_numbers(text);
-                Self::parse(&clamped).map_err(|_| e)
+                match Self::parse(&clamped) {
+                    Ok(v) => Ok(v),
+                    // Member-drop salvage mirroring the typed scene
+                    // parser (`parse_value_first` in truongpaper-we-formats):
+                    // one deep/invalid top-level member must not lose the
+                    // whole raw tree (camera/general/animation resolution)
+                    // when the typed parse already accepted the document
+                    // by dropping that member.
+                    Err(_) => salvage_top_level_members(&clamped).ok_or(e),
+                }
             }
         }
     }
@@ -220,6 +233,135 @@ fn lexeme_to_i128(lexeme: &str) -> Option<i128> {
     }
     let magnitude: i128 = digits.parse().ok()?;
     Some(sign * magnitude)
+}
+
+/// Raw `(key, value)` spans of a top-level JSON object, string- and
+/// nesting-aware (iterative). `None` when the text is not a
+/// well-formed-enough object for span extraction (mirrors
+/// `top_level_object_members` in truongpaper-we-formats).
+fn top_level_object_members(json: &str) -> Option<Vec<(&str, &str)>> {
+    let bytes = json.as_bytes();
+    let skip_ws = |mut i: usize| {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        i
+    };
+    let scan_string = |start: usize| -> Option<usize> {
+        let mut i = start + 1;
+        let mut escaped = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            i += 1;
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                return Some(i);
+            }
+        }
+        None
+    };
+    let trailing_is_whitespace = |from: usize| {
+        bytes[from..]
+            .iter()
+            .all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+    };
+    let mut i = skip_ws(0);
+    if bytes.get(i) != Some(&b'{') {
+        return None;
+    }
+    i += 1;
+    let mut members = Vec::new();
+    loop {
+        i = skip_ws(i);
+        match bytes.get(i) {
+            Some(b'}') => return trailing_is_whitespace(i + 1).then_some(members),
+            Some(b'"') => {}
+            _ => return None,
+        }
+        let key_end = scan_string(i)?;
+        let key = &json[i..key_end];
+        i = skip_ws(key_end);
+        if bytes.get(i) != Some(&b':') {
+            return None;
+        }
+        i = skip_ws(i + 1);
+        let value_start = i;
+        let mut depth = 0usize;
+        let mut value_end = None;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'"' => {
+                    i = scan_string(i)?;
+                }
+                b'{' | b'[' => {
+                    depth += 1;
+                    i += 1;
+                }
+                b'}' | b']' => {
+                    if depth == 0 {
+                        value_end = Some(i);
+                        break;
+                    }
+                    depth -= 1;
+                    i += 1;
+                }
+                b',' if depth == 0 => {
+                    value_end = Some(i);
+                    break;
+                }
+                _ => i += 1,
+            }
+        }
+        let value_end = value_end.or((i >= bytes.len()).then_some(i))?;
+        members.push((key, json[value_start..value_end].trim()));
+        i = skip_ws(value_end);
+        match bytes.get(i) {
+            Some(b',') => i += 1,
+            Some(b'}') => return trailing_is_whitespace(i + 1).then_some(members),
+            _ => return None,
+        }
+    }
+}
+
+/// Assembles a document from the top-level members of `json` whose own
+/// value parses (in assembled shape), dropping the rest — the member-drop
+/// salvage of the typed scene parser. Duplicate keys account by decoded
+/// key, last span wins (a dropped last span drops its earlier duplicates
+/// too), mirroring `parse_value_first`.
+fn salvage_top_level_members(json: &str) -> Option<Value> {
+    let members = top_level_object_members(json)?;
+    let decoded_key = |key: &str| -> String {
+        match Value::parse(key) {
+            Ok(Value::String(s)) => s,
+            _ => key.to_string(),
+        }
+    };
+    let mut last_span: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (idx, (key, _)) in members.iter().enumerate() {
+        last_span.insert(decoded_key(key), idx);
+    }
+    let mut kept = String::from("{");
+    let mut first = true;
+    for (idx, (key, raw)) in members.iter().enumerate() {
+        if last_span.get(&decoded_key(key)) != Some(&idx) {
+            continue;
+        }
+        let wrapped = format!("[{{{key}:{raw}}}]");
+        if Value::parse(&wrapped).is_ok() {
+            if !first {
+                kept.push(',');
+            }
+            first = false;
+            kept.push_str(key);
+            kept.push(':');
+            kept.push_str(raw);
+        }
+    }
+    kept.push('}');
+    Value::parse(&kept).ok()
 }
 
 /// Replaces f64-overflowing numeric literals outside strings with a
@@ -727,6 +869,27 @@ mod tests {
         assert_eq!(arr[3].as_i64(), Some(9_007_199_254_740_993));
         assert_eq!(arr[3].as_u64(), Some(9_007_199_254_740_993));
         assert_eq!(Value::parse(&out).unwrap(), v);
+    }
+
+    #[test]
+    fn parses_bom_prefixed_documents() {
+        let v = Value::parse("\u{FEFF}{\"a\":1}").unwrap();
+        assert_eq!(v.get("a").and_then(Value::as_i64), Some(1));
+    }
+
+    #[test]
+    fn lenient_scene_parse_drops_one_invalid_member() {
+        // One member nested past MAX_DEPTH fails the raw parse; the typed
+        // parser drops that member, so the lenient raw parse must keep
+        // its siblings instead of losing the whole tree.
+        let deep = "[".repeat(200) + &"]".repeat(200);
+        let src = format!(r#"{{"camera":{{"eye":"0 0 0"}},"bad":{deep},"general":{{}}}}"#);
+        let v = Value::parse_scene_lenient(&src).unwrap();
+        assert!(v.get("camera").is_some());
+        assert!(v.get("general").is_some());
+        assert!(v.get("bad").is_none());
+        let v = Value::parse_scene_lenient(&format!("\u{FEFF}{src}")).unwrap();
+        assert!(v.get("camera").is_some());
     }
 
     #[test]

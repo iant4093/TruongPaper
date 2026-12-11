@@ -859,9 +859,15 @@ pub fn locale_defaults_to_12_hour(locale: &str) -> bool {
     // and `hbs`->`sr_Latn` — the `Latn` ones keep language `sr` with an
     // implied `Latn` script, applied below when no script subtag is
     // present — plus `cnr`->`sr_ME`, whose implied `ME` region is applied
-    // below when no explicit region is present). ISO 639-2/3 aliases and
-    // the Mandarin/variety code canonicalize too (`cmn`->`zh`, `fra`->`fr`,
-    // `deu`->`de`, `spa`->`es`, `arm`->`hy`).
+    // below when no explicit region is present). ISO 639-2/B bibliographic
+    // codes (`fre`->`fr`, `ger`->`de`, `chi`->`zh`, …), ISO 639-2/T and
+    // ISO 639-3 primary codes for languages that have a 639-1 code
+    // (`dan`->`da`, `zho`->`zh`, `ces`->`cs`, …), and the Mandarin/variety
+    // code canonicalize too (`cmn`->`zh`, `fra`->`fr`, `deu`->`de`,
+    // `spa`->`es`, `arm`->`hy`), so a regionless/script-only alias locale
+    // takes its canonical language's likely region below instead of the
+    // unknown-language US 12-hour fallback. Canonical 639-1 codes are
+    // identity (no arm needed).
     let latn_implying_alias = first_lower == "sh" || first_lower == "hbs";
     let cnr_implies_me = first_lower == "cnr";
     // The raw language is the grandfathered/extlang-promoted subtag when
@@ -890,6 +896,67 @@ pub fn locale_defaults_to_12_hour(locale: &str) -> bool {
         "deu" => "de".to_string(),
         "spa" => "es".to_string(),
         "arm" => "hy".to_string(),
+        // ISO 639-2/B bibliographic codes -> canonical 639-1 codes.
+        "fre" => "fr".to_string(),
+        "ger" => "de".to_string(),
+        "dut" => "nl".to_string(),
+        "chi" => "zh".to_string(),
+        "bur" => "my".to_string(),
+        "baq" => "eu".to_string(),
+        "cze" => "cs".to_string(),
+        "geo" => "ka".to_string(),
+        "ice" => "is".to_string(),
+        "mac" => "mk".to_string(),
+        "per" => "fa".to_string(),
+        "rum" => "ro".to_string(),
+        "slo" => "sk".to_string(),
+        "tib" => "bo".to_string(),
+        "wel" => "cy".to_string(),
+        // ISO 639-3 (+ 639-2/T) primary codes for 639-1 languages.
+        "dan" => "da".to_string(),
+        "nob" => "nb".to_string(),
+        "nno" => "nn".to_string(),
+        "nor" => "no".to_string(),
+        "hrv" => "hr".to_string(),
+        "srp" => "sr".to_string(),
+        "bos" => "bs".to_string(),
+        "mkd" => "mk".to_string(),
+        "isl" => "is".to_string(),
+        "ces" => "cs".to_string(),
+        "slk" => "sk".to_string(),
+        "ron" => "ro".to_string(),
+        "fas" => "fa".to_string(),
+        "zho" => "zh".to_string(),
+        "hye" => "hy".to_string(),
+        "eus" => "eu".to_string(),
+        "kat" => "ka".to_string(),
+        "mya" => "my".to_string(),
+        "heb" => "he".to_string(),
+        "ind" => "id".to_string(),
+        "jav" => "jv".to_string(),
+        "aze" => "az".to_string(),
+        "bel" => "be".to_string(),
+        "bul" => "bg".to_string(),
+        "cat" => "ca".to_string(),
+        "est" => "et".to_string(),
+        "fin" => "fi".to_string(),
+        "gle" => "ga".to_string(),
+        "glg" => "gl".to_string(),
+        "hun" => "hu".to_string(),
+        "lav" => "lv".to_string(),
+        "lit" => "lt".to_string(),
+        "mlt" => "mt".to_string(),
+        "pol" => "pl".to_string(),
+        "por" => "pt".to_string(),
+        "slv" => "sl".to_string(),
+        "swa" => "sw".to_string(),
+        "swe" => "sv".to_string(),
+        "tur" => "tr".to_string(),
+        "ukr" => "uk".to_string(),
+        "vie" => "vi".to_string(),
+        "yor" => "yo".to_string(),
+        "zul" => "zu".to_string(),
+        "mol" => "ro".to_string(),
         _ => raw_language,
     };
     // Only pre-extension subtags name script/region: after the first
@@ -935,13 +1002,18 @@ pub fn locale_defaults_to_12_hour(locale: &str) -> bool {
 #[cfg(target_os = "windows")]
 fn read_system_setting() -> bool {
     use windows::core::w;
-    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
     use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
 
-    let mut buf = [0u16; 80];
+    // Upper bound for the `sShortTime` retry buffer (in UTF-16 units): a
+    // time pattern is short, but a corrupt/huge registry value must not
+    // force an unbounded allocation — past the cap the read simply fails
+    // and the caller keeps the 12-hour default.
+    const MAX_PATTERN_UNITS: usize = 4096;
+    let mut buf = vec![0u16; 80];
     let mut len = (buf.len() * 2) as u32;
     // SAFETY: `buf` and `len` outlive the call; `len` is the buffer size in bytes.
-    let status = unsafe {
+    let mut status = unsafe {
         RegGetValueW(
             HKEY_CURRENT_USER,
             w!(r"Control Panel\International"),
@@ -952,6 +1024,37 @@ fn read_system_setting() -> bool {
             Some(&mut len),
         )
     };
+    // A pattern longer than the initial buffer reports ERROR_MORE_DATA
+    // with `len` set to the *required* size in bytes: retry with a
+    // len-sized buffer (bounded iterations in case the value grows
+    // between calls) and parse hour specifiers from the real pattern,
+    // instead of defaulting to 12-hour for every long pattern. Only a
+    // true failure (any other status, or a required size past the cap)
+    // keeps the 12-hour default.
+    let mut attempts = 0;
+    while status == ERROR_MORE_DATA && attempts < 3 {
+        attempts += 1;
+        let needed = len.div_ceil(2).max(1) as usize;
+        if needed > MAX_PATTERN_UNITS {
+            return false;
+        }
+        if needed > buf.len() {
+            buf.resize(needed, 0);
+        }
+        len = (buf.len() * 2) as u32;
+        // SAFETY: `buf` and `len` outlive the call; `len` is the buffer size in bytes.
+        status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                w!(r"Control Panel\International"),
+                w!("sShortTime"),
+                RRF_RT_REG_SZ,
+                None,
+                Some(buf.as_mut_ptr().cast()),
+                Some(&mut len),
+            )
+        };
+    }
     if status != ERROR_SUCCESS {
         return false;
     }
@@ -1287,6 +1390,44 @@ mod tests {
                                                  // An explicit region still wins over the likely region.
         assert!(!locale_defaults_to_12_hour("fr_CA"));
         assert!(locale_defaults_to_12_hour("es_MX")); // es_MX is `h`, not es_ES
+    }
+
+    #[test]
+    fn iso6392b_and_iso6393_aliases_canonicalize_before_likely_region() {
+        // ISO 639-2/B bibliographic codes: regionless/script-only alias
+        // locales take the canonical language's likely region (all
+        // 24-hour here), not the unknown-language US 12-hour fallback.
+        for lang in [
+            "fre", "ger", "dut", "chi", "bur", "baq", "cze", "geo", "ice", "mac", "per", "rum",
+            "slo", "tib", "wel",
+        ] {
+            assert!(!locale_defaults_to_12_hour(lang), "{lang}");
+        }
+        // ISO 639-3 (+ 639-2/T) primary codes for 639-1 languages.
+        for lang in [
+            "dan", "nob", "nno", "nor", "hrv", "srp", "bos", "mkd", "isl", "ces", "slk", "ron",
+            "fas", "zho", "hye", "eus", "kat", "mya", "heb", "ind", "jav", "aze", "bel", "bul",
+            "cat", "est", "fin", "gle", "glg", "hun", "lav", "lit", "mlt", "pol", "por", "slv",
+            "swa", "swe", "tur", "ukr", "vie", "yor", "zul", "mol",
+        ] {
+            assert!(!locale_defaults_to_12_hour(lang), "{lang}");
+        }
+        // Script-only alias locales follow the canonical language's
+        // script guard: `chi_Hant` is `zh_Hant` (TW, 12-hour), while
+        // `chi_Hans` is `zh_Hans` (CN, 24-hour); `nob` is `nb` (NO).
+        assert!(locale_defaults_to_12_hour("chi_Hant"));
+        assert!(!locale_defaults_to_12_hour("chi_Hans"));
+        assert!(!locale_defaults_to_12_hour("zho_Hans"));
+        assert!(locale_defaults_to_12_hour("zho_Hant"));
+        assert!(!locale_defaults_to_12_hour("nob_Latn"));
+        // An explicit region still wins over the alias's likely region.
+        assert!(locale_defaults_to_12_hour("fre_US"));
+        assert!(!locale_defaults_to_12_hour("ger_DE"));
+        assert!(locale_defaults_to_12_hour("dan_US"));
+        // Canonical codes stay identity (no arm hijacks them).
+        assert!(!locale_defaults_to_12_hour("fr"));
+        assert!(!locale_defaults_to_12_hour("da"));
+        assert!(locale_defaults_to_12_hour("zh_Hant"));
     }
 
     #[test]

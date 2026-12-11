@@ -109,17 +109,29 @@ const LINUX_STATUS_NOTIFIER_DESKTOPS: &[&str] = &[
     "unity",
 ];
 
+/// Verified compound session tokens, matched exactly. An open
+/// `<known>-<anything>` suffix rule re-admitted deliberately pruned desktops
+/// (`ubuntu-budgie` / `ubuntu-mate` / `ubuntu-cinnamon` / flavours of plain
+/// GNOME via the `ubuntu` prefix, any other `<listed>-…` compound), so only
+/// compounds verified to ship a StatusNotifierWatcher by default belong here;
+/// anything unsure is excluded (fail safe: no close-to-hide). Shipped
+/// compounds: `kde-plasma` (the Plasma session name some distros/DMs report),
+/// `plasmawayland`/`plasmax11` (Plasma's session files, both setting
+/// `XDG_CURRENT_DESKTOP=KDE` and running Plasma's SNI host), and
+/// `ubuntu-wayland` (Ubuntu's Wayland session, which enables the bundled
+/// AppIndicators extension like the X11 `ubuntu` session). Other hyphenated
+/// forms — `ubuntu-gnome`, `kde-wayland` as a session-file name, XFCE
+/// variants — are not verified watcher-shipping session names and stay out.
+const LINUX_STATUS_NOTIFIER_COMPOUNDS: &[&str] =
+    &["kde-plasma", "plasmawayland", "plasmax11", "ubuntu-wayland"];
+
 /// Whether a `:`-separated desktop-session value names a desktop with a
 /// StatusNotifierWatcher host. Pure core of [`linux_status_notifier_likely_present`].
 fn status_notifier_likely_present(desktop: &str) -> bool {
     desktop.split(':').any(|token| {
         let token = token.trim().to_ascii_lowercase();
-        LINUX_STATUS_NOTIFIER_DESKTOPS.iter().any(|known| {
-            token == *known
-                || token
-                    .strip_prefix(known)
-                    .is_some_and(|rest| rest.starts_with('-'))
-        })
+        LINUX_STATUS_NOTIFIER_DESKTOPS.contains(&token.as_str())
+            || LINUX_STATUS_NOTIFIER_COMPOUNDS.contains(&token.as_str())
     })
 }
 
@@ -657,7 +669,17 @@ mod tests {
 
     #[test]
     fn linux_close_to_hide_needs_a_status_notifier_desktop() {
-        for yes in ["KDE", "KDE-Plasma", "XFCE", "ubuntu:GNOME", "LXQt", "Unity"] {
+        for yes in [
+            "KDE",
+            "KDE-Plasma",
+            "plasmawayland",
+            "plasmax11",
+            "ubuntu-wayland",
+            "XFCE",
+            "ubuntu:GNOME",
+            "LXQt",
+            "Unity",
+        ] {
             assert!(super::status_notifier_likely_present(yes), "{yes}");
         }
         // Plain GNOME has no watcher by default; Pantheon (elementary OS needs
@@ -674,6 +696,16 @@ mod tests {
             "Budgie",
             "X-Cinnamon",
             "Deepin",
+            // No open suffix rule: a listed prefix plus any hyphenated tail
+            // must NOT re-admit pruned flavours (`ubuntu-budgie` & friends)
+            // or unverified compounds.
+            "Ubuntu-Budgie",
+            "Ubuntu-MATE",
+            "Ubuntu-Cinnamon",
+            "Ubuntu-GNOME",
+            "KDE-Wayland",
+            "XFCE-Wayland",
+            "Unity-Greeter",
             "",
             "unknownde",
             "kdenlive",

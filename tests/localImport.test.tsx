@@ -254,11 +254,20 @@ it('disables every instance while an import is pending, then re-enables them', a
   expect(triggers()[0].disabled).toBe(true);
   expect(document.activeElement).toBe(triggers()[0]);
   // jsdom's blur() on a disabled element is a no-op (a real browser drops
-  // focus to <body> when the focused element becomes disabled), so blur
-  // the trigger AND focus the body — together they replay the browser
-  // drop; either alone is not the mid-flight state being simulated.
+  // focus to <body> when the focused element becomes disabled). Replay the
+  // drop WITHOUT a focusin on <body>: a real disable-drop fires blur/
+  // focusout on the trigger and lands on <body> with NO focusin anywhere,
+  // whereas document.body.focus() fires a focusin that the production
+  // away-tracker (round-20) reads as a user move away mid-flight and
+  // cancels the very recovery this leg pins. Temporarily un-disabling
+  // lets jsdom's blur() run its real drop path (focusout only), then the
+  // disabled attribute is restored before the settle.
   document.body.tabIndex = -1;
-  await act(async () => { triggers()[0].blur(); document.body.focus(); });
+  await act(async () => {
+    triggers()[0].removeAttribute('disabled');
+    triggers()[0].blur();
+    triggers()[0].setAttribute('disabled', '');
+  });
   expect(document.activeElement).toBe(document.body);
   await act(async () => { releaseImport(item); });
   await vi.waitFor(() => expect(triggers().every((b) => !b.disabled)).toBe(true));
@@ -401,6 +410,125 @@ it('WKWebView sequence: pointerdown on a menu item then a null-relatedTarget foc
   fireEvent.focusOut(firstItem, { relatedTarget: null });
   expect(screen.queryByRole('menu')).toBeNull();
   expect(trigger.getAttribute('aria-expanded')).toBe('false');
+});
+
+it('drag-off dismissal: pointerup outside the pressed item, pointercancel, window blur and visibilitychange all close the menu', async () => {
+  render(<LocalImport />);
+  const trigger = screen.getByRole('button', { name: /Import from computer/ }) as HTMLButtonElement;
+  const openMenu = () => {
+    fireEvent.click(trigger);
+    expect(screen.queryByRole('menu')).toBeTruthy();
+    expect(trigger.getAttribute('aria-expanded')).toBe('true');
+    return screen.getAllByRole('menuitem');
+  };
+  const pressItem = (itemEl: HTMLElement, pointerId = 7) => {
+    fireEvent.pointerDown(itemEl, { pointerId, pointerType: 'mouse', button: 0 });
+  };
+  const closed = () => {
+    expect(screen.queryByRole('menu')).toBeNull();
+    expect(trigger.getAttribute('aria-expanded')).toBe('false');
+    expect(invokeMock).not.toHaveBeenCalled();
+  };
+
+  // 1) Drag-OFF pointerup: pressed on the Video item, released on <body>
+  // (capture handler at document): item ≠ pressed item → close, no pick.
+  let items = openMenu();
+  pressItem(items[1], 11);
+  fireEvent.pointerUp(document.body, { pointerId: 11, pointerType: 'mouse', button: 0, clientX: 9999, clientY: 9999 });
+  closed();
+
+  // 2) Contrast: pointerup on the SAME item inside its rect keeps the menu
+  // (jsdom rects are 0×0 at the origin, so 0,0 is inside) and the click lands.
+  items = openMenu();
+  pressItem(items[1], 12);
+  fireEvent.pointerUp(items[1], { pointerId: 12, pointerType: 'mouse', button: 0, clientX: 0, clientY: 0 });
+  expect(screen.queryByRole('menu')).toBeTruthy();
+  openMock.mockResolvedValue('/Users/me/clip.mp4');
+  await act(async () => { fireEvent.click(items[1]); });
+  expect(invokeMock).toHaveBeenCalledWith('library_import_local', { path: '/Users/me/clip.mp4' });
+  invokeMock.mockClear();
+  openMock.mockReset();
+
+  // 3) pointercancel after an item press (same pointer): close, no pick.
+  items = openMenu();
+  pressItem(items[0], 13);
+  fireEvent.pointerCancel(document.body, { pointerId: 13, pointerType: 'mouse' });
+  closed();
+
+  // 4) Window blur mid-press: a release outside the window may never reach
+  // the document, so blur closes and clears the press.
+  items = openMenu();
+  pressItem(items[1], 14);
+  await act(async () => { window.dispatchEvent(new Event('blur')); });
+  closed();
+
+  // 5) visibilitychange to hidden: the page-hide dismissal closes it too.
+  items = openMenu();
+  pressItem(items[0], 15);
+  Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+  try {
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+    closed();
+  } finally {
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
+  }
+});
+
+it('does not steal focus on settle when the user moved to a real control during the import', async () => {
+  // Negative twin of the focus-restore pin above: hadTriggerFocusAtStart is
+  // true, but mid-flight the user deliberately focuses ANOTHER control.
+  // The settle refocus must leave that real control alone (refocusTrigger
+  // only reclaims <body>/unset focus), never yank focus back to the trigger.
+  openMock.mockResolvedValue('/Users/me/clip.mp4');
+  let releaseImport!: (v: typeof item) => void;
+  invokeMock.mockImplementation(() => new Promise((resolve) => { releaseImport = resolve; }));
+  render(<><LocalImport /><button type="button">Outside control</button></>);
+  const trigger = screen.getByRole('button', { name: /Import from computer/ }) as HTMLButtonElement;
+  const outside = screen.getByRole('button', { name: 'Outside control' });
+  fireEvent.click(trigger);
+  trigger.focus();
+  expect(document.activeElement).toBe(trigger);
+  await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Video file' })); });
+  await vi.waitFor(() => expect(trigger.disabled).toBe(true));
+  // Mid-flight, focus moves to the real outside control and stays there.
+  await act(async () => { outside.focus(); });
+  expect(document.activeElement).toBe(outside);
+  await act(async () => { releaseImport(item); });
+  await vi.waitFor(() => expect(trigger.disabled).toBe(false));
+  // Give the settle rAF its chance to (not) steal, then prove focus stands.
+  await act(async () => { await new Promise((r) => setTimeout(r, 50)); });
+  expect(document.activeElement).toBe(outside);
+  expect(document.activeElement).not.toBe(trigger);
+});
+
+it('isCancelled NAME-ONLY leg: a plain { name: "CancelledError" } rejection is silent on both channels (dialog and import)', async () => {
+  // The isCancelled check (LocalImport.tsx:70-73) is instanceof OR
+  // name === 'CancelledError': a cross-realm/serialized rejection that is
+  // NOT a CancelledError instance must still stay silent. Deleting the
+  // name arm would report '[object Object]' through onError/toast.
+  const status = vi.fn();
+  const onError = vi.fn();
+  const onImported = vi.fn();
+  openMock.mockRejectedValue({ name: 'CancelledError' });
+  render(<LocalImport onStatus={status} onError={onError} onImported={onImported} />);
+  fireEvent.click(screen.getByRole('button', { name: /Import from computer/ }));
+  await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Video file' })); });
+  expect(onError).not.toHaveBeenCalled();
+  expect(status.mock.calls.map((c) => String(c[0])).join(' ')).not.toContain('Cancelled');
+  expect(invokeMock).not.toHaveBeenCalled();
+  expect(onImported).not.toHaveBeenCalled();
+  cleanup();
+  // Import-path name-only rejection through WorkshopImport: no error toast.
+  useFeedback.setState({ toasts: [] });
+  openMock.mockReset();
+  openMock.mockResolvedValue('/Users/me/clip.mp4');
+  invokeMock.mockReset();
+  invokeMock.mockRejectedValue({ name: 'CancelledError' });
+  render(<WorkshopImport />);
+  fireEvent.click(screen.getByRole('button', { name: /Import from computer/ }));
+  await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Video file' })); });
+  expect(invokeMock).toHaveBeenCalledWith('library_import_local', { path: '/Users/me/clip.mp4' });
+  expect(useFeedback.getState().toasts).toEqual([]);
 });
 
 it('shows the two choices in a menu that closes on Escape', () => {

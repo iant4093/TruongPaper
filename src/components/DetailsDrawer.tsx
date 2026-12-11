@@ -95,7 +95,11 @@ export const DetailsDrawer: React.FC<{
     // Current span without any settle of our own. Record it (a modal may
     // suppress the refocus below, like a settle) instead of missing it.
     const prevCurrent = prevCurrentRef.current;
-    if (prevCurrent.key === selectionKey && prevCurrent.monitorId === monitor.id && !prevCurrent.current && current) {
+    // Regardless of monitor identity: a disconnect can swap the selected
+    // monitor for the fallback display that ALREADY shows this selection,
+    // flipping current across the monitor change — the Apply unmounts
+    // either way and its focus recovery must still fire.
+    if (prevCurrent.key === selectionKey && !prevCurrent.current && current) {
       externalCurrentRef.current = true;
     }
     prevCurrentRef.current = { key: selectionKey, monitorId: monitor.id, current };
@@ -118,7 +122,32 @@ export const DetailsDrawer: React.FC<{
     }
     const due = settled || applyModalSuppressedRef.current;
     applyModalSuppressedRef.current = false;
-    if (!due || !applyHadFocusRef.current) return;
+    if (!due) return;
+    // WKWebView mouse Apply: the click never focuses Apply, so focus stays
+    // on Remove — whose disable (applying) dropped it to <body> and whose
+    // own settle effect only watches `removing`. Refocus Remove here when
+    // it held focus (leaving the record if Remove is still disabled by a
+    // favorite flight, for that settle to consume).
+    if (!applyHadFocusRef.current && removeHadFocusRef.current) {
+      // Keyed settle (mirrors the Apply branch below): a selection/monitor
+      // change mid-flight must not pair this settle with the new Remove.
+      const removeCtx = applyContextRef.current;
+      if (removeCtx && (removeCtx.key !== selectionKey || removeCtx.monitorId !== monitor.id)) {
+        removeHadFocusRef.current = false;
+        return;
+      }
+      if (document.activeElement === document.body && !applyAwayRef.current && !removeAwayRef.current) {
+        const removeBtn = removeBtnRef.current;
+        if (removeBtn && !removeBtn.disabled) {
+          removeHadFocusRef.current = false;
+          applyAwayRef.current = false;
+          removeBtn.focus();
+          return;
+        }
+      }
+      return;
+    }
+    if (!applyHadFocusRef.current) return;
     applyHadFocusRef.current = false;
     const ctx = applyContextRef.current;
     if (ctx && (ctx.key !== selectionKey || ctx.monitorId !== monitor.id)) { applyAwayRef.current = false; return; }
@@ -223,7 +252,24 @@ export const DetailsDrawer: React.FC<{
     }
     const due = settled || favModalSuppressedRef.current;
     favModalSuppressedRef.current = false;
-    if (!due || !favHadFocusRef.current) return;
+    if (!due) return;
+    // WKWebView mouse Favorite: focus stayed on Remove, whose disable
+    // (favPending) dropped it to <body> — the favorite settle must hand
+    // focus back to Remove when it held focus (leaving the record if an
+    // apply flight still disables it, for that settle to consume).
+    if (!favHadFocusRef.current && removeHadFocusRef.current) {
+      if (document.activeElement === document.body && !favAwayRef.current && !removeAwayRef.current) {
+        const removeBtn = removeBtnRef.current;
+        if (removeBtn && !removeBtn.disabled) {
+          removeHadFocusRef.current = false;
+          favAwayRef.current = false;
+          removeBtn.focus();
+          return;
+        }
+      }
+      return;
+    }
+    if (!favHadFocusRef.current) return;
     favHadFocusRef.current = false;
     const activeEl = document.activeElement;
     if (activeEl !== document.body && activeEl !== favoriteBtnRef.current) { favAwayRef.current = false; return; }
@@ -407,7 +453,11 @@ export const DetailsDrawer: React.FC<{
             <button type="button" ref={removeBtnRef} className="button button-danger-quiet" disabled={removing || favPending || applying} aria-busy={removing}
               onFocus={() => { removeHadFocusRef.current = true; applyHadFocusRef.current = false; favHadFocusRef.current = false; }}
               onBlur={(event) => {
-                if (removingRenderRef.current) return;
+                // Disable-blurs from ANY flight that disables Remove
+                // (removing, applying, favPending — e.g. a WKWebView mouse
+                // Apply/Fav click that left focus here) must keep the
+                // record: those settles refocus Remove above.
+                if (removingRenderRef.current || applyingRenderRef.current || favPendingRenderRef.current) return;
                 if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) removeHadFocusRef.current = false;
               }}
               onClick={() => void remove()}>

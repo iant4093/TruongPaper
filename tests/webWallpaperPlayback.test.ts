@@ -197,6 +197,15 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
     private startTimeLevel: number | null = null;
     get startTime() { return this.startTimeLevel; }
     set startTime(value: number | null) { this.startTimeLevel = value; this.playState = 'running'; }
+    // Real prototype currentTime accessor (round-20 #98): the preload's
+    // timing-trap loop covers currentTime alongside timeline/startTime,
+    // but a plain field would leave desc.set undefined and the trap would
+    // never install — a page seek assignment while paused would then
+    // restart the animation uncaught. The native setter simulates the
+    // real seek-restart (paused/idle animation starts playing).
+    private currentTimeLevel: number | null = null;
+    get currentTime() { return this.currentTimeLevel; }
+    set currentTime(value: number | null) { this.currentTimeLevel = value; this.playState = 'running'; }
     // Real WAAPI constructor form: new Animation(keyframes, timeline,
     // { id }) — the id arrives in the THIRD argument's options, never as
     // the first argument. Every argument is recorded verbatim so a test
@@ -243,23 +252,33 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
   // get/setCurrentTime + animationsPaused, with call recording. The
   // preload collects these via document.querySelectorAll('svg') (and
   // shadow roots'), so the harness document must return them for 'svg'.
-  class FakeSvg {
-    tagName = 'svg';
-    children: unknown[] = [];
+  // Fake SVGSVGElement CONSTRUCTOR (round-20 #98): the preload wraps
+  // SVGSVGElement.prototype.{pause,unpause}Animations/setCurrentTime when
+  // the constructor is in scope — without exposing it in the sandbox the
+  // wraps never installed in this harness and page-call legs (a page
+  // unpauseAnimations() while host-paused) were unreachable. The SMIL
+  // methods live on THIS prototype (like the real platform), so the
+  // preload's wraps land here; FakeSvg instances inherit them.
+  class FakeSVGSVGElement {
     pauseCalls = 0;
     unpauseCalls = 0;
     setTimeCalls: number[] = [];
-    private timeLevel: number;
-    private pausedLevel: boolean;
-    constructor(initialTime = 0, initiallyPaused = false) {
-      this.timeLevel = initialTime;
-      this.pausedLevel = initiallyPaused;
-    }
+    protected timeLevel = 0;
+    protected pausedLevel = false;
     pauseAnimations() { this.pauseCalls += 1; this.pausedLevel = true; }
     unpauseAnimations() { this.unpauseCalls += 1; this.pausedLevel = false; }
     animationsPaused() { return this.pausedLevel; }
     getCurrentTime() { return this.timeLevel; }
     setCurrentTime(value: number) { this.setTimeCalls.push(value); this.timeLevel = value; }
+  }
+  class FakeSvg extends FakeSVGSVGElement {
+    tagName = 'svg';
+    children: unknown[] = [];
+    constructor(initialTime = 0, initiallyPaused = false) {
+      super();
+      this.timeLevel = initialTime;
+      this.pausedLevel = initiallyPaused;
+    }
   }
   class FakeShadowRoot {
     // Real ShadowRoot.host back-reference: the preload's
@@ -663,7 +682,7 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
   if (opts.injectedToken !== undefined) {
     (win as unknown as Record<string, unknown>).__truongpaper_injected_host_token = opts.injectedToken;
   }
-  runInNewContext(preload, { window: opts.rawWindow ? win : sandboxWindow, document, HTMLMediaElement: Media, AudioNode, Element: FakeElement, AudioContext: FakeAudioContext, Animation: FakeAnimation, Attr: FakeAttr, HTMLSourceElement: FakeSourceElement, performance: clock, Date: FakeDateClass ?? date, Event: FakeEventClass, MutationObserver: FakeMutationObserver });
+  runInNewContext(preload, { window: opts.rawWindow ? win : sandboxWindow, document, HTMLMediaElement: Media, AudioNode, Element: FakeElement, AudioContext: FakeAudioContext, Animation: FakeAnimation, SVGSVGElement: FakeSVGSVGElement, Attr: FakeAttr, HTMLSourceElement: FakeSourceElement, performance: clock, Date: FakeDateClass ?? date, Event: FakeEventClass, MutationObserver: FakeMutationObserver });
   // Host controls are token-gated (the wallpaper's own scripts must not be able to
   // unpause/unmute themselves): authenticate like the Rust bridge does, then wrap the
   // controls so existing call sites keep their pre-token signatures. The raw
@@ -692,7 +711,7 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
     pendingFrames: pending,
     FakeElement, FakeAudioContext, FakeWebkitAudioContext, FakeAnimation, FakeDateClass, FakeEventClass,
     FakeShadowRoot, FakeMutationObserver, mutationObservers, preHost, preShadow, preIframe,
-    FakeAttr, FakeSourceElement, documentIframes, makeIframe, document, documentSvgs, makeSvg, FakeSvg,
+    FakeAttr, FakeSourceElement, documentIframes, makeIframe, document, documentSvgs, makeSvg, FakeSvg, FakeSVGSVGElement,
     latestTimer() {
       return [...timerHandles.entries()].at(-1) as [number, { cb: unknown; delay?: number; args: unknown[] }] | undefined;
     },
@@ -789,6 +808,95 @@ it('SMIL insertion while paused: a newly inserted <svg> is paused by the observe
   win.__truongpaper_set_paused(false);
   expect(late.setTimeCalls).toEqual([7]);
   expect(late.unpauseCalls).toBe(1);
+});
+
+it('SMIL page-call wraps (SVGSVGElement exposed): a page unpauseAnimations() while host-paused re-pauses; a setCurrentTime seek while paused becomes the thaw record', () => {
+  const p = page();
+  const { win } = p;
+  // The prototype wraps actually installed in the sandbox (the constructor
+  // is now exposed): all three SMIL methods carry the wrapped marker.
+  const proto = p.FakeSVGSVGElement.prototype as unknown as Record<string, { __truongpaperWrapped?: boolean }>;
+  expect(proto.unpauseAnimations.__truongpaperWrapped).toBe(true);
+  expect(proto.pauseAnimations.__truongpaperWrapped).toBe(true);
+  expect(proto.setCurrentTime.__truongpaperWrapped).toBe(true);
+  const svg = p.makeSvg(2.5);
+  p.documentSvgs.push(svg);
+  win.__truongpaper_set_paused(true);
+  expect(svg.pauseCalls).toBe(1);
+  expect(svg.animationsPaused()).toBe(true);
+  // PAGE unpause while host-paused: the native unpause runs (counter
+  // moves) but the wrap immediately re-pauses — the timeline must not
+  // resume behind the host's back. Without the wrap this stayed running.
+  svg.unpauseAnimations();
+  expect(svg.unpauseCalls).toBe(1);
+  expect(svg.pauseCalls).toBe(2); // the wrap's native re-pause
+  expect(svg.animationsPaused()).toBe(true);
+  // PAGE seek while paused: setCurrentTime(9) lands natively and the wrap
+  // updates the host record to 9. Prove the RECORD (not just the live
+  // clock) carries 9 by breaking getCurrentTime before the thaw: resume
+  // falls back to the record, so the thaw seeks to 9 — a record still
+  // holding the pre-pause 2.5 would seek there instead.
+  svg.setCurrentTime(9);
+  expect(svg.setTimeCalls).toEqual([9]);
+  expect(svg.getCurrentTime()).toBe(9);
+  (svg as unknown as Record<string, unknown>).getCurrentTime = () => { throw new Error('clock gone'); };
+  win.__truongpaper_set_paused(false);
+  expect(svg.setTimeCalls).toEqual([9, 9]); // thaw seeked to the wrapped record
+  expect(svg.unpauseCalls).toBe(2); // page unpause + thaw unpause
+  expect(svg.animationsPaused()).toBe(false);
+  delete (svg as unknown as Record<string, unknown>).getCurrentTime;
+  // PAGE pauseAnimations() while host-paused is the page's own intent and
+  // WINS over the host record: the thaw must not unpause it afterwards.
+  win.__truongpaper_set_paused(true);
+  expect(svg.animationsPaused()).toBe(true);
+  const unpauseCallsBeforePagePause = svg.unpauseCalls;
+  svg.pauseAnimations();
+  win.__truongpaper_set_paused(false);
+  expect(svg.unpauseCalls).toBe(unpauseCallsBeforePagePause); // thaw left it alone
+  expect(svg.animationsPaused()).toBe(true); // the page's own pause stands
+});
+
+it('SMIL shadow-tree collection: SVGs in wired shadow roots (attachShadow-created, nested, and pre-existing) pause/resume with the document SVG', () => {
+  const p = page();
+  const { win } = p;
+  const docSvg = p.makeSvg(1);
+  p.documentSvgs.push(docSvg);
+  // (a) attachShadow-created root (wired by the wrap): its FakeSvg surfaces
+  // through the root's querySelectorAll('svg') collection.
+  const host = new p.FakeElement();
+  const shadow = host.attachShadow({ mode: 'open' });
+  const shadowSvg = p.makeSvg(4);
+  shadow.elements.push(shadowSvg);
+  // (b) Nested root: a host inside the outer tree with its own wired root.
+  const innerHost = new p.FakeElement();
+  shadow.elements.push(innerHost);
+  const innerShadow = innerHost.attachShadow({ mode: 'open' });
+  const nestedSvg = p.makeSvg(6);
+  innerShadow.elements.push(nestedSvg);
+  win.__truongpaper_set_paused(true);
+  for (const [label, svg] of [['document', docSvg], ['shadow', shadowSvg], ['nested', nestedSvg]] as const) {
+    expect(svg.pauseCalls, label).toBe(1);
+    expect(svg.animationsPaused(), label).toBe(true);
+  }
+  win.__truongpaper_set_paused(false);
+  expect(docSvg.setTimeCalls).toEqual([1]);
+  expect(shadowSvg.setTimeCalls).toEqual([4]);
+  expect(nestedSvg.setTimeCalls).toEqual([6]);
+  for (const [label, svg] of [['document', docSvg], ['shadow', shadowSvg], ['nested', nestedSvg]] as const) {
+    expect(svg.unpauseCalls, label).toBe(1);
+    expect(svg.animationsPaused(), label).toBe(false);
+  }
+  // (c) Pre-existing root (present before the preload evaluated, wired by
+  // the install-time scan): same collection reach.
+  const q = page(true, { withPreExistingShadow: true });
+  const preSvg = q.makeSvg(8);
+  q.preShadow!.elements.push(preSvg);
+  q.win.__truongpaper_set_paused(true);
+  expect(preSvg.pauseCalls).toBe(1);
+  expect(preSvg.animationsPaused()).toBe(true);
+  q.win.__truongpaper_set_paused(false);
+  expect(preSvg.setTimeCalls).toEqual([8]);
+  expect(preSvg.unpauseCalls).toBe(1);
 });
 
 it('SMIL rate: the stepper advances setCurrentTime by dt*(rate-1) only on sub-second frames; insertion at rate joins it; rate 1 stops it', () => {
@@ -1100,6 +1208,40 @@ it('Attr node fakes throw for REUSED and DETACHED nodes (real DOM attachment sem
   expect(() => source2.removeAttributeNode(replacedNode)).toThrow(/not associated/);
   expect(source2.src).toBe('two.mp4');
   expect(source2.getAttribute('src')).toBe('two.mp4');
+});
+
+it('paused Attr-THROW legs: a throwing set/removeAttributeNode clears only the TARGET element deferred play (production clears before the native call)', async () => {
+  const p = page();
+  const { win, idle, playing } = p;
+  // Leg 1 — the throwing op targets idle itself: the media wrap clears
+  // idle's deferred play BEFORE the native removeAttributeNode throws
+  // /not associated/ for the detached node (web-wallpaper-playback.js
+  // media wraps clear-then-call), so the deferred play does NOT survive
+  // on idle — while the control (playing) still replays.
+  win.__truongpaper_set_paused(true);
+  await idle.play();
+  await playing.play();
+  expect(() => idle.removeAttributeNode({ name: 'src', value: 'detached.mp4' })).toThrow(/not associated/);
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(true); // NOT replayed: cleared pre-native, throw or not
+  expect(playing.paused).toBe(false); // control replayed
+  // Leg 2 — the throwing op targets the OTHER element: playing tries to
+  // setAttributeNode a node already owned by idle (/already in use/). The
+  // wrap clears only `this` (playing) deferred intent; idle's deferred
+  // play SURVIVES the throw on another element and replays at thaw.
+  // Attach the node BEFORE pausing: a successful src setAttributeNode on
+  // idle while paused would itself legitimately clear idle's deferred
+  // play (the leg-1 resource reset), masking the throw-on-other-element
+  // survival being pinned here.
+  const ownedByIdle = { name: 'src', value: 'owned.mp4' };
+  idle.setAttributeNode(ownedByIdle);
+  win.__truongpaper_set_paused(true);
+  await idle.play();
+  await playing.play();
+  expect(() => playing.setAttributeNode(ownedByIdle)).toThrow(/already in use/);
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(false); // SURVIVED: the throw was on playing, not idle
+  expect(playing.paused).toBe(true); // playing's own deferred intent was cleared pre-native
 });
 
 it('Attr value writes and <source> src swaps while paused discard the deferred play (Attr/HTMLSourceElement wraps)', async () => {
@@ -1638,6 +1780,7 @@ it('timeline/startTime assignment while paused is trapped: re-pauses and rate-sy
   expect(anim.playbackRate).toBe(2);
   expect(Object.hasOwn(anim, 'startTime')).toBe(true); // trap installed on the instance
   expect(Object.hasOwn(anim, 'timeline')).toBe(true);
+  expect(Object.hasOwn(anim, 'currentTime')).toBe(true); // round-20 #98: the third timing trap
   // The native setters simulate a restart (playState running, wrong
   // rate): only the trap can re-pause + rate-sync them while paused.
   anim.playbackRate = 7;
@@ -1651,6 +1794,15 @@ it('timeline/startTime assignment while paused is trapped: re-pauses and rate-sy
   expect(anim.timeline).toBe(fakeTimeline);
   expect(anim.playState).toBe('paused');
   expect(anim.playbackRate).toBe(2);
+  // currentTime seek assignment (round-20 #98): the native setter restarts
+  // the paused animation at the wrong rate — only the currentTime trap
+  // re-pauses + rate-syncs it while host-paused (a plain-field fake left
+  // desc.set undefined, so this leg could never install or fail).
+  anim.playbackRate = 7;
+  anim.currentTime = 4200;
+  expect(anim.currentTime).toBe(4200); // native seek landed
+  expect(anim.playState).toBe('paused'); // trap re-paused
+  expect(anim.playbackRate).toBe(2); // trap rate-synced to host rate
   // Thaw replays the trapped animation and REMOVES the per-instance
   // timing traps: a later timeline/startTime assignment is native-only
   // (stays running — a surviving timing trap would re-pause it). The
@@ -1662,6 +1814,7 @@ it('timeline/startTime assignment while paused is trapped: re-pauses and rate-sy
   win.__truongpaper_set_paused(false);
   expect(anim.playState).toBe('running');
   expect(Object.hasOwn(anim, 'startTime')).toBe(false); // trap deleted at thaw, prototype accessor back
+  expect(Object.hasOwn(anim, 'currentTime')).toBe(false); // currentTime trap likewise deleted
   anim.playbackRate = 5;
   anim.startTime = 10;
   expect(anim.playState).toBe('running');

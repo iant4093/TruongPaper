@@ -258,16 +258,38 @@ export const AllWallpapersView: React.FC<{
   // would otherwise leave a stale had-focus that a later settle steals back.
   // Pointer/wheel away during a cancel/retry flight (separate from the
   // had-focus record's focusin clearing): cancels that settle's recovery.
-  const downloadAwayRef = useRef(false);
+  // PER-FLIGHT records keyed by workshop id (mirroring favoriteAwayRef
+  // above): a single shared flag reset by every initiation erased another
+  // flight's recorded away, letting its settle steal focus back. The card
+  // element is captured at initiation (null when initiation had no card
+  // focus: then any download card counts as inside); away entries survive
+  // until the next initiation for that id resets them, because the
+  // deferred rAF recovery reads them after the flight cleanup.
+  const downloadAwayByIdRef = useRef(new Map<string, boolean>());
+  const downloadInFlightRef = useRef(new Set<string>());
+  const downloadCardElRef = useRef(new Map<string, Element | null>());
   useEffect(() => {
     const insideDownloadCard = (target: EventTarget | null) =>
       target instanceof Element && !!target.closest?.('.wallpaper-card.is-downloading');
     const clearIfOutside = (event: Event) => {
       if (!insideDownloadCard(event.target)) downloadCardHadFocusRef.current = false;
     };
-    const awayIfOutside = (event: Event) => {
-      if (!insideDownloadCard(event.target)) downloadAwayRef.current = true;
+    const insideCardFor = (id: string, target: EventTarget | null): boolean => {
+      if (!(target instanceof Element)) return false;
+      const cardEl = downloadCardElRef.current.get(id);
+      if (cardEl) return cardEl.contains(target);
+      return insideDownloadCard(target);
     };
+    const awayIfOutside = (event: Event) => {
+      for (const id of downloadInFlightRef.current) {
+        if (!insideCardFor(id, event.target)) downloadAwayByIdRef.current.set(id, true);
+      }
+    };
+    // NOTE: focusin deliberately does NOT mark away (only clears the
+    // had-focus record): a focusin+blur is how a disable-drop is simulated
+    // / experienced, and marking it away would cancel the very recovery
+    // the settle exists to perform. Pointer/wheel/touch/scroll/keyboard
+    // moves are the away signals here.
     // Keyboard scroll away (focus lost to <body>) ends the download cards'
     // recovery rights too, like pointer/wheel-away above.
     const onScrollKey = (event: Event) => {
@@ -323,37 +345,56 @@ export const AllWallpapersView: React.FC<{
   // focus to <body>; when the settle re-enables it (not-found / rejected /
   // pre-progress failures never touch downloadsById, so the effect above does
   // not fire) recovery must land on search instead of staying lost.
-  const recoverDownloadFocus = useCallback((hadFocusAtInitiation: boolean) => {
+  const recoverDownloadFocus = useCallback((hadFocusAtInitiation: boolean, workshopId?: string) => {
     // Initiation guard: only recover when focus was actually in a download
     // card at the moment the action STARTED (captured by the caller); the
     // settle-time ref reading would miss the disable-drop itself, which
-    // clears the record. A pointer/wheel away during the flight cancels.
+    // clears the record. A pointer/wheel away during THIS flight (per-id
+    // record) cancels; another flight's away/initiation must not pair here.
     if (!hadFocusAtInitiation) return;
     requestAnimationFrame(() => {
-      if (downloadAwayRef.current) return;
+      if (workshopId !== undefined && downloadAwayByIdRef.current.get(workshopId)) return;
       if (document.activeElement === document.body) searchRef.current?.focus();
     });
+  }, []);
+  // Begin tracking one flight: reset ONLY this id's away record and capture
+  // its card element (the focused element's download card, if initiation
+  // had card focus).
+  const beginDownloadFlight = useCallback((workshopId: string) => {
+    const activeAtStart = document.activeElement;
+    downloadCardElRef.current.set(workshopId,
+      activeAtStart instanceof Element ? activeAtStart.closest('.wallpaper-card.is-downloading') : null);
+    downloadAwayByIdRef.current.delete(workshopId);
+    downloadInFlightRef.current.add(workshopId);
+  }, []);
+  const endDownloadFlight = useCallback((workshopId: string) => {
+    downloadInFlightRef.current.delete(workshopId);
+    downloadCardElRef.current.delete(workshopId);
+    // The away entry intentionally survives until the next initiation for
+    // this id resets it: the deferred rAF recovery reads it after cleanup.
   }, []);
   const cancelDownload = useCallback((workshopId: string) => {
     // Shared registry: a cancel already in flight (from either surface, or
     // before a remount) disables the duplicate instead of re-cancelling.
     if (isDownloadCancelling(workshopId)) return;
     const hadFocusAtInitiation = downloadCardHadFocusRef.current;
-    downloadAwayRef.current = false;
+    beginDownloadFlight(workshopId);
     markDownloadCancelling(workshopId);
     cancelWorkshopDownload(workshopId)
       .then((found) => {
-        if (found) return;
+        if (found) { endDownloadFlight(workshopId); return; }
         clearDownloadCancelling(workshopId);
         toast.info('That download is not running yet. Try again in a moment.');
-        recoverDownloadFocus(hadFocusAtInitiation);
+        recoverDownloadFocus(hadFocusAtInitiation, workshopId);
+        endDownloadFlight(workshopId);
       })
       .catch((e) => {
         clearDownloadCancelling(workshopId);
         toast.error(e, 'Could not cancel the download');
-        recoverDownloadFocus(hadFocusAtInitiation);
+        recoverDownloadFocus(hadFocusAtInitiation, workshopId);
+        endDownloadFlight(workshopId);
       });
-  }, [cancelWorkshopDownload, recoverDownloadFocus]);
+  }, [cancelWorkshopDownload, recoverDownloadFocus, beginDownloadFlight, endDownloadFlight]);
   // Shared with the Workshop view's Downloads list (one registry keyed by
   // workshop id): a retry started on either surface disables both, and a
   // remount mid-retry still sees (and later clears) the mark.
@@ -361,15 +402,16 @@ export const AllWallpapersView: React.FC<{
   const retryDownload = useCallback((workshopId: string) => {
     if (isDownloadRetrying(workshopId)) return;
     const hadFocusAtInitiation = downloadCardHadFocusRef.current;
-    downloadAwayRef.current = false;
+    beginDownloadFlight(workshopId);
     markDownloadRetrying(workshopId);
     downloadWorkshopItem(workshopId)
       .catch((e) => { if (!isCancelMessage(e)) toast.error(e, 'Download failed'); })
       .finally(() => {
         clearDownloadRetrying(workshopId);
-        recoverDownloadFocus(hadFocusAtInitiation);
+        recoverDownloadFocus(hadFocusAtInitiation, workshopId);
+        endDownloadFlight(workshopId);
       });
-  }, [downloadWorkshopItem, recoverDownloadFocus]);
+  }, [downloadWorkshopItem, recoverDownloadFocus, beginDownloadFlight, endDownloadFlight]);
 
   const applySeq = useRef(0);
   const apply = useCallback(async (id: string) => {

@@ -106,10 +106,18 @@ pub fn transitions_to_announce(
 /// per-monitor query failing mid-enumeration) keeps the prior list, while a
 /// genuine unplug is confirmed by the next refresh (2 s later) and accepted.
 /// `pending` carries the first suspect list between refreshes. Pure.
+///
+/// The two enumerations must be *distinct*: `stamp` identifies the
+/// enumeration `next` came from (the shared cache's store sequence on
+/// macOS/other, a per-refresh counter where the probe enumerates fresh).
+/// The monitor cache's TTL (5 s) outlives this loop's 2 s refresh cadence,
+/// so two reads of one cached snapshot used to count as two confirmations
+/// and accept a partial list with no fresh enumeration ever taken.
 fn enumeration_acceptable(
     prior: &[String],
     next: &[String],
-    pending: &mut Option<Vec<String>>,
+    pending: &mut Option<(Vec<String>, u64)>,
+    stamp: u64,
 ) -> bool {
     if next.is_empty() {
         return prior.is_empty();
@@ -124,12 +132,23 @@ fn enumeration_acceptable(
     }
     let mut sorted = next.to_vec();
     sorted.sort();
-    if pending.as_ref() == Some(&sorted) {
-        *pending = None;
-        true
-    } else {
-        *pending = Some(sorted);
-        false
+    match pending.as_ref() {
+        Some((pending_list, pending_stamp))
+            if *pending_list == sorted && *pending_stamp != stamp =>
+        {
+            *pending = None;
+            true
+        }
+        Some((pending_list, _)) if *pending_list == sorted => {
+            // Same list from the same enumeration (a cache hit): not a
+            // second confirmation. Keep the original stamp so a later
+            // fresh enumeration of the same list still confirms.
+            false
+        }
+        _ => {
+            *pending = Some((sorted, stamp));
+            false
+        }
     }
 }
 
@@ -146,7 +165,7 @@ fn prefs_from(settings: &AppSettings) -> (OcclusionPrefs, BatteryPolicy) {
 #[cfg(target_os = "macos")]
 struct OcclusionProbe {
     monitors: Vec<(String, truongpaper_platform::ScreenRect)>,
-    pending_enumeration: Option<Vec<String>>,
+    pending_enumeration: Option<(Vec<String>, u64)>,
 }
 
 #[cfg(target_os = "macos")]
@@ -159,17 +178,17 @@ impl OcclusionProbe {
     }
 
     fn refresh_monitors(&mut self, app: &AppHandle) {
-        let next: Vec<(String, truongpaper_platform::ScreenRect)> =
-            crate::desktop_host::live_monitors_cached(app)
-                .into_iter()
-                .map(|m| {
-                    let (x, y, w, h) = m.logical_rect();
-                    (m.id, truongpaper_platform::ScreenRect::new(x, y, w, h))
-                })
-                .collect();
+        let (cached, stamp) = crate::desktop_host::live_monitors_cached_stamped(app);
+        let next: Vec<(String, truongpaper_platform::ScreenRect)> = cached
+            .into_iter()
+            .map(|m| {
+                let (x, y, w, h) = m.logical_rect();
+                (m.id, truongpaper_platform::ScreenRect::new(x, y, w, h))
+            })
+            .collect();
         let prior: Vec<String> = self.monitors.iter().map(|(id, _)| id.clone()).collect();
         let ids: Vec<String> = next.iter().map(|(id, _)| id.clone()).collect();
-        if enumeration_acceptable(&prior, &ids, &mut self.pending_enumeration) {
+        if enumeration_acceptable(&prior, &ids, &mut self.pending_enumeration, stamp) {
             self.monitors = next;
         }
     }
@@ -198,7 +217,8 @@ struct OcclusionProbe {
     monitors: Vec<truongpaper_platform::win_desktop::Win32MonitorDesc>,
     setup_attempts: u32,
     last_setup: Option<std::time::Instant>,
-    pending_enumeration: Option<Vec<String>>,
+    pending_enumeration: Option<(Vec<String>, u64)>,
+    enumeration_stamp: u64,
 }
 
 #[cfg(target_os = "windows")]
@@ -210,6 +230,7 @@ impl OcclusionProbe {
             setup_attempts: 0,
             last_setup: None,
             pending_enumeration: None,
+            enumeration_stamp: 0,
         }
     }
 
@@ -238,9 +259,13 @@ impl OcclusionProbe {
             // unplug) instead of forgetting tracked monitors on a transient
             // per-monitor query failure.
             let next = truongpaper_platform::win_desktop::enumerate_monitors_win32();
+            // Every call above enumerated fresh, so each refresh is its own
+            // distinct stamp.
+            self.enumeration_stamp = self.enumeration_stamp.wrapping_add(1);
+            let stamp = self.enumeration_stamp;
             let prior: Vec<String> = self.monitors.iter().map(|m| m.monitor_id.clone()).collect();
             let ids: Vec<String> = next.iter().map(|m| m.monitor_id.clone()).collect();
-            if enumeration_acceptable(&prior, &ids, &mut self.pending_enumeration) {
+            if enumeration_acceptable(&prior, &ids, &mut self.pending_enumeration, stamp) {
                 self.monitors = next;
             }
         }
@@ -287,7 +312,7 @@ impl OcclusionProbe {
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 struct OcclusionProbe {
     monitors: Vec<String>,
-    pending_enumeration: Option<Vec<String>>,
+    pending_enumeration: Option<(Vec<String>, u64)>,
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -300,11 +325,14 @@ impl OcclusionProbe {
     }
 
     fn refresh_monitors(&mut self, app: &AppHandle) {
-        let next: Vec<String> = crate::desktop_host::live_monitors_cached(app)
-            .into_iter()
-            .map(|m| m.id)
-            .collect();
-        if enumeration_acceptable(&self.monitors.clone(), &next, &mut self.pending_enumeration) {
+        let (cached, stamp) = crate::desktop_host::live_monitors_cached_stamped(app);
+        let next: Vec<String> = cached.into_iter().map(|m| m.id).collect();
+        if enumeration_acceptable(
+            &self.monitors.clone(),
+            &next,
+            &mut self.pending_enumeration,
+            stamp,
+        ) {
             self.monitors = next;
         }
     }
@@ -507,22 +535,28 @@ mod tests {
         let prior = vec!["A".to_string(), "B".to_string()];
         let mut pending = None;
         // Empty never replaces a known list.
-        assert!(!enumeration_acceptable(&prior, &[], &mut pending));
+        assert!(!enumeration_acceptable(&prior, &[], &mut pending, 1));
         // A superset/addition is accepted immediately.
         assert!(enumeration_acceptable(
             &prior,
             &["A".to_string(), "B".to_string(), "C".to_string()],
-            &mut pending
+            &mut pending,
+            1
         ));
-        // A missing monitor is suspect once, confirmed on the identical repeat.
+        // A missing monitor is suspect once, confirmed on the identical
+        // repeat *from a distinct enumeration* (new stamp).
         let partial = vec!["A".to_string()];
-        assert!(!enumeration_acceptable(&prior, &partial, &mut pending));
-        assert!(enumeration_acceptable(&prior, &partial, &mut pending));
+        assert!(!enumeration_acceptable(&prior, &partial, &mut pending, 2));
+        assert!(
+            !enumeration_acceptable(&prior, &partial, &mut pending, 2),
+            "the same cached enumeration (same stamp) is not a confirmation"
+        );
+        assert!(enumeration_acceptable(&prior, &partial, &mut pending, 3));
         // A different partial list is suspect again (not carried over).
         let other = vec!["B".to_string()];
-        assert!(!enumeration_acceptable(&prior, &other, &mut pending));
+        assert!(!enumeration_acceptable(&prior, &other, &mut pending, 4));
         // A full list clears the suspicion.
-        assert!(enumeration_acceptable(&prior, &prior, &mut pending));
+        assert!(enumeration_acceptable(&prior, &prior, &mut pending, 4));
         assert_eq!(pending, None);
     }
 

@@ -351,6 +351,10 @@ export const PhotosApiView: React.FC = () => {
   }, [mode, featuredOnly, photoStatus, persistedFeaturedOnly]);
   const maxCache = photoStatus?.maxCacheBytes ?? settings?.maxPhotoCacheBytes ?? 250 * MB;
   const cached = photoStatus?.cachedBytes ?? 0;
+  // Storage is only presentable once BOTH settings and photo status have
+  // loaded: before that, the fallbacks above pose a fictitious 250 MB
+  // limit with 0 cached (and Clear would confirm "Clear 0 MB").
+  const storageLoading = settings === null || photoStatus === null;
   const activeMonitor = monitors.find((monitor) => monitor.monitorId === selectedMonitorId) ?? monitors[0];
   const activeMonitorId = activeMonitor?.monitorId;
   const currentPhoto =
@@ -519,6 +523,8 @@ export const PhotosApiView: React.FC = () => {
     // does not come back via "Show all photos again".
     runPhotoAction(() => blacklistAndSkipPhoto(photo.id), 'Photo hidden — it will not show again.');
   const clearCache = async () => {
+    // Not loaded yet: the cached figure would be the fictitious 0 fallback.
+    if (settings === null || photoStatus === null) return;
     if (!await confirmAction(`Clear ${formatBytes(cached)} of cached photos?`, 'Clear cache', 'They will be downloaded again when needed. Favorites stay.')) return;
     // A refill may have started while the confirm was open: recheck at action time.
     if (useAppStore.getState().photoStatus?.isRefilling) {
@@ -547,16 +553,24 @@ export const PhotosApiView: React.FC = () => {
       toast.info('Another photo change is in progress — try removing the album again in a moment.');
       return;
     }
-    const loadDiscarded = albumsLoadInFlightRef.current;
-    tombstonedAlbumsRef.current.add(slug);
-    albumsSeq.current += 1;
-    const ok = await runPhotoAction(() => removeAlbum(slug), `Removed ${name}`);
+    // The seq bump + tombstone happen INSIDE runPhotoAction's action (after
+    // its backup-import gate): a backup-rejected remove must not discard
+    // an in-flight albums load (settling it failed + manual Retry) nor
+    // tombstone an album that was never removed. `discarded` records
+    // whether the bump actually ran.
+    let discarded = false;
+    const ok = await runPhotoAction(async () => {
+      discarded = albumsLoadInFlightRef.current;
+      tombstonedAlbumsRef.current.add(slug);
+      albumsSeq.current += 1;
+      await removeAlbum(slug);
+    }, `Removed ${name}`);
     // The mutation discarded any in-flight load (seq bump): the store state it
     // produced is authoritative, so mark ready instead of leaving "Loading…" —
     // and on failure mark the discarded load failed, so the Retry path shows
     // rather than a forever-loading hint.
-    if (ok) settleAlbumsAfterMutation(loadDiscarded);
-    else if (loadDiscarded) { albumsLoadInFlightRef.current = false; setAlbumsLoadState('failed'); }
+    if (ok) settleAlbumsAfterMutation(discarded);
+    else if (discarded) { albumsLoadInFlightRef.current = false; setAlbumsLoadState('failed'); }
   };
 
   const submitAlbum = async (e: React.FormEvent) => {
@@ -851,11 +865,18 @@ export const PhotosApiView: React.FC = () => {
             <label className="album-switch">
               <input type="checkbox" className="toggle-switch" aria-label={`Use ${album.displayName}`} checked={album.isEnabled} disabled={photoActionPending || photoStatus?.isRefilling}
                 onChange={(e) => {
-                  const loadDiscarded = albumsLoadInFlightRef.current;
-                  albumsSeq.current += 1;
-                  void runPhotoAction(() => toggleAlbum(album.albumSlug, e.target.checked)).then((ok) => {
-                    if (ok) settleAlbumsAfterMutation(loadDiscarded);
-                    else if (loadDiscarded) { albumsLoadInFlightRef.current = false; setAlbumsLoadState('failed'); }
+                  // Seq bump INSIDE the action (after runPhotoAction's
+                  // backup-import gate, like catalog-add): a backup-
+                  // rejected toggle must not discard an in-flight albums
+                  // load and strand it in the failed/Retry state.
+                  let discarded = false;
+                  void runPhotoAction(async () => {
+                    discarded = albumsLoadInFlightRef.current;
+                    albumsSeq.current += 1;
+                    await toggleAlbum(album.albumSlug, e.target.checked);
+                  }).then((ok) => {
+                    if (ok) settleAlbumsAfterMutation(discarded);
+                    else if (discarded) { albumsLoadInFlightRef.current = false; setAlbumsLoadState('failed'); }
                   });
                 }} />
               <span>{album.isEnabled ? 'On' : 'Off'}</span>
@@ -945,7 +966,7 @@ export const PhotosApiView: React.FC = () => {
         <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13, marginBottom: 6 }}>
           <span>Photo storage</span>
           <span>
-            {formatBytes(cached)} / {formatBytes(effectiveMaxCache)}
+            {storageLoading ? 'Loading…' : `${formatBytes(cached)} / ${formatBytes(effectiveMaxCache)}`}
           </span>
         </div>
         <div
@@ -954,7 +975,7 @@ export const PhotosApiView: React.FC = () => {
           aria-valuenow={Math.round(storagePercent)}
           aria-valuemin={0}
           aria-valuemax={100}
-          aria-valuetext={`${formatBytes(cached)} of ${formatBytes(effectiveMaxCache)} used`}
+          aria-valuetext={storageLoading ? 'Loading…' : `${formatBytes(cached)} of ${formatBytes(effectiveMaxCache)} used`}
           style={{ height: 8, borderRadius: 999, background: 'rgba(255,255,255,0.12)', overflow: 'hidden' }}
         >
           <div
@@ -969,20 +990,20 @@ export const PhotosApiView: React.FC = () => {
         <label style={{ display: 'block', fontSize: 13, marginTop: 16 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between' }}>
             <span>Storage limit</span>
-            <span>{formatBytes(displayedCache)}</span>
+            <span>{storageLoading ? 'Loading…' : formatBytes(displayedCache)}</span>
           </div>
           <input
             type="range"
             className="slider"
             aria-label="Storage limit"
-            aria-valuetext={formatBytes(displayedCache)}
+            aria-valuetext={storageLoading ? 'Loading…' : formatBytes(displayedCache)}
             min={MIN_CACHE}
             max={MAX_CACHE}
             step={50 * MB}
             value={displayedCache}
-            disabled={photoActionPending || photoStatus?.isRefilling}
+            disabled={storageLoading || photoActionPending || photoStatus?.isRefilling}
             onChange={(e) => {
-              if (photoActionPending || photoStatus?.isRefilling || pendingActionsRef.current > 0) return;
+              if (storageLoading || photoActionPending || photoStatus?.isRefilling || pendingActionsRef.current > 0) return;
               setCacheDraft(Number(e.target.value));
             }}
           />
@@ -1034,28 +1055,33 @@ export const PhotosApiView: React.FC = () => {
             // later status event / refresh. Wait for a settled landing (or
             // a fresh refresh) before giving the verdict, instead of racing
             // the event and reporting the pre-refill count.
-            const settledStatus = await (async (): Promise<PhotoStatus | null> => {
+            const settled = await (async (): Promise<{ status: PhotoStatus | null; landed: boolean }> => {
               const isSettledLanding = (st: PhotoStatus | null | undefined): boolean =>
                 !!st && !st.isRefilling && (st !== beforeStatus || (st.downloadsToday ?? 0) !== before);
               const immediate = useAppStore.getState().photoStatus;
-              if (isSettledLanding(immediate)) return immediate;
+              if (isSettledLanding(immediate)) return { status: immediate, landed: true };
               const subRef: { fn: (() => void) | null } = { fn: null };
               let timer: number | undefined;
-              const waited = new Promise<PhotoStatus | null>((resolve) => {
+              const finishRef: { fn: ((st: PhotoStatus | null, landed: boolean) => void) | null } = { fn: null };
+              const waited = new Promise<{ status: PhotoStatus | null; landed: boolean }>((resolve) => {
                 let done = false;
-                const finish = (st: PhotoStatus | null) => {
+                const finish = (st: PhotoStatus | null, landed: boolean) => {
                   if (done) return;
                   done = true;
                   if (timer !== undefined) window.clearTimeout(timer);
                   try { subRef.fn?.(); } catch { /* already gone */ }
-                  resolve(st);
+                  resolve({ status: st, landed });
                 };
+                finishRef.fn = finish;
                 try {
                   subRef.fn = useAppStore.subscribe((state) => {
-                    if (isSettledLanding(state.photoStatus)) finish(state.photoStatus);
+                    if (isSettledLanding(state.photoStatus)) finish(state.photoStatus, true);
                   });
                 } catch { /* fall through to the refresh/timeout below */ }
-                timer = window.setTimeout(() => finish(useAppStore.getState().photoStatus), 15000);
+                timer = window.setTimeout(() => {
+                  const cur = useAppStore.getState().photoStatus;
+                  finish(cur, isSettledLanding(cur));
+                }, 15000);
               });
               // Kick a fresh status fetch through the store and re-check:
               // a settled refreshed status resolves the wait immediately,
@@ -1065,16 +1091,26 @@ export const PhotosApiView: React.FC = () => {
               // counter for the rest of the mount — the timer-bounded
               // `waited` promise always resolves, so the race (and then the
               // wait below) still finishes.
-              try { await Promise.race([(async () => refreshLive())(), waited]); } catch { /* the wait below still applies */ }
+              try { await Promise.race([(async () => refreshLive())(), waited]); } catch { /* keep waiting below */ }
               const refreshed = useAppStore.getState().photoStatus;
-              if (isSettledLanding(refreshed) || (refreshed && !refreshed.isRefilling)) {
-                if (timer !== undefined) window.clearTimeout(timer);
-                try { subRef.fn?.(); } catch { /* already gone */ }
-                return refreshed;
+              // Only a genuine settled landing may verdict here: the stale
+              // pre-refill status (same object, not refilling) after a
+              // REJECTED or superseded refresh must keep waiting on the
+              // subscription until the status actually advances — accepting
+              // it toasted a false "No new photos" verdict.
+              if (isSettledLanding(refreshed)) {
+                finishRef.fn?.(refreshed, true);
+                return { status: refreshed, landed: true };
               }
               return waited;
             })();
-            const after = settledStatus ?? useAppStore.getState().photoStatus;
+            const after = settled.status ?? useAppStore.getState().photoStatus;
+            if (!settled.landed) {
+              // Bound expired with no settled landing: no verdict from the
+              // stale status — say we could not confirm, nothing more.
+              toast.info('Couldn’t confirm new photos yet — try again in a moment.');
+              return;
+            }
             if ((after?.downloadsToday ?? 0) > before) return;
             toast.info(after?.downloadsPerDay && (after.downloadsToday ?? 0) >= after.downloadsPerDay
               ? 'Today’s new photos are downloaded. More tomorrow, or raise “New photos”.'
@@ -1082,7 +1118,7 @@ export const PhotosApiView: React.FC = () => {
           })}>
             <RefreshCw size={14} /> {photoStatus?.isRefilling ? 'Downloading…' : 'Get new photos'}
           </button>
-          <button type="button" className="button" disabled={photoStatus?.isRefilling || photoActionPending} onClick={() => void clearCache()}>
+          <button type="button" className="button" disabled={storageLoading || photoStatus?.isRefilling || photoActionPending} onClick={() => void clearCache()}>
             <Trash2 size={14} /> Clear cache
           </button>
           <button type="button" className="button" disabled={photoStatus?.isRefilling || photoActionPending} onClick={() => void runPhotoAction(() => resetPhotoHistory(), 'History cleared — photos you have seen can show again. Hidden photos stay hidden.')}>

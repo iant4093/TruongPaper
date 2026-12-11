@@ -13,6 +13,23 @@ use glam::Vec3;
 
 use crate::json::Value;
 
+/// Most live particles across one whole particle tree (all instances, all
+/// depths, prewarmed included). The per-instance `maxcount` cap (10k) times
+/// the 2048-instance tree budget otherwise admitted ~20M live particles
+/// (~GBs) on the first frames of a crafted tree.
+pub(crate) const MAX_TREE_PARTICLES: usize = 262_144;
+/// Most compiled operators one particle file may apply per particle step.
+/// Real presets declare a handful; an unbounded list applied to every
+/// particle every step froze the frame before any count cap fired.
+pub(crate) const MAX_PARTICLE_OPERATORS: usize = 128;
+/// Most initializers one particle file may apply per spawn (same bound
+/// rationale as [`MAX_PARTICLE_OPERATORS`]).
+pub(crate) const MAX_PARTICLE_INITIALIZERS: usize = 128;
+/// Most `children` entries one particle file may carry (mirrors the parser
+/// caps elsewhere): a 10k-entry child file built per instance retained
+/// cloned spec strings by the gigabyte.
+pub(crate) const MAX_PARTICLE_CHILDREN: usize = 64;
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct SpriteParticleVertex {
@@ -62,6 +79,10 @@ pub struct ParticleFile {
     /// `operator` compiled into typed structs on first use (shared by every instance of this
     /// file). Edit `operator` before the first step; the cache is not invalidated.
     compiled_operators: std::sync::OnceLock<std::sync::Arc<[Operator]>>,
+    /// `children` as shared `Arc`s, built once per file: every instance of
+    /// this file clones these `Arc`s into its child groups instead of
+    /// re-cloning each spec's strings per instance.
+    shared_child_specs: std::sync::OnceLock<std::sync::Arc<[std::sync::Arc<ParticleChildSpec>]>>,
 }
 
 /// How a child system is spawned from its parent.
@@ -260,10 +281,33 @@ impl ParticleControlPointSpec {
 }
 
 impl ParticleFile {
-    /// The compiled operator list, built once per file.
+    /// The compiled operator list, built once per file. Capped at
+    /// [`MAX_PARTICLE_OPERATORS`]: excess operators are dropped at compile
+    /// (they would otherwise be applied to every particle every step).
     pub(crate) fn operators(&self) -> std::sync::Arc<[Operator]> {
         self.compiled_operators
-            .get_or_init(|| self.operator.iter().map(Operator::compile).collect())
+            .get_or_init(|| {
+                self.operator
+                    .iter()
+                    .take(MAX_PARTICLE_OPERATORS)
+                    .map(Operator::compile)
+                    .collect()
+            })
+            .clone()
+    }
+
+    /// The file's child specs as shared `Arc`s (built once per file, capped
+    /// at [`MAX_PARTICLE_CHILDREN`]), so per-instance child groups clone
+    /// `Arc`s rather than each spec's strings.
+    pub(crate) fn shared_child_specs(&self) -> std::sync::Arc<[std::sync::Arc<ParticleChildSpec>]> {
+        self.shared_child_specs
+            .get_or_init(|| {
+                self.children
+                    .iter()
+                    .take(MAX_PARTICLE_CHILDREN)
+                    .map(|c| std::sync::Arc::new(c.clone()))
+                    .collect()
+            })
             .clone()
     }
 
@@ -284,8 +328,16 @@ impl ParticleFile {
                 .iter()
                 .map(ParticleEmitterSpec::from_json)
                 .collect::<Result<_, _>>()?,
-            initializer: json_array(v, "initializer").to_vec(),
-            operator: json_array(v, "operator").to_vec(),
+            initializer: json_array(v, "initializer")
+                .iter()
+                .take(MAX_PARTICLE_INITIALIZERS)
+                .cloned()
+                .collect(),
+            operator: json_array(v, "operator")
+                .iter()
+                .take(MAX_PARTICLE_OPERATORS)
+                .cloned()
+                .collect(),
             renderer: json_array(v, "renderer")
                 .iter()
                 .map(ParticleRendererSpec::from_json)
@@ -302,10 +354,12 @@ impl ParticleFile {
                 .is_some_and(|m| m.trim().eq_ignore_ascii_case("randomframe")),
             children: json_array(v, "children")
                 .iter()
+                .take(MAX_PARTICLE_CHILDREN)
                 .map(ParticleChildSpec::from_json)
                 .collect(),
             child_files: Vec::new(),
             compiled_operators: std::sync::OnceLock::new(),
+            shared_child_specs: std::sync::OnceLock::new(),
         })
     }
 
@@ -441,6 +495,15 @@ pub struct ParticleSystemInstance {
     pub(crate) groups: Vec<crate::particle_tree::ChildGroup>,
     /// Free child-instance slots shared by the whole particle tree.
     pub(crate) budget: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Free live-particle slots shared by the whole particle tree
+    /// ([`MAX_TREE_PARTICLES`]): charged at spawn admission (prewarmed
+    /// spawns included, since prewarm steps through the same spawn path),
+    /// refunded as particles die or the instance drops.
+    pub(crate) particle_budget: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Live particles of this instance currently charged against
+    /// `particle_budget` (sole record of the slots this instance holds;
+    /// every refund decrements it, `Drop` refunds the remainder).
+    pub(crate) charged_particles: usize,
     /// Remaining prewarm particle-steps shared by the whole tree: each instance
     /// used to budget its own 50k independently, so a deep tree prewarmed
     /// 50k-steps *per child* (and re-entered through every parent's step).
@@ -460,6 +523,17 @@ pub struct ParticleSystemInstance {
     pub(crate) spec_generation: std::sync::Arc<ParticleFile>,
 }
 
+impl Drop for ParticleSystemInstance {
+    fn drop(&mut self) {
+        // Return any live-particle slots still charged to this instance
+        // (particles that never died through `step_self`'s retain).
+        if self.charged_particles > 0 {
+            self.particle_budget
+                .fetch_add(self.charged_particles, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+}
+
 impl ParticleSystemInstance {
     pub fn new(spec: ParticleFile) -> Self {
         let mut inst = Self::new_unwarmed(std::sync::Arc::new(spec));
@@ -469,6 +543,14 @@ impl ParticleSystemInstance {
 
     /// Runs the `starttime` warm-up (at most 10 s).
     pub fn prewarm(&mut self) {
+        self.prewarm_with_cursor(Vec3::ZERO);
+    }
+
+    /// Prewarm stepping with `cursor` in layer space (the caller frame):
+    /// child instances created mid-prewarm pass the live cursor through
+    /// instead of the old `ZERO`, which born-originated cursor-linked
+    /// points at the child anchor rather than the mouse.
+    pub(crate) fn prewarm_with_cursor(&mut self, cursor: Vec3) {
         let prewarm = self.spec.starttime.min(10.0);
         if prewarm > 0.0 {
             // Budget total particle-steps (~50k): 200 fixed steps at a 10k maxcount
@@ -511,13 +593,51 @@ impl ParticleSystemInstance {
             // plus one final remainder step so the simulated warm-up
             // covers exactly `prewarm`.
             for _ in 0..steps.saturating_sub(1) {
-                self.step(dt, Vec3::ZERO);
+                self.step(dt, cursor);
             }
             let remainder = prewarm as f64 - dt as f64 * steps.saturating_sub(1) as f64;
             if remainder > 0.0 {
-                self.step(remainder as f32, Vec3::ZERO);
+                self.step(remainder as f32, cursor);
             }
             self.prewarming = false;
+        }
+    }
+
+    /// Charges one spawn against the tree-wide live-particle budget;
+    /// `false` when the budget is exhausted (the spawn is refused, like
+    /// the per-instance `maxcount` cap).
+    fn try_charge_particle(&mut self) -> bool {
+        match self.particle_budget.fetch_update(
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+            |cur| cur.checked_sub(1),
+        ) {
+            Ok(_) => {
+                self.charged_particles = self.charged_particles.saturating_add(1);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Returns `n` charged slots to the tree budget (clamped to the slots
+    /// this instance actually holds).
+    fn refund_particles(&mut self, n: usize) {
+        let refund = n.min(self.charged_particles);
+        if refund > 0 {
+            self.charged_particles -= refund;
+            self.particle_budget
+                .fetch_add(refund, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+
+    /// Reconciles the charge with the live list after external edits
+    /// (`particles` is a public field): particles removed behind our back
+    /// refund their slots instead of leaking budget for the tree's life.
+    fn reconcile_particle_charge(&mut self) {
+        if self.particles.len() < self.charged_particles {
+            let excess = self.charged_particles - self.particles.len();
+            self.refund_particles(excess);
         }
     }
 
@@ -558,6 +678,10 @@ impl ParticleSystemInstance {
             death_events: Vec::new(),
             groups: Vec::new(),
             budget: crate::particle_tree::new_budget(),
+            particle_budget: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(
+                MAX_TREE_PARTICLES,
+            )),
+            charged_particles: 0,
             prewarm_budget: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(50_000)),
             prewarming: false,
             prewarm_driven: false,
@@ -745,16 +869,36 @@ impl ParticleSystemInstance {
             .emit_until
             .is_some_and(|t| self.elapsed_time_f64 > t as f64);
 
-        // 1. Update cursor-bound control points
+        // 1. Update cursor-bound control points. The cursor arrives in
+        // layer (absolute) space; this instance's particles live in
+        // anchor-relative space, so convert per instance (child anchors
+        // are absolute, accumulated from the root): without the
+        // subtraction, cursor-linked points of every descendant landed
+        // offset by its anchor instead of at the mouse.
+        self.reconcile_particle_charge();
+        let sub = |c: f32, a: f32| -> f32 {
+            if c.is_finite() && a.is_finite() {
+                clamp_f64_to_f32(c as f64 - a as f64)
+            } else if c.is_finite() {
+                c
+            } else {
+                0.0
+            }
+        };
+        let cursor_local = Vec3::new(
+            sub(cursor_layer_pos.x, self.anchor.x),
+            sub(cursor_layer_pos.y, self.anchor.y),
+            sub(cursor_layer_pos.z, self.anchor.z),
+        );
         for cp in &self.spec.controlpoint {
             if cp.id < 8 && (cp.locktopointer || (cp.flags & 1) != 0) {
                 // Cursor + offset in f64, clamped: the f32 sum overflowed
                 // to infinity for huge finite cursor/offset values.
                 let off = parse_vec3_str(&cp.offset, Vec3::ZERO);
                 self.control_points[cp.id] = Vec3::new(
-                    clamp_f64_to_f32(cursor_layer_pos.x as f64 + off.x as f64),
-                    clamp_f64_to_f32(cursor_layer_pos.y as f64 + off.y as f64),
-                    clamp_f64_to_f32(cursor_layer_pos.z as f64 + off.z as f64),
+                    clamp_f64_to_f32(cursor_local.x as f64 + off.x as f64),
+                    clamp_f64_to_f32(cursor_local.y as f64 + off.y as f64),
+                    clamp_f64_to_f32(cursor_local.z as f64 + off.z as f64),
                 );
             }
         }
@@ -828,6 +972,13 @@ impl ParticleSystemInstance {
                 if self.particles.len() >= max_count {
                     break;
                 }
+                // Tree-wide live-particle budget: the per-instance cap
+                // alone admitted instances × maxcount live particles.
+                // Refused spawns leave the instantaneous burst unspent
+                // (below), so it can still fire after particles die.
+                if !self.try_charge_particle() {
+                    break;
+                }
                 spawned_this += 1;
                 let mut p = self.spawn_one_particle(emitter);
                 // Anchor addition in f64, clamped: the f32 adds overflowed
@@ -884,6 +1035,7 @@ impl ParticleSystemInstance {
 
         let (anchor, worldspace) = (self.anchor, self.worldspace);
         let mut deaths = Vec::new();
+        let len_before_retain = self.particles.len();
         self.particles.retain_mut(|p| {
             p.age += dt as f64;
             if p.age >= p.lifetime as f64 {
@@ -915,6 +1067,12 @@ impl ParticleSystemInstance {
                 && p.angular_velocity.is_finite()
                 && p.color.is_finite()
         });
+        // Refund the tree budget for every particle this retain removed
+        // (deaths and non-finite culls), clamped to this instance's charge.
+        let removed = len_before_retain.saturating_sub(self.particles.len());
+        if removed > 0 {
+            self.refund_particles(removed);
+        }
         self.death_events = deaths;
     }
 
@@ -1034,7 +1192,9 @@ impl ParticleSystemInstance {
         };
 
         let spec = self.spec.clone();
-        for init in &spec.initializer {
+        // Capped like the compiled operator list: initializers run per
+        // spawn, so an unbounded list is per-spawn freeze work.
+        for init in spec.initializer.iter().take(MAX_PARTICLE_INITIALIZERS) {
             let name = init.get("name").and_then(|v| v.as_str()).unwrap_or("");
             match name {
                 "lifetimerandom" => {
@@ -1788,6 +1948,25 @@ mod override_tests {
         )
         .unwrap();
         ParticleSystemInstance::new(spec)
+    }
+
+    #[test]
+    fn operator_and_initializer_lists_are_capped() {
+        let ops: Vec<String> = (0..300)
+            .map(|_| r#"{"name":"movement"}"#.to_string())
+            .collect();
+        let inits: Vec<String> = (0..300)
+            .map(|_| r#"{"name":"sizerandom","min":10,"max":10}"#.to_string())
+            .collect();
+        let spec = ParticleFile::from_json_str(&format!(
+            r#"{{"maxcount":10,"operator":[{}],"initializer":[{}]}}"#,
+            ops.join(","),
+            inits.join(",")
+        ))
+        .unwrap();
+        assert_eq!(spec.operator.len(), MAX_PARTICLE_OPERATORS);
+        assert_eq!(spec.initializer.len(), MAX_PARTICLE_INITIALIZERS);
+        assert_eq!(spec.operators().len(), MAX_PARTICLE_OPERATORS);
     }
 
     #[test]

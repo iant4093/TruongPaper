@@ -145,6 +145,13 @@ describe('wallpaper load errors', () => {
     // from dismissing the not-yet-emitted failure.
     const landedApply = vi.fn(async () => { throw new Error('follow-up refresh failed after landing'); });
     const landedRefreshLive = vi.fn(async () => {
+      // Dismiss ASYNC (after a tick), not synchronously (round-20 #93, the
+      // uiFeatures async-flip pattern): a catch that fires refreshLive()
+      // WITHOUT awaiting it would run the landed check before the dismissal
+      // lands and toast — only an awaited re-read sees the cleared failure
+      // and suppresses it. A synchronous stub would pass with the await
+      // deleted.
+      await Promise.resolve();
       useAppStore.getState().dismissWallpaperError('DISPLAY-2');
     });
     await act(async () => { useAppStore.setState({ applyMonitorSource: landedApply, refreshLive: landedRefreshLive }); });
@@ -222,6 +229,11 @@ describe('wallpaper load errors', () => {
       throw new Error('follow-up refresh failed after landing');
     });
     const landedRefreshLive = vi.fn(async () => {
+      // Async-only dismissal (round-20 #93): deleting `await refreshLive()`
+      // from the tray catch would run the landed check while the captured
+      // error is still present and surface 'follow-up refresh failed' —
+      // only the awaited re-read suppresses it.
+      await Promise.resolve();
       useAppStore.getState().dismissWallpaperError('DISPLAY-2');
     });
     await act(async () => { useAppStore.setState({ applyMonitorSource: landedApply, refreshLive: landedRefreshLive }); });

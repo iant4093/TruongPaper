@@ -14,6 +14,28 @@ export const rustTrim = (s: string): string =>
   s.replace(/^[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+/, '')
     .replace(/[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/, '');
 
+const RUST_TRIM_CHAR = /^[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]$/;
+
+/** Cap a name being typed by its TRIMMED (Rust) length without mutating the
+ *  raw text per keystroke: leading/internal/trailing whitespace is preserved
+ *  verbatim (trimming happens only for validation/save), and the trimmed
+ *  core is sliced to `max` code points only when it exceeds the cap — so
+ *  typing "Calm Waters" keeps the space after "Calm" instead of the
+ *  controlled value jumping to "CalmWaters". */
+export const capTrimmedLength = (raw: string, max: number): string => {
+  const cps = [...raw];
+  let lead = 0;
+  while (lead < cps.length && RUST_TRIM_CHAR.test(cps[lead])) lead += 1;
+  let trail = 0;
+  while (trail < cps.length - lead && RUST_TRIM_CHAR.test(cps[cps.length - 1 - trail])) trail += 1;
+  if (cps.length - lead - trail <= max) return raw;
+  return [
+    ...cps.slice(0, lead),
+    ...cps.slice(lead, lead + max),
+    ...(trail > 0 ? cps.slice(cps.length - trail) : []),
+  ].join('');
+};
+
 /** Album name for a photo: the real title when known, else the slug made readable. */
 export const photoAlbumTitle = (photo: { albumSlug: string }, titles?: Record<string, string>) =>
   // hasOwn: an absent slug like "toString" must not resolve through Object.prototype.

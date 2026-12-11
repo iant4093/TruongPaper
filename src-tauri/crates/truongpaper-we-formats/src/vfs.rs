@@ -1376,6 +1376,18 @@ impl WeVirtualFileSystem {
             // roman-numeral stems and circled tens fold whole.
             let seg_decomp = seg.replace("i\u{0307}", "i").replace("I\u{0307}", "I");
             let seg_folded: String = fold_str(&seg_decomp);
+            // Dot-fold segments (`。`, `．`, `｡`, `․`, `.\u{200B}` —
+            // segments that fold to a single `.`) are the same segment
+            // as `.` to every layer that folds before opening (Windows
+            // path normalization folds U+3002/U+FF0E/U+FF61 to `.`):
+            // drop them here like the literal `.` above, so
+            // `。/__video_host__.html` collapses to the reserved root
+            // name instead of carrying a literal `。` segment past the
+            // reserved-name guard to a loose/pkg file. Multi-dot folds
+            // (`..`, `...`) still reject below as traversal.
+            if seg_folded == "." {
+                continue;
+            }
             // Trim leading DOS junk (space/tab/dot/comma and Zs spaces,
             // folded to plain space above) BEFORE splitting at the first
             // dot: a stem spelled `.COM1.txt` / `,COM1` has its device stem
@@ -1823,6 +1835,29 @@ mod tests {
         assert_eq!(fold_dos_char('\u{2237}'), ':');
         assert_eq!(fold_dos_char('\u{2E2C}'), ':');
         assert!(WeVirtualFileSystem::sanitize_virtual_path("\u{A4FA}").is_err());
+        // Dot-fold segments drop like literal `.` (Windows folds
+        // U+3002/U+FF0E/U+FF61 to `.`; a ZWSP next to a dot deletes in
+        // the fold), so a dot-prefixed reserved name collapses to the
+        // root reserved name instead of slipping past its guard.
+        for p in [
+            "\u{3002}/__video_host__.html",
+            "\u{FF0E}/__video_host__.html",
+            "\u{FF61}/__video_host__.html",
+            ".\u{200B}/__video_host__.html",
+        ] {
+            assert_eq!(
+                WeVirtualFileSystem::sanitize_virtual_path(p).unwrap(),
+                "__video_host__.html",
+                "{p:?}"
+            );
+            assert_eq!(vfs.read_bytes(p).unwrap(), builtin, "{p:?}");
+        }
+        assert_eq!(
+            WeVirtualFileSystem::sanitize_virtual_path("a/\u{3002}/b").unwrap(),
+            "a/b"
+        );
+        // A segment folding to `..` stays traversal.
+        assert!(WeVirtualFileSystem::sanitize_virtual_path("\u{3002}\u{3002}/x").is_err());
         assert!(WeVirtualFileSystem::sanitize_virtual_path("a\u{2237}b").is_err());
         assert!(WeVirtualFileSystem::sanitize_virtual_path("a\u{2AFD}b").is_err());
         assert!(WeVirtualFileSystem::sanitize_virtual_path("a\u{244A}b").is_err());

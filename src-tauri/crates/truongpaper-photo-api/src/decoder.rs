@@ -99,16 +99,28 @@ struct WebpPrescan {
     jpeg_coeff_bytes: u64,
     /// Header metadata the JPEG decoder copies out of APP segments while
     /// `into_decoder()` constructs it (APP1 Exif/XMP/Extended-XMP payloads
-    /// — Extended-XMP also reassembled into a second Vec — and APP2
-    /// ICC/gain-map/MPF payloads), on top of the whole encoded input it
-    /// retains. Charged in the PRE-construction verdict (see
-    /// `jpeg_header_transient_over`), not in the decode-peak check.
+    /// — Extended-XMP also reassembled into a second Vec — APP2
+    /// ICC/gain-map/MPF payloads, and APP13 IPTC payloads), on top of the
+    /// whole encoded input it retains. The copies live in the decoder's
+    /// info struct for the entire decode, so they are charged BOTH in the
+    /// PRE-construction verdict (see `jpeg_header_transient_over`) and in
+    /// the decode-peak check (`check_decoder_limits`).
     jpeg_header_metadata_bytes: u64,
-    /// Extra retained frame buffer for a GIF whose first frame does not
-    /// take the decoder's direct-write path (subframe buffer at
-    /// 4 B/frame-px, retained while the canvas output fills). `0` for
-    /// non-GIF inputs and direct-write first frames.
+    /// Extra retained frame buffers for a GIF first frame: the temporary
+    /// subframe buffer for a frame that does not take the decoder's
+    /// direct-write path (4 B/frame-px, retained while the canvas output
+    /// fills), PLUS the gif crate `PixelConverter`'s indexed staging
+    /// buffer (1 B/px for a non-interlaced frame — direct-write frames
+    /// stage the whole frame indexed while RGBA is alive, so a direct
+    /// 16384x8192 frame peaks ~128 MiB past its 512 MiB output; one row
+    /// for an interlaced frame). `0` for non-GIF inputs.
     gif_subframe_bytes: u64,
+    /// XMP/ICC application-extension bytes the gif decoder accumulates
+    /// during `read_info` (before the first frame) and retains in the
+    /// decoder for the whole decode: each profile Vec is capped by the
+    /// gif crate's 50 MB per-Vec memory limit, so up to ~100 MiB combined
+    /// rides alongside the frame buffers. `0` for non-GIF inputs.
+    gif_extension_bytes: u64,
 }
 
 /// Whether the seekable input is a WebP whose `EXIF` RIFF chunk exceeds
@@ -133,20 +145,35 @@ fn iccp_profile_len<R: BufRead + Seek>(
 ) -> Option<u64> {
     use std::io::Read as _;
     reader.seek(SeekFrom::Start(payload_abs)).ok()?;
-    let mut payload = Vec::new();
-    reader
-        .take(chunk_len)
-        .read_to_end(&mut payload)
-        .ok()
-        .filter(|&n| n as u64 == chunk_len)?;
-    let nul = payload[..payload.len().min(81)]
-        .iter()
-        .position(|&b| b == 0)?;
-    let compressed = payload.get(nul + 2..)?;
-    if payload.get(nul + 1) != Some(&0) {
+    // Stream the chunk through a bounded `take` instead of materializing
+    // the whole compressed payload: a crafted chunk at the caller's
+    // 512 MiB ceiling must not allocate (or grow) a Vec of that size in
+    // the prescan before any verdict. Read the profile name byte-by-byte
+    // (<= 81 bytes to the NUL), the compression-method byte, then inflate
+    // the remaining compressed bytes counting discarding output.
+    let mut limited = reader.by_ref().take(chunk_len);
+    let mut name_len = 0u64;
+    loop {
+        if name_len >= 81 {
+            return None;
+        }
+        let mut b = [0u8; 1];
+        limited.read_exact(&mut b).ok()?;
+        name_len += 1;
+        if b[0] == 0 {
+            break;
+        }
+    }
+    if name_len >= chunk_len {
         return None;
     }
-    let mut decoder = flate2::read::ZlibDecoder::new(&compressed[..]);
+    let mut method = [0u8; 1];
+    limited.read_exact(&mut method).ok()?;
+    if method[0] != 0 {
+        return None;
+    }
+    let compressed_len = chunk_len - name_len - 1;
+    let mut decoder = flate2::read::ZlibDecoder::new(limited.take(compressed_len));
     let mut total = 0u64;
     let mut buf = [0u8; 64 * 1024];
     loop {
@@ -248,19 +275,28 @@ fn png_ancillary_retained_bound<R: BufRead + Seek>(
     MAX_DECODE_BYTES
 }
 
-/// Extra retained bytes for a GIF first frame the image decoder cannot
-/// write directly into the canvas output buffer: mirroring
-/// `GifDecoder::read_image`, a frame with `left == 0`, the canvas width,
-/// and `top + height <= canvas height` writes in place (no extra
-/// buffer); any other first frame is decoded into a temporary
-/// 4 B/frame-px buffer retained while the canvas fills. The walk is
-/// seek-only over block headers/sub-block lengths and iteration
-/// bounded; budget exhaustion fails closed at the decode cap.
+/// Extra retained bytes for a GIF first frame, as `(subframe, extension)`:
+/// mirroring `GifDecoder::read_image` + the gif crate's `PixelConverter`,
+/// a frame with `left == 0`, the canvas width, and
+/// `top + height <= canvas height` writes directly into the canvas
+/// output (no 4 B/px frame buffer), but its indexed pixels are still
+/// staged whole-frame (1 B/px) in the converter while the RGBA output
+/// is alive when the frame is non-interlaced — an interlaced frame
+/// stages one row at a time. Any other first frame additionally gets
+/// the temporary 4 B/frame-px subframe buffer. The second value charges
+/// the XMP/ICC application-extension Vecs `read_info` accumulates before
+/// the first frame (each capped at the gif crate's 50,000,000-byte
+/// per-Vec limit) and retains through the decode. The walk is seek-only
+/// over block headers/sub-block lengths and iteration bounded; budget
+/// exhaustion fails closed at the decode cap.
 fn gif_subframe_retained_bytes<R: BufRead + Seek>(
     reader: &mut R,
     start: u64,
     stream_len_rel: Option<u64>,
-) -> u64 {
+) -> (u64, u64) {
+    const GIF_VEC_CAP: u64 = 50_000_000;
+    const XMP_APP_ID: &[u8] = b"XMP DataXMP";
+    const ICC_APP_ID: &[u8] = b"ICCRGBG1012";
     let at = |reader: &mut R, rel: u64, buf: &mut [u8]| -> bool {
         stream_len_rel.is_none_or(|len| rel.saturating_add(buf.len() as u64) <= len)
             && reader
@@ -271,7 +307,7 @@ fn gif_subframe_retained_bytes<R: BufRead + Seek>(
     // Logical screen descriptor at rel 6: width(2) height(2) packed(1)…
     let mut lsd = [0u8; 5];
     if !at(reader, 6, &mut lsd) {
-        return 0;
+        return (0, 0);
     }
     let canvas_w = u64::from(u16::from_le_bytes([lsd[0], lsd[1]]));
     let canvas_h = u64::from(u16::from_le_bytes([lsd[2], lsd[3]]));
@@ -280,34 +316,92 @@ fn gif_subframe_retained_bytes<R: BufRead + Seek>(
         // Global color table: 3 * 2^(size+1) bytes.
         rel = rel.saturating_add(3 * (1u64 << ((lsd[4] & 0x07) + 1)));
     }
+    // Retained XMP/ICC Vec sizes (peaks across repeated extensions of
+    // the same kind, each capped at the gif crate's per-Vec limit).
+    let mut xmp_peak = 0u64;
+    let mut icc_peak = 0u64;
+    let extension_total = |xmp_peak: u64, icc_peak: u64| -> u64 {
+        xmp_peak
+            .min(GIF_VEC_CAP)
+            .saturating_add(icc_peak.min(GIF_VEC_CAP))
+    };
     let mut budget = 1usize << 20;
     loop {
         if budget == 0 {
-            return MAX_DECODE_BYTES;
+            return (MAX_DECODE_BYTES, 0);
         }
         budget -= 1;
         let mut sep = [0u8; 1];
         if !at(reader, rel, &mut sep) {
-            return 0;
+            return (0, extension_total(xmp_peak, icc_peak));
         }
         rel = rel.saturating_add(1);
         match sep[0] {
-            0x3B => return 0, // trailer: no frame decoded
+            0x3B => return (0, extension_total(xmp_peak, icc_peak)), // trailer: no frame
             0x21 => {
-                // Extension: label byte, then data sub-blocks.
+                // Extension: label byte, then data sub-blocks. An
+                // application extension (0xFF) whose first sub-block is
+                // the 11-byte XMP/ICC identifier accumulates the
+                // following sub-blocks into a retained Vec (XMP keeps a
+                // length byte per sub-block); a fresh extension of the
+                // same kind replaces the Vec.
+                let mut label = [0u8; 1];
+                if !at(reader, rel, &mut label) {
+                    return (0, extension_total(xmp_peak, icc_peak));
+                }
                 rel = rel.saturating_add(1);
+                let is_app = label[0] == 0xFF;
+                #[derive(Clone, Copy, PartialEq)]
+                enum AppKind {
+                    Xmp,
+                    Icc,
+                }
+                let mut app_kind: Option<AppKind> = None;
+                let mut xmp_cur = 0u64;
+                let mut icc_cur = 0u64;
+                let mut first_sub_block = true;
                 loop {
                     if budget == 0 {
-                        return MAX_DECODE_BYTES;
+                        return (MAX_DECODE_BYTES, 0);
                     }
                     budget -= 1;
                     let mut sz = [0u8; 1];
                     if !at(reader, rel, &mut sz) {
-                        return 0;
+                        return (0, extension_total(xmp_peak, icc_peak));
                     }
                     rel = rel.saturating_add(1);
                     if sz[0] == 0 {
                         break;
+                    }
+                    if is_app && first_sub_block {
+                        first_sub_block = false;
+                        if sz[0] == 11 {
+                            let mut ident = [0u8; 11];
+                            if at(reader, rel, &mut ident) {
+                                if ident.as_slice() == XMP_APP_ID {
+                                    app_kind = Some(AppKind::Xmp);
+                                    xmp_cur = 0;
+                                } else if ident.as_slice() == ICC_APP_ID {
+                                    app_kind = Some(AppKind::Icc);
+                                    icc_cur = 0;
+                                }
+                            }
+                        }
+                    } else if let Some(kind) = app_kind {
+                        match kind {
+                            // XMP retains data.len() as a byte plus the data.
+                            AppKind::Xmp => {
+                                xmp_cur = xmp_cur
+                                    .saturating_add(1)
+                                    .saturating_add(u64::from(sz[0]))
+                                    .min(GIF_VEC_CAP);
+                                xmp_peak = xmp_peak.max(xmp_cur);
+                            }
+                            AppKind::Icc => {
+                                icc_cur = icc_cur.saturating_add(u64::from(sz[0])).min(GIF_VEC_CAP);
+                                icc_peak = icc_peak.max(icc_cur);
+                            }
+                        }
                     }
                     rel = rel.saturating_add(u64::from(sz[0]));
                 }
@@ -316,24 +410,32 @@ fn gif_subframe_retained_bytes<R: BufRead + Seek>(
                 // Image descriptor: left(2) top(2) width(2) height(2) packed(1).
                 let mut desc = [0u8; 9];
                 if !at(reader, rel, &mut desc) {
-                    return 0;
+                    return (0, extension_total(xmp_peak, icc_peak));
                 }
                 let left = u64::from(u16::from_le_bytes([desc[0], desc[1]]));
                 let top = u64::from(u16::from_le_bytes([desc[2], desc[3]]));
                 let w = u64::from(u16::from_le_bytes([desc[4], desc[5]]));
                 let h = u64::from(u16::from_le_bytes([desc[6], desc[7]]));
+                let interlaced = desc[8] & 0x40 != 0;
                 let direct = left == 0 && w == canvas_w && top.saturating_add(h) <= canvas_h;
-                return if direct {
-                    0
+                // PixelConverter indexed staging: whole frame (1 B/px)
+                // for a non-interlaced frame, one row for an interlaced
+                // one. Non-direct frames ALSO allocate the image
+                // crate's 4 B/px temporary subframe buffer (and, for a
+                // frame larger than the canvas, the allocation the
+                // decoder attempts from those dims before any bounds
+                // rejection). Capped fail-closed.
+                let frame_px = w.saturating_mul(h);
+                let indexed = if interlaced { w } else { frame_px };
+                let subframe = if direct {
+                    indexed
                 } else {
-                    // The temporary frame buffer (and, for a frame
-                    // larger than the canvas, the allocation the
-                    // decoder attempts from those dims before any
-                    // bounds rejection) at 4 B/px, capped fail-closed.
-                    w.saturating_mul(h).saturating_mul(4).min(MAX_DECODE_BYTES)
-                };
+                    frame_px.saturating_mul(4).saturating_add(indexed)
+                }
+                .min(MAX_DECODE_BYTES);
+                return (subframe, extension_total(xmp_peak, icc_peak));
             }
-            _ => return 0,
+            _ => return (0, extension_total(xmp_peak, icc_peak)),
         }
     }
 }
@@ -386,7 +488,10 @@ fn webp_prescan<R: BufRead + Seek>(reader: &mut R) -> WebpPrescan {
         if &header[..8] == b"\x89PNG\r\n\x1a\n" {
             out.png_ancillary_bound = png_ancillary_retained_bound(reader, start, stream_len_rel);
         } else if &header[..6] == b"GIF87a" || &header[..6] == b"GIF89a" {
-            out.gif_subframe_bytes = gif_subframe_retained_bytes(reader, start, stream_len_rel);
+            let (gif_subframe, gif_extension) =
+                gif_subframe_retained_bytes(reader, start, stream_len_rel);
+            out.gif_subframe_bytes = gif_subframe;
+            out.gif_extension_bytes = gif_extension;
         } else if &header[..2] == b"\xFF\xD8" {
             out.is_jpeg = true;
             let jpeg = jpeg_prescan(reader, start);
@@ -976,9 +1081,10 @@ fn progressive_coeff_bytes(w: u32, h: u32, sampling: &[(u32, u32)]) -> u64 {
 /// Bounded JPEG header prescan: walks marker segments until SOS/EOI,
 /// collecting (a) the first SOF's dimensions, (b) for SOF2 the retained
 /// coefficient-block bound from its components' sampling factors, and
-/// (c) the APP1/APP2 payload bytes zune-jpeg copies during header decode
-/// (Exif/XMP/Extended-XMP in APP1 — Extended-XMP is copied again into the
-/// reassembled Vec, charged twice — and ICC/gain-map/MPF in APP2).
+/// (c) the APP1/APP2/APP13 payload bytes zune-jpeg copies during header
+/// decode (Exif/XMP/Extended-XMP in APP1 — Extended-XMP is copied again
+/// into the reassembled Vec, charged twice — ICC/gain-map/MPF in APP2,
+/// and IPTC after the `Photoshop 3.0` prefix in APP13).
 /// Payloads are seeked over except for the short checked prefixes.
 /// Segment count is bounded so a marker-stuffed header cannot spin the
 /// scan; exhausting the budget without SOS/EOI fails the metadata charge
@@ -996,6 +1102,7 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
     ];
     const EXT_XMP_PREFIX: &[u8] = b"http://ns.adobe.com/xmp/extension/\0";
     const HDR_META_PREFIX: &[u8] = b"urn:iso:std:iso:ts:21496:-1\0";
+    const IPTC_PREFIX: &[u8] = b"Photoshop 3.0\0";
     let acc = (|| -> Option<Acc> {
         let mut acc = Acc::default();
         reader.seek(SeekFrom::Start(start)).ok()?;
@@ -1051,6 +1158,7 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
             let peek_len = match marker {
                 0xE1 => payload_len.min(EXT_XMP_PREFIX.len() as u64) as usize,
                 0xE2 => payload_len.min(HDR_META_PREFIX.len() as u64) as usize,
+                0xED => payload_len.min(IPTC_PREFIX.len() as u64) as usize,
                 _ => 0,
             };
             let mut peek = vec![0u8; peek_len];
@@ -1082,6 +1190,17 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
                     };
                     acc.info.header_metadata_bytes =
                         acc.info.header_metadata_bytes.saturating_add(extra);
+                }
+                0xED => {
+                    // APP13 IPTC: zune copies the payload after the
+                    // `Photoshop 3.0\0` prefix into `iptc_data`, retained
+                    // in the decoder info for the whole decode.
+                    if peek.starts_with(IPTC_PREFIX) {
+                        acc.info.header_metadata_bytes = acc
+                            .info
+                            .header_metadata_bytes
+                            .saturating_add(payload_len.saturating_sub(IPTC_PREFIX.len() as u64));
+                    }
                 }
                 _ => {}
             }
@@ -1320,6 +1439,11 @@ fn check_decoder_limits<D: ImageDecoder>(decoder: &D, prescan: &WebpPrescan) -> 
         //   cannot be written directly into the canvas output.
         if prescan.is_jpeg {
             retained_peak = retained_peak.saturating_add(prescan.input_bytes.min(MAX_DECODE_BYTES));
+            // APP metadata copies (Exif/XMP/extXMP/ICC/gainmap/MPF/IPTC)
+            // are retained in the decoder info alongside the input and
+            // the output buffer through `decode_into` — up to ~256 APP
+            // segments (~16.8 MiB) of copies on top of input+output.
+            retained_peak = retained_peak.saturating_add(prescan.jpeg_header_metadata_bytes);
             // Progressive (SOF2) scans retain every component's i16
             // coefficient blocks through `decode_into` (~3 B/px at 4:2:0,
             // ~6 B/px at 4:4:4), on top of encoded input + RGBA output —
@@ -1329,7 +1453,8 @@ fn check_decoder_limits<D: ImageDecoder>(decoder: &D, prescan: &WebpPrescan) -> 
         }
         retained_peak = retained_peak
             .saturating_add(prescan.png_ancillary_bound)
-            .saturating_add(prescan.gif_subframe_bytes);
+            .saturating_add(prescan.gif_subframe_bytes)
+            .saturating_add(prescan.gif_extension_bytes);
     }
     if retained_peak > MAX_DECODE_BYTES {
         return Err(PhotoApiError::Rejected(format!(
@@ -1792,6 +1917,9 @@ mod tests {
         app2.extend_from_slice(&[1, 1]);
         app2.extend_from_slice(&vec![b'y'; 2000]);
         jpeg.extend(seg(0xE2, &app2));
+        let mut app13 = b"Photoshop 3.0\0".to_vec();
+        app13.extend_from_slice(&vec![b'z'; 500]);
+        jpeg.extend(seg(0xED, &app13));
         // SOF2, 800x800, 4:2:0 (Y 2x2, Cb/Cr 1x1).
         let mut sof = vec![
             8u8, 0x03, 0x20, 0x03, 0x20, 3, 1, 0x22, 0, 2, 0x11, 0, 3, 0x11, 0,
@@ -1804,8 +1932,8 @@ mod tests {
         assert_eq!(info.dims, Some((800, 800)));
         // Y: 100x100 blocks; Cb/Cr: 50x50 each -> 15000 blocks * 128 B.
         assert_eq!(info.coeff_bytes, 15_000 * 128);
-        // APP1 XMP copy 1000 B + APP2 ICC copy 2000 B.
-        assert_eq!(info.header_metadata_bytes, 3000);
+        // APP1 XMP copy 1000 B + APP2 ICC copy 2000 B + APP13 IPTC copy 500 B.
+        assert_eq!(info.header_metadata_bytes, 3500);
         // Baseline SOF0 charges no coefficients.
         let mut baseline = jpeg.clone();
         let pos = baseline.windows(2).position(|w| w == [0xFF, 0xC2]).unwrap();
@@ -1813,6 +1941,62 @@ mod tests {
         let info = jpeg_prescan(&mut Cursor::new(&baseline), 0);
         assert_eq!(info.dims, Some((800, 800)));
         assert_eq!(info.coeff_bytes, 0);
+    }
+
+    #[test]
+    fn gif_prescan_charges_converter_staging_and_xmp_icc_extensions() {
+        fn gif_with(left: u16, packed: u8) -> Vec<u8> {
+            let mut gif = b"GIF89a".to_vec();
+            gif.extend_from_slice(&100u16.to_le_bytes()); // canvas w
+            gif.extend_from_slice(&100u16.to_le_bytes()); // canvas h
+            gif.extend_from_slice(&[0, 0, 0]); // packed(0), bg, aspect
+                                               // XMP application extension: id sub-block + 10 + 20 data bytes
+                                               // (retained with a length byte per sub-block: 11+21 = 32).
+            gif.extend_from_slice(&[0x21, 0xFF, 11]);
+            gif.extend_from_slice(b"XMP DataXMP");
+            gif.extend_from_slice(&[10]);
+            gif.extend_from_slice(&[b'x'; 10]);
+            gif.extend_from_slice(&[20]);
+            gif.extend_from_slice(&[b'x'; 20]);
+            gif.push(0);
+            // ICC application extension: id sub-block + 30 data bytes.
+            gif.extend_from_slice(&[0x21, 0xFF, 11]);
+            gif.extend_from_slice(b"ICCRGBG1012");
+            gif.extend_from_slice(&[30]);
+            gif.extend_from_slice(&[b'y'; 30]);
+            gif.push(0);
+            // Image descriptor.
+            gif.push(0x2C);
+            gif.extend_from_slice(&left.to_le_bytes());
+            gif.extend_from_slice(&0u16.to_le_bytes()); // top
+            gif.extend_from_slice(&100u16.to_le_bytes()); // w
+            gif.extend_from_slice(&100u16.to_le_bytes()); // h
+            gif.push(packed);
+            gif
+        }
+        // Direct non-interlaced: whole-frame indexed staging (1 B/px)
+        // while RGBA is alive — no longer free.
+        let gif = gif_with(0, 0);
+        let (subframe, extension) =
+            gif_subframe_retained_bytes(&mut Cursor::new(&gif), 0, Some(gif.len() as u64));
+        assert_eq!(subframe, 100 * 100);
+        assert_eq!(extension, 32 + 30);
+        // Direct interlaced: one indexed row only.
+        let gif = gif_with(0, 0x40);
+        let (subframe, extension) =
+            gif_subframe_retained_bytes(&mut Cursor::new(&gif), 0, Some(gif.len() as u64));
+        assert_eq!(subframe, 100);
+        assert_eq!(extension, 32 + 30);
+        // Non-direct non-interlaced: 4 B/px subframe + 1 B/px staging.
+        let gif = gif_with(10, 0);
+        let (subframe, _) =
+            gif_subframe_retained_bytes(&mut Cursor::new(&gif), 0, Some(gif.len() as u64));
+        assert_eq!(subframe, 100 * 100 * 4 + 100 * 100);
+        // Non-direct interlaced: 4 B/px subframe + one indexed row.
+        let gif = gif_with(10, 0x40);
+        let (subframe, _) =
+            gif_subframe_retained_bytes(&mut Cursor::new(&gif), 0, Some(gif.len() as u64));
+        assert_eq!(subframe, 100 * 100 * 4 + 100);
     }
 
     #[test]

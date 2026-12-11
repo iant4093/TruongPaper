@@ -385,7 +385,9 @@ export const PlaylistsView: React.FC<{
     const draftAtStart = draft;
     setSavingDraft(true);
     try {
-      const saved = await savePlaylist(draft);
+      // Trimmed only at SAVE time: the draft keeps raw typed text while
+      // editing (trailing spaces included); the saved name is trimmed.
+      const saved = await savePlaylist({ ...draft, name: rustTrim(draft.name) });
       // Only close the draft this save started from: a newer draft opened (or
       // adopted) during the flight must not be discarded by this completion.
       // Read the live (App-lifted, module-level) identity, not this instance's
@@ -456,6 +458,13 @@ export const PlaylistsView: React.FC<{
     // No export snapshot mid save/import/delete: the file would capture a
     // half-written library (the button is disabled in those states too).
     if (anyPlaylistsBusy()) return;
+    // Load gate: during the initial load (or after a soft playlist-list
+    // failure) the in-memory list is stale/empty — writing it to a file
+    // with a success toast would clobber a good backup with an empty one.
+    if (!playlistsLoaded || !useAppStore.getState().playlistsLoaded) {
+      toast.error(new Error('Your playlists have not loaded yet — try exporting again in a moment.'));
+      return;
+    }
     const referenced = new Set(
       playlists.flatMap((p) => p.items.flatMap((i) => (i.kind === 'workshop' ? [i.wallpaperId] : [])))
     );
@@ -801,6 +810,15 @@ export const PlaylistsView: React.FC<{
     const file = fileList?.[0];
     // Mutual exclusion with a save/delete: neither may write while another runs.
     if (!file || anyPlaylistsBusy()) return;
+    // Load gate: with the playlist list not (successfully) loaded, the
+    // overwrite prompt below judges against a stale/empty snapshot — an
+    // imported playlist could silently overwrite a backend playlist that
+    // is absent from the snapshot, with no prompt at all.
+    if (!playlistsLoaded || !useAppStore.getState().playlistsLoaded) {
+      toast.error(new Error('Your playlists have not loaded yet — try loading the file again in a moment.'));
+      if (fileRef.current) fileRef.current.value = '';
+      return;
+    }
     setImportingPlaylists(true);
     try {
     if (file.size > MAX_PLAYLIST_IMPORT_BYTES) {
@@ -950,10 +968,10 @@ export const PlaylistsView: React.FC<{
         subtitle="Mix photos and wallpapers. Pick a playlist for each display in Displays."
         actions={
           <>
-            <button type="button" className="button" disabled={savingDraft || importingPlaylists || deletingPlaylist} onClick={() => void exportPlaylists()}>
+            <button type="button" className="button" disabled={!playlistsLoaded || savingDraft || importingPlaylists || deletingPlaylist} onClick={() => void exportPlaylists()}>
               <Download size={14} /> Save playlists to a file
             </button>
-            <button type="button" className="button" disabled={importingPlaylists || savingDraft || deletingPlaylist} aria-busy={importingPlaylists} onClick={() => fileRef.current?.click()}>
+            <button type="button" className="button" disabled={!playlistsLoaded || importingPlaylists || savingDraft || deletingPlaylist} aria-busy={importingPlaylists} onClick={() => fileRef.current?.click()}>
               <Upload size={14} /> {importingPlaylists ? 'Loading…' : 'Load playlists from a file'}
             </button>
             <input
@@ -961,7 +979,7 @@ export const PlaylistsView: React.FC<{
               type="file"
               accept="application/json,.json"
               aria-label="Import playlist file"
-              disabled={importingPlaylists || savingDraft || deletingPlaylist}
+              disabled={!playlistsLoaded || importingPlaylists || savingDraft || deletingPlaylist}
               style={{ display: 'none' }}
               onChange={(e) => void importPlaylists(e.target.files)}
             />
@@ -993,13 +1011,20 @@ export const PlaylistsView: React.FC<{
             </div>
           );
         })}
-        {playlists.length === 0 && !draft && !loaded && (
+        {/* Hard load failure is ALWAYS visible: after a post-load hard
+            failure `loaded` stays true, so gating this on !loaded made it
+            vanish (and the empty state below claimed "No playlists yet"
+            over a failed load). */}
+        {loadFailed && (
+          <div className="view-loading" role="alert">
+            Could not load your playlists.
+            <button type="button" className="button" style={{ marginLeft: 10 }}
+              onClick={() => void refreshAll().catch(() => {})}>Retry</button>
+          </div>
+        )}
+        {playlists.length === 0 && !draft && !loaded && !loadFailed && (
           <div className="view-loading" role="status">
-            {loadFailed ? 'Could not load your playlists.' : 'Loading…'}
-            {loadFailed && (
-              <button type="button" className="button" style={{ marginLeft: 10 }}
-                onClick={() => void refreshAll().catch(() => {})}>Retry</button>
-            )}
+            Loading…
           </div>
         )}
         {loaded && !loadFailed && !playlistsLoaded && !draft && (
@@ -1009,7 +1034,7 @@ export const PlaylistsView: React.FC<{
               onClick={() => void refreshAll().catch(() => {})}>Retry</button>
           </div>
         )}
-        {playlists.length === 0 && !draft && loaded && playlistsLoaded && (
+        {playlists.length === 0 && !draft && loaded && !loadFailed && playlistsLoaded && (
           <div className="empty-state" role="status">
             No playlists yet.
             <div className="empty-actions">

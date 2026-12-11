@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useSyncExternalStore } from 'react';
 import { AudioLines, Check, Info, Star } from 'lucide-react';
 import { Thumb } from './ui';
+import { useAppStore } from '../store/useAppStore';
 
 /**
  * Workshop-download retries in flight, keyed by workshop id — one shared
@@ -23,6 +24,9 @@ export const useRetryingDownloads = (): ReadonlySet<string> =>
   useSyncExternalStore(subscribeRetryingDownloads, getRetryingDownloadsSnapshot, getRetryingDownloadsSnapshot);
 export const isDownloadRetrying = (workshopId: string): boolean => retryingDownloadsSnapshot.has(workshopId);
 export const markDownloadRetrying = (workshopId: string): void => {
+  // A (re)download start for this id supersedes any stale Cancelling mark
+  // a previously cancelled-while-unmounted download left behind.
+  clearDownloadCancelling(workshopId);
   if (retryingDownloadsSnapshot.has(workshopId)) return;
   retryingDownloadsSnapshot = new Set(retryingDownloadsSnapshot).add(workshopId);
   notifyRetryingDownloads();
@@ -65,6 +69,28 @@ export const clearDownloadCancelling = (workshopId: string): void => {
   cancellingDownloadsSnapshot = next;
   notifyCancellingDownloads();
 };
+
+/**
+ * Central Cancelling-mark clearing: subscribe to the store's download
+ * states at module level, so a download that finishes/cancels while NO
+ * surface is mounted still clears its mark. The mounted-surface effects
+ * alone left the mark behind in that case, and a later download of the
+ * same id inherited a disabled "Cancelling…" button. (The mark is also
+ * cleared on download start — see markDownloadRetrying and the direct
+ * download call sites — as a second line of defence.)
+ */
+try {
+  useAppStore.subscribe((state, prevState) => {
+    try {
+      if (state.downloadsById === prevState.downloadsById) return;
+      if (cancellingDownloadsSnapshot.size === 0) return;
+      const downloads = state.downloadsById as Record<string, { state?: unknown } | undefined> | null | undefined;
+      for (const id of [...cancellingDownloadsSnapshot]) {
+        if (!downloads || downloads[id]?.state !== 'downloading') clearDownloadCancelling(id);
+      }
+    } catch { /* foreign store shape: mounted effects still converge */ }
+  });
+} catch { /* store unavailable at import: mounted effects still converge */ }
 
 /**
  * Favorite writes in flight, keyed by wallpaper id — a shared registry like

@@ -1023,9 +1023,13 @@ pub fn fitted_layer_sample(
     if in_bounds {
         FittedSample::Sharp(uv_fit)
     } else if fit_mode == FitMode::FitBlur {
+        // Mirror `sample_fitted_layer` in compositor.wgsl: the backdrop
+        // UV derives from `centered` (zoom/offset applied), not raw
+        // screen UV, or the blur seams against the fitted edge under
+        // zoom/pan.
         FittedSample::Blurred([
-            clamp01((screen_uv[0] - 0.5) * cover_scale[0] + 0.5),
-            clamp01((screen_uv[1] - 0.5) * cover_scale[1] + 0.5),
+            clamp01(centered[0] * cover_scale[0] + 0.5),
+            clamp01(centered[1] * cover_scale[1] + 0.5),
         ])
     } else {
         FittedSample::Black

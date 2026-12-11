@@ -231,6 +231,8 @@ describe('<SteamAuthModal />', () => {
     fireEvent.change(screen.getByPlaceholderText('Steam Username'), { target: { value: 'ian' } });
     fireEvent.change(screen.getByPlaceholderText('Steam Password'), { target: { value: 'pw' } });
     const passwordInput = screen.getByPlaceholderText('Steam Password');
+    // The password field must be a real password input (masked), not text.
+    expect((passwordInput as HTMLInputElement).type).toBe('password');
     passwordEl = passwordInput as HTMLElement;
     // Focus password pre-submit: the form's onFocusCapture records it
     // (passwordHadFocusRef), which the mid-flight heading fallback at
@@ -406,6 +408,53 @@ describe('<SteamAuthModal />', () => {
     }
   });
 
+  it('verify-success ACK from the heading park: focus re-parks on the heading (not <body>) and the acked code is cleared for a later prompt', async () => {
+    const unlisten = await initStoreListeners();
+    try {
+      await act(async () => {
+        useAppStore.setState({ authModalOpen: true });
+        render(<SteamAuthModal />);
+      });
+      fireEvent.click(screen.getByText('Username and code'));
+      fireEvent.change(screen.getByPlaceholderText('Steam Username'), { target: { value: 'ian' } });
+      fireEvent.change(screen.getByPlaceholderText('Steam Password'), { target: { value: 'pw' } });
+      const passwordInput = screen.getByPlaceholderText('Steam Password') as HTMLInputElement;
+      let passwordEl: HTMLElement | null = passwordInput;
+      // Land heading-parked at credentials submit exactly like the password
+      // heading-park pin (browser disable-drop replayed pre-commit).
+      invokeMock.mockImplementationOnce(() => {
+        (document.activeElement as HTMLElement | null)?.blur();
+        if (passwordEl) fireEvent.focus(passwordEl);
+        return new Promise(() => {}); // credentials login stays pending
+      });
+      await act(async () => { passwordInput.focus(); });
+      await act(async () => { fireEvent.click(screen.getByText('Sign In')); });
+      const heading = screen.getByRole('heading', { name: 'Sign in to Steam' });
+      expect(document.activeElement).toBe(heading);
+      await act(async () => {
+        listeners.get('steam-auth://need-2fa')!({ payload: { kind: 'totp', prompt: 'Enter the code' } } as never);
+      });
+      fireEvent.change(screen.getByPlaceholderText('Authenticator 2FA Code'), { target: { value: 'AB12C' } });
+      // Re-park on the heading — the precondition of the ack effect's
+      // headingParked branch (SteamAuthModal.tsx:145-151) and of the settle
+      // timer's headingLanded branch (:336-343).
+      await act(async () => { heading.focus(); });
+      expect(document.activeElement).toBe(heading);
+      await act(async () => { fireEvent.click(screen.getByText('Verify code')); });
+      expect(invokeMock).toHaveBeenCalledWith('steam_submit_2fa_code', { code: 'AB12C' });
+      expect(useAppStore.getState().need2Fa).toBeNull();
+      await vi.waitFor(() => expect(document.activeElement).toBe(heading));
+      expect(document.activeElement).not.toBe(document.body);
+      // Acked code cleared: a later prompt starts empty.
+      await act(async () => {
+        listeners.get('steam-auth://need-2fa')!({ payload: { kind: 'totp', prompt: 'Enter a fresh code' } } as never);
+      });
+      expect((screen.getByPlaceholderText('Authenticator 2FA Code') as HTMLInputElement).value).toBe('');
+    } finally {
+      unlisten();
+    }
+  });
+
   it('waits for "Show QR code" before starting a QR login session', async () => {
     await act(async () => {
       useAppStore.setState({ authModalOpen: true });
@@ -525,6 +574,12 @@ describe('<SteamAuthModal />', () => {
       expect(invokeMock).toHaveBeenCalledWith('steam_submit_2fa_code', { code: 'AB12C' });
       expect(useAppStore.getState().need2Fa).toBeNull();
       expect(screen.queryByText('Check your email')).toBeNull();
+      // The acked code is cleared (not retained in local state): a LATER
+      // prompt mounts its code field empty, never pre-filled with AB12C.
+      await act(async () => {
+        listeners.get('steam-auth://need-2fa')!({ payload: { kind: 'email', prompt: 'Check your email again' } } as never);
+      });
+      expect((screen.getByPlaceholderText('Email Steam Guard Code') as HTMLInputElement).value).toBe('');
       // Verifying the code does NOT end the sign-in: the credentials
       // login is still pending (its invoke never resolved), so the
       // signing-in state must STAY true until that account lands — a
@@ -737,8 +792,21 @@ describe('<SteamAuthModal />', () => {
       let rejectOldSubmit!: (error: Error) => void;
       invokeMock.mockImplementationOnce(() => new Promise<void>((_resolve, reject) => { rejectOldSubmit = reject; }));
       fireEvent.change(screen.getByPlaceholderText('Authenticator 2FA Code'), { target: { value: 'OLD12' } });
+      const oldCodeInput = screen.getByPlaceholderText('Authenticator 2FA Code') as HTMLInputElement;
+      expect(oldCodeInput.readOnly).toBe(false);
+      expect(oldCodeInput.getAttribute('aria-busy')).toBe('false');
       await act(async () => { fireEvent.click(screen.getByText('Verify code')); });
       expect((screen.getByRole('button', { name: 'Verifying…' }) as HTMLButtonElement).disabled).toBe(true);
+      // While verifying, the code field is readOnly + aria-busy…
+      expect(oldCodeInput.readOnly).toBe(true);
+      expect(oldCodeInput.getAttribute('aria-busy')).toBe('true');
+      // …and a second submit while pending is a no-op (the onSubmit
+      // `if (verifying) return` guard): replay a form submit (what Enter in
+      // the field fires) and prove no second backend call is made.
+      const submitCallsBefore = invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_submit_2fa_code').length;
+      expect(submitCallsBefore).toBe(1);
+      await act(async () => { fireEvent.submit(oldCodeInput.closest('form')!); });
+      expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_submit_2fa_code')).toHaveLength(submitCallsBefore);
       fireEvent.click(screen.getByText('Close'));
       // Reopen, start attempt 2 (credentials), get ITS prompt, and submit
       // ITS code — verifying now belongs to attempt 2 alone.

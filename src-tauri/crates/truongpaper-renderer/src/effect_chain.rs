@@ -651,18 +651,25 @@ impl EffectChainPlan {
                     if n == name {
                         return true;
                     }
-                    // `unique` spelling `<name>_<kind>_<id>` (see `Resolver`).
+                    // `unique` spelling `<name>_<kind>_<id>` (see `Resolver`):
+                    // only a declared `unique` FBO aliases this way (the
+                    // resolver's `unique_fbo_name` checks the flag too);
+                    // a non-unique FBO spelled alike activated in the
+                    // wrong context, defeating its conditions.
                     match n.rsplit_once('_') {
                         Some((rest, id))
                             if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) =>
                         {
-                            rest.rsplit_once('_')
-                                .is_some_and(|(base, _)| base.trim() == name)
+                            fbo.unique
+                                && rest
+                                    .rsplit_once('_')
+                                    .is_some_and(|(base, _)| base.trim() == name)
                         }
                         _ => false,
                     }
                 };
                 let mut any_ref = false;
+                let mut any_dead_ref = false;
                 for (pass_index, pass) in effect.passes.iter().enumerate() {
                     let over = effect_ref.passes.get(pass_index);
                     // The pass's material (first pass) is loaded once here:
@@ -697,6 +704,27 @@ impl EffectChainPlan {
                                 loaded
                             }
                         };
+                    let is_command = pass.command.as_deref().is_some_and(|c| {
+                        let c = c.trim();
+                        c.eq_ignore_ascii_case("copy") || c.eq_ignore_ascii_case("swap")
+                    });
+                    if !is_command && material_first.is_none() {
+                        // Never executes (the execution loop warns and
+                        // skips a pass whose material is missing, empty
+                        // or pass-less): its target/bind/override refs
+                        // must not activate a gated FBO — the live pass
+                        // sampling it would read a stale cleared target
+                        // instead of rolling back. Command passes have no
+                        // material by design and do execute.
+                        let dead_ref = pass.target.as_deref().is_some_and(|s| references(s))
+                            || pass.source.as_deref().is_some_and(|s| references(s))
+                            || pass.bind.iter().any(|b| references(&b.name))
+                            || over.is_some_and(|o| {
+                                o.textures.iter().flatten().any(|s| references(s))
+                            });
+                        any_dead_ref |= dead_ref;
+                        continue;
+                    }
                     let merged = match &material_first {
                         Some(first) => merge_combos(&first.combos, over),
                         None => over.map(|o| o.combos.clone()).unwrap_or_default(),
@@ -711,10 +739,6 @@ impl EffectChainPlan {
                     // gated-out pass's context activate an FBO its own
                     // conditions deny in the active pass's context,
                     // silently replacing the rollback with a stale read.
-                    let is_command = pass.command.as_deref().is_some_and(|c| {
-                        let c = c.trim();
-                        c.eq_ignore_ascii_case("copy") || c.eq_ignore_ascii_case("swap")
-                    });
                     let pass_ctx: &HashMap<String, i32> = if is_command {
                         match over {
                             Some(o) => &o.combos,
@@ -752,7 +776,9 @@ impl EffectChainPlan {
                         return true;
                     }
                 }
-                !any_ref && conditions_met(&fbo.conditions, &effect_combo_ctx, user_props)
+                !any_ref
+                    && !any_dead_ref
+                    && conditions_met(&fbo.conditions, &effect_combo_ctx, user_props)
             };
             let active_fbos: Vec<EffectFboSpec> = effect
                 .fbos

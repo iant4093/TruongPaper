@@ -631,6 +631,7 @@ pub async fn next_on_monitor(app: &AppHandle, monitor_id: &str) -> Result<(), St
             // separately could mix a drained note's before/after states
             // and miss or invent the pending reset.
             let reset_snapshot = crate::scheduler::live_reset_snapshot(
+                &state.host,
                 monitor_id,
                 &WallpaperSource::Playlist {
                     playlist_id: playlist_id.clone(),
@@ -646,11 +647,25 @@ pub async fn next_on_monitor(app: &AppHandle, monitor_id: &str) -> Result<(), St
                 _ if reset_snapshot.queued_playlist_restart_pending => PendingReset::FirstItem,
                 _ => PendingReset::None,
             };
+            // A queued non-restart manual note (own or routed) reverts the
+            // entry to the displayed rollback base when the next tick
+            // drains it, and the forced Next is requeued from there — so
+            // unless a first-item reset overwrites the revert, the
+            // simulation must start from the reverted index, not the live
+            // mirror's advanced (unshown) one.
+            let effective_live_index = if pending_reset == PendingReset::FirstItem {
+                live_state.map(|s| s.playlist_index)
+            } else {
+                reset_snapshot
+                    .manual_revert_index
+                    .map(Some)
+                    .unwrap_or_else(|| live_state.map(|s| s.playlist_index))
+            };
             let can_advance = forced_next_can_advance(
                 &state,
                 &playlist,
                 current,
-                live_state.map(|s| s.playlist_index),
+                effective_live_index,
                 pending_reset,
             )
             .await;

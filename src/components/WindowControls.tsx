@@ -17,7 +17,10 @@ const run = (fn: (w: AppWindow) => Promise<unknown>) => () => {
     (a tray-less Linux setup would strand a windowless process after hide()).
     A failed query also closes: hide is only sound when reopenability is confirmed. */
 const closeStudio = async (w: AppWindow) => {
-  const reopenable = await invoke<boolean>('tray_is_reopenable').catch(() => false);
+  // Async-wrapped so a synchronously-throwing invoke also fails closed (close).
+  const reopenable = await Promise.resolve()
+    .then(() => invoke<boolean>('tray_is_reopenable'))
+    .catch(() => false);
   if (reopenable) await w.hide();
   else await w.close();
 };

@@ -1376,14 +1376,20 @@ fn composition_samples_scene(plan: &EffectChainPlan) -> bool {
     for step in &plan.steps {
         match step {
             EffectStep::DrawBase { .. } => continue,
-            EffectStep::Copy { source, target, .. } => {
+            EffectStep::Copy {
+                source,
+                target,
+                swap,
+                ..
+            } => {
                 if consumes_undefined_base(&defined, source) {
                     return true;
                 }
                 defined.insert(target.clone());
-                if matches!(target, RenderTargetId::FboA | RenderTargetId::FboB)
-                    && *target != current
-                {
+                // Only a swapping copy advances the ping-pong current
+                // (mirrors the plan builder/twin simulation): advancing
+                // on any copy target misclassified hand-built plans.
+                if *swap {
                     current = target.clone();
                 }
             }
@@ -5413,27 +5419,58 @@ impl SceneRenderer {
             .collect();
         let is_group = |li: usize| is_group[li];
         let mut owner = vec![None; n];
+        // Memoised nearest-group-ancestor per scene object (path
+        // compression over the shared parent chains): the naive
+        // per-layer walk was O(n·depth) on 10⁴–10⁵-layer scenes.
+        let mut ancestor_of: HashMap<usize, Option<usize>> = HashMap::new();
         for (li, slot) in owner.iter_mut().enumerate() {
             let mut cur = graph.layers[li].parent_object;
-            let mut hops = 0;
-            while let (Some(obj), true) = (cur, hops <= max_hops) {
+            let mut visited: Vec<usize> = Vec::new();
+            let mut hops = 0usize;
+            let mut terminal: Option<Option<usize>> = None;
+            while let Some(obj) = cur {
+                if hops > max_hops {
+                    break;
+                }
                 hops += 1;
+                if let Some(&res) = ancestor_of.get(&obj) {
+                    terminal = Some(res);
+                    break;
+                }
+                visited.push(obj);
                 match by_object.get(&obj) {
                     Some(&pi) if is_group(pi) => {
-                        *slot = Some(pi);
+                        terminal = Some(Some(pi));
                         break;
                     }
                     Some(&pi) => cur = graph.layers[pi].parent_object,
                     // Transform-only parent node: keep walking through the scene objects.
                     None => cur = graph.object_parent(obj),
                 }
+                if cur.is_none() {
+                    terminal = Some(None);
+                }
+            }
+            if let Some(res) = terminal {
+                *slot = res;
+                for v in visited {
+                    ancestor_of.insert(v, res);
+                }
+            }
+        }
+        // Owner index built once (maintained on failed-group re-parenting
+        // below) instead of rescanning the owner vec per group (O(n²)).
+        let mut members_by_owner: Vec<Vec<usize>> = (0..n).map(|_| Vec::new()).collect();
+        for (li, &o) in owner.iter().enumerate() {
+            if let Some(g) = o {
+                members_by_owner[g].push(li);
             }
         }
         // Groups whose target allocation failed, so re-parenting can skip them
         // (an ancestor processed later that fails re-parents again from there).
         let mut failed_groups: std::collections::HashSet<usize> = std::collections::HashSet::new();
         for gi in 0..n {
-            let members: Vec<usize> = (0..n).filter(|&li| owner[li] == Some(gi)).collect();
+            let members: Vec<usize> = std::mem::take(&mut members_by_owner[gi]);
             if members.is_empty() {
                 continue;
             }
@@ -5466,15 +5503,12 @@ impl SceneRenderer {
                         None => cur = graph.object_parent(obj),
                     }
                 }
-                let reparented: Vec<usize> = members
-                    .iter()
-                    .copied()
-                    .filter(|li| owner[*li] == Some(gi))
-                    .collect();
-                for slot in owner.iter_mut() {
-                    if *slot == Some(gi) {
-                        *slot = ancestor;
-                    }
+                let reparented: Vec<usize> = members.clone();
+                for &li in &reparented {
+                    owner[li] = ancestor;
+                }
+                if let Some(ai) = ancestor {
+                    members_by_owner[ai].extend(reparented.iter().copied());
                 }
                 // An already-built ancestor group captured its members by value:
                 // fold the re-parented children into its list (index order kept).
@@ -6783,6 +6817,7 @@ impl SceneRenderer {
                     li,
                     &self.scene,
                     Mat4::IDENTITY,
+                    0,
                 );
             }
         }
@@ -6847,7 +6882,24 @@ impl SceneRenderer {
         li: usize,
         dest: &GpuTarget,
         pre: Mat4,
+        depth: usize,
     ) {
+        // Group nesting recurses draw_layer -> render_effect_layer ->
+        // draw_layer: ~10^3 nested copybackground:false/color groups
+        // overflowed the stack on the first frame (the FBO budget
+        // shrinks targets, never the nesting count). Cap the depth and
+        // skip beyond it (logged once).
+        const MAX_GROUP_DEPTH: usize = 32;
+        if depth > MAX_GROUP_DEPTH {
+            static DEPTH_LOGGED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !DEPTH_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::warn!(
+                    "composition group nesting exceeds {MAX_GROUP_DEPTH} levels; deeper groups skipped"
+                );
+            }
+            return;
+        }
         let layer = &graph.layers[li];
         if !graph.effective_visible(li)
             && layer
@@ -6889,6 +6941,7 @@ impl SceneRenderer {
                     &matrices,
                     scene_mvp,
                     dest,
+                    depth,
                 );
             }
             GpuLayer::Text(t) => {
@@ -7163,6 +7216,7 @@ impl SceneRenderer {
         matrices: &PassMatrices,
         scene_mvp: Mat4,
         dest: &GpuTarget,
+        depth: usize,
     ) {
         let layer = &graph.layers[li];
         if let Some(blend) = fx.direct {
@@ -7274,6 +7328,7 @@ impl SceneRenderer {
                         child,
                         &group.target,
                         capture,
+                        depth + 1,
                     );
                 }
             }

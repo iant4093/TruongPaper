@@ -6457,7 +6457,11 @@ pub fn sampler2d_declarator_names(line: &str) -> Option<Vec<String>> {
 pub fn we_extra_sampler_slots(sources: &[&str]) -> HashMap<String, u32> {
     let mut names: Vec<String> = Vec::new();
     for src in sources {
-        for line in src.lines() {
+        // Joined uniform lines (like the 450 rewrite): a wrapped grouped
+        // sampler declaration's continuation declarators must get slots
+        // too, or they fell back to a colliding default binding.
+        for line in joined_uniform_lines(src) {
+            let line = line.as_str();
             // Every sampler-family uniform (2D, Cube, 3D, integer and shadow
             // variants alike) gets a deterministic extra slot: they all take
             // the separated texture/sampler split in `upgrade_to_naga_glsl450`.
@@ -6749,6 +6753,58 @@ fn joined_uniform_lines(src: &str) -> Vec<String> {
     out
 }
 
+/// [`joined_uniform_lines`] variant that preserves trailing `//`
+/// comments: a wrapped declaration's metadata lives in the comment on
+/// the first (or a continuation) line, and joining must carry it onto
+/// the logical line so every declarator maps its defaults.
+fn joined_uniform_lines_with_comments(src: &str) -> Vec<String> {
+    let lines: Vec<&str> = src.lines().collect();
+    let mut out = Vec::with_capacity(lines.len());
+    let mut i = 0usize;
+    while i < lines.len() {
+        let first = lines[i].trim();
+        let (first_code, first_comment) = match first.split_once("//") {
+            Some((code, comment)) => (code.trim(), Some(comment.trim())),
+            None => (first, None),
+        };
+        if uniform_decl_rest(first_code).is_some() && !first_code.contains(';') {
+            let mut acc = first_code.to_string();
+            let mut comments: Vec<&str> = Vec::new();
+            if let Some(c) = first_comment {
+                if !c.is_empty() {
+                    comments.push(c);
+                }
+            }
+            let mut j = i + 1;
+            while j < lines.len() && !acc.contains(';') {
+                let cont = lines[j].trim();
+                let (cont_code, cont_comment) = match cont.split_once("//") {
+                    Some((code, comment)) => (code.trim(), Some(comment.trim())),
+                    None => (cont, None),
+                };
+                acc.push(' ');
+                acc.push_str(cont_code);
+                if let Some(c) = cont_comment {
+                    if !c.is_empty() {
+                        comments.push(c);
+                    }
+                }
+                j += 1;
+            }
+            if !comments.is_empty() {
+                acc.push_str(" // ");
+                acc.push_str(&comments.join(" "));
+            }
+            out.push(acc);
+            i = j;
+        } else {
+            out.push(lines[i].to_string());
+            i += 1;
+        }
+    }
+    out
+}
+
 /// Strips leading precision qualifiers (`highp`/`mediump`/`lowp` run).
 fn strip_precision_qualifiers(mut s: &str) -> &str {
     loop {
@@ -6874,6 +6930,61 @@ fn collect_global_const_ints(
         }
     }
     (out, varying)
+}
+
+/// Evaluates the simple `#if` shapes (`0`/`1`/integer literal,
+/// `defined(NAME)`, `!defined(NAME)`, a bare defined name) the 450
+/// rewrite can prove; `None` leaves the branch treated as active
+/// (the pre-existing location allocation behaviour).
+fn simple_preproc_cond(
+    expr: &str,
+    defined: &HashSet<String>,
+    int_defines: &HashMap<String, usize>,
+) -> Option<bool> {
+    let expr = expr.split("//").next().unwrap_or(expr).trim();
+    if let Ok(v) = expr.parse::<i64>() {
+        return Some(v != 0);
+    }
+    let defined_name = |s: &str| -> Option<String> {
+        let rest = s.trim().strip_prefix("defined")?.trim_start();
+        if let Some(inner) = rest.strip_prefix('(') {
+            let name = inner.split(')').next()?.trim();
+            let after = inner.split_once(')')?.1;
+            if !after.trim().is_empty() || name.is_empty() {
+                return None;
+            }
+            (!name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+                .then(|| name.to_string())
+        } else {
+            let end = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(rest.len());
+            if end == 0 || !rest[end..].trim().is_empty() {
+                return None;
+            }
+            Some(rest[..end].to_string())
+        }
+    };
+    let is_defined = |name: &str| defined.contains(name) || int_defines.contains_key(name);
+    if let Some(rest) = expr.strip_prefix('!') {
+        if let Some(name) = defined_name(rest) {
+            return Some(!is_defined(&name));
+        }
+    }
+    if let Some(name) = defined_name(expr) {
+        return Some(is_defined(&name));
+    }
+    // Bare macro name: known only through the int-define map / tracked
+    // defines; unknown names stay undecidable (treated active).
+    if !expr.is_empty() && expr.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        if let Some(v) = int_defines.get(expr) {
+            return Some(*v != 0);
+        }
+        if defined.contains(expr) {
+            return Some(true);
+        }
+    }
+    None
 }
 
 fn upgrade_to_naga_glsl450(
@@ -7214,60 +7325,159 @@ fn upgrade_to_naga_glsl450(
             }
             depth_before.push(d);
         }
+        // Same-line remainders queued by the varying/attribute rewrites
+        // (statement split, like the uniform branch): the rest of the
+        // physical line re-enters the loop as its own logical line
+        // instead of being truncated/leaked by the declaration branch.
+        let mut pending_lines: std::collections::VecDeque<(String, usize)> =
+            std::collections::VecDeque::new();
+        // Simple `#if` activity frames `(parent_active, active, taken)`:
+        // locations are allocated only for active branches (see the
+        // varying branch).
+        let mut cond_frames: Vec<(bool, bool, bool)> = Vec::new();
+        let mut defined_macros: HashSet<String> = HashSet::new();
         let mut line_idx = 0usize;
-        while line_idx < src_lines.len() {
-            let logical_start = line_idx;
-            // Grouped varying declarations split after a comma across
-            // lines (`varying vec4 a,\n b;`): accumulate the continuation
-            // lines (comments stripped per line) until the terminating
-            // `;`, so every declarator gets its layout line instead of
-            // the tail leaking into the body as a bare `b;`.
+        while line_idx < src_lines.len() || !pending_lines.is_empty() {
+            let mut logical_start = line_idx;
             let mut line_owned: Option<String> = None;
-            {
-                let first = src_lines[line_idx].trim();
-                let first_code = first.split("//").next().unwrap_or(first).trim();
-                let is_varying_start = parse_varying_decl(first_code).is_some()
-                    || strip_qualifier_words(
-                        first_code,
-                        &[
-                            "highp",
-                            "mediump",
-                            "lowp",
-                            "flat",
-                            "smooth",
-                            "centroid",
-                            "noperspective",
-                            "sample",
-                        ],
-                    )
-                    .strip_prefix("varying")
-                    .is_some_and(|rest| rest.starts_with(char::is_whitespace));
-                // Wrapped `uniform` declarations join the same way
-                // (`uniform vec4 g_A,\n g_B;`): the first line is
-                // dropped with the UBO uniforms below, so without
-                // joining, the continuation leaked into the 450 body
-                // as a bare `g_B;` (and the collection scan missed it).
-                let is_uniform_start = uniform_decl_rest(first_code).is_some();
-                if (is_varying_start && first_code.ends_with(',') || is_uniform_start)
-                    && !first_code.contains(';')
+            if let Some((pend, ls)) = pending_lines.pop_front() {
+                logical_start = ls;
+                line_owned = Some(pend);
+            } else {
+                // Grouped varying declarations split after a comma across
+                // lines (`varying vec4 a,\n b;`): accumulate the continuation
+                // lines (comments stripped per line) until the terminating
+                // `;`, so every declarator gets its layout line instead of
+                // the tail leaking into the body as a bare `b;`.
                 {
-                    let mut acc = first_code.to_string();
-                    let mut j = line_idx + 1;
-                    while j < src_lines.len() && !acc.contains(';') {
-                        let cont = src_lines[j].trim();
-                        let cont_code = cont.split("//").next().unwrap_or(cont).trim();
-                        acc.push(' ');
-                        acc.push_str(cont_code);
-                        j += 1;
+                    let first = src_lines[line_idx].trim();
+                    let first_code = first.split("//").next().unwrap_or(first).trim();
+                    let is_varying_start = parse_varying_decl(first_code).is_some()
+                        || strip_qualifier_words(
+                            first_code,
+                            &[
+                                "highp",
+                                "mediump",
+                                "lowp",
+                                "flat",
+                                "smooth",
+                                "centroid",
+                                "noperspective",
+                                "sample",
+                            ],
+                        )
+                        .strip_prefix("varying")
+                        .is_some_and(|rest| rest.starts_with(char::is_whitespace));
+                    // Wrapped `uniform` declarations join the same way
+                    // (`uniform vec4 g_A,\n g_B;`): the first line is
+                    // dropped with the UBO uniforms below, so without
+                    // joining, the continuation leaked into the 450 body
+                    // as a bare `g_B;` (and the collection scan missed it).
+                    let is_uniform_start = uniform_decl_rest(first_code).is_some();
+                    if (is_varying_start && first_code.ends_with(',') || is_uniform_start)
+                        && !first_code.contains(';')
+                    {
+                        let mut acc = first_code.to_string();
+                        let mut j = line_idx + 1;
+                        while j < src_lines.len() && !acc.contains(';') {
+                            let cont = src_lines[j].trim();
+                            let cont_code = cont.split("//").next().unwrap_or(cont).trim();
+                            acc.push(' ');
+                            acc.push_str(cont_code);
+                            j += 1;
+                        }
+                        line_owned = Some(acc);
+                        line_idx = j;
+                    } else {
+                        line_idx += 1;
                     }
-                    line_owned = Some(acc);
-                    line_idx = j;
-                } else {
-                    line_idx += 1;
                 }
             }
-            let line = line_owned.as_deref().unwrap_or(src_lines[line_idx - 1]);
+            let line: &str = match line_owned.as_deref() {
+                Some(s) => s,
+                None => src_lines[line_idx - 1],
+            };
             let t = line.trim();
+            // Track simple `#if` activity so varying locations allocate
+            // only in active branches: a `#if 0` fragment varying used
+            // to consume a location and shift every shared input after
+            // it (mismatched zero-init). Unprovable conditions stay
+            // active (the old behaviour).
+            let mut inactive_branch = cond_frames.iter().any(|f| !f.1);
+            if let Some(directive) = t.strip_prefix('#') {
+                let directive = directive.trim_start();
+                let kw_end = directive
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .unwrap_or(directive.len());
+                let kw = &directive[..kw_end];
+                let arg = directive[kw_end..].trim();
+                match kw {
+                    "if" | "ifdef" | "ifndef" => {
+                        let parent_active = !inactive_branch;
+                        let first_word = arg
+                            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                            .next()
+                            .unwrap_or("");
+                        let cond = match kw {
+                            "ifdef" => Some(
+                                defined_macros.contains(first_word)
+                                    || defines_only.contains_key(first_word),
+                            ),
+                            "ifndef" => Some(
+                                !defined_macros.contains(first_word)
+                                    && !defines_only.contains_key(first_word),
+                            ),
+                            _ => simple_preproc_cond(arg, &defined_macros, &defines_only),
+                        };
+                        let active = parent_active && cond.unwrap_or(true);
+                        cond_frames.push((parent_active, active, active));
+                    }
+                    "elif" => {
+                        if let Some(f) = cond_frames.last_mut() {
+                            if !f.0 || f.2 {
+                                f.1 = false;
+                            } else {
+                                f.1 = simple_preproc_cond(arg, &defined_macros, &defines_only)
+                                    .unwrap_or(true);
+                                f.2 = f.1;
+                            }
+                        }
+                    }
+                    "else" => {
+                        if let Some(f) = cond_frames.last_mut() {
+                            f.1 = f.0 && !f.2;
+                            f.2 = true;
+                        }
+                    }
+                    "endif" => {
+                        cond_frames.pop();
+                    }
+                    "define" => {
+                        if !inactive_branch {
+                            let name = arg
+                                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                                .next()
+                                .unwrap_or("");
+                            if !name.is_empty() {
+                                defined_macros.insert(name.to_string());
+                            }
+                        }
+                    }
+                    "undef" => {
+                        if !inactive_branch {
+                            let name = arg
+                                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                                .next()
+                                .unwrap_or("");
+                            if !name.is_empty() {
+                                defined_macros.remove(name);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                inactive_branch = cond_frames.iter().any(|f| !f.1);
+            }
             if t.starts_with("#version")
                 || t == "#define attribute in"
                 || t == "#define varying out"
@@ -7372,13 +7582,21 @@ fn upgrade_to_naga_glsl450(
                 r
             };
             if let Some(rest) = decl_keyword_rest(attr_input, "attribute") {
-                out.push_str(&format!("layout(location = {attr_loc}) in {rest}\n"));
+                // Split at the declaration's `;`: anything after it on
+                // the line re-enters the loop as its own logical line
+                // (the old verbatim leak kept a following `attribute`/
+                // statement inside this layout line unconverted).
+                let (decl_rest, remainder) = match rest.find(';') {
+                    Some(p) => (&rest[..=p], rest[p + 1..].trim_start()),
+                    None => (rest, ""),
+                };
+                out.push_str(&format!("layout(location = {attr_loc}) in {decl_rest}\n"));
                 // An array attribute occupies one location per element and a
                 // matrix attribute one per column, so the next attribute's
                 // location advances by array length × matrix columns summed
                 // over every declarator — a flat `+= 1` aliased the following
                 // attribute onto a matrix/array element's slot.
-                let mut attr_rest = rest;
+                let mut attr_rest = decl_rest;
                 loop {
                     let first = attr_rest.split_whitespace().next().unwrap_or("");
                     if matches!(first, "highp" | "mediump" | "lowp" | "flat" | "smooth")
@@ -7406,6 +7624,9 @@ fn upgrade_to_naga_glsl450(
                         location_overflow = true;
                         attr_loc = u32::MAX;
                     }
+                }
+                if !remainder.is_empty() {
+                    pending_lines.push_back((remainder.to_string(), logical_start));
                 }
                 continue;
             }
@@ -7530,6 +7751,15 @@ fn upgrade_to_naga_glsl450(
                     })
                 });
             if let Some((ty_owned, rest)) = varying_decl {
+                if inactive_branch {
+                    // Inactive `#if` branch: emit verbatim (the
+                    // downstream preprocessor removes the region) and
+                    // allocate NO location, so shared varyings after
+                    // the branch keep their vertex-stage locations.
+                    out.push_str(line);
+                    out.push('\n');
+                    continue;
+                }
                 let ty = ty_owned.as_str();
                 let decl = rest.split(';').next().unwrap_or(rest).trim();
                 let qualifier = if is_vert { "out" } else { "in" };
@@ -7566,6 +7796,15 @@ fn upgrade_to_naga_glsl450(
                         out.push_str(&format!(
                             "layout(location = {loc}) {qualifier} {ty} {segment};\n"
                         ));
+                    }
+                }
+                // Preserve the same-line remainder (a second varying,
+                // `void main() {…}`, …) as its own logical line: the
+                // old first-`;` truncation discarded it entirely.
+                if let Some(p) = t.find(';') {
+                    let remainder = t[p + 1..].trim();
+                    if !remainder.is_empty() {
+                        pending_lines.push_back((remainder.to_string(), logical_start));
                     }
                 }
                 continue;
@@ -7854,7 +8093,10 @@ pub struct UniformCommentMetadata {
 /// JSON object are skipped.
 pub fn parse_uniform_comment_metadata(source: &str) -> Vec<UniformCommentMetadata> {
     let mut out = Vec::new();
-    for line in source.lines() {
+    // Wrapped declarations join first (comment carried along): on
+    // physical lines the continuation declarators lost their defaults.
+    for line in joined_uniform_lines_with_comments(source) {
+        let line = line.as_str();
         let Some(rest) = uniform_decl_rest(line.trim()) else {
             continue;
         };
@@ -8903,6 +9145,64 @@ mod compat_tests {
         assert!(declared_array_names("vec4 a[4];\n").contains_key("a"));
         assert!(!declared_integer_names("int x;\nfloat x;\n").contains("x"));
         assert!(declared_integer_names("int x;\n").contains("x"));
+    }
+
+    #[test]
+    fn round20_same_line_remainders_locations_and_joined_uniform_scans() {
+        // (28) A second varying / attribute / main on the same line is
+        // preserved (statement split), not truncated or leaked.
+        let (v450, f450, _, _) = upgrade_to_naga_glsl450(
+            "varying vec4 v_A; varying vec4 v_B;\nvoid main() {}\n",
+            "varying vec2 v_A; varying vec2 v_B;\nvoid main() {}\n",
+        );
+        assert!(v450.contains("out vec4 v_A;"), "{v450}");
+        assert!(v450.contains("out vec4 v_B;"), "{v450}");
+        assert!(f450.contains("in vec2 v_A;"), "{f450}");
+        assert!(f450.contains("in vec2 v_B;"), "{f450}");
+        let (v450, _, _, _) = upgrade_to_naga_glsl450(
+            "attribute vec4 a_pos; attribute vec4 a_norm;\nvoid main() {}\n",
+            "void main() {}\n",
+        );
+        assert!(v450.contains("in vec4 a_pos;"), "{v450}");
+        assert!(v450.contains("in vec4 a_norm;"), "{v450}");
+        assert!(!v450.contains("attribute"), "{v450}");
+        let (v450, _, _, _) =
+            upgrade_to_naga_glsl450("varying vec4 v_A; void main() {}\n", "void main() {}\n");
+        assert!(v450.contains("void main()"), "{v450}");
+        // (32) A `#if 0` fragment varying consumes no location: the
+        // shared inputs after it keep their vertex-stage locations.
+        let (v450, f450, _, _) = upgrade_to_naga_glsl450(
+            "varying vec4 v_A;\nvarying vec4 v_B;\nvoid main() {}\n",
+            "#if 0\nvarying vec2 v_X;\n#endif\nvarying vec2 v_A;\nvarying vec2 v_B;\nvoid main() {}\n",
+        );
+        assert!(v450.contains("location = 0"), "{v450}");
+        assert!(f450.contains("location = 0) in vec2 v_A"), "{f450}");
+        assert!(f450.contains("location = 1) in vec2 v_B"), "{f450}");
+        assert!(!f450.contains("in vec2 v_X"), "{f450}");
+        // (29) Wrapped grouped sampler declarations get extra slots for
+        // every declarator (joined lines, not physical lines).
+        let slots = we_extra_sampler_slots(&["uniform sampler2D g_Custom,\n g_Other;\n"]);
+        assert!(slots.contains_key("g_Custom"), "{slots:?}");
+        assert!(slots.contains_key("g_Other"), "{slots:?}");
+        assert_ne!(slots["g_Custom"], slots["g_Other"]);
+        // (33) Wrapped uniform comment metadata joins with its comment:
+        // every declarator maps the defaults.
+        let meta = parse_uniform_comment_metadata(
+            "uniform float g_A, // {\"material\":\"speed\",\"default\":1.5}\n g_B;\nuniform float g_C,\n g_D; // {\"material\":\"other\",\"default\":2.5}\n",
+        );
+        let by_name: HashMap<&str, f64> = meta
+            .iter()
+            .filter_map(|m| {
+                m.default
+                    .as_ref()
+                    .and_then(Value::as_f64)
+                    .map(|v| (m.name.as_str(), v))
+            })
+            .collect();
+        assert_eq!(by_name.get("g_A"), Some(&1.5), "{meta:?}");
+        assert_eq!(by_name.get("g_B"), Some(&1.5), "{meta:?}");
+        assert_eq!(by_name.get("g_C"), Some(&2.5), "{meta:?}");
+        assert_eq!(by_name.get("g_D"), Some(&2.5), "{meta:?}");
     }
 
     #[test]

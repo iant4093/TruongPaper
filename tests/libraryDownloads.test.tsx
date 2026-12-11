@@ -614,6 +614,71 @@ describe('Library downloads', () => {
     await vi.waitFor(() => expect(document.activeElement).toBe(searchBox));
   });
 
+  it('CANCEL twin: away-flag reset AT INITIATION — a stale away from a prior cancel flight does not block a later focused flight reclaiming focus', async () => {
+    // Twin of the retry two-flight pin above for the CANCEL initiation path
+    // (AllWallpapersView cancelDownload resets downloadAwayRef at line 342,
+    // retryDownload at 364): flight 1 pointer-aways mid-cancel-flight and
+    // its settle recovery is cancelled (away flag stays set); flight 2's
+    // focused initiation must clear it so ITS settle reclaims to Search.
+    await openApp();
+    const seedDownloading = () => useAppStore.setState({
+      downloadsById: { '123': { workshopId: '123', title: 'Aurora Peaks', progressPercent: 5, state: 'downloading' } },
+    });
+    const getCard = async () => (await screen.findByText('Aurora Peaks')).closest('article')!;
+    const settledCancel = async (card: HTMLElement) => {
+      await vi.waitFor(() => {
+        const btn = within(card).getByRole('button', { name: 'Cancel download: Aurora Peaks' }) as HTMLButtonElement;
+        expect(btn.textContent).toBe('Cancel download');
+        expect(btn.disabled).toBe(false);
+      });
+    };
+    // Flight 1: focused initiation, pointer-away outside, settle stays lost.
+    let release1!: () => void;
+    const gate1 = new Promise<void>((resolve) => { release1 = resolve; });
+    useAppStore.setState({ cancelWorkshopDownload: async () => { await gate1; return false; } });
+    seedDownloading();
+    const card1 = await getCard();
+    const cancel1 = within(card1).getByRole('button', { name: 'Cancel download: Aurora Peaks' }) as HTMLButtonElement;
+    cancel1.focus();
+    expect(document.activeElement).toBe(cancel1);
+    await act(async () => { fireEvent.click(cancel1); });
+    await vi.waitFor(() => expect(within(card1).getByRole('button', { name: 'Cancel download: Aurora Peaks' }).textContent).toBe('Cancelling…'));
+    const searchBox = screen.getByRole('textbox', { name: 'Search library' });
+    searchBox.focus();
+    searchBox.blur();
+    expect(document.activeElement).toBe(document.body);
+    const outside = document.createElement('div');
+    outside.textContent = 'elsewhere';
+    document.body.appendChild(outside);
+    try {
+      await act(async () => { fireEvent.pointerDown(outside); });
+      await act(async () => { release1(); });
+      await settledCancel(card1);
+      await act(async () => { await new Promise<void>((resolve) => { requestAnimationFrame(() => resolve()); }); });
+      expect(document.activeElement).toBe(document.body);
+    } finally {
+      outside.remove();
+    }
+    // Flight 2: focused initiation again — initiation must reset the stale
+    // away, so this settle (disable-drop only, no new away) reclaims Search.
+    let release2!: () => void;
+    const gate2 = new Promise<void>((resolve) => { release2 = resolve; });
+    useAppStore.setState({ cancelWorkshopDownload: async () => { await gate2; return false; } });
+    seedDownloading();
+    const card2 = await getCard();
+    const cancel2 = within(card2).getByRole('button', { name: 'Cancel download: Aurora Peaks' }) as HTMLButtonElement;
+    cancel2.focus();
+    expect(document.activeElement).toBe(cancel2);
+    await act(async () => { fireEvent.click(cancel2); });
+    await vi.waitFor(() => expect(within(card2).getByRole('button', { name: 'Cancel download: Aurora Peaks' }).textContent).toBe('Cancelling…'));
+    searchBox.focus();
+    searchBox.blur();
+    expect(document.activeElement).toBe(document.body);
+    await act(async () => { release2(); });
+    await settledCancel(card2);
+    await vi.waitFor(() => expect(document.activeElement).toBe(searchBox));
+  });
+
   it('keyboard scroll-away (Arrow/Page/Home/End/Space on <body>) mid-retry-flight cancels settle recovery for every key', async () => {
     await openApp();
     const searchBox = screen.getByRole('textbox', { name: 'Search library' });
@@ -714,7 +779,15 @@ describe('Library downloads', () => {
     fireEvent.click(within(card).getByRole('button', { name: /^Retry download:/ }));
     expect(attempts).toEqual(['123']);
     await act(async () => { releaseRetry(); });
-    await vi.waitFor(() => expect(within(card).getByRole('button', { name: /^Retry download:/ })).toBeTruthy());
+    // Settled wait (round-20 #95): the button EXISTS throughout (Retrying…),
+    // so existence alone passes before settle — require the settled text
+    // 'Retry' AND re-enabled, proving the flight actually finished disabled→
+    // enabled rather than the wait returning on the always-present button.
+    await vi.waitFor(() => {
+      const btn = within(card).getByRole('button', { name: /^Retry download:/ }) as HTMLButtonElement;
+      expect(btn.textContent).toBe('Retry');
+      expect(btn.disabled).toBe(false);
+    });
     expect(attempts).toEqual(['123']);
     await vi.waitFor(() => expect(document.activeElement).toBe(screen.getByRole('textbox', { name: 'Search library' })));
   });

@@ -5,7 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 
 const invokeMock = vi.fn(async (_cmd: string, _args?: unknown): Promise<unknown> => null);
-const dialogOpenMock = vi.fn(async (_opts: unknown): Promise<string | null> => '/Users/ian/Pictures/logo.png');
+const defaultDialogOpen = async (_opts: unknown): Promise<string | null> => '/Users/ian/Pictures/logo.png';
+const dialogOpenMock = vi.fn(defaultDialogOpen);
 vi.mock('@tauri-apps/api/core', () => ({ invoke: (cmd: string, args?: unknown) => invokeMock(cmd, args) }));
 vi.mock('@tauri-apps/plugin-dialog', () => ({ open: (opts: unknown) => dialogOpenMock(opts) }));
 
@@ -46,7 +47,15 @@ const project: ProjectJsonSchema = {
   },
 };
 
-beforeEach(() => invokeMock.mockClear());
+beforeEach(() => {
+  invokeMock.mockClear();
+  // Round-20 #97: the scenetexture/directory leg below mockReset()s the
+  // dialog mock, deleting its default implementation — without restoring
+  // it here, every LATER file-dialog test would get `undefined` instead
+  // of the logo path. Reset + re-install the default before each test.
+  dialogOpenMock.mockReset();
+  dialogOpenMock.mockImplementation(defaultDialogOpen);
+});
 afterEach(cleanup);
 
 function renderInspector(values: Record<string, string | number | boolean>, usedProject: ProjectJsonSchema = project, installDir?: string, active = true) {
@@ -900,6 +909,117 @@ describe('<PropertyInspector />', () => {
       directory: false, multiple: false,
       filters: [{ name: 'Image', extensions: ['jpg', 'jpeg', 'jfif', 'png', 'bmp', 'gif', 'svg', 'webp'] }],
     });
+  });
+
+  it('unknown fileType falls back to the Image filter (never a bogus ".audio" extension); explicit video maps to the Video list', async () => {
+    const fileProject = (fileType: string): ProjectJsonSchema => ({
+      title: 'Neon Rain',
+      type: 'scene',
+      file: 'scene.json',
+      general: {
+        properties: {
+          media: { type: 'file', text: 'Media', order: 0, fileType } as never,
+        },
+      },
+    });
+    // Unknown fileType ('audio'): WE's default image list, named Image.
+    const unknown = renderInspector({}, fileProject('audio'));
+    fireEvent.click(screen.getByText('Choose File...'));
+    await vi.waitFor(() => expect(dialogOpenMock).toHaveBeenCalledWith({
+      directory: false, multiple: false,
+      filters: [{ name: 'Image', extensions: ['jpg', 'jpeg', 'jfif', 'png', 'bmp', 'gif', 'svg', 'webp'] }],
+    }));
+    expect(JSON.stringify(dialogOpenMock.mock.calls)).not.toContain('audio');
+    unknown.unmount();
+    cleanup();
+    dialogOpenMock.mockClear();
+    // Explicit video (padded/cased like real WE projects): Video list only.
+    const video = renderInspector({}, fileProject(' Video '));
+    fireEvent.click(screen.getByText('Choose File...'));
+    await vi.waitFor(() => expect(dialogOpenMock).toHaveBeenCalledWith({
+      directory: false, multiple: false,
+      filters: [{ name: 'Video', extensions: ['webm', 'ogg', 'ogv'] }],
+    }));
+    video.unmount();
+  });
+
+  it("implicit '' defaults for usershortcut/file/scenetexture/directory gates judge their dependents", () => {
+    // Twins of the bool/slider/text/combo implicit-default pin above for the
+    // remaining gate types in effectiveValues' '' branch
+    // (PropertyInspector.tsx:1113-1117): no value in the definition →
+    // displayed '' → `== ''` dependents show, `== 'x'` dependents hide.
+    const gatesProject: ProjectJsonSchema = {
+      title: 'Implicit Gates',
+      type: 'scene',
+      file: 'scene.json',
+      general: {
+        properties: {
+          gate_shortcut: { type: 'usershortcut', text: 'Gate Shortcut', order: 0 },
+          dep_shortcut_empty: { type: 'textinput', text: 'Dep Shortcut Empty', order: 1, condition: "gate_shortcut.value == ''" },
+          dep_shortcut_x: { type: 'textinput', text: 'Dep Shortcut X', order: 2, condition: "gate_shortcut.value == 'x'" },
+          gate_file: { type: 'file', text: 'Gate File', order: 3 },
+          dep_file_empty: { type: 'textinput', text: 'Dep File Empty', order: 4, condition: "gate_file.value == ''" },
+          dep_file_x: { type: 'textinput', text: 'Dep File X', order: 5, condition: "gate_file.value == 'x'" },
+          gate_tex: { type: 'scenetexture', text: 'Gate Texture', order: 6 },
+          dep_tex_empty: { type: 'textinput', text: 'Dep Texture Empty', order: 7, condition: "gate_tex.value == ''" },
+          dep_tex_x: { type: 'textinput', text: 'Dep Texture X', order: 8, condition: "gate_tex.value == 'x'" },
+          gate_dir: { type: 'directory', text: 'Gate Directory', order: 9 },
+          dep_dir_empty: { type: 'textinput', text: 'Dep Dir Empty', order: 10, condition: "gate_dir.value == ''" },
+          dep_dir_x: { type: 'textinput', text: 'Dep Dir X', order: 11, condition: "gate_dir.value == 'x'" },
+        },
+      },
+    };
+    renderInspector({}, gatesProject);
+    for (const shown of ['Dep Shortcut Empty', 'Dep File Empty', 'Dep Texture Empty', 'Dep Dir Empty']) {
+      expect(screen.getByRole('textbox', { name: shown }), shown).toBeTruthy();
+    }
+    for (const hidden of ['Dep Shortcut X', 'Dep File X', 'Dep Texture X', 'Dep Dir X']) {
+      expect(screen.queryByRole('textbox', { name: hidden }), hidden).toBeNull();
+    }
+    // The gates themselves render their controls with the empty display:
+    // an unassigned shortcut button and file choosers with no file chosen.
+    expect(screen.getByRole('button', { name: 'Assign shortcut for Gate Shortcut' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Choose file for Gate File' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Choose file for Gate Texture' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Choose file for Gate Directory' })).toBeTruthy();
+  });
+
+  it("Framing section: project.type 'Scene' / ' scene ' (case/trim) still count as scene; a non-scene type hides it", () => {
+    for (const type of ['Scene', ' scene ', 'SCENE']) {
+      const view = renderInspector({ enable_rain: true }, { ...project, type });
+      expect(screen.getByText('Framing'), JSON.stringify(type)).toBeTruthy();
+      expect(screen.getByRole('combobox', { name: 'Scene fit mode' }), JSON.stringify(type)).toBeTruthy();
+      view.unmount();
+      cleanup();
+    }
+    const video = renderInspector({ enable_rain: true }, { ...project, type: 'video' });
+    expect(screen.queryByText('Framing')).toBeNull();
+    expect(screen.queryByRole('combobox', { name: 'Scene fit mode' })).toBeNull();
+    video.unmount();
+  });
+
+  it('image-type property renders prop.image (https) as an <img>; a non-loadable path renders the placeholder', () => {
+    const imageProject = {
+      title: 'Neon Rain',
+      type: 'scene',
+      file: 'scene.json',
+      general: {
+        properties: {
+          cover: { type: 'image', text: 'Cover Art', order: 0, image: 'https://example.com/cover.png', value: '' },
+          local: { type: 'image', text: 'Local Art', order: 1, image: 'textures/local.png', value: '' },
+        },
+      },
+    } as unknown as ProjectJsonSchema;
+    const { container } = renderInspector({}, imageProject);
+    // prop.image (not the '' value) is the rendered source.
+    const img = container.querySelector('img.property-image');
+    expect(img).toBeTruthy();
+    expect(img?.getAttribute('src')).toBe('https://example.com/cover.png');
+    expect(img?.getAttribute('alt')).toBe('Cover Art');
+    // An install-relative path cannot be fetched by the webview: placeholder
+    // with the alt as its label, and no <img> carrying the relative path.
+    expect(screen.getByRole('img', { name: 'Local Art' }).tagName).toBe('DIV');
+    expect(container.querySelector('img[src="textures/local.png"]')).toBeNull();
   });
 
   it('relativizes scenetexture/directory picks inside installDir in the monitor_update_property write', async () => {

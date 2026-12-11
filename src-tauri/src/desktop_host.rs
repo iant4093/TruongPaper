@@ -341,6 +341,10 @@ pub struct IdleState {
     /// skipping would strand it — the reveal expiry is wall-clock only, no
     /// host change ever reopens the gate for it.
     pub preview_retry_pending: bool,
+    /// A failed photo decode's paced retry came due: skipping would strand
+    /// the retry (its due time is wall-clock only, no host change reopens
+    /// the gate for it).
+    pub photo_retry_due: bool,
 }
 
 /// `true` when the pass can be skipped entirely (no snapshot clone, no settings lookups).
@@ -355,6 +359,7 @@ pub fn can_skip_idle_pass(s: IdleState) -> bool {
         && !s.diagnostics_pending
         && !s.fault_blocked
         && !s.preview_retry_pending
+        && !s.photo_retry_due
 }
 
 /// The current minute while some display's caption shows the clock (`None` otherwise); the
@@ -737,20 +742,35 @@ pub struct MonitorGeometry {
 
 /// Display notifications can be emitted without any drawable geometry change. Recreating
 /// windows in response to those notifications exposes the blank AppKit backing between frames.
+/// A known surface set shrinking to empty is a real change, though: every display left, so
+/// the surfaces must be torn down (an empty next must not short-circuit to "unchanged" or
+/// the dead renderer/window is retained and an identical reconnect reuses it). Display
+/// sleep re-enumerates on wake, and the rebuild path restores from there.
 pub fn surface_geometry_changed(current: &[MonitorGeometry], next: &[MonitorGeometry]) -> bool {
-    !next.is_empty()
-        && (current.len() != next.len()
-            || current.iter().any(|old| !next.iter().any(|new| old == new)))
+    (next.is_empty() && !current.is_empty())
+        || (!next.is_empty()
+            && (current.len() != next.len()
+                || current.iter().any(|old| !next.iter().any(|new| old == new))))
 }
 
-/// `(stored-at, list, generation)` — the generation stamp is what a TTL
+/// `(stored-at, list, generation, store-seq)` — the generation stamp is what a TTL
 /// hit must match: an entry stored before the last invalidation must never
 /// be trusted on TTL alone, because the invalidation that bumped the
 /// generation clears the cache under the lock *after* bumping, so a reader
 /// that loaded the new generation and then locked the cache before the
-/// clearer did would otherwise resurrect the pre-change list.
-static LIVE_CACHE: Mutex<Option<(Instant, Vec<crate::commands::monitor::LiveMonitor>, u64)>> =
-    parking_lot::const_mutex(None);
+/// clearer did would otherwise resurrect the pre-change list. The store-seq
+/// bumps once per fresh query store, so a TTL hit provably returns the
+/// *same* enumeration (Smart Pause confirmations must key on it: two reads
+/// of one cached snapshot are not two enumerations).
+static LIVE_CACHE: Mutex<
+    Option<(
+        Instant,
+        Vec<crate::commands::monitor::LiveMonitor>,
+        u64,
+        u64,
+    )>,
+> = parking_lot::const_mutex(None);
+static LIVE_CACHE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Generation of the shared monitor list, bumped by every invalidation. A
 /// query captures it at start: if it changed while the query ran, the query
 /// straddles a display notification, so its list (and its store) must not
@@ -760,6 +780,16 @@ static LIVE_CACHE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::
 /// The monitor list, queried at most once per [`LIVE_MONITORS_TTL`] and shared by the render
 /// loop, the webview manager and Smart Pause (each query hops to the main thread).
 pub fn live_monitors_cached(app: &AppHandle) -> Vec<crate::commands::monitor::LiveMonitor> {
+    live_monitors_cached_stamped(app).0
+}
+
+/// [`live_monitors_cached`] with the cache entry's store sequence: TTL hits
+/// return the same sequence, a fresh query store bumps it. Callers needing
+/// *distinct enumerations* (Smart Pause's partial-list confirmation) key on
+/// the sequence changing, never on two reads agreeing.
+pub fn live_monitors_cached_stamped(
+    app: &AppHandle,
+) -> (Vec<crate::commands::monitor::LiveMonitor>, u64) {
     use std::sync::atomic::Ordering;
     'outer: loop {
         let mut generation;
@@ -771,9 +801,9 @@ pub fn live_monitors_cached(app: &AppHandle) -> Vec<crate::commands::monitor::Li
             // the entry predates the last display change and must not be
             // TTL-trusted (fall through and re-query instead).
             generation = LIVE_CACHE_GENERATION.load(Ordering::Acquire);
-            if let Some((at, list, stamp)) = cache.as_ref() {
+            if let Some((at, list, stamp, seq)) = cache.as_ref() {
                 if *stamp == generation && at.elapsed() < LIVE_MONITORS_TTL {
-                    return list.clone();
+                    return (list.clone(), *seq);
                 }
             }
         }
@@ -791,11 +821,11 @@ pub fn live_monitors_cached(app: &AppHandle) -> Vec<crate::commands::monitor::Li
             // under the *current* generation; otherwise re-query under the
             // new generation instead of returning (or storing) this stale
             // one.
-            if let Some((_at, cached, _stamp)) = cache
+            if let Some((_at, cached, _stamp, seq)) = cache
                 .as_ref()
-                .filter(|(at, _, stamp)| *stamp == current && at.elapsed() < LIVE_MONITORS_TTL)
+                .filter(|(at, _, stamp, _)| *stamp == current && at.elapsed() < LIVE_MONITORS_TTL)
             {
-                let cached = cached.clone();
+                let cached = (cached.clone(), *seq);
                 drop(cache);
                 return cached;
             }
@@ -803,8 +833,9 @@ pub fn live_monitors_cached(app: &AppHandle) -> Vec<crate::commands::monitor::Li
             continue 'outer;
         }
         if cache.as_ref().is_none_or(|(at, ..)| *at <= started) {
-            *cache = Some((started, list.clone(), generation));
-            return list;
+            let seq = LIVE_CACHE_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+            *cache = Some((started, list.clone(), generation, seq));
+            return (list, seq);
         }
         // A newer-started query already landed: return ITS list, never the
         // older list this call just queried — unless an invalidation since
@@ -814,7 +845,7 @@ pub fn live_monitors_cached(app: &AppHandle) -> Vec<crate::commands::monitor::Li
         // the new generation / fresh TTL window. Generation and TTL are
         // rechecked here, at return time, not just at store time above.
         {
-            let (at, _, stamp) = cache.as_ref().expect("newer cache entry");
+            let (at, _, stamp, _) = cache.as_ref().expect("newer cache entry");
             if *stamp != LIVE_CACHE_GENERATION.load(Ordering::Acquire)
                 || at.elapsed() >= LIVE_MONITORS_TTL
             {
@@ -822,7 +853,8 @@ pub fn live_monitors_cached(app: &AppHandle) -> Vec<crate::commands::monitor::Li
                 continue 'outer;
             }
         }
-        return cache.as_ref().expect("newer cache entry").1.clone();
+        let entry = cache.as_ref().expect("newer cache entry");
+        return (entry.1.clone(), entry.3);
     }
 }
 
@@ -3629,6 +3661,11 @@ struct MonitorRenderer {
     /// window (see `IdleState::preview_retry_pending`): keeps the loop
     /// retrying until `sync_content` can submit it.
     preview_retry_pending: bool,
+    /// A photo decode failed for the current generation (`finish_photo`):
+    /// when this comes due the sync pass forgets the synced generation so
+    /// `sync_content` re-submits the decode (paced, like the partial-retry
+    /// backoff) instead of stranding the failure forever.
+    photo_retry_at: Option<Instant>,
 }
 
 /// Renderer state that survives a surface rebuild of an unchanged display.
@@ -3652,6 +3689,10 @@ struct Carry {
     /// A deferred webview-preview decode (see `MonitorRenderer`): a surface
     /// rebuild must not drop the retry or the preview strands idle-skipped.
     preview_retry_pending: bool,
+    /// A failed photo decode's paced retry (see `MonitorRenderer`): a
+    /// rebuild must not drop it or the failure strands until a generation
+    /// change.
+    photo_retry_at: Option<Instant>,
 }
 
 /// Prefers an sRGB swapchain format (photos are uploaded as `Rgba8UnormSrgb`).
@@ -3665,7 +3706,8 @@ fn pick_surface_format(caps: &wgpu::SurfaceCapabilities) -> Option<wgpu::Texture
 
 /// Cross-monitor empty-diagnostics suppression inputs for one
 /// [`MonitorRenderer::take_diagnostics`] call, computed once per render pass
-/// before the mutable monitor pass: per-wallpaper running-copy counts and,
+/// after the mutable frame pass (post-step diagnostics): per-wallpaper
+/// running-copy counts and,
 /// per wallpaper, whether any running copy's *current* diagnostics are
 /// non-empty. Current (not last-sent) is the signal: a copy whose current
 /// list is non-empty has already sent it or sends it at its next emission
@@ -3768,6 +3810,7 @@ impl MonitorRenderer {
             overlay: None,
             overlay_text: None,
             preview_retry_pending: false,
+            photo_retry_at: None,
         })
     }
 
@@ -3787,6 +3830,7 @@ impl MonitorRenderer {
             hidden,
             load_failed,
             preview_retry_pending,
+            photo_retry_at,
             ..
         } = self;
         Carry {
@@ -3802,6 +3846,7 @@ impl MonitorRenderer {
             hidden,
             load_failed,
             preview_retry_pending,
+            photo_retry_at,
         }
     }
 
@@ -3818,6 +3863,7 @@ impl MonitorRenderer {
         self.hidden = carry.hidden;
         self.load_failed = carry.load_failed;
         self.preview_retry_pending = carry.preview_retry_pending;
+        self.photo_retry_at = carry.photo_retry_at;
         self.dirty = true;
     }
 
@@ -4095,6 +4141,9 @@ impl MonitorRenderer {
         self.generation = Some(generation);
         self.dirty = true;
         self.load_failed = false;
+        // A fresh submission supersedes any paced decode retry armed by the
+        // previous attempt's failure.
+        self.photo_retry_at = None;
         let active = rt.map(|r| r.active.clone()).unwrap_or_default();
         self.awaiting_photo = None;
         if let Some(stale) = self.ready_scene.take() {
@@ -4324,9 +4373,15 @@ impl MonitorRenderer {
                 tracing::warn!("{err}");
                 // Lets the outgoing Web/Video window go instead of covering the desktop.
                 self.load_failed = true;
+                // Arm the paced decode retry: the sync pass forgets the
+                // synced generation when it comes due so `sync_content`
+                // re-submits this decode (a transient read/decode failure
+                // must not strand the generation failed forever).
+                self.photo_retry_at = Some(Instant::now() + PARTIAL_RETRY_INITIAL);
                 return;
             }
         };
+        self.photo_retry_at = None;
         let label = if done.preview {
             "webview_preview"
         } else {
@@ -5345,11 +5400,17 @@ fn run_renderer(
             // keep the survivor's multi-display present mode (`Mailbox` /
             // `Immediate`) forever on a single display — force the rebuild path,
             // which recreates it in the correct (`Fifo`) mode.
-            let present_class_changed =
-                !surface_geoms.is_empty() && (geoms.len() > 1) != (next.len() > 1);
+            // Shrinking to empty is also a class change (1 -> 0 stays in the
+            // not->1 class above): force the rebuild path so the last display's
+            // renderer/window are torn down below instead of the else-branch
+            // recording the empty target over a stale live surface.
+            let present_class_changed = !surface_geoms.is_empty()
+                && ((geoms.len() > 1) != (next.len() > 1)
+                    || (next.is_empty() && !geoms.is_empty()));
             if !refresh_only
                 && (rebuild_all
                     || present_class_changed
+                    || (next.is_empty() && !monitors.is_empty())
                     || surface_geometry_changed(&surface_geoms, &next))
             {
                 platform_event = true;
@@ -5758,6 +5819,11 @@ fn run_renderer(
             // `sync_content` last ran) retries here: its expiry is wall-clock
             // only, so nothing else would ever reopen the gate for it.
             preview_retry_pending: monitors.iter().any(|m| m.preview_retry_pending),
+            // A failed photo decode's paced retry coming due likewise only
+            // ever becomes actionable with wall-clock time passing.
+            photo_retry_due: monitors
+                .iter()
+                .any(|m| m.load_failed && m.photo_retry_at.is_some_and(|at| Instant::now() >= at)),
         }) {
             host.wait_for_change(epoch, IDLE_WAIT);
             continue;
@@ -5877,6 +5943,23 @@ fn run_renderer(
                     }
                 }
             }
+            // A paced photo-decode retry coming due retriggers the decode
+            // the same way: forget the synced generation so `sync_content`
+            // below re-submits instead of early-returning on it forever.
+            // (Photo and webview-preview decodes share `finish_photo`.)
+            if m.load_failed
+                && m.photo_retry_at.is_some_and(|at| Instant::now() >= at)
+                && matches!(
+                    rt.map(|runtime| &runtime.active),
+                    Some(ActiveRuntime::Photo { .. })
+                        | Some(ActiveRuntime::Webview {
+                            preview_path: Some(_),
+                            ..
+                        })
+                )
+            {
+                m.generation = None;
+            }
             m.mark_current();
             let own_rt = snapshot
                 .iter()
@@ -5982,36 +6065,13 @@ fn run_renderer(
         // presented generation so a return re-announces `wallpaper://loaded` even when the
         // generation is unchanged, instead of matching the stale record forever.
         presented_per_display.retain(|id, _| monitors.iter().any(|m| &m.monitor_id == id));
-        // Per-wallpaper running counts for `take_diagnostics`' clear
-        // suppression (computed once before the mutable pass below).
-        let running_wallpapers: HashMap<String, usize> = monitors
-            .iter()
-            .filter_map(|m| match &m.content {
-                Content::Scene(scene) => scene.wallpaper_id.clone(),
-                _ => None,
-            })
-            .fold(HashMap::new(), |mut counts, id| {
-                *counts.entry(id).or_insert(0) += 1;
-                counts
-            });
-        // Any-nonempty-current map for the same suppression: a copy counts
-        // only when its *current* diagnostics are non-empty (see
-        // `DiagnosticsSuppression`: keying on last-sent suppressed every
-        // copy's pending clear in turn and stranded the UI list). No
-        // last-copy marking: with no other copy holding a live list, this
-        // copy's own empty payload is the clear, wherever it sits in
-        // iteration order.
-        let mut any_nonempty_current: HashMap<String, bool> = HashMap::new();
-        for m in monitors.iter() {
-            let Content::Scene(scene) = &m.content else {
-                continue;
-            };
-            let Some(id) = &scene.wallpaper_id else {
-                continue;
-            };
-            let nonempty = !scene.diagnostics().is_empty();
-            *any_nonempty_current.entry(id.clone()).or_insert(false) |= nonempty;
-        }
+        // Diagnostics are drained after the mutable frame pass below, with
+        // the suppression snapshot computed from post-step state there: a
+        // script adding diagnostics during its step must be visible to a
+        // later copy's empty-payload suppression in this same pass, or the
+        // empty payload emits unsuppressed, wipes the earlier copy's list,
+        // and that copy's stage/last-sent have already advanced so it never
+        // re-emits. (See the post-pass emission after the loop.)
         for (m, sound_owner) in monitors.iter_mut().zip(owners) {
             let rt = rt_of(&m.monitor_id);
             let hide = shows_system_wallpaper(rt);
@@ -6025,17 +6085,13 @@ fn run_renderer(
                 // too, or a stall from before hiding holds the loop in its fast retry wait
                 // and blocks idling for every other display.
                 m.stalled = false;
-                // Drain queued diagnostics/errors before skipping: hidden for a long
-                // stretch must not strand them (a pending diag-clear would keep the old
-                // scene's messages in the UI indefinitely).
+                // Drain queued errors before skipping: hidden for a long
+                // stretch must not strand them. Diagnostics drain in the
+                // post-pass emission below (hidden monitors included: a
+                // pending diag-clear would otherwise keep the old scene's
+                // messages in the UI indefinitely).
                 if let Some(err) = m.pending_error.take() {
                     emit_json(app, EVENT_WALLPAPER_ERROR, err);
-                }
-                for diagnostics in m.take_diagnostics(&DiagnosticsSuppression {
-                    counts: &running_wallpapers,
-                    any_nonempty_current: &any_nonempty_current,
-                }) {
-                    emit_json(app, EVENT_WALLPAPER_DIAGNOSTICS, diagnostics);
                 }
                 continue;
             }
@@ -6083,7 +6139,14 @@ fn run_renderer(
                 } else {
                     &m.monitor_id
                 };
+                // `!load_failed` gates this: a failed photo decode clears
+                // `awaiting_photo` and retains the previous photo, so
+                // without it this branch emitted `loaded` (clearing the
+                // error card) for a generation that never decoded — and
+                // nothing retried it. Failed generations take the
+                // release-only branch below.
                 if m.generation == Some(rt.generation)
+                    && !m.load_failed
                     && !m.dirty
                     && m.awaiting_photo.is_none()
                     && (matches!(m.content, Content::Scene(_))
@@ -6108,6 +6171,38 @@ fn run_renderer(
             if let Some(err) = m.pending_error.take() {
                 emit_json(app, EVENT_WALLPAPER_ERROR, err);
             }
+        }
+        // Post-frame-pass diagnostics emission (hidden monitors included):
+        // the suppression snapshot is computed now, from current
+        // diagnostics after every copy stepped this pass. A copy counts
+        // only when its *current* diagnostics are non-empty (see
+        // `DiagnosticsSuppression`: keying on last-sent suppressed every
+        // copy's pending clear in turn and stranded the UI list). No
+        // last-copy marking: with no other copy holding a live list, this
+        // copy's own empty payload is the clear, wherever it sits in
+        // iteration order.
+        let running_wallpapers: HashMap<String, usize> = monitors
+            .iter()
+            .filter_map(|m| match &m.content {
+                Content::Scene(scene) => scene.wallpaper_id.clone(),
+                _ => None,
+            })
+            .fold(HashMap::new(), |mut counts, id| {
+                *counts.entry(id).or_insert(0) += 1;
+                counts
+            });
+        let mut any_nonempty_current: HashMap<String, bool> = HashMap::new();
+        for m in monitors.iter() {
+            let Content::Scene(scene) = &m.content else {
+                continue;
+            };
+            let Some(id) = &scene.wallpaper_id else {
+                continue;
+            };
+            let nonempty = !scene.diagnostics().is_empty();
+            *any_nonempty_current.entry(id.clone()).or_insert(false) |= nonempty;
+        }
+        for m in monitors.iter_mut() {
             for diagnostics in m.take_diagnostics(&DiagnosticsSuppression {
                 counts: &running_wallpapers,
                 any_nonempty_current: &any_nonempty_current,
@@ -6301,9 +6396,10 @@ mod tests {
         let displays = [display.clone()];
         assert!(!surface_geometry_changed(&displays, &displays));
         assert!(
-            !surface_geometry_changed(&displays, &[]),
-            "sleep must not discard the last frame"
+            surface_geometry_changed(&displays, &[]),
+            "losing every display is a change: the live surfaces must be torn down"
         );
+        assert!(!surface_geometry_changed(&[], &[]));
         let mut resized = display.clone();
         resized.physical.2 = 3024;
         assert!(surface_geometry_changed(&displays, &[resized]));
@@ -6980,6 +7076,7 @@ mod tests {
             diagnostics_pending: false,
             fault_blocked: false,
             preview_retry_pending: false,
+            photo_retry_due: false,
         };
         assert!(can_skip_idle_pass(idle));
         for changed in [
@@ -7021,6 +7118,10 @@ mod tests {
             },
             IdleState {
                 preview_retry_pending: true,
+                ..idle
+            },
+            IdleState {
+                photo_retry_due: true,
                 ..idle
             },
         ] {

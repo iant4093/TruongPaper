@@ -167,6 +167,23 @@ describe('Safe Tokenized Condition Evaluator (evaluatePropertyCondition)', () =>
     // array vs bool/number: NUMERIC conversion of the join.
     expect(evaluatePropertyCondition("one.value.split(',') == true", vals)).toBe(true);
     expect(evaluatePropertyCondition("zero.value.split(',') == false", vals)).toBe(true);
+    // Bool-encoded joins normalize through asBool on BOTH sides before the
+    // numeric fallback (PropertyInspector.tsx:142-158): ['true'] == true
+    // AND == 1, ['false'] == false AND == 0 — the same bool encoding the
+    // scalar path and the relational operators apply, so equality cannot
+    // disagree with '>=' on the same operands.
+    const boolText = { tru: 'true', fals: 'false' };
+    expect(evaluatePropertyCondition("tru.value.split(',') == true", boolText)).toBe(true);
+    expect(evaluatePropertyCondition("tru.value.split(',') == 1", boolText)).toBe(true);
+    expect(evaluatePropertyCondition("tru.value.split(',') == 'true'", boolText)).toBe(true);
+    expect(evaluatePropertyCondition("fals.value.split(',') == false", boolText)).toBe(true);
+    expect(evaluatePropertyCondition("fals.value.split(',') == 0", boolText)).toBe(true);
+    expect(evaluatePropertyCondition("fals.value.split(',') == 'false'", boolText)).toBe(true);
+    // Cross twins stay false: the bool-normalized values do not leak across.
+    expect(evaluatePropertyCondition("tru.value.split(',') == false", boolText)).toBe(false);
+    expect(evaluatePropertyCondition("fals.value.split(',') == true", boolText)).toBe(false);
+    expect(evaluatePropertyCondition("tru.value.split(',') == 0", boolText)).toBe(false);
+    expect(evaluatePropertyCondition("fals.value.split(',') == 1", boolText)).toBe(false);
     expect(evaluatePropertyCondition("pair.value.split(',') == true", vals)).toBe(false); // Number('1,2') is NaN
     expect(evaluatePropertyCondition("num.value.split(',') == 2", vals)).toBe(true);
     expect(evaluatePropertyCondition("pair.value.split(',') == 12", vals)).toBe(false); // not a digit-concat

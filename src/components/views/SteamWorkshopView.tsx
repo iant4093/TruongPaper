@@ -119,15 +119,27 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
   // A background settle after the user scrolled away (focus on <body>) must
   // never yank focus to search.
   const downloadHadFocusRef = useRef(false);
-  const downloadAwayRef = useRef(false);
+  // Per-flight away records keyed by workshop id: a single shared flag
+  // reset by every initiation erased another flight's recorded away.
+  const downloadAwayByIdRef = useRef(new Map<string, boolean>());
+  const downloadInFlightRef = useRef(new Set<string>());
+  const downloadCardElRef = useRef(new Map<string, Element | null>());
   useEffect(() => {
     const insideCard = (target: EventTarget | null) =>
       target instanceof Element && !!target.closest?.('.download-card');
     const clearIfOutside = (event: Event) => {
       if (!insideCard(event.target)) downloadHadFocusRef.current = false;
     };
+    const insideCardFor = (id: string, target: EventTarget | null): boolean => {
+      if (!(target instanceof Element)) return false;
+      const cardEl = downloadCardElRef.current.get(id);
+      if (cardEl) return cardEl.contains(target);
+      return insideCard(target);
+    };
     const awayIfOutside = (event: Event) => {
-      if (!insideCard(event.target)) downloadAwayRef.current = true;
+      for (const id of downloadInFlightRef.current) {
+        if (!insideCardFor(id, event.target)) downloadAwayByIdRef.current.set(id, true);
+      }
     };
     const onFocusIn = (event: Event) => {
       downloadHadFocusRef.current = insideCard(event.target);
@@ -144,6 +156,13 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
     document.addEventListener('pointerdown', awayIfOutside, true);
     document.addEventListener('wheel', clearIfOutside, true);
     document.addEventListener('wheel', awayIfOutside, true);
+    // Touch-scroll / page-scroll away, like wheel (the Library gained
+    // these in R19): ends had-focus recovery and cancels a flight's
+    // recovery when the move outside happens via touch or scrollbar.
+    document.addEventListener('touchmove', clearIfOutside, true);
+    document.addEventListener('touchmove', awayIfOutside, true);
+    document.addEventListener('scroll', clearIfOutside, true);
+    document.addEventListener('scroll', awayIfOutside, true);
     document.addEventListener('keydown', onScrollKey, true);
     document.addEventListener('focusin', onFocusIn, true);
     return () => {
@@ -151,14 +170,29 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
       document.removeEventListener('pointerdown', awayIfOutside, true);
       document.removeEventListener('wheel', clearIfOutside, true);
       document.removeEventListener('wheel', awayIfOutside, true);
+      document.removeEventListener('touchmove', clearIfOutside, true);
+      document.removeEventListener('touchmove', awayIfOutside, true);
+      document.removeEventListener('scroll', clearIfOutside, true);
+      document.removeEventListener('scroll', awayIfOutside, true);
       document.removeEventListener('keydown', onScrollKey, true);
       document.removeEventListener('focusin', onFocusIn, true);
     };
   }, []);
-  const recoverFocus = useCallback((hadFocusAtInitiation?: boolean) => {
+  const beginDownloadFlight = useCallback((workshopId: string) => {
+    const activeAtStart = document.activeElement;
+    downloadCardElRef.current.set(workshopId,
+      activeAtStart instanceof Element ? activeAtStart.closest('.download-card') : null);
+    downloadAwayByIdRef.current.delete(workshopId);
+    downloadInFlightRef.current.add(workshopId);
+  }, []);
+  const endDownloadFlight = useCallback((workshopId: string) => {
+    downloadInFlightRef.current.delete(workshopId);
+    downloadCardElRef.current.delete(workshopId);
+  }, []);
+  const recoverFocus = useCallback((hadFocusAtInitiation?: boolean, workshopId?: string) => {
     if (hadFocusAtInitiation !== undefined && !hadFocusAtInitiation) return;
     requestAnimationFrame(() => {
-      if (downloadAwayRef.current) return;
+      if (workshopId !== undefined && downloadAwayByIdRef.current.get(workshopId)) return;
       if (document.activeElement === document.body) {
         if (recoverRef.current) recoverRef.current();
         else document.querySelector<HTMLInputElement>('[aria-label="Search Workshop library"]')?.focus();
@@ -191,23 +225,25 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
   const cancel = (workshopId: string) => {
     if (isDownloadCancelling(workshopId)) return;
     const hadFocusAtInitiation = downloadHadFocusRef.current;
-    downloadAwayRef.current = false;
+    beginDownloadFlight(workshopId);
     markDownloadCancelling(workshopId);
     const clear = () => clearDownloadCancelling(workshopId);
     cancelWorkshopDownload(workshopId)
       .then((found) => {
-        if (found) return;
+        if (found) { endDownloadFlight(workshopId); return; }
         clear();
         toast.info('That download is not running yet. Try again in a moment.');
-        recoverFocus(hadFocusAtInitiation);
+        recoverFocus(hadFocusAtInitiation, workshopId);
+        endDownloadFlight(workshopId);
       })
-      .catch((e) => { clear(); toast.error(e, 'Could not cancel the download'); recoverFocus(hadFocusAtInitiation); });
+      .catch((e) => { clear(); toast.error(e, 'Could not cancel the download'); recoverFocus(hadFocusAtInitiation, workshopId); endDownloadFlight(workshopId); });
   };
   const dismiss = (workshopId: string) => {
     const hadFocusAtInitiation = downloadHadFocusRef.current;
-    downloadAwayRef.current = false;
+    beginDownloadFlight(workshopId);
     dismissDownload(workshopId);
-    recoverFocus(hadFocusAtInitiation);
+    recoverFocus(hadFocusAtInitiation, workshopId);
+    endDownloadFlight(workshopId);
   };
   if (active.length === 0) return null;
   return (
@@ -226,7 +262,7 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
                 <button type="button" className="button" disabled={retrying.has(d.workshopId)} aria-label={`Retry download: ${d.title}`} aria-busy={retrying.has(d.workshopId)} onClick={() => {
                   if (isDownloadRetrying(d.workshopId)) return;
                   const hadFocusAtInitiation = downloadHadFocusRef.current;
-                  downloadAwayRef.current = false;
+                  beginDownloadFlight(d.workshopId);
                   markDownloadRetrying(d.workshopId);
                   // Keep the failed card until the retry makes progress (or fails again):
                   // the store replaces it with the downloading state on the first progress event.
@@ -234,7 +270,8 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
                     .catch((e) => { if (!isCancelMessage(e)) toast.error(e, 'Download failed'); })
                     .finally(() => {
                       clearDownloadRetrying(d.workshopId);
-                      recoverFocus(hadFocusAtInitiation);
+                      recoverFocus(hadFocusAtInitiation, d.workshopId);
+                      endDownloadFlight(d.workshopId);
                     });
                 }}>{retrying.has(d.workshopId) ? 'Retrying…' : 'Retry'}</button>
                 <button type="button" className="button" disabled={retrying.has(d.workshopId)} aria-label={`Dismiss download: ${d.title}`} onClick={() => dismiss(d.workshopId)}>Dismiss</button>
@@ -242,7 +279,10 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
             </>
           ) : (
             <>
-              <div className="progress"><div style={{ width: `${Math.min(100, d.progressPercent)}%` }} /></div>
+              <div className="progress" role="progressbar" aria-label={`Downloading ${d.title}`}
+                aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.max(0, Math.min(100, Math.round(d.progressPercent)))}>
+                <div style={{ width: `${Math.min(100, d.progressPercent)}%` }} />
+              </div>
               <div className="download-actions">
                 <button type="button" className="button" disabled={cancelling.has(d.workshopId)} aria-label={`Cancel download: ${d.title}`} onClick={() => cancel(d.workshopId)}>{cancelling.has(d.workshopId) ? 'Cancelling…' : 'Cancel'}</button>
               </div>
@@ -310,11 +350,16 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
     };
     document.addEventListener('pointerdown', onAway, true);
     document.addEventListener('wheel', onAway, true);
+    // Touch-scroll / page-scroll away, like wheel (Library R19 parity).
+    document.addEventListener('touchmove', onAway, true);
+    document.addEventListener('scroll', onAway, true);
     document.addEventListener('keydown', onScrollKey, true);
     document.addEventListener('focusin', onAway, true);
     return () => {
       document.removeEventListener('pointerdown', onAway, true);
       document.removeEventListener('wheel', onAway, true);
+      document.removeEventListener('touchmove', onAway, true);
+      document.removeEventListener('scroll', onAway, true);
       document.removeEventListener('keydown', onScrollKey, true);
       document.removeEventListener('focusin', onAway, true);
     };

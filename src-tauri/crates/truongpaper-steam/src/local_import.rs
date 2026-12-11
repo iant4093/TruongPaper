@@ -325,19 +325,83 @@ fn install_lock() -> &'static parking_lot::Mutex<()> {
     LOCK.get_or_init(|| parking_lot::Mutex::new(()))
 }
 
+/// Unlinks a symlink itself (never its target): `remove_file` handles
+/// file links (and on Unix, links of either target type); on Windows a
+/// directory symlink/junction must go through `remove_dir`, which
+/// removes the reparse point itself rather than following it (the same
+/// fallback [`remove_dangling_link`] relies on). Only attempted when
+/// `symlink_metadata` confirms the entry IS a symlink — a real directory
+/// is never `remove_dir`'d here. Fails closed if both calls fail.
+fn unlink_link_no_follow(path: &Path) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+                && fs::remove_dir(path).is_ok()
+            {
+                Ok(())
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+/// Removes a regular-file entry (file, symlink of either target type,
+/// FIFO, …) without following it; a real directory is an error (callers
+/// that mean to delete a tree use [`remove_entry_tree`]).
+fn remove_file_no_follow(path: &Path) -> std::io::Result<()> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if meta.is_dir() && !meta.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::IsADirectory,
+            "path is a directory",
+        ));
+    }
+    if meta.file_type().is_symlink() {
+        unlink_link_no_follow(path)
+    } else {
+        fs::remove_file(path)
+    }
+}
+
+/// Removes whatever sits at `path` without following a final symlink:
+/// a real directory tree via `remove_dir_all`; anything else (regular
+/// file, symlink, FIFO, …) via unlink. A non-directory `.previous`
+/// aside (planted file/FIFO/link) must be unlinkable this way —
+/// `remove_dir_all` alone left it in place and every later
+/// `rename(dest, aside)` failed on the occupied path.
+fn remove_entry_tree(path: &Path) -> std::io::Result<()> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if meta.is_dir() && !meta.file_type().is_symlink() {
+        fs::remove_dir_all(path)
+    } else if meta.file_type().is_symlink() {
+        unlink_link_no_follow(path)
+    } else {
+        fs::remove_file(path)
+    }
+}
+
 /// Writes the crash marker without ever truncating through a symlink: any
-/// existing entry is first unlinked (`remove_file` on a symlink removes the
-/// link itself, never its target; on a directory it fails, failing the
-/// install closed before anything is moved), then the marker is created
-/// with `create_new` — a symlink planted in the unlink/create gap makes
-/// the create fail instead of truncating its target.
+/// existing entry is first unlinked WITHOUT following it (`remove_file`
+/// on a symlink removes the link itself, never its target; a directory
+/// symlink on Windows goes through `unlink_link_no_follow`'s
+/// `remove_dir` fallback, which removes the reparse point itself; a
+/// real directory fails, failing the install closed before anything is
+/// moved), then the marker is created with `create_new` — a symlink
+/// planted in the unlink/create gap makes the create fail instead of
+/// truncating its target.
 fn write_marker_no_follow(marker: &Path) -> Result<()> {
     use std::io::Write as _;
-    match fs::remove_file(marker) {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err.into()),
-    }
+    remove_file_no_follow(marker)?;
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -413,7 +477,10 @@ fn install(staging: &Path, local_root: &Path, folder: &str) -> Result<Discovered
         )?;
         marker_written = true;
         let aside = local_root.join(format!(".{folder}.previous"));
-        let _ = fs::remove_dir_all(&aside);
+        // Unlink a non-directory aside too (planted file/FIFO/link):
+        // `remove_dir_all` alone left it occupying the path and every
+        // `rename(dest, aside)` below failed permanently.
+        let _ = remove_entry_tree(&aside);
         if let Err(err) = fs::rename(&dest, &aside) {
             // The destination was never moved aside, so the crash marker
             // must not survive: recovery would otherwise resurrect the stale
@@ -474,7 +541,7 @@ fn install(staging: &Path, local_root: &Path, folder: &str) -> Result<Discovered
                 // A failed cleanup leaves a hidden `.previous` folder
                 // that the next scan retries (discarding it, since the
                 // validated destination is present).
-                if let Err(err) = fs::remove_dir_all(&aside) {
+                if let Err(err) = remove_entry_tree(&aside) {
                     tracing::warn!(
                         "import installed but removing the previous copy {} failed: {err}",
                         aside.display()
@@ -490,7 +557,7 @@ fn install(staging: &Path, local_root: &Path, folder: &str) -> Result<Discovered
             // restore failure the marker + `.previous` stay so the next
             // `scan_local_root` retries the restore.
             let restored = match &previous {
-                Some(aside) => match fs::remove_dir_all(&dest) {
+                Some(aside) => match remove_entry_tree(&dest) {
                     Ok(()) => match fs::rename(aside, &dest) {
                         Ok(()) => true,
                         Err(restore_err) => {
@@ -509,7 +576,7 @@ fn install(staging: &Path, local_root: &Path, folder: &str) -> Result<Discovered
                         false
                     }
                 },
-                None => match fs::remove_dir_all(&dest) {
+                None => match remove_entry_tree(&dest) {
                     Ok(()) => true,
                     Err(remove_err) => {
                         tracing::warn!(
@@ -773,8 +840,13 @@ fn newest_mtime_within(
         // Returns false when the walk must abort as "not provably stale".
         // Depth cap (the import walk's own limit): a pathologically deep tree
         // must not overflow the stack via unbounded recursion; past the cap the
-        // measurement is incomplete and the folder is kept.
-        if depth > MAX_DEPTH {
+        // measurement is incomplete and the folder is kept. The cap is offset
+        // by the two staging prefix levels (`.import-*/item`) above the copied
+        // source root: a legitimately staged tree from a source nested the
+        // full `MAX_DEPTH` reaches sweep depth `MAX_DEPTH + 2`, and without
+        // the offset a crashed import of a max-depth source would never be
+        // provably stale (and never swept).
+        if depth > MAX_DEPTH + 2 {
             return false;
         }
         *seen += 1;
@@ -876,7 +948,11 @@ pub fn scan_local_root(local_root: &Path) -> Vec<DiscoveredWorkshopWallpaper> {
     // written before the destination was moved aside) is present: an install that
     // crashed mid-swap gets the old copy back. With no marker, a missing destination
     // means the user deleted it on purpose and the aside folder is discarded — never
-    // resurrected. A present destination always wins: finish removing the aside folder.
+    // resurrected. A present, VALID destination always wins: finish removing the
+    // aside folder. A present but broken destination (finish revalidation
+    // fails) never deletes the aside copy: with a marker it removes the broken
+    // dest and restores the aside copy, retaining aside+marker for the next
+    // scan on any failure; without a marker it leaves the aside copy in place.
     //
     // The whole recovery pass runs under the same lock `install` holds
     // across its swap: without it, this pass could restore the aside copy
@@ -904,14 +980,58 @@ pub fn scan_local_root(local_root: &Path) -> Vec<DiscoveredWorkshopWallpaper> {
                 // the link itself first so the restore below can proceed
                 // onto the freed path (consistent with `install`).
                 remove_dangling_link(&dest);
-                if dest.exists() {
-                    if let Err(err) = fs::remove_dir_all(&aside) {
+                // Marker presence by `symlink_metadata` (a dangling marker
+                // link still counts as our crash evidence, not as absent).
+                let marker_present = fs::symlink_metadata(&marker).is_ok();
+                if dest.exists() && finish(&dest, folder).is_ok() {
+                    // Present AND VALID: the new copy won; the aside copy
+                    // is superseded and removed. (Validity is checked
+                    // first: deleting the aside copy over a BROKEN dest —
+                    // e.g. an install whose `finish` failed and whose
+                    // broken-copy removal also failed — would destroy the
+                    // only surviving good copy and clear its marker.)
+                    if let Err(err) = remove_entry_tree(&aside) {
                         tracing::warn!(
                             "could not remove stranded previous import {}: {err}",
                             aside.display()
                         );
                     }
-                } else if marker.exists() {
+                } else if dest.exists() && marker_present {
+                    // Present but BROKEN dest with crash evidence: remove
+                    // the broken copy and restore the aside copy. Any
+                    // failure keeps the aside copy AND the marker so the
+                    // next scan retries the restore instead of discarding
+                    // the only surviving copy.
+                    match remove_entry_tree(&dest) {
+                        Ok(()) => {
+                            if let Err(err) = fs::rename(&aside, &dest) {
+                                tracing::warn!(
+                                    "could not restore stranded previous import {}: {err}",
+                                    aside.display()
+                                );
+                                keep_marker = true;
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                "could not remove broken destination {} to restore {}: {err}",
+                                dest.display(),
+                                aside.display()
+                            );
+                            keep_marker = true;
+                        }
+                    }
+                } else if dest.exists() {
+                    // Present but broken dest and NO crash marker: the
+                    // aside copy is retained (never deleted over a broken
+                    // dest) until the dest is fixed or removed by hand;
+                    // a later scan with a valid dest discards it then.
+                    tracing::warn!(
+                        "keeping stranded previous import {} because destination {} is not a valid import",
+                        aside.display(),
+                        dest.display()
+                    );
+                } else if marker_present {
                     if let Err(err) = fs::rename(&aside, &dest) {
                         // Restore failed: keep the `.installing` marker (and the aside copy)
                         // so the next scan retries the restore instead of discarding the
@@ -922,35 +1042,40 @@ pub fn scan_local_root(local_root: &Path) -> Vec<DiscoveredWorkshopWallpaper> {
                         );
                         keep_marker = true;
                     }
-                } else if let Err(err) = fs::remove_dir_all(&aside) {
+                } else if let Err(err) = remove_entry_tree(&aside) {
                     tracing::warn!(
                         "could not discard unmarked previous import {}: {err}",
                         aside.display()
                     );
                 }
                 if !keep_marker {
-                    let _ = fs::remove_file(&marker);
+                    let _ = remove_file_no_follow(&marker);
                 }
             }
             // Clear orphaned markers whose install finished without leaving a `.previous`.
             // A marker is also orphaned when neither dest nor `.previous`
             // exists (e.g. dest was user-deleted after a failed swap left no
             // aside copy): clearing it here stops the recovery above from
-            // resurrecting a stale aside copy on a later scan. Dest presence
-            // is judged by `symlink_metadata` so a dangling link at dest
-            // still counts as present.
+            // resurrecting a stale aside copy on a later scan. A DANGLING
+            // symlink at dest counts as ABSENT for recovery (it is not a
+            // usable destination — it may be the leftover of a failed
+            // restore that deliberately kept the marker): clearing the
+            // marker over it while an aside copy survives would make the
+            // next scan discard that only good copy as unmarked.
             for entry in fs::read_dir(local_root).into_iter().flatten().flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 if let Some(folder) = name
                     .strip_prefix('.')
                     .and_then(|n| n.strip_suffix(".installing"))
                 {
-                    let dest_present = fs::symlink_metadata(local_root.join(folder)).is_ok();
+                    let dest_path = local_root.join(folder);
+                    let dest_present = fs::symlink_metadata(&dest_path)
+                        .is_ok_and(|m| !(m.file_type().is_symlink() && !dest_path.exists()));
                     let aside_present =
                         fs::symlink_metadata(local_root.join(format!(".{folder}.previous")))
                             .is_ok();
                     if dest_present || !aside_present {
-                        let _ = fs::remove_file(entry.path());
+                        let _ = remove_file_no_follow(&entry.path());
                     }
                 }
             }
@@ -1325,6 +1450,200 @@ mod tests {
         assert!(status.success());
         assert!(import_local(&src, &root).is_err());
         assert!(scan_local_root(&root).is_empty());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scan_with_broken_dest_never_deletes_the_aside_copy() {
+        // Broken dest + marker + valid aside: the broken dest is removed
+        // and the aside copy restored (not deleted over the broken dest).
+        let base = tmp("brokendest");
+        let root = base.join("local");
+        fs::create_dir_all(root.join("item-z")).unwrap();
+        fs::write(root.join("item-z/project.json"), "not json").unwrap();
+        let aside = root.join(".item-z.previous");
+        fs::create_dir_all(&aside).unwrap();
+        fs::write(
+            aside.join("project.json"),
+            r#"{"title":"Old","type":"scene"}"#,
+        )
+        .unwrap();
+        fs::write(root.join(".item-z.installing"), b"installing").unwrap();
+        let found = scan_local_root(&root);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].title, "Old");
+        assert!(!aside.exists(), "aside restored onto dest");
+        assert!(!root.join(".item-z.installing").exists());
+        let _ = fs::remove_dir_all(&base);
+
+        // Broken dest + UNMARKED aside: the aside copy is retained (not
+        // discarded over a broken dest), and the broken dest is left alone.
+        let base = tmp("brokendestunmarked");
+        let root = base.join("local");
+        fs::create_dir_all(root.join("item-z")).unwrap();
+        fs::write(root.join("item-z/project.json"), "not json").unwrap();
+        let aside = root.join(".item-z.previous");
+        fs::create_dir_all(&aside).unwrap();
+        fs::write(
+            aside.join("project.json"),
+            r#"{"title":"Old","type":"scene"}"#,
+        )
+        .unwrap();
+        assert!(scan_local_root(&root).is_empty());
+        assert!(aside.exists(), "unmarked aside retained over broken dest");
+        assert!(root.join("item-z/project.json").exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_with_broken_dest_retains_aside_and_marker_when_removal_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = tmp("brokendestlocked");
+        let root = base.join("local");
+        fs::create_dir_all(root.join("item-z")).unwrap();
+        fs::write(root.join("item-z/project.json"), "not json").unwrap();
+        let aside = root.join(".item-z.previous");
+        fs::create_dir_all(&aside).unwrap();
+        fs::write(
+            aside.join("project.json"),
+            r#"{"title":"Old","type":"scene"}"#,
+        )
+        .unwrap();
+        let marker = root.join(".item-z.installing");
+        fs::write(&marker, b"installing").unwrap();
+        // Read-only library root: removing the broken dest (and any
+        // rename) fails; aside+marker must survive for the next scan.
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o555)).unwrap();
+        let found = scan_local_root(&root);
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(found.is_empty());
+        assert!(aside.exists(), "aside retained when dest removal fails");
+        assert!(marker.exists(), "marker retained for retry");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn orphan_marker_pass_keeps_marker_over_dangling_dest_with_aside() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = tmp("danglingmarker");
+        let root = base.join("local");
+        fs::create_dir_all(&root).unwrap();
+        let aside = root.join(".item-z.previous");
+        fs::create_dir_all(&aside).unwrap();
+        fs::write(
+            aside.join("project.json"),
+            r#"{"title":"Old","type":"scene"}"#,
+        )
+        .unwrap();
+        let marker = root.join(".item-z.installing");
+        fs::write(&marker, b"installing").unwrap();
+        std::os::unix::fs::symlink(base.join("gone"), root.join("item-z")).unwrap();
+        // Read-only root: the dangling link cannot be unlinked and the
+        // restore rename cannot land, so recovery keeps the marker; the
+        // orphan pass must not then clear it over the dangling dest
+        // (which would make the next scan discard the aside copy).
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o555)).unwrap();
+        let found = scan_local_root(&root);
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(found.is_empty());
+        assert!(aside.exists(), "aside retained");
+        assert!(marker.exists(), "marker retained over dangling dest");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn reimport_with_planted_file_aside_unlinks_it() {
+        // A regular file at the `.previous` path must be unlinked before
+        // the rename (remove_dir_all alone left it occupying the path,
+        // failing every replacement import forever).
+        let base = tmp("fileaside");
+        let src = base.join("Scene");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(
+            src.join("project.json"),
+            r#"{"title":"One","type":"scene"}"#,
+        )
+        .unwrap();
+        let root = base.join("local");
+        let first = import_local(&src, &root).unwrap();
+        let folder = Path::new(&first.install_dir)
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let aside = root.join(format!(".{folder}.previous"));
+        fs::write(&aside, b"planted").unwrap();
+        let second = import_local(&src, &root).unwrap();
+        assert_eq!(first.wallpaper_id, second.wallpaper_id);
+        assert!(!aside.exists(), "planted file aside replaced and cleaned");
+        assert_eq!(scan_local_root(&root).len(), 1);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn planted_marker_dir_symlink_unlinks_link_not_target() {
+        let base = tmp("markerdirlink");
+        let src = base.join("Scene");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(
+            src.join("project.json"),
+            r#"{"title":"One","type":"scene"}"#,
+        )
+        .unwrap();
+        let root = base.join("local");
+        let first = import_local(&src, &root).unwrap();
+        let folder = Path::new(&first.install_dir)
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let victim_dir = base.join("victim-dir");
+        fs::create_dir_all(&victim_dir).unwrap();
+        fs::write(victim_dir.join("keep.txt"), b"keep").unwrap();
+        let marker = root.join(format!(".{folder}.installing"));
+        std::os::unix::fs::symlink(&victim_dir, &marker).unwrap();
+        let second = import_local(&src, &root).unwrap();
+        assert_eq!(first.wallpaper_id, second.wallpaper_id);
+        assert_eq!(
+            fs::read(victim_dir.join("keep.txt")).unwrap(),
+            b"keep",
+            "marker unlink must remove the link, never its target"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sweep_depth_cap_accounts_for_staging_prefix_levels() {
+        // `.import-*/item` adds two levels above the copied source root:
+        // a source nested the full MAX_DEPTH (32) reaches sweep depth 33
+        // and must still be provably stale (sweepable), while a deeper
+        // (non-import) tree stays unprovable.
+        let base = tmp("sweepdepth");
+        let staging = base.join(".import-x");
+        let mut deep = staging.join("item");
+        for _ in 0..32 {
+            deep = deep.join("d");
+        }
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("leaf.bin"), [1u8; 4]).unwrap();
+        let future = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        assert!(
+            newest_mtime_within(&staging, future).is_some(),
+            "max-depth staged tree must be measurable"
+        );
+        let mut too_deep = staging.join("item");
+        for _ in 0..40 {
+            too_deep = too_deep.join("d");
+        }
+        fs::create_dir_all(&too_deep).unwrap();
+        assert_eq!(
+            newest_mtime_within(&staging, future),
+            None,
+            "beyond-cap tree stays unprovable"
+        );
         let _ = fs::remove_dir_all(&base);
     }
 

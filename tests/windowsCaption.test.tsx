@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 // tests/windowsCaption.test.tsx — Windows-style minimize / maximize / close buttons (issue #7).
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 
 type ResizeHandler = () => void | Promise<void>;
@@ -25,7 +25,32 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: (...args: unknown[]) => invokeM
 
 import { WindowControls, WindowsCaptionButtons, isWindowsPlatform } from '../src/components/WindowControls';
 
-afterEach(() => { cleanup(); vi.clearAllMocks(); win.max = false; resizeHandler = null; });
+/** Restore every win/invoke mock to its DEFAULT implementation (round-20
+ *  #96): vi.clearAllMocks alone keeps implementations installed by earlier
+ *  tests (mockResolvedValue/mockImplementation), so a later test's
+ *  "invoke unset" or default-toggle assumption silently breaks. mockReset
+ *  drops impls + queues + calls; the defaults are then re-installed. */
+const restoreMockDefaults = () => {
+  win.minimize.mockReset();
+  win.minimize.mockImplementation(async () => {});
+  win.toggleMaximize.mockReset();
+  win.toggleMaximize.mockImplementation(async () => { win.max = !win.max; });
+  win.isMaximized.mockReset();
+  win.isMaximized.mockImplementation(async () => win.max);
+  win.hide.mockReset();
+  win.hide.mockImplementation(async () => {});
+  win.close.mockReset();
+  win.close.mockImplementation(async () => {});
+  resizeUnlisten.mockReset();
+  win.onResized.mockReset();
+  win.onResized.mockImplementation(async (cb: ResizeHandler) => { resizeHandler = cb; return resizeUnlisten; });
+  invokeMock.mockReset();
+  win.max = false;
+  resizeHandler = null;
+};
+
+beforeEach(restoreMockDefaults);
+afterEach(() => { cleanup(); restoreMockDefaults(); });
 
 describe('WindowsCaptionButtons', () => {
   it('shows minimize, maximize and close in Windows order', async () => {
@@ -99,6 +124,33 @@ describe('WindowsCaptionButtons', () => {
     await act(async () => {});
     expect(win.toggleMaximize).toHaveBeenCalledTimes(2);
     expect(win.max).toBe(true); // the (default mock) toggle did flip it
+    expect(win.isMaximized).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('button', { name: 'Maximize window' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Restore window' })).toBeNull();
+
+    // Traffic-light TWINS (round-20 #96): WindowControls carries its own
+    // copy of the toggle handler — the same two rejection legs must hold
+    // there (toggle reject skips the re-query; re-query reject keeps the
+    // previous label), not just on the Windows caption variant above.
+    cleanup();
+    win.max = false;
+    await act(async () => { render(<WindowControls />); });
+    expect(screen.getByRole('button', { name: 'Maximize window' })).toBeTruthy();
+    win.isMaximized.mockClear();
+    win.toggleMaximize.mockClear();
+    win.toggleMaximize.mockRejectedValueOnce(new Error('toggle down'));
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Maximize window' })); });
+    await act(async () => {});
+    expect(win.toggleMaximize).toHaveBeenCalledTimes(1);
+    expect(win.isMaximized).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: 'Maximize window' })).toBeTruthy();
+    // Re-query rejects on the traffic light: previous label stands.
+    win.isMaximized.mockClear();
+    win.isMaximized.mockRejectedValueOnce(new Error('query down'));
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Maximize window' })); });
+    await act(async () => {});
+    expect(win.toggleMaximize).toHaveBeenCalledTimes(2);
+    expect(win.max).toBe(true);
     expect(win.isMaximized).toHaveBeenCalledTimes(1);
     expect(screen.getByRole('button', { name: 'Maximize window' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Restore window' })).toBeNull();
@@ -293,6 +345,29 @@ describe('WindowsCaptionButtons', () => {
     expect(win.hide).not.toHaveBeenCalled();
   });
 
+  it('Hide label → FAILING focus re-query flips back to Close fail-closed (and the click then quits, never hides)', async () => {
+    // Mount succeeds: label promises Hide. A focus re-query that REJECTS
+    // (not resolves false) must flip the label fail-closed to Close — the
+    // catch path sets reopenable false. The resolves-false focus leg is
+    // pinned inside the backoff test; this is the rejection twin starting
+    // from the Hide state specifically.
+    invokeMock.mockResolvedValue(true);
+    await act(async () => { render(<WindowsCaptionButtons />); });
+    expect(await screen.findByRole('button', { name: 'Hide window' })).toBeTruthy();
+    invokeMock.mockClear();
+    invokeMock.mockRejectedValue(new Error('ipc down'));
+    await act(async () => { window.dispatchEvent(new Event('focus')); });
+    await act(async () => {});
+    expect(invokeMock).toHaveBeenCalledWith('tray_is_reopenable');
+    expect(screen.getByRole('button', { name: 'Close window' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Hide window' })).toBeNull();
+    // Fail-closed ACTION too: clicking now re-queries (still rejecting →
+    // false) and quits for real instead of hiding on the stale promise.
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Close window' })); });
+    expect(win.close).toHaveBeenCalledTimes(1);
+    expect(win.hide).not.toHaveBeenCalled();
+  });
+
   it('retries a failing reopenable query with bounded backoff, and re-queries on focus (cancelling the pending retry)', async () => {
     vi.useFakeTimers();
     try {
@@ -360,15 +435,15 @@ describe('WindowsCaptionButtons', () => {
       await act(async () => { await vi.advanceTimersByTimeAsync(1); });
       expect(invokeMock.mock.calls.length).toBe(2);
       expect(screen.getByRole('button', { name: 'Hide window' })).toBeTruthy();
-      // Click path: a synchronous throw from invoke inside closeStudio
-      // rejects before .catch can attach, so neither hide nor close runs
-      // (the run() wrapper swallows the rejection — no crash, no action).
+      // Click path: closeStudio now uses the same async wrapper as the
+      // mount query, so a synchronous throw from invoke fails closed to
+      // close() exactly like an async rejection (round-20 #96 fix).
       invokeMock.mockClear();
       invokeMock.mockImplementationOnce(() => { throw new Error('sync ipc throw at click'); });
       await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Hide window' })); });
       expect(invokeMock.mock.calls).toEqual([['tray_is_reopenable']]);
       expect(win.hide).not.toHaveBeenCalled();
-      expect(win.close).not.toHaveBeenCalled();
+      expect(win.close).toHaveBeenCalledTimes(1);
     } finally {
       invokeMock.mockReset();
       vi.useRealTimers();
@@ -639,11 +714,16 @@ describe('WindowsCaptionButtons', () => {
         expect(isWindowsPlatform(), platform).toBe(false);
         cleanup();
         invokeMock.mockReset();
+        // Per-iteration counts (round-20 #96): clear hide/close so each
+        // platform iteration asserts its OWN single hide, never a cumulative
+        // total coupled to iteration order.
+        win.hide.mockClear();
+        win.close.mockClear();
         invokeMock.mockResolvedValue(true);
         await act(async () => { render(<WindowControls />); });
         await act(async () => { fireEvent.click(await screen.findByRole('button', { name: 'Hide window' })); });
         expect(invokeMock, platform).toHaveBeenCalledWith('tray_is_reopenable');
-        expect(win.hide, platform).toHaveBeenCalledTimes(platform === 'MacIntel' ? 1 : 2);
+        expect(win.hide, platform).toHaveBeenCalledTimes(1);
         expect(win.close, platform).not.toHaveBeenCalled();
       }
       // And non-reopenable on the variant quits for real, like Windows.

@@ -65,7 +65,7 @@ import { closeSync, existsSync, fstatSync, mkdtempSync, openSync, readFileSync, 
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { hostTargetTriple, pinForTarget, sha256Bytes } from './depotdownloader-pins.mjs';
+import { archForTargetTriple, assertSidecarExecutableOnHost, hostTargetTriple, pinForTarget, sha256Bytes } from './depotdownloader-pins.mjs';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const isMac = process.platform === 'darwin';
@@ -82,6 +82,28 @@ const packagedReleaseDir = process.env.TRUONGPAPER_PACKAGED_RELEASE_DIR
   : envTriple
     ? join(root, 'src-tauri', 'target', envTriple, 'release')
     : join(root, 'src-tauri', 'target', 'release');
+
+// Cross-arch fail-fast BEFORE any bundle/digest/spawn work (round-20 #4):
+// an arm64 sidecar on an x86_64 host can never start, so checking only at
+// the mandatory spawn (step 3 below) wastes a full build and then reports
+// a misleading exec failure. The sidecar arch is taken from every source
+// that names it — the configured target triple above AND a triple segment
+// in the packaged path (release.mjs passes target/<triple>/release for
+// cross builds) — and compared against this host. Host arch prefers any
+// arm64 indication (rustc host triple or process.arch) so a Rosetta-hosted
+// x64 Node on an arm64 machine is not falsely rejected: the kernel CPU,
+// which execs the sidecar, is arm64 there.
+{
+  const pathTriple = packagedReleaseDir.split(/[\\/]/).find((seg) => archForTargetTriple(seg) !== null && seg.includes('-')) ?? null;
+  const hostCandidates = [hostTargetTriple(), hostTargetTriple(process.platform, process.arch)].filter(Boolean);
+  const effectiveHostTriple = hostCandidates.find((h) => archForTargetTriple(h) === 'arm64')
+    ?? hostTargetTriple(process.platform, process.arch)
+    ?? hostTargetTriple();
+  assertSidecarExecutableOnHost(pathTriple ?? target, effectiveHostTriple);
+  if (pathTriple && pathTriple !== target) {
+    assertSidecarExecutableOnHost(target, effectiveHostTriple);
+  }
+}
 const binary = isMac
   ? join(packagedReleaseDir, 'bundle', 'macos', 'TruongPaper.app', 'Contents', 'MacOS', 'DepotDownloader')
   : join(packagedReleaseDir, 'DepotDownloader.exe');

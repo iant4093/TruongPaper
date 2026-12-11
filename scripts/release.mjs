@@ -17,7 +17,7 @@ import { copyFileSync, existsSync, readFileSync, readdirSync, renameSync, statSy
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { hostTargetTriple } from './depotdownloader-pins.mjs';
+import { archForTargetTriple, assertSidecarExecutableOnHost, hostTargetTriple } from './depotdownloader-pins.mjs';
 
 /** @param {string} message @returns {never} */
 function fail(message) {
@@ -1102,7 +1102,7 @@ function resolveVersionValue(rawVersion) {
   return fromFile;
 }
 const version = resolveVersionValue(effectiveConf.version) ?? cargoPackageVersion();
-if (!/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(String(version))) {
+if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(String(version))) {
   fail(`Invalid version "${version}": expected <major>.<minor>.<patch> (optional -prerelease/+build).`);
 }
 const effectiveUpdater = /** @type {{ endpoints?: unknown } | undefined} */ (
@@ -1156,6 +1156,25 @@ if (!targetTriple || !Object.hasOwn(PLATFORM_BY_TARGET, targetTriple)) {
 }
 const platformKey = PLATFORM_BY_TARGET[targetTriple];
 const isWindowsTarget = targetTriple.includes('windows');
+
+// Cross-arch fail-fast BEFORE bundling/building (round-20 #4): an arm64
+// target on an x86_64 host (or any target for a different OS) can never
+// pass verify-depotdownloader.mjs's mandatory startup spawn. Prefer any
+// arm64 host indication (rustc triple or process.arch) so a Rosetta-hosted
+// x64 Node on arm64 hardware is not falsely rejected; the x86_64-on-arm64
+// direction stays allowed here (Rosetta/emulation may run it) and the
+// verifier's same-arch spawn remains mandatory either way.
+{
+  const hostCandidates = [hostTargetTriple(), hostTargetTriple(process.platform, process.arch)].filter(Boolean);
+  const effectiveHostTriple = hostCandidates.find((h) => archForTargetTriple(h) === 'arm64')
+    ?? hostTargetTriple(process.platform, process.arch)
+    ?? hostTargetTriple();
+  try {
+    assertSidecarExecutableOnHost(targetTriple, effectiveHostTriple);
+  } catch (err) {
+    fail(err instanceof Error ? err.message : String(err));
+  }
+}
 
 // 1. Bundle DepotDownloader sidecar (pinned digests; exits nonzero on mismatch).
 //    Propagate the validated target triple so a --target build bundles (and
@@ -1362,7 +1381,7 @@ if (!archives.length) {
 // than poisoning the pick (the freshness/version gates below then
 // re-verify the winner as a belt-and-braces check).
 const preferredDirSuffix = isWindowsTarget ? 'nsis' : 'macos';
-const archiveFileVersion = (/** @type {string} */ file) => basename(file).match(/(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)/)?.[1];
+const archiveFileVersion = (/** @type {string} */ file) => basename(file).match(/(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)/)?.[1];
 const pickCandidates = archives
   // An orphan .sig whose archive was deleted must not abort the release:
   // filter it out before statSync, so a fresh valid archive can still win.
@@ -1392,7 +1411,7 @@ if (!pick.sig.trim()) {
 // have been produced by this run (macOS archives are unversioned by name,
 // e.g. TruongPaper.app.tar.gz, so the version check alone cannot catch a
 // leftover from an earlier build).
-const fileVersion = basename(pick.file).match(/(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)/)?.[1];
+const fileVersion = basename(pick.file).match(/(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)/)?.[1];
 if (fileVersion && fileVersion !== String(version)) {
   fail(`Signed archive ${pick.file} is for version ${fileVersion}, not ${version}; refusing to publish a stale artifact.`);
 }

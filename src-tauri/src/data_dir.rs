@@ -1132,7 +1132,29 @@ pub fn rewrite_moved_paths(
                 }
                 rows
             };
-            for (key, value_json) in keys {
+            // Rows deleted by an earlier merge in this loop (fold-variant
+            // duplicates merged into the canonical key) must not be
+            // reprocessed from this snapshot: their own-case key would be
+            // reinserted and its merge would delete the canonical row the
+            // earlier iteration just wrote, stranding the marker.
+            let mut consumed_keys: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            for (key, snapshot_value) in keys {
+                if consumed_keys.contains(&key) {
+                    continue;
+                }
+                // Recheck existence (and take the live value): the row may
+                // have been merged away by an earlier iteration.
+                let value_json: String = match tx.query_row(
+                    "SELECT value_json FROM settings WHERE key = ?1",
+                    params![key],
+                    |r| r.get(0),
+                ) {
+                    Ok(value) => value,
+                    Err(rusqlite::Error::QueryReturnedNoRows) => continue,
+                    Err(err) => return Err(err),
+                };
+                let _ = snapshot_value;
                 let Some((_, suffix)) = marker_key_suffix(&key, marker) else {
                     continue;
                 };
@@ -1214,8 +1236,12 @@ pub fn rewrite_moved_paths(
                     if *existing_key != new_key {
                         tx.execute("DELETE FROM settings WHERE key = ?1", params![existing_key])?;
                     }
+                    // Merged away (deleted here, or overwritten in place at
+                    // the canonical key): never reprocess from the snapshot.
+                    consumed_keys.insert(existing_key.clone());
                 }
                 tx.execute("DELETE FROM settings WHERE key = ?1", params![key])?;
+                consumed_keys.insert(key.clone());
                 changed += 1;
             }
         }
@@ -1724,6 +1750,57 @@ mod tests {
             )
             .unwrap();
         assert_eq!(remaining, 1, "all spellings merge into the canonical key");
+    }
+
+    #[test]
+    fn fold_variant_marker_duplicate_is_not_reprocessed_after_merge() {
+        let conn = crate::state::test_db();
+        let old = r"C:\Users\me\AppData\Roaming\app";
+        let new = r"C:\Users\me\AppData\Local\app";
+        // Two fold-variant spellings of the same dir (differing only in the
+        // root-prefix case, which `path_with_new_prefix` canonicalizes to
+        // the new root), no canonical row yet. Processing the first merges
+        // (and deletes) the second; reprocessing the second from the
+        // snapshot would re-merge and delete the canonical row.
+        let old_upper = old.to_uppercase();
+        for (key, value) in [
+            (
+                format!(r"completed_delete_gen:{old}\wallpapers\w"),
+                "3".to_string(),
+            ),
+            (
+                format!(r"completed_delete_gen:{old_upper}\wallpapers\w"),
+                "7".to_string(),
+            ),
+        ] {
+            conn.execute(
+                "INSERT INTO settings (key, value_json) VALUES (?1, ?2)",
+                params![key, value],
+            )
+            .unwrap();
+        }
+        rewrite_moved_paths(&conn, Path::new(old), Path::new(new)).unwrap();
+        let canonical_key = format!(r"completed_delete_gen:{new}\wallpapers\w");
+        let merged = conn.query_row(
+            "SELECT value_json FROM settings WHERE key = ?1",
+            [&canonical_key],
+            |r| r.get::<_, String>(0),
+        );
+        assert_eq!(
+            merged
+                .ok()
+                .and_then(|v| serde_json::from_str::<u64>(&v).ok()),
+            Some(7),
+            "exact-key readers must find the merged canonical generation"
+        );
+        let remaining: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM settings WHERE key LIKE '%completed_delete_gen%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 1, "only the canonical spelling remains");
     }
 
     #[cfg(unix)]

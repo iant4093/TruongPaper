@@ -177,16 +177,53 @@ export const App: React.FC = () => {
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [loadAttempt, setLoadAttempt] = useState(0);
+  // Retry focus recovery: activating Retry clears loadError at attempt
+  // START (effect below), unmounting the focused button and dropping
+  // focus to <body> for the whole flight. Park focus on the view heading
+  // at attempt start (mirroring the other heading parks); on settle,
+  // refocus the heading (success) or the replacement Retry (failure) —
+  // only when focus is still on <body> or the heading we parked on.
+  const loadRetryBtnRef = useRef<HTMLButtonElement>(null);
+  const loadRetryHadFocusRef = useRef(false);
+  const loadParkedHeadingRef = useRef<HTMLElement | null>(null);
+  const viewContentRef = useRef<HTMLDivElement>(null);
+  const focusViewHeadingEarly = useCallback((): HTMLElement | null => {
+    const target = viewContentRef.current?.querySelector<HTMLElement>('h2[tabindex="-1"], [tabindex="-1"]') ?? null;
+    target?.focus();
+    return target;
+  }, []);
+  const loadFocusStranded = (): boolean => {
+    const active = document.activeElement;
+    return active === document.body || (!!loadParkedHeadingRef.current && active === loadParkedHeadingRef.current);
+  };
+  // Failure settle: the replacement Retry button mounts with the new
+  // loadError — land focus on it when the parked focus is still stranded.
+  useEffect(() => {
+    if (!loadError || !loadRetryHadFocusRef.current) return;
+    if (!loadFocusStranded()) { loadRetryHadFocusRef.current = false; loadParkedHeadingRef.current = null; return; }
+    if (loadRetryBtnRef.current) {
+      loadRetryBtnRef.current.focus();
+      loadRetryHadFocusRef.current = false;
+      loadParkedHeadingRef.current = null;
+    }
+  }, [loadError]);
 
   useEffect(() => {
     let cancelled = false;
     let cleanup: (() => void) | undefined;
     setLoadError(null);
     initAppListeners()
-      .then((fn) => { if (cancelled) fn(); else cleanup = fn; })
+      .then((fn) => {
+        if (cancelled) { fn(); return; }
+        cleanup = fn;
+        // Success settle: Retry replacement does not exist — refocus heading.
+        if (loadRetryHadFocusRef.current && loadFocusStranded()) focusViewHeadingEarly();
+        loadRetryHadFocusRef.current = false;
+        loadParkedHeadingRef.current = null;
+      })
       .catch((err) => { if (!cancelled) setLoadError(errorMessage(err)); });
     return () => { cancelled = true; cleanup?.(); };
-  }, [initAppListeners, loadAttempt]);
+  }, [initAppListeners, loadAttempt, focusViewHeadingEarly]);
 
   // Warm the other views once the first screen is up, so switching tabs is instant.
   useEffect(() => {
@@ -204,7 +241,6 @@ export const App: React.FC = () => {
   // The control that opened the drawer gets focus back when it closes.
   const openerRef = useRef<HTMLElement | null>(null);
   const closeButtonRef = useRef<HTMLButtonElement>(null);
-  const viewContentRef = useRef<HTMLDivElement>(null);
   const inspectorSlotRef = useRef<HTMLDivElement>(null);
   // Shared opener-restore for closeDetails and the drawer-hide effect: only a
   // connected, enabled, visible opener counts, and the focus must VERIFY as
@@ -474,7 +510,14 @@ export const App: React.FC = () => {
             {loadError && (
               <div role="alert" className="error-banner error-banner-dismissible">
                 <span>{loadError}</span>
-                <button type="button" className="button" onClick={() => setLoadAttempt((n) => n + 1)}>Retry</button>
+                <button type="button" ref={loadRetryBtnRef} className="button" onClick={() => {
+                  // Park focus on the view heading BEFORE the attempt-start
+                  // error clear unmounts this focused button.
+                  const hadFocus = document.activeElement === loadRetryBtnRef.current || document.activeElement === document.body;
+                  loadRetryHadFocusRef.current = hadFocus;
+                  loadParkedHeadingRef.current = hadFocus ? focusViewHeadingEarly() : null;
+                  setLoadAttempt((n) => n + 1);
+                }}>Retry</button>
               </div>
             )}
             <div key={activeTab} ref={viewContentRef} className={`view-content${activeTab === 'settings' ? ' settings-enter' : ''}`}>

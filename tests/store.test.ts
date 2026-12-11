@@ -218,6 +218,33 @@ describe('store → invoke() contract', () => {
     expect(useAppStore.getState().monitors[0].activeSource).toEqual({ kind: 'workshop', wallpaperId: appId });
   });
 
+  it('trust occupant is EVICTED when a landing removes its monitor (empty queue: the dead prompt must not persist)', async () => {
+    const appId = 'workshop:trust-gone-monitor-92h';
+    const goneMonitor = 'M-gone-92h';
+    useAppStore.setState({
+      monitors: [{ monitorId: goneMonitor, userPaused: false, activeSource: { kind: 'photo_api' } } as never],
+      wallpapers: [{ wallpaperId: appId, title: 'Gone Monitor App', type: 'application', userProperties: {}, adjustments: {} } as never],
+    });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'application_is_trusted') return false;
+      if (cmd === 'application_fingerprint') return 'fp-gone-monitor-92h';
+      if (cmd === 'monitors_list') return [{ monitorId: 'M1', userPaused: false }]; // the parked display is GONE
+      return responses[cmd] ?? null;
+    });
+    await expect(useAppStore.getState().applyMonitorSource(goneMonitor, { kind: 'workshop', wallpaperId: appId }))
+      .rejects.toMatchObject({ name: 'CancelledError' });
+    expect(useAppStore.getState().pendingUntrustedApplication).toMatchObject({
+      wallpaperId: appId, monitorId: goneMonitor, fingerprint: 'fp-gone-monitor-92h',
+    });
+    // A full landing whose monitor list no longer contains the parked
+    // display: promoteQueuedUntrustedApplication runs after the landing set
+    // and must evict the occupant even with NOTHING queued behind it — the
+    // loop-only eviction it replaces would leave this dead prompt forever.
+    await useAppStore.getState().refreshAll();
+    expect(useAppStore.getState().monitors.map((m) => m.monitorId)).toEqual(['M1']);
+    expect(useAppStore.getState().pendingUntrustedApplication).toBeNull();
+  });
+
   it('applyMonitorSource probe-parks a locally-unknown Application (list miss + readable fingerprint); confirm replays the apply', async () => {
     const appId = 'workshop:trust-probe-92a';
     useAppStore.setState({
@@ -345,6 +372,55 @@ describe('store → invoke() contract', () => {
     expect(calls().some(([cmd]) => cmd === 'monitor_apply_wallpaper')).toBe(false);
   });
 
+  it('confirmApplicationTrust SUPERSEDED mid-confirm cancels BEFORE recording trust (no application_set_trusted, no restore, no replay)', async () => {
+    const appId = 'workshop:trust-superseded-92i';
+    const monitorId = 'M-superseded-92i';
+    useAppStore.setState({
+      monitors: [{ monitorId, userPaused: false, activeSource: { kind: 'photo_api' } } as never],
+      wallpapers: [{ wallpaperId: appId, title: 'Superseded App', type: 'application', userProperties: {}, adjustments: {} } as never],
+    });
+    let trusted = false;
+    let releaseTrustCheck!: (v: boolean) => void;
+    const trustCheckGate = new Promise<boolean>((resolve) => { releaseTrustCheck = resolve; });
+    let gateArmed = false;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'application_is_trusted') {
+        if (gateArmed) { gateArmed = false; return trustCheckGate; }
+        return trusted;
+      }
+      if (cmd === 'application_fingerprint') return 'fp-superseded-92i';
+      if (cmd === 'application_set_trusted') { trusted = true; return null; }
+      if (cmd === 'monitors_list') return [{ monitorId, userPaused: false, activeSource: { kind: 'workshop', wallpaperId: appId }, activeWallpaperId: appId }];
+      return responses[cmd] ?? null;
+    });
+    // Park a REAL pending (carries applySeq) via the untrusted apply path.
+    await expect(useAppStore.getState().applyMonitorSource(monitorId, { kind: 'workshop', wallpaperId: appId }))
+      .rejects.toMatchObject({ name: 'CancelledError' });
+    expect(useAppStore.getState().pendingUntrustedApplication).toMatchObject({ wallpaperId: appId, monitorId });
+    // Confirm starts and hangs in its pre-trust recheck (slot already cleared).
+    invokeMock.mockClear();
+    gateArmed = true;
+    const confirming = useAppStore.getState().confirmApplicationTrust(appId);
+    await vi.waitFor(() => expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'application_is_trusted')).toBe(true));
+    expect(useAppStore.getState().pendingUntrustedApplication).toBeNull();
+    // A NEWER apply for the same monitor supersedes the parked one while the
+    // confirm's trust check is still in flight (entry bumps the apply seq).
+    await useAppStore.getState().applyMonitorSource(monitorId, { kind: 'photo_api' });
+    // The stale confirm now settles untrusted: canRestoreParked() is false, so
+    // it must cancel BEFORE application_set_trusted — trust must never be
+    // recorded for an apply the user is no longer confirming.
+    releaseTrustCheck(false);
+    await expect(confirming).rejects.toMatchObject({ name: 'CancelledError' });
+    expect(calls().some(([cmd]) => cmd === 'application_set_trusted')).toBe(false);
+    expect(trusted).toBe(false);
+    // No restore of the superseded prompt and no replay of the parked apply:
+    // the only monitor_apply is the superseding photo_api one.
+    expect(useAppStore.getState().pendingUntrustedApplication).toBeNull();
+    expect(calls().filter(([cmd]) => cmd === 'monitor_apply_wallpaper')).toEqual([
+      ['monitor_apply_wallpaper', { monitorId, source: { kind: 'photo_api' } }],
+    ]);
+  });
+
   it('confirmApplicationTrust changed-since- reviewed REFRESHES the parked fingerprint and re-surfaces the prompt for the new bytes', async () => {
     const appId = 'workshop:trust-confirm-changed-92f';
     useAppStore.setState({
@@ -470,6 +546,51 @@ describe('store → invoke() contract', () => {
       // would suppress the retry on the next launch and strand the legacy
       // albums in localStorage forever.
       expect(localStorage.getItem('truongpaper.backendListsMigrated')).toBeNull();
+    } finally {
+      delete responses.photo_list_albums;
+    }
+  });
+
+  it('disabled-album migration RETRY: a failed disable toggle is re-run next launch even though the backend now has the album enabled', async () => {
+    const legacy = { albumSlug: 'old-disabled-album', displayName: 'Old Disabled', albumUrl: '', isEnabled: false, addedAt: 1 };
+    localStorage.setItem('truongpaper.savedAlbums', JSON.stringify([legacy]));
+    responses.photo_list_albums = [];
+    let toggleCalls = 0;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'photo_toggle_album') {
+        toggleCalls += 1;
+        if (toggleCalls === 1) throw new Error('offline during toggle');
+        return null;
+      }
+      if (cmd === 'photo_add_album') return { ...legacy, isEnabled: true, addedAt: 5 };
+      return responses[cmd] ?? null;
+    });
+    try {
+      // First launch: add lands (backend copy enabled), disable toggle fails.
+      await useAppStore.getState().refreshAll();
+      await vi.waitFor(() => expect(toggleCalls).toBe(1));
+      // Let the failed migration settle (single-flight cleared) before the
+      // simulated relaunch, or the second refresh would join the same run:
+      // a macrotask turn drains every queued microtask of the failed run.
+      await new Promise((r) => setTimeout(r, 0));
+      expect(localStorage.getItem('truongpaper.savedAlbums')).not.toBeNull();
+      expect(localStorage.getItem('truongpaper.backendListsMigrated')).toBeNull();
+      expect(calls().filter(([cmd]) => cmd === 'photo_add_album')).toHaveLength(1);
+      // Relaunch: the backend now HAS the album, still enabled. The legacy
+      // record is disabled, so the retry set re-includes it: add + toggle
+      // run again instead of the flag being written over an enabled album.
+      responses.photo_list_albums = [{ ...legacy, isEnabled: true, addedAt: 5 }];
+      invokeMock.mockClear();
+      await useAppStore.getState().refreshAll();
+      await vi.waitFor(() => expect(localStorage.getItem('truongpaper.backendListsMigrated')).not.toBeNull());
+      expect(toggleCalls).toBe(2);
+      expect(calls().filter(([cmd]) => cmd === 'photo_add_album')).toEqual([
+        ['photo_add_album', { urlOrSlug: 'old-disabled-album', displayName: 'Old Disabled' }],
+      ]);
+      expect(calls().filter(([cmd]) => cmd === 'photo_toggle_album')).toEqual([
+        ['photo_toggle_album', { albumSlug: 'old-disabled-album', enabled: false }],
+      ]);
+      await vi.waitFor(() => expect(localStorage.getItem('truongpaper.savedAlbums')).toBeNull());
     } finally {
       delete responses.photo_list_albums;
     }
@@ -1014,6 +1135,32 @@ describe('store → invoke() contract', () => {
     expect(migrated[1]).toBe(second);
     // With the slug known to the backend, BOTH distinct objects are skipped.
     expect(legacyAlbumsToMigrate([first, second], [{ albumSlug: 'cape-horn' } as never])).toEqual([]);
+  });
+
+  it('legacyAlbumsToMigrate retry set: a DISABLED legacy album is re-included while the backend copy is still enabled (isEnabled matrix)', () => {
+    const disabledLocal = { albumSlug: 'retry-disabled', displayName: 'Retry', isEnabled: false } as never;
+    const enabledLocal = { albumSlug: 'already-on', displayName: 'On', isEnabled: true } as never;
+    const unflaggedLocal = { albumSlug: 'unflagged', displayName: 'Unflagged' } as never; // isEnabled undefined
+    const backendEnabledRetry = { albumSlug: 'retry-disabled', displayName: 'Retry', isEnabled: true } as never;
+    const backendDisabledRetry = { albumSlug: 'retry-disabled', displayName: 'Retry', isEnabled: false } as never;
+    const backendEnabledOn = { albumSlug: 'already-on', displayName: 'On', isEnabled: true } as never;
+    const backendDisabledOn = { albumSlug: 'already-on', displayName: 'On', isEnabled: false } as never;
+    const backendEnabledUnflagged = { albumSlug: 'unflagged', displayName: 'Unflagged', isEnabled: true } as never;
+    // The retry case the production comment documents: the first pass added
+    // the album (enabled) but its disable toggle failed, so the next launch
+    // must re-run add+toggle even though the backend already has the slug.
+    const retried = legacyAlbumsToMigrate([disabledLocal], [backendEnabledRetry]);
+    expect(retried).toEqual([disabledLocal]);
+    expect(retried[0]).toBe(disabledLocal);
+    // Once the backend copy is disabled too, the retry is done: excluded.
+    expect(legacyAlbumsToMigrate([disabledLocal], [backendDisabledRetry])).toEqual([]);
+    // Enabled/unflagged legacy records never re-enter for a known slug,
+    // whatever the backend copy's flag: only `isEnabled === false` retries.
+    expect(legacyAlbumsToMigrate([enabledLocal], [backendEnabledOn])).toEqual([]);
+    expect(legacyAlbumsToMigrate([enabledLocal], [backendDisabledOn])).toEqual([]);
+    expect(legacyAlbumsToMigrate([unflaggedLocal], [backendEnabledUnflagged])).toEqual([]);
+    // Unknown slugs migrate regardless of the legacy flag.
+    expect(legacyAlbumsToMigrate([disabledLocal, enabledLocal], [])).toEqual([disabledLocal, enabledLocal]);
   });
 
   it('legacyAlbumsToMigrate: malformed entries (null / non-string slug) are dropped, valid ones kept', () => {
@@ -2044,7 +2191,11 @@ describe('new contracts: favorites, playlists, backup, offline retry', () => {
       if (cmd === 'photo_get_status') {
         photoCalls += 1;
         if (photoCalls <= 2) await gateNext();
-        return status;
+        // DISTINCT status object per call (round-20 #92): call N carries
+        // cachedBytes N*1111, so which snapshot actually landed is observable
+        // in photoStatus — sharing one `status` object would let a wrongly-
+        // landed invalidated snapshot pass indistinguishable.
+        return { ...status, cachedBytes: photoCalls * 1111 };
       }
       if (cmd === 'monitors_list') {
         monitorCalls += 1;
@@ -2073,6 +2224,14 @@ describe('new contracts: favorites, playlists, backup, offline retry', () => {
     await refreshing;
     expect(useAppStore.getState().monitors[0]).toMatchObject({ userPaused: true });
     expect(useAppStore.getState().monitors[0].name).not.toBe('invalidated-refresh');
+    // The invalidated refreshLive's DISTINCT status object (call #2, 2222)
+    // must not have landed either: photoStatus still carries the init-load
+    // snapshot from before the mock was installed (the shared canned status,
+    // cachedBytes 0) — landing #2 here would prove the mid-flight guard
+    // dropped only the monitors slice. The gated load's #1 (1111) has not
+    // landed yet either.
+    expect(useAppStore.getState().photoStatus?.cachedBytes).toBe(0);
+    expect(useAppStore.getState().photoStatus?.cachedBytes).not.toBe(2222);
     // 4) The load lands: it must relaunch the settled-invalidated refreshLive,
     //    whose fresh data then lands over the load's snapshot.
     gates[0].resolve();
@@ -2081,10 +2240,72 @@ describe('new contracts: favorites, playlists, backup, offline retry', () => {
     await vi.waitFor(() => expect(useAppStore.getState().monitors[0].name).toBe('relaunched-fresh'));
     expect(photoCalls).toBeGreaterThanOrEqual(3);
     expect(monitorCalls).toBeGreaterThanOrEqual(3);
+    // The relaunched refreshLive's status (call #3+, cachedBytes >= 3333)
+    // landed over the load's snapshot (call #1, 1111): photoStatus carries
+    // the relaunched call's distinct object, not the load's or the dropped
+    // invalidated refresh's.
+    expect(useAppStore.getState().photoStatus?.cachedBytes).toBeGreaterThanOrEqual(3333);
+    expect(useAppStore.getState().photoStatus?.cachedBytes).not.toBe(1111);
+    expect(useAppStore.getState().photoStatus?.cachedBytes).not.toBe(2222);
   });
 });
 
 describe('round-9 landing/tombstone race pins', () => {
+  it('download-complete re-list RETRY lands: first list fails, the internal retry succeeds and the item appears with no error toast', async () => {
+    await useAppStore.getState().initAppListeners();
+    useAppStore.setState({
+      wallpapers: [{ wallpaperId: 'workshop:1', workshopId: '1', isFavorite: false, userProperties: {}, adjustments: {} } as never],
+    });
+    let listCalls = 0;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'library_list_wallpapers') {
+        listCalls += 1;
+        if (listCalls === 1) throw new Error('list down on first attempt');
+        return [
+          { wallpaperId: 'workshop:1', workshopId: '1', isFavorite: false, userProperties: {}, adjustments: {} },
+          { wallpaperId: 'workshop:555001', workshopId: '555001', title: 'Retried Download', isFavorite: false, userProperties: {}, adjustments: {} },
+        ];
+      }
+      return responses[cmd] ?? null;
+    });
+    listeners.get('steam-download://progress')!({ payload: { workshopId: '555001', title: 'Retried Download', progressPercent: 100, state: 'completed' } });
+    await vi.waitFor(() => expect(useAppStore.getState().wallpapers.some((w) => w.wallpaperId === 'workshop:555001')).toBe(true));
+    expect(listCalls).toBe(2);
+    expect(useAppStore.getState().wallpapers.find((w) => w.wallpaperId === 'workshop:555001')?.title).toBe('Retried Download');
+    expect(useAppStore.getState().downloadsById['555001'].state).toBe('completed');
+    // A first-attempt failure that the retry recovers must NOT surface the
+    // "could not be refreshed" error toast.
+    expect(useFeedback.getState().toasts.some((t) => t.message.includes('library could not be refreshed'))).toBe(false);
+  });
+
+  it('download-complete re-list DOUBLE failure toasts the RETRY error and keeps the prior library (exactly two attempts)', async () => {
+    await useAppStore.getState().initAppListeners();
+    const prior = [{ wallpaperId: 'workshop:1', workshopId: '1', isFavorite: false, userProperties: {}, adjustments: {} } as never];
+    useAppStore.setState({ wallpapers: prior });
+    let listCalls = 0;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'library_list_wallpapers') {
+        listCalls += 1;
+        throw new Error(listCalls === 1 ? 'first list failure' : 'retry list failure');
+      }
+      return responses[cmd] ?? null;
+    });
+    listeners.get('steam-download://progress')!({ payload: { workshopId: '555002', title: 'Lost Download', progressPercent: 100, state: 'completed' } });
+    await vi.waitFor(() => expect(useFeedback.getState().toasts.at(-1)).toMatchObject({
+      tone: 'error',
+      message: expect.stringContaining('Download finished but the library could not be refreshed'),
+    }));
+    const toast = useFeedback.getState().toasts.at(-1)!;
+    // The RETRY's error is what surfaces — not the first attempt's.
+    expect(toast.message).toContain('retry list failure');
+    expect(toast.message).not.toContain('first list failure');
+    // Exactly one retry: no third attempt loops behind the toast.
+    expect(listCalls).toBe(2);
+    // The prior library survives untouched; the download card still completed.
+    expect(useAppStore.getState().wallpapers).toEqual(prior);
+    expect(useAppStore.getState().downloadsById['555002'].state).toBe('completed');
+  });
+
   it('syncLocalSteamFolders does not resurrect a wallpaper deleted mid-scan, but still adds genuinely new items', async () => {
     useAppStore.setState({
       wallpapers: [
@@ -2113,6 +2334,37 @@ describe('round-9 landing/tombstone race pins', () => {
     await syncing;
     expect(useAppStore.getState().wallpapers.map((w) => w.wallpaperId)).toEqual(expect.arrayContaining(['workshop:1', 'workshop:3']));
     expect(useAppStore.getState().wallpapers.map((w) => w.wallpaperId)).not.toContain('workshop:2');
+  });
+
+  it('syncLocalSteamFolders NON-stale scan is authoritative: distinct scan fields replace local mirrors, local-only items survive', async () => {
+    useAppStore.setState({
+      wallpapers: [
+        { wallpaperId: 'workshop:1', title: 'Local Mirror Title', userProperties: { rain_speed: 0.1 }, adjustments: { volume: 1 } } as never,
+        { wallpaperId: 'workshop:2', title: 'Local Only', userProperties: { keep: true }, adjustments: {} } as never,
+      ],
+    });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'steam_sync_local_folders') return [
+        { wallpaperId: 'workshop:1', title: 'Scan Title Wins', userProperties: { rain_speed: 9.9 }, adjustments: { volume: 0.5 } },
+        { wallpaperId: 'workshop:3', title: 'Scan New Item', userProperties: { fresh: 1 }, adjustments: { volume: 0.25 } },
+      ];
+      return responses[cmd] ?? null;
+    });
+    await useAppStore.getState().syncLocalSteamFolders();
+    const byId = (id: string) => useAppStore.getState().wallpapers.find((w) => w.wallpaperId === id)!;
+    // Distinct scan fields land on the existing item (title + both blobs) —
+    // identical-field fixtures could not tell an authoritative merge from
+    // keeping the stale local mirror.
+    expect(byId('workshop:1').title).toBe('Scan Title Wins');
+    expect(byId('workshop:1').userProperties).toEqual({ rain_speed: 9.9 });
+    expect(byId('workshop:1').adjustments).toEqual({ volume: 0.5 });
+    // The genuinely new scan item lands with its scan fields…
+    expect(byId('workshop:3').title).toBe('Scan New Item');
+    expect(byId('workshop:3').userProperties).toEqual({ fresh: 1 });
+    // …and the local-only item the scan did not list is preserved untouched.
+    expect(byId('workshop:2').title).toBe('Local Only');
+    expect(byId('workshop:2').userProperties).toEqual({ keep: true });
+    expect(useAppStore.getState().wallpapers.map((w) => w.wallpaperId).sort()).toEqual(['workshop:1', 'workshop:2', 'workshop:3']);
   });
 
   it('applyPreset re-list landing is skipped when a favorite landed during the re-list (epoch moved)', async () => {

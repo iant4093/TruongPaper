@@ -189,10 +189,28 @@ describe('CaptionControls', () => {
     await act(async () => { fireEvent.click(screen.getByRole('combobox', { name: 'Caption display' })); });
     await act(async () => { fireEvent.click(screen.getByRole('option', { name: 'Right' })); });
     expect(screen.getByText(/follows All displays/)).toBeTruthy();
+    // Follows-scope: no own override yet on Right, so the reset affordance
+    // ("Use All displays setting") must be ABSENT in this scope.
+    expect(screen.queryByRole('button', { name: 'Use All displays setting' })).toBeNull();
     fireEvent.click(screen.getByRole('checkbox', { name: 'Album name' }));
     expect(onChange).toHaveBeenCalledWith({
       photoCaptionByMonitor: { B: { time: true, album: true, exif: false } },
     });
+    // RE-SELECT All displays (round-20 #96 scope-reset leg): returning the
+    // picker to All must reset the scope — checkboxes show the DEFAULTS
+    // again, the every-display text returns, the reset button stays absent,
+    // and the next toggle writes the photoShow* default patch (a scope
+    // stuck on Right would keep patching B's override instead).
+    await act(async () => { fireEvent.click(screen.getByRole('combobox', { name: 'Caption display' })); });
+    await act(async () => { fireEvent.click(screen.getByRole('option', { name: 'All displays' })); });
+    expect(screen.getByRole('combobox', { name: 'Caption display' }).textContent).toContain('All displays');
+    expect(screen.getByText('Every display shows the same caption. Pick a display to change only that one.')).toBeTruthy();
+    expect((screen.getByRole('checkbox', { name: 'Time and date' }) as HTMLInputElement).checked).toBe(true);
+    expect((screen.getByRole('checkbox', { name: 'Album name' }) as HTMLInputElement).checked).toBe(false);
+    expect(screen.queryByRole('button', { name: 'Use All displays setting' })).toBeNull();
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Album name' }));
+    expect(onChange).toHaveBeenCalledTimes(2);
+    expect(onChange).toHaveBeenLastCalledWith({ photoShowAlbum: true });
   });
 
   it('falls back to All displays when the selected display is removed', async () => {
@@ -225,9 +243,28 @@ describe('CaptionControls', () => {
     expect(screen.getByText('Right has its own caption.')).toBeTruthy();
     await act(async () => { fireEvent.click(screen.getByRole('combobox', { name: 'Caption display' })); });
     await act(async () => { fireEvent.click(screen.getByRole('option', { name: 'Right' })); });
+    // Own-caption scope text (round-20 #96): with Right selected AND owning
+    // an override, the subtitle is the own-caption sentence (distinct from
+    // the All-scope "Right has its own caption." summary above).
+    expect(screen.getByText('This display has its own caption.')).toBeTruthy();
     expect((screen.getByRole('checkbox', { name: 'Time and date' }) as HTMLInputElement).checked).toBe(false);
     expect((screen.getByRole('checkbox', { name: 'Album name' }) as HTMLInputElement).checked).toBe(true);
     fireEvent.click(screen.getByRole('button', { name: 'Use All displays setting' }));
     expect(onChange).toHaveBeenCalledWith({ photoCaptionByMonitor: {} });
+  });
+
+  it('plural overrides branch: two own captions read "have their own caption" in the All scope', async () => {
+    // Grammar branch (PhotosApiView withOwn.length === 1 ? 'has its' :
+    // 'have their'): with TWO displays owning overrides, the All-scope
+    // summary must use the plural form and name BOTH displays.
+    const s = settings({
+      photoCaptionByMonitor: {
+        B: { time: false, album: true, exif: false },
+        C: { time: false, album: false, exif: true },
+      },
+    });
+    render(<CaptionControls settings={s} monitors={[two[0], two[1], monitor('C', 'Third')]} onChange={vi.fn()} />);
+    expect(screen.getByText('Right, Third have their own caption.')).toBeTruthy();
+    expect(screen.queryByText(/has its own caption\./)).toBeNull();
   });
 });

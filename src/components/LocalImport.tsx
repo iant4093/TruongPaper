@@ -76,17 +76,73 @@ export const LocalImport: React.FC<{
   const reportError = (message: string) => {
     try { if (onError) onError(message); else onStatus?.(message); } catch { /* parent callback threw: swallowed */ }
   };
+  // Away tracking for the import flight: a pointer/wheel/touch/scroll/
+  // focus/keyboard-scroll move OUTSIDE this import during the flight ends
+  // the settle refocus below — without it, a click on a non-focusable
+  // element (focus on <body>, no focusin) let the settle steal focus back
+  // to the trigger and scroll it into view after the user moved on.
+  const importInFlightRef = useRef(false);
+  const importAwayRef = useRef(false);
+  // Held-Escape repeat suppression: the first Escape closes the menu and
+  // unregisters its handler, so auto-repeat keydowns would sail through to
+  // the DetailsDrawer beneath and close it too. The guard stays armed
+  // until the Escape keyUP, swallowing repeats at capture phase meanwhile.
+  const suppressEscapeRepeatRef = useRef(false);
+  useEffect(() => {
+    const outside = (event: Event) => !(event.target instanceof Node && root.current?.contains(event.target));
+    const onAway = (event: Event) => {
+      if (importInFlightRef.current && outside(event)) importAwayRef.current = true;
+    };
+    const onScrollKey = (event: Event) => {
+      if (!importInFlightRef.current) return;
+      const key = (event as KeyboardEvent).key;
+      if (key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== 'ArrowUp' && key !== 'ArrowDown'
+        && key !== 'PageDown' && key !== 'PageUp' && key !== 'Home' && key !== 'End' && key !== ' ' && key !== 'Spacebar') return;
+      if (document.activeElement !== document.body && event.target !== document.body) return;
+      importAwayRef.current = true;
+    };
+    const onEscapeDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || !suppressEscapeRepeatRef.current) return;
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation();
+    };
+    const onEscapeUp = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') suppressEscapeRepeatRef.current = false;
+    };
+    document.addEventListener('pointerdown', onAway, true);
+    document.addEventListener('wheel', onAway, true);
+    document.addEventListener('touchmove', onAway, true);
+    document.addEventListener('scroll', onAway, true);
+    document.addEventListener('focusin', onAway, true);
+    document.addEventListener('keydown', onScrollKey, true);
+    document.addEventListener('keydown', onEscapeDown, true);
+    document.addEventListener('keyup', onEscapeUp, true);
+    return () => {
+      document.removeEventListener('pointerdown', onAway, true);
+      document.removeEventListener('wheel', onAway, true);
+      document.removeEventListener('touchmove', onAway, true);
+      document.removeEventListener('scroll', onAway, true);
+      document.removeEventListener('focusin', onAway, true);
+      document.removeEventListener('keydown', onScrollKey, true);
+      document.removeEventListener('keydown', onEscapeDown, true);
+      document.removeEventListener('keyup', onEscapeUp, true);
+    };
+  }, []);
   // Focus only once the trigger is enabled again (the busy render disables it),
   // and only reclaim focus that is still unsettled on <body> (or was on the
   // trigger when the import started and has not since landed on a real
   // control): an unconditional refocus would steal focus mid-interaction
-  // from wherever the user has put it while the import ran.
+  // from wherever the user has put it while the import ran. A recorded
+  // away move during the flight cancels the reclaim entirely.
   const refocusTrigger = (hadTriggerFocusAtStart = false) => {
     const focus = () => {
+      if (importAwayRef.current) return;
       if (document.activeElement === document.body || (hadTriggerFocusAtStart && document.activeElement === document.body)) {
         triggerRef.current?.focus();
       }
     };
+    if (importAwayRef.current) return;
     if (document.activeElement !== document.body && !hadTriggerFocusAtStart) return;
     if (typeof requestAnimationFrame === 'function') requestAnimationFrame(focus);
     else window.setTimeout(focus, 0);
@@ -96,7 +152,18 @@ export const LocalImport: React.FC<{
     if (!choosing) return;
     const away = (event: Event) => { if (!root.current?.contains(event.target as Node)) setChoosing(false); };
     const key = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') { event.stopPropagation(); setChoosing(false); triggerRef.current?.focus(); }
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation();
+        // Auto-repeat of the held Escape that is closing this menu: swallow
+        // it (and keep swallowing via the mount-level guard until keyup)
+        // instead of letting repeats reach the drawer beneath.
+        if (event.repeat) return;
+        suppressEscapeRepeatRef.current = true;
+        setChoosing(false);
+        triggerRef.current?.focus();
+      }
     };
     const pointerDown = (event: Event) => {
       const pe = event as PointerEvent;
@@ -234,6 +301,8 @@ export const LocalImport: React.FC<{
 
   const pick = async (kind: 'folder' | 'video') => {
     if (busyRef.current) return;
+    importInFlightRef.current = true;
+    importAwayRef.current = false;
     setChoosing(false);
     // Shared busy BEFORE the file dialog opens: while the dialog is up the
     // other LocalImport instance must stay inert too, instead of opening a
@@ -273,6 +342,7 @@ export const LocalImport: React.FC<{
         try { onStatus?.(`Imported “${importedItem.title}”.`); } catch { /* status only */ }
       }
     } finally {
+      importInFlightRef.current = false;
       setSharedBusy(false);
       refocusTrigger(hadTriggerFocusAtStart);
     }

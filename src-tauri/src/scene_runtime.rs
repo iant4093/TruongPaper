@@ -24,7 +24,7 @@ use truongpaper_renderer::{
 };
 use truongpaper_scenescript::{
     CursorEventKind, FrameInput, InputState, LayerState, SceneLayers, SceneScriptEngine,
-    LOAD_BUDGET,
+    HANDLER_ERROR_STRIKES, LOAD_BUDGET,
 };
 use truongpaper_we_formats::WeVirtualFileSystem;
 
@@ -1656,7 +1656,13 @@ impl SceneRuntime {
         // ownerless layers are accepted as synced without any read (the
         // no-enabled-owner branch below).
         let mut readback_struck = self.exchange_struck_seq == self.exchange_seq;
+        // Read-back landed a different state than synced (the sync's
+        // per-layer `setField` was rejected — frozen/non-writable field):
+        // re-strike through the sync below.
         let mut failed: Vec<String> = Vec::new();
+        // Read-back itself trapped (or was short-circuited by an earlier
+        // trap in this phase): the read-path strike below handles these.
+        let mut trapped: Vec<String> = Vec::new();
         for s in &changed {
             if !self.layer_has_enabled_owner(&s.name) {
                 // No enabled owner: the engine's collect/sync skip disabled
@@ -1673,7 +1679,7 @@ impl SceneRuntime {
                 // frames-to-disable). The layer stays dirty and surfaces
                 // as failed below; `strike_layer_exchange` there is
                 // token-guarded to a drop-disabled pass.
-                failed.push(s.name.clone());
+                trapped.push(s.name.clone());
             } else {
                 match self.engine.layer_state(&s.name) {
                     Ok(Some(st)) if st == *s => {
@@ -1688,22 +1694,72 @@ impl SceneRuntime {
                         // no later read in this exchange re-strikes it.
                         readback_struck = true;
                         self.exchange_struck_seq = self.exchange_seq;
-                        failed.push(s.name.clone());
+                        trapped.push(s.name.clone());
                     }
                 }
             }
         }
-        if failed.is_empty() {
+        if !trapped.is_empty() {
+            // Trapping reads already struck their attributed owners inside
+            // the engine; re-issue the read trigger once (token-guarded)
+            // so any slot it disables drains here.
+            self.strike_layer_exchange();
+        }
+        if !failed.is_empty() {
+            // The sync above struck the wedger/owner for each rejected
+            // `setField` (the engine's layer-wedger tracking names the
+            // freezer), but the successful read-back just forgave that
+            // strike (`handler_ok` on the read's owner) — and a script
+            // that froze its *own* layer sync field would re-earn and
+            // re-forgive one strike per push forever, bailing every frame
+            // and freezing all scripts. Re-strike through the sync itself,
+            // with no intervening read-back to forgive: repeated syncs of
+            // the still-frozen field accumulate strikes on the tracked
+            // wedger (the freezer, here the owner itself) until the engine
+            // disables it; after which the layer takes the accept-as-synced
+            // branch above on this and later pushes. Bounded by the
+            // engine's disable threshold — a sync that starts landing
+            // (clean) stops mattering once its owner drains or the bound
+            // runs out, and the push still bails below.
+            let failed_states: Vec<LayerState> = changed
+                .iter()
+                .filter(|s| failed.contains(&s.name))
+                .cloned()
+                .collect();
+            for _ in 0..HANDLER_ERROR_STRIKES {
+                if self.engine.sync_layer_states(&failed_states).is_err() {
+                    self.strike_layer_exchange();
+                    break;
+                }
+                self.drop_disabled_slots(DisableContext::LayerExchange);
+                if failed
+                    .iter()
+                    .all(|name| !self.layer_has_enabled_owner(name))
+                {
+                    break;
+                }
+            }
+            self.drop_disabled_slots(DisableContext::LayerExchange);
+            // Layers whose owner the strikes drained (a self-frozen layer's
+            // owner *is* the wedger) are accepted as synced, exactly like
+            // the no-enabled-owner branch above; the rest still failed.
+            let mut still_failed: Vec<String> = Vec::new();
+            for name in &failed {
+                if self.layer_has_enabled_owner(name) {
+                    still_failed.push(name.clone());
+                } else if let Some(s) = changed.iter().find(|s| &s.name == name) {
+                    self.synced.insert(name.clone(), s.clone());
+                }
+            }
+            failed = still_failed;
+        }
+        if failed.is_empty() && trapped.is_empty() {
             Ok(())
         } else {
-            // Enabled-owner failures (e.g. frozen/non-configurable
-            // `thisLayer` fields `__sync` caught per layer) must strike
-            // the owner through the read trigger so it disables at
-            // threshold — after which the layer takes the no-enabled-owner
-            // branch above — instead of bailing identically every push.
-            self.strike_layer_exchange();
+            let mut all_failed = trapped;
+            all_failed.extend(failed);
             anyhow::bail!(
-                "scene {}: host sync of layer(s) {failed:?} failed (setField rejected)",
+                "scene {}: host sync of layer(s) {all_failed:?} failed (setField rejected)",
                 self.graph.scene_path
             )
         }
@@ -2780,6 +2836,51 @@ mod tests {
             .diagnostics()
             .iter()
             .any(|d| d.contains("layer read/sync trapped")));
+    }
+
+    #[test]
+    fn self_frozen_layer_sync_field_disables_the_freezer_and_unwedges_step() {
+        let t = TempDir::new("selffreeze");
+        t.write(
+            "models/solid.json",
+            br#"{ "solidlayer": true, "width": 100, "height": 50 }"#,
+        );
+        t.write(
+            "scene.json",
+            br#"{
+            "general": { "orthogonalprojection": { "width": 1920, "height": 1080 } },
+            "objects": [
+              { "name": "Bad", "image": "models/solid.json", "origin": "0 0 0",
+                "alpha": { "script": "let n = 1; export function update(v) { Object.freeze(thisLayer); return ++n; }", "value": 1 } },
+              { "name": "Still", "image": "models/solid.json", "origin": "0 0 0",
+                "scale": { "script": "export function update(v) { return new Vec3(2, 2, 2); }", "value": "1 1 1" } } ]
+        }"#,
+        );
+        let mut rt = SceneRuntime::load(&t.vfs(), "scene.json", None, MONITOR).unwrap();
+        assert_eq!(rt.script_slots().len(), 2, "{:?}", rt.script_slots());
+        // Bad freezes its own layer on the first update; every later push
+        // then has its `setField` rejected. The read-back strikes must not
+        // be forgiven by the successful reads: the freezer (owner here)
+        // disables at threshold and pushes stop bailing, so Still keeps
+        // stepping instead of every script freezing behind the bail.
+        for _ in 0..8 {
+            step(&mut rt);
+        }
+        assert!(
+            !rt.script_slots().contains(&"Bad/alpha".to_string()),
+            "the self-freezing slot must be disabled: {:?}",
+            rt.script_slots()
+        );
+        assert!(
+            rt.script_slots().contains(&"Still/scale".to_string()),
+            "the innocent slot stays registered: {:?}",
+            rt.script_slots()
+        );
+        assert_eq!(layer(&rt, "Still").transform.scale.x, 2.0);
+        assert!(
+            rt.push_layers().is_ok(),
+            "pushes no longer bail every frame once the freezer is drained"
+        );
     }
 
     #[test]

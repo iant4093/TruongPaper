@@ -2257,6 +2257,18 @@ impl SceneGraph {
         // The base texture bytes are only consulted for the fallback
         // size: when the model declares width/height the whole-file
         // read (repeated for every layer using this model) is skipped.
+        // The declared-size path still probes existence (open-only, no
+        // payload copy): a missing/unreadable base texture errors the
+        // layer (skipped with warning upstream) instead of falling
+        // through to a white placeholder phantom quad, matching the
+        // size-less branch below.
+        if size.is_some() {
+            if let Some(tex_path) = &base_tex {
+                if !vfs.exists(tex_path) {
+                    return Err(format!("cannot read texture {tex_path}: file not found"));
+                }
+            }
+        }
         if size.is_none() {
             if let Some(tex_path) = &base_tex {
                 let bytes = vfs
@@ -3228,11 +3240,17 @@ impl SceneGraph {
                     .find(|&i| self.scene.objects[i].name == name)
                     .or_else(|| {
                         (0..self.scene.objects.len()).find(|&i| {
-                            self.scene.objects[i].id.map(|id| id.to_string()).as_deref()
-                                == Some(name)
+                            self.scene.objects[i]
+                                .id
+                                .is_some_and(|id| decimal_eq(name, id as i128))
                         })
                     })
-                    .or_else(|| (0..self.scene.objects.len()).find(|&i| name == format!("#{i}")));
+                    .or_else(|| {
+                        (0..self.scene.objects.len()).find(|&i| {
+                            name.strip_prefix('#')
+                                .is_some_and(|rest| decimal_eq(rest, i as i128))
+                        })
+                    });
                 pseudo_ni.and_then(|ni| self.nodes.get(ni).and_then(|n| n.layer))
             }
         };

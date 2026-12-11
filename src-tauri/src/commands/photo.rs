@@ -757,12 +757,45 @@ fn unshow_photo(
         }
     };
     crate::accent::refresh(app);
+    // Emit the restored current item, not a blanket `None`: when the
+    // previous runtime was a photo that the unshow just put back on
+    // screen, listeners must see that photo as current — `None` left the
+    // restored display shown empty until some later refresh.
+    let restored_item: Option<PhotoItem> = previous.and_then(|prev| {
+        let crate::host::ActiveRuntime::Photo {
+            path: Some(restored_path),
+        } = &prev.active
+        else {
+            return None;
+        };
+        if restored_path.as_path() == shown_path {
+            return None;
+        }
+        let conn = state.db.lock();
+        let matches_restored = |item: &PhotoItem| Path::new(&item.file_path) == restored_path;
+        restored_path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .and_then(|stem| {
+                query_photo_item_by_id(&conn, &state.app_data_dir, stem)
+                    .ok()
+                    .flatten()
+            })
+            .filter(matches_restored)
+            .or_else(|| {
+                current_photo_by_monitor(&conn, &state.app_data_dir)
+                    .ok()
+                    .and_then(|mut by_monitor| by_monitor.remove(monitor_id))
+                    .flatten()
+                    .filter(matches_restored)
+            })
+    });
     let _ = app.emit(
         EVENT_WALLPAPER_CHANGED,
         WallpaperChangedPayload::<PhotoItem> {
             monitor_id,
             source: &restored_source,
-            current_item: None,
+            current_item: restored_item.as_ref(),
             transition_used,
         },
     );
@@ -2649,6 +2682,23 @@ pub async fn photo_apply_favorite(
              please try applying it again"
         ));
     }
+    // Post-lock/pre-commit liveness recheck (mirroring `rotate_photo_next`):
+    // a display live at entry but disconnected while this apply waited on
+    // the apply locks / decoded must not commit its source or assignment
+    // on stale state — the commit below would persist PhotoApi and assign
+    // the favorite to a gone display (blocking the live display that
+    // actually shows it via `assigned_elsewhere`). A target never in the
+    // entry live list keeps entry-time behaviour.
+    let was_live = favorite_candidates.contains(&monitor_id);
+    let still_live = !was_live
+        || live_monitor_orientations(&app)
+            .iter()
+            .any(|(live_id, _)| live_id == &monitor_id);
+    if !still_live {
+        return Err(format!(
+            "Display {monitor_id} is no longer connected; please try applying the favorite again"
+        ));
+    }
     // The persisted source this apply is about to replace with PhotoApi, captured
     // before that commit so a failed show (or a post-show unshow) can roll the DB
     // source back instead of leaving PhotoApi persisted over a different display.
@@ -2806,6 +2856,10 @@ pub async fn photo_apply_favorite(
                 &shown_path,
                 state.transition_used(),
             );
+            // The unshow restored the previous display: refresh photo
+            // status too, or it keeps showing the failed favorite (or
+            // nothing) until an unrelated refresh.
+            state.emit_status(&app);
             return Err("This favorite is no longer available on this display".into());
         }
         Err(err) => {
@@ -2821,6 +2875,7 @@ pub async fn photo_apply_favorite(
                 &shown_path,
                 state.transition_used(),
             );
+            state.emit_status(&app);
             return Err(err);
         }
     }

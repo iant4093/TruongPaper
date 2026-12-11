@@ -101,6 +101,14 @@ describe('PhotoSchemeColorControls', () => {
     rerender(<PhotoSchemeColorControls settings={settings({ photoSchemeColor: '#abc' })} onChange={onChange} />);
     expect(screen.getByRole('combobox', { name: 'Windows color for photos' }).textContent).toContain('Don’t change');
     expect(screen.queryByRole('button', { name: /^Color(:|$)/ })).toBeNull();
+    // Stored 5/7/8-digit hex (round-20 #96): only EXACTLY 6 digits is a
+    // stored custom color ('#12345678' is NOT an stored RGBA shorthand
+    // here) — every other length reads Unchanged, with or without '#'.
+    for (const stored of ['#12345', '12345', '#1234567', '1234567', '#12345678', '12345678']) {
+      rerender(<PhotoSchemeColorControls settings={settings({ photoSchemeColor: stored })} onChange={onChange} />);
+      expect(screen.getByRole('combobox', { name: 'Windows color for photos' }).textContent, stored).toContain('Don’t change');
+      expect(screen.queryByRole('button', { name: /^Color(:|$)/ }), stored).toBeNull();
+    }
     // A padded 6-digit hex is a custom color (trimmed), shown normalized.
     rerender(<PhotoSchemeColorControls settings={settings({ photoSchemeColor: ' #1e90ff ' })} onChange={onChange} />);
     expect(screen.getByRole('combobox', { name: 'Windows color for photos' }).textContent).toContain('Custom color');

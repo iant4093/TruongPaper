@@ -673,39 +673,59 @@ fn sfnt_be_u32(data: &[u8], at: usize) -> Option<u32> {
 /// overwrites the previous assignment): a crafted first `glyf` record
 /// pointing at a benign table must not shadow the last record the
 /// parser actually parses outlines from.
+#[allow(dead_code)]
 fn sfnt_table_range_at(data: &[u8], base: usize, tag: &[u8; 4]) -> Option<(usize, usize)> {
+    sfnt_parse_directory(data, base)
+        .0
+        .get(tag)
+        .copied()
+        .flatten()
+}
+
+/// Parses a face's whole sfnt table directory in one scan: tag ->
+/// `(offset, end)` of its LAST record (`None` when that record's range
+/// falls outside the buffer), plus the records scanned. One scan per
+/// face instead of one 65535-record walk per looked-up tag.
+fn sfnt_parse_directory(
+    data: &[u8],
+    base: usize,
+) -> (HashMap<[u8; 4], Option<(usize, usize)>>, u64) {
+    let mut dir: HashMap<[u8; 4], Option<(usize, usize)>> = HashMap::new();
     if base == 0 && data.get(..4) == Some(b"ttcf".as_slice()) {
-        return None;
+        return (dir, 0);
     }
-    let num_tables = sfnt_be_u16(data, base.checked_add(4)?)? as usize;
-    let mut found: Option<(usize, usize)> = None;
-    let mut seen = false;
+    let Some(num_tables) = base
+        .checked_add(4)
+        .and_then(|at| sfnt_be_u16(data, at))
+        .map(|v| v as usize)
+    else {
+        return (dir, 0);
+    };
+    let mut scanned = 0u64;
     for i in 0..num_tables {
-        let rec = base.checked_add(12)?.checked_add(i.checked_mul(16)?)?;
+        let Some(rec) = base
+            .checked_add(12)
+            .and_then(|b| i.checked_mul(16).and_then(|o| b.checked_add(o)))
+        else {
+            break;
+        };
         let Some(rec_tag) = data.get(rec..rec + 4) else {
             break;
         };
-        if rec_tag != tag {
-            continue;
-        }
-        seen = true;
-        found = None;
-        let (Some(off), Some(len)) = (sfnt_be_u32(data, rec + 8), sfnt_be_u32(data, rec + 12))
-        else {
-            continue;
-        };
-        let (off, len) = (off as usize, len as usize);
-        if let Some(end) = off.checked_add(len) {
-            if end <= data.len() {
-                found = Some((off, end));
+        scanned = scanned.saturating_add(1);
+        let tag: [u8; 4] = [rec_tag[0], rec_tag[1], rec_tag[2], rec_tag[3]];
+        let range = match (sfnt_be_u32(data, rec + 8), sfnt_be_u32(data, rec + 12)) {
+            (Some(off), Some(len)) => {
+                let (off, len) = (off as usize, len as usize);
+                off.checked_add(len)
+                    .filter(|end| *end <= data.len())
+                    .map(|end| (off, end))
             }
-        }
+            _ => None,
+        };
+        dir.insert(tag, range);
     }
-    if seen {
-        found
-    } else {
-        None
-    }
+    (dir, scanned)
 }
 
 /// Whether `glyph_id`'s composite expansion in the raw `glyf` table
@@ -751,7 +771,12 @@ fn glyph_expansion_exceeds_cap_charged_memo(
         let num_faces = sfnt_be_u32(data, 8).unwrap_or(0).min(64) as usize;
         for i in 0..num_faces {
             if let Some(off) = sfnt_be_u32(data, 12 + 4 * i) {
-                bases.push(off as usize);
+                let off = off as usize;
+                // Duplicate offsets (64 entries all aliasing one face)
+                // check that face once, not 64 times.
+                if !bases.contains(&off) {
+                    bases.push(off);
+                }
             }
         }
         if bases.is_empty() {
@@ -788,10 +813,15 @@ fn glyph_expansion_exceeds_cap_in_face(
     // runs when its basics are present (its per-glyph loca bounds
     // mirror the parser), so a truncated-loca composite bomb with
     // no CFF table stays bounded too.
-    let glyf_range = sfnt_table_range_at(data, base, b"glyf");
-    let loca_range = sfnt_table_range_at(data, base, b"loca");
-    let head_range = sfnt_table_range_at(data, base, b"head");
-    let maxp_range = sfnt_table_range_at(data, base, b"maxp");
+    // One directory scan per face (memoised across glyphs in the
+    // per-rasterize cache) instead of a full record walk per tag.
+    let (dir, dir_work) = memo.sfnt_directory(data, base);
+    *work = work.saturating_add(dir_work);
+    let table = |tag: &[u8; 4]| dir.get(tag).copied().flatten();
+    let glyf_range = table(b"glyf");
+    let loca_range = table(b"loca");
+    let head_range = table(b"head");
+    let maxp_range = table(b"maxp");
     let num_glyphs_opt = maxp_range.and_then(|(off, _)| sfnt_be_u16(data, off + 4));
     let loc_format_opt = head_range
         .and_then(|(off, _)| sfnt_be_u16(data, off + 50))
@@ -817,7 +847,7 @@ fn glyph_expansion_exceeds_cap_in_face(
     } else {
         let mut result = (false, 0u64);
         for tag in [b"CFF ", b"CFF2"] {
-            if let Some((cff_off, cff_end)) = sfnt_table_range_at(data, base, tag) {
+            if let Some((cff_off, cff_end)) = table(tag) {
                 let (exceeds, w) =
                     cff_expansion_exceeds_cap_charged_memo(&data[cff_off..cff_end], glyph_id, memo);
                 result.1 = result.1.saturating_add(w);
@@ -1065,6 +1095,10 @@ struct CffIndexMemo {
     map: HashMap<(usize, usize, bool), Rc<CffIndex>>,
     scanned_entries: u64,
     enabled: bool,
+    /// Parsed sfnt table directories by `(data ptr, face base)`: a face
+    /// check looks up ~6 tags, and rescanning up to 65535 directory
+    /// records per tag per glyph froze on crafted faces.
+    sfnt_dirs: HashMap<(usize, usize), Rc<HashMap<[u8; 4], Option<(usize, usize)>>>>,
 }
 
 /// The memo owned by an `OutlineCache` is enabled; the standalone
@@ -1076,6 +1110,7 @@ impl Default for CffIndexMemo {
             map: HashMap::new(),
             scanned_entries: 0,
             enabled: true,
+            sfnt_dirs: HashMap::new(),
         }
     }
 }
@@ -1092,7 +1127,29 @@ impl CffIndexMemo {
             map: HashMap::new(),
             scanned_entries: 0,
             enabled: false,
+            sfnt_dirs: HashMap::new(),
         }
+    }
+
+    /// The parsed sfnt directory of the face at `base` in `data`, plus
+    /// the budget charge (records scanned on a miss, flat 1 on a hit).
+    fn sfnt_directory(
+        &mut self,
+        data: &[u8],
+        base: usize,
+    ) -> (Rc<HashMap<[u8; 4], Option<(usize, usize)>>>, u64) {
+        let key = (data.as_ptr() as usize, base);
+        if self.enabled {
+            if let Some(dir) = self.sfnt_dirs.get(&key) {
+                return (dir.clone(), 1);
+            }
+        }
+        let (dir, scanned) = sfnt_parse_directory(data, base);
+        let rc = Rc::new(dir);
+        if self.enabled && self.sfnt_dirs.len() < 64 {
+            self.sfnt_dirs.insert(key, rc.clone());
+        }
+        (rc, scanned)
     }
 
     /// The INDEX at `start` in `data` (`cff2` selects the u32 count),
@@ -1346,6 +1403,14 @@ fn cff_dict_is_operator(b: u8) -> bool {
     b <= 27 || b == 31 || b == 255
 }
 
+/// Offset operand -> `usize` the way ttf-parser's `parse_offset` does:
+/// through `i32`, rejecting negative, non-finite and out-of-i32-range
+/// values instead of saturating (`1e999 as usize` overflowed offsets
+/// into panics downstream).
+fn cff_offset_usize(v: f64) -> Option<usize> {
+    (v.is_finite() && v >= 0.0 && v <= i32::MAX as f64).then_some(v as usize)
+}
+
 /// Top DICT scan: `(CharStrings offset, Private DICT (size, offset),
 /// is_cid, charset offset)`. Non-fatal per operand: a malformed
 /// number or a truncated escape drops only the current operand run,
@@ -1375,12 +1440,13 @@ fn cff_top_dict(
         } else if cff_dict_is_operator(b) {
             match b {
                 17 => {
-                    charstrings = operands.last().filter(|v| **v >= 0.0).map(|v| *v as usize);
+                    charstrings = operands.last().and_then(|v| cff_offset_usize(*v));
                 }
                 18 if operands.len() >= 2 => {
-                    let (size, off) = (operands[0], operands[1]);
-                    if size >= 0.0 && off >= 0.0 {
-                        private = Some((size as usize, off as usize));
+                    if let (Some(size), Some(off)) =
+                        (cff_offset_usize(operands[0]), cff_offset_usize(operands[1]))
+                    {
+                        private = Some((size, off));
                     }
                 }
                 15 => {
@@ -1390,8 +1456,8 @@ fn cff_top_dict(
                     // several operands resolved seac codes through a
                     // charset the parser never uses, so seac glyphs
                     // expanded through the wrong glyphs uncounted.
-                    charset = if operands.len() == 1 && operands[0] >= 0.0 {
-                        Some(operands[0] as usize)
+                    charset = if operands.len() == 1 {
+                        cff_offset_usize(operands[0])
                     } else {
                         None
                     };
@@ -1402,7 +1468,15 @@ fn cff_top_dict(
             operands.clear();
         } else {
             match cff_dict_number(data, &mut i) {
-                Some(v) => operands.push(v),
+                // Operand runs cap at the parser's arguments-stack cap:
+                // past it the scan fails closed instead of allocating a
+                // Vec sized by a multi-MB dict of bare numbers.
+                Some(v) => {
+                    if operands.len() >= MAX_CFF_STACK {
+                        return None;
+                    }
+                    operands.push(v);
+                }
                 None => {
                     operands.clear();
                     i += 1;
@@ -1431,13 +1505,21 @@ fn cff_private_subrs(data: &[u8]) -> Option<usize> {
             }
         } else if cff_dict_is_operator(b) {
             if b == 19 {
-                subrs = operands.last().filter(|v| **v >= 0.0).map(|v| *v as usize);
+                subrs = operands.last().and_then(|v| cff_offset_usize(*v));
             }
             i += 1;
             operands.clear();
         } else {
             match cff_dict_number(data, &mut i) {
-                Some(v) => operands.push(v),
+                // Operand runs cap at the parser's arguments-stack cap:
+                // past it the scan fails closed instead of allocating a
+                // Vec sized by a multi-MB dict of bare numbers.
+                Some(v) => {
+                    if operands.len() >= MAX_CFF_STACK {
+                        return None;
+                    }
+                    operands.push(v);
+                }
                 None => {
                     operands.clear();
                     i += 1;
@@ -1452,7 +1534,7 @@ fn cff_private_subrs(data: &[u8]) -> Option<usize> {
 /// converted through `i32` (negative/huge operands fail).
 fn cff2_parse_offset(operands: &[f64]) -> Option<usize> {
     if operands.len() == 1 {
-        usize::try_from(operands[0] as i32).ok()
+        cff_offset_usize(operands[0])
     } else {
         None
     }
@@ -1494,7 +1576,15 @@ fn cff2_top_dict(data: &[u8]) -> Option<(usize, Option<usize>, Option<usize>)> {
             operands.clear();
         } else {
             match cff_dict_number(data, &mut i) {
-                Some(v) => operands.push(v),
+                // Operand runs cap at the CFF2 arguments-stack cap (513):
+                // past it the scan fails closed instead of allocating a
+                // Vec sized by a multi-MB dict of bare numbers.
+                Some(v) => {
+                    if operands.len() >= MAX_CFF2_STACK {
+                        return None;
+                    }
+                    operands.push(v);
+                }
                 None => break,
             }
         }
@@ -1523,15 +1613,23 @@ fn cff2_font_dict_private(data: &[u8]) -> Option<(usize, usize)> {
                 if operands.len() != 2 {
                     return None;
                 }
-                let size = usize::try_from(operands[0] as i32).ok()?;
-                let off = usize::try_from(operands[1] as i32).ok()?;
+                let size = cff_offset_usize(operands[0])?;
+                let off = cff_offset_usize(operands[1])?;
                 return Some((size, off));
             }
             i += 1;
             operands.clear();
         } else {
             match cff_dict_number(data, &mut i) {
-                Some(v) => operands.push(v),
+                // Operand runs cap at the CFF2 arguments-stack cap (513):
+                // past it the scan fails closed instead of allocating a
+                // Vec sized by a multi-MB dict of bare numbers.
+                Some(v) => {
+                    if operands.len() >= MAX_CFF2_STACK {
+                        return None;
+                    }
+                    operands.push(v);
+                }
                 None => break,
             }
         }
@@ -1558,7 +1656,15 @@ fn cff2_private_subrs(data: &[u8]) -> Option<usize> {
             operands.clear();
         } else {
             match cff_dict_number(data, &mut i) {
-                Some(v) => operands.push(v),
+                // Operand runs cap at the CFF2 arguments-stack cap (513):
+                // past it the scan fails closed instead of allocating a
+                // Vec sized by a multi-MB dict of bare numbers.
+                Some(v) => {
+                    if operands.len() >= MAX_CFF2_STACK {
+                        return None;
+                    }
+                    operands.push(v);
+                }
                 None => break,
             }
         }
@@ -1572,6 +1678,8 @@ const MAX_CFF_EXPANDED_OPS: u64 = 65_536;
 const MAX_CFF_EXPANDED_VISITS: u64 = 4096;
 /// ttf-parser's CFF1 arguments-stack cap.
 const MAX_CFF_STACK: usize = 48;
+/// ttf-parser's CFF2 arguments-stack cap (DICT operand runs cap here too).
+const MAX_CFF2_STACK: usize = 513;
 /// ttf-parser's charstring nesting limit (`STACK_LIMIT`).
 const CFF_STACK_LIMIT: u8 = 10;
 
@@ -1743,6 +1851,11 @@ fn cff_exec_call(exec: &mut CffExec, is_local: bool, depth: u8, st: &mut CffExec
         return;
     }
     let Some(raw) = st.stack.pop() else {
+        // Stack underflow on a call operand: in CFF2 also fail closed
+        // (`exceeded`), like blend underflow below.
+        if exec.cff2 {
+            exec.exceeded = true;
+        }
         st.failed = true;
         return;
     };
@@ -1982,6 +2095,11 @@ fn cff_exec_charstring(exec: &mut CffExec, cs: &[u8], depth: u8, st: &mut CffExe
                     return;
                 };
                 let Some(raw) = st.stack.pop() else {
+                    // Empty-stack blend: ttf-parser pops an empty
+                    // ArgumentsStack here (length underflow panic in
+                    // `outline()`), so this must fail closed as
+                    // `exceeded` (skip the glyph), not merely `failed`.
+                    exec.exceeded = true;
                     st.failed = true;
                     return;
                 };
@@ -1995,6 +2113,9 @@ fn cff_exec_charstring(exec: &mut CffExec, cs: &[u8], depth: u8, st: &mut CffExe
                     return;
                 };
                 if st.stack.len() < blend_len {
+                    // Short-stack blend is the same underflow class:
+                    // fail closed so `outline()` never runs it.
+                    exec.exceeded = true;
                     st.failed = true;
                     return;
                 }
@@ -2171,6 +2292,9 @@ fn cff_expansion_exceeds_cap_charged_memo(
     let Some((charstrings_off, private, cid, charset_off)) = cff_top_dict(&cff[td_s..td_e]) else {
         return fail_open(index_charge);
     };
+    // The Top DICT scan itself is work (rescanned per glyph id on a
+    // memo miss): charge its bytes like the INDEX scans.
+    index_charge = index_charge.saturating_add((td_e - td_s) as u64);
     let Some(charstrings_off) = charstrings_off else {
         return fail_open(index_charge);
     };
@@ -2206,6 +2330,9 @@ fn cff_expansion_exceeds_cap_charged_memo(
             None => None,
         }
     };
+    if let Some((priv_size, _)) = private {
+        index_charge = index_charge.saturating_add(priv_size as u64);
+    }
     let charset = cff_charset(cff, charset_off, charstrings_idx.count);
     // A custom charset scan walks (and allocates) per glyph id too.
     let charset_charge = if matches!(charset, CffCharset::SidToGid(_)) {
@@ -2288,10 +2415,12 @@ fn cff2_expansion_exceeds_cap_charged(
     let Some(top_data) = cff.get(top_start..top_end) else {
         return fail_closed(0);
     };
+    // Charge the Top DICT scan (rescanned per glyph id on a memo miss).
+    let top_dict_charge = top_len as u64;
     let Some((charstrings_off, fdarray_off, varstore_off)) = cff2_top_dict(top_data) else {
-        return fail_closed(0);
+        return fail_closed(top_dict_charge);
     };
-    let mut index_charge = 0u64;
+    let mut index_charge = top_dict_charge;
     let (global_idx, chg) = memo.index(cff, top_end, true);
     index_charge = index_charge.saturating_add(chg);
     let Some(global_idx) = global_idx else {
@@ -2344,6 +2473,7 @@ fn cff2_expansion_exceeds_cap_charged(
             let Some(priv_data) = cff.get(priv_off..priv_end) else {
                 return fail_closed(index_charge);
             };
+            index_charge = index_charge.saturating_add(priv_size as u64);
             let Some(sub_off) = cff2_private_subrs(priv_data) else {
                 continue;
             };
@@ -3740,6 +3870,62 @@ mod tests {
             out.extend(cs_idx);
         }
         out
+    }
+
+    #[test]
+    fn round20_dict_operands_capped_offsets_i32_and_blend_underflow_closed() {
+        // 100 bare operands before an operator: the scan fails closed
+        // at the parser cap (48) instead of allocating per dict byte.
+        let mut dict = vec![200u8; 100];
+        dict.push(17);
+        assert!(cff_top_dict(&dict).is_none());
+        let mut dict2 = vec![200u8; 600];
+        dict2.push(17);
+        dict2.push(0);
+        assert!(cff2_top_dict(&dict2).is_none(), "CFF2 cap is 513");
+        // Offset conversion rejects out-of-i32/non-finite instead of
+        // saturating (1E999-style) into a huge usize.
+        assert_eq!(cff_offset_usize(55.0), Some(55));
+        assert_eq!(cff_offset_usize(1e30), None);
+        assert_eq!(cff_offset_usize(f64::INFINITY), None);
+        assert_eq!(cff_offset_usize(f64::NAN), None);
+        assert_eq!(cff_offset_usize(-1.0), None);
+        // Empty-stack blend sets exceeded (fail-closed): ttf-parser's
+        // outline() pops an empty ArgumentsStack here and panics.
+        let empty = CffIndex {
+            count: 0,
+            data_start: 0,
+            offsets: Vec::new(),
+            after: Some(0),
+            scan_work: 0,
+        };
+        let mut exec = CffExec {
+            cff: &[],
+            charstrings: &empty,
+            local: None,
+            global: &empty,
+            cid: true,
+            charset: CffCharset::Unresolved,
+            ops: 0,
+            visits: 0,
+            exceeded: false,
+            cff2: true,
+            max_stack: 513,
+            blend_scalars: Some(2),
+            had_vsindex: false,
+            had_blend: false,
+            varstore: None,
+        };
+        let mut st = CffExecState {
+            stack: Vec::new(),
+            stems: 0,
+            width_seen: false,
+            ended: false,
+            has_seac: false,
+            failed: false,
+        };
+        cff_exec_charstring(&mut exec, &[16], 0, &mut st);
+        assert!(exec.exceeded, "empty blend must fail closed");
     }
 
     #[test]

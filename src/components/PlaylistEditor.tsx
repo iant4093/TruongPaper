@@ -3,7 +3,7 @@ import React, { useRef, useState } from 'react';
 
 type PlaylistItem = Playlist['items'][number];
 import { Check } from 'lucide-react';
-import { ROTATION_INTERVALS, TRANSITION_LABEL, WALLPAPER_TYPE_LABEL, rustTrim, wallpaperPreviewSrc } from '../lib/format';
+import { ROTATION_INTERVALS, TRANSITION_LABEL, WALLPAPER_TYPE_LABEL, capTrimmedLength, rustTrim, wallpaperPreviewSrc } from '../lib/format';
 import { useAppStore } from '../store/useAppStore';
 import type { Playlist, TransitionType } from '../types/ipc';
 import { Dropdown } from './Dropdown';
@@ -251,7 +251,11 @@ export const PlaylistEditor: React.FC<{
             backend) counts code points — slicing in onChange enforces the real cap. */}
         <input type="text" className="text-input" aria-label="Playlist name" value={draft.name}
           disabled={disabled}
-          onChange={(e) => onChange({ ...draft, name: [...rustTrim(e.target.value)].slice(0, MAX_PLAYLIST_NAME_LENGTH).join('') })} />
+          // Keep the RAW typed text (internal/trailing spaces included);
+          // the 128 cap applies to the trimmed length only, and trimming
+          // itself happens at validation/save — trimming the controlled
+          // value per keystroke mangled "Calm Waters" into "CalmWaters".
+          onChange={(e) => onChange({ ...draft, name: capTrimmedLength(e.target.value, MAX_PLAYLIST_NAME_LENGTH) })} />
       </label>
 
       <div className="settings-field">

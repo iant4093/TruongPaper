@@ -121,6 +121,57 @@ export function hostTargetTriple(platform, arch) {
 }
 
 /**
+ * Node `process.arch` spelling for a target triple's architecture, or null
+ * when the triple names no known arch. Used to compare a sidecar target
+ * (from TAURI_ENV_TARGET_TRIPLE / --target / the packaged path) against the
+ * host that would have to execute it.
+ * @param {string | null | undefined} target
+ * @returns {'arm64' | 'x64' | null}
+ */
+export function archForTargetTriple(target) {
+  if (!target) return null;
+  if (target.startsWith('aarch64-') || target.startsWith('arm64-')) return 'arm64';
+  if (target.startsWith('x86_64-') || target.startsWith('x64-')) return 'x64';
+  return null;
+}
+
+/**
+ * Fail fast when a sidecar built for `target` cannot possibly execute on
+ * `hostTriple`: a different OS, or an arm64 binary on an x86_64 host (no
+ * emulation runs the other way on macOS/Windows, so the mandatory startup
+ * spawn in verify-depotdownloader.mjs is guaranteed to fail — after the
+ * whole build has already run). The reverse (x86_64 sidecar on an arm64
+ * host) is NOT rejected here: Rosetta 2 / Windows x64 emulation may run
+ * it, and the mandatory spawn remains the authority for that case.
+ * @param {string | null | undefined} target
+ * @param {string | null | undefined} [hostTriple]
+ */
+export function assertSidecarExecutableOnHost(target, hostTriple) {
+  if (!target) return;
+  const host = hostTriple ?? hostTargetTriple();
+  if (!host) return;
+  const platformOf = (/** @type {string} */ t) =>
+    t.includes('windows') ? 'win32' : t.includes('darwin') ? 'darwin' : t.includes('linux') ? 'linux' : null;
+  const targetPlatform = platformOf(target);
+  const hostPlatform = platformOf(host);
+  if (targetPlatform && hostPlatform && targetPlatform !== hostPlatform) {
+    throw new Error(
+      `[depotdownloader] Cross-platform sidecar target ${target} cannot execute on this ${hostPlatform} host (${host}, process.arch=${process.arch}): ` +
+        'the bundled DepotDownloader is a native executable for a different OS. Build on a matching-arch runner/host — refusing to spend a build on a startup check that cannot pass.',
+    );
+  }
+  const targetArch = archForTargetTriple(target);
+  const hostArch = archForTargetTriple(host);
+  if (targetArch === 'arm64' && hostArch === 'x64') {
+    throw new Error(
+      `[depotdownloader] Cross-arch sidecar target ${target} (arm64) cannot execute on this x86_64 host (${host}, process.arch=${process.arch}): ` +
+        'an arm64 DepotDownloader has no emulation path on x86_64, so the mandatory startup spawn would fail. ' +
+        'Build and verify on an arm64 host (or target the host arch) — refusing to run the build first and fail at the spawn afterwards.',
+    );
+  }
+}
+
+/**
  * Assert `target` is a pinned target and return its asset entry. Throws otherwise.
  * @param {string | null | undefined} target
  * @returns {DepotDownloaderPin}

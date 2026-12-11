@@ -1,6 +1,7 @@
 [package]
 name = "truongpaper"
 version.workspace = true
+license.workspace = true
 description = "TruongPaper — dynamic desktop wallpaper engine & Ian Truong Photography API client"
 authors = ["Ian Truong"]
 edition = "2021"
@@ -112,7 +113,6 @@ kira = "0.9"
 rquickjs = { version = "0.8", features = ["classes", "array-buffer", "loader", "parallel"] }
 keyvalues-parser = "0.2"
 notify = { version = "8.0", default-features = false, features = ["macos_fsevent"] }
-raw-window-handle = "0.6"
 tauri = { version = "2.2", features = ["macos-private-api", "tray-icon", "protocol-asset"] }
 # Direct tray-icon dependency (same 0.25 spec Tauri uses) solely to enable its
 # `ksni` feature via feature unification: Tauri 2.x does not re-export a

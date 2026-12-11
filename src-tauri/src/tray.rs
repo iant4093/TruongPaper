@@ -636,6 +636,12 @@ fn toggle_tray_popover(app: &AppHandle, tray_rect: Rect, paired_down: Option<std
     let Some(popover) = popover_window(app) else {
         return;
     };
+    // Reserve this show BEFORE the enumeration/placement below: a pending
+    // idle-close recheck that fires during the computation compares against
+    // the counter snapshot taken when the popover hid, and with the counter
+    // only bumped at the final `show()` it would see "unchanged + still
+    // hidden" and close the very handle this toggle is about to show.
+    POPOVER_SHOWN.fetch_add(1, Ordering::AcqRel);
 
     // The hidden popover's own monitor and scale say nothing about where the tray is: locate
     // the icon in physical pixels (the space `monitor_from_point` and the monitors' bounds
@@ -808,28 +814,53 @@ fn toggle_tray_popover(app: &AppHandle, tray_rect: Rect, paired_down: Option<std
     // conversion untouched: size in points, position = target physical / target scale
     // (the scale `monitor_from_point` above resolved logically). Elsewhere (Windows)
     // Physical is exact in virtual-screen pixels.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    {
-        let _ = popover.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
-            POPOVER_WIDTH,
-            POPOVER_HEIGHT,
-        )));
-        let _ = popover.set_position(Position::Logical(tauri::LogicalPosition::new(
-            f64::from(target_x) / scale,
-            f64::from(target_y) / scale,
-        )));
+    let apply_placement = |window: &WebviewWindow| {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let _ = window.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
+                POPOVER_WIDTH,
+                POPOVER_HEIGHT,
+            )));
+            let _ = window.set_position(Position::Logical(tauri::LogicalPosition::new(
+                f64::from(target_x) / scale,
+                f64::from(target_y) / scale,
+            )));
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let _ = window.set_size(tauri::Size::Physical(popover_size));
+            let _ = window.set_position(Position::Physical(PhysicalPosition::new(
+                target_x, target_y,
+            )));
+        }
+    };
+    apply_placement(&popover);
+    match popover.show() {
+        Ok(()) => {
+            *LAST_SHOW.lock() = Some((std::time::Instant::now(), 0));
+            let _ = popover.set_focus();
+        }
+        Err(err) => {
+            // A failed show must not be a silent no-op click: log it, tear
+            // the (presumably broken) window down and rebuild + place +
+            // show once more before giving up.
+            tracing::warn!("tray popover: show failed ({err}); rebuilding once");
+            let _ = popover.close();
+            POPOVER_SHOWN.fetch_add(1, Ordering::AcqRel);
+            if let Some(fresh) = popover_window(app) {
+                apply_placement(&fresh);
+                match fresh.show() {
+                    Ok(()) => {
+                        *LAST_SHOW.lock() = Some((std::time::Instant::now(), 0));
+                        let _ = fresh.set_focus();
+                    }
+                    Err(err) => {
+                        tracing::warn!("tray popover: rebuilt show also failed: {err}");
+                    }
+                }
+            }
+        }
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        let _ = popover.set_size(tauri::Size::Physical(popover_size));
-        let _ = popover.set_position(Position::Physical(PhysicalPosition::new(
-            target_x, target_y,
-        )));
-    }
-    POPOVER_SHOWN.fetch_add(1, Ordering::AcqRel);
-    *LAST_SHOW.lock() = Some((std::time::Instant::now(), 0));
-    let _ = popover.show();
-    let _ = popover.set_focus();
 }
 
 /// Popover size in logical points.

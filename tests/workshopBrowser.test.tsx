@@ -13,6 +13,7 @@ import type { WorkshopBrowsePage } from '../src/types/ipc';
 const item = { workshopId: '1234567890', title: 'Test mountain', author: 'Artist', subscribers: 2000, rating: 4, tags: ['Scene'], previewUrl: '', description: '', fileSizeBytes: 1, timeUpdated: 0 };
 const page: WorkshopBrowsePage = { items: [item], page: 1, totalPages: 3, totalItems: 90, tagGroups: [{name:'Type',tags:[{tag:'Scene',label:'Scene'}]}] };
 const initial = useAppStore.getState();
+const initialFeedbackAsk = useFeedback.getState().ask;
 const expectLastBrowse = (args: unknown) => {
   const browses = invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_browse_workshop');
   expect(browses[browses.length - 1]).toEqual(['steam_browse_workshop', args]);
@@ -22,7 +23,7 @@ beforeEach(() => {
   invokeMock.mockReset();
   invokeMock.mockImplementation(async (cmd: string, args?: {query?: {page:number}; urlOrId?: string}) => cmd === 'steam_browse_workshop' ? { ...page, page: args?.query?.page ?? 1 } : cmd === 'steam_inspect_url' ? { ...item, workshopId: args?.urlOrId ?? item.workshopId } : {residentBytes: 32 * 1024 * 1024});
 });
-afterEach(() => { cleanup(); vi.useRealTimers(); });
+afterEach(() => { cleanup(); vi.useRealTimers(); useFeedback.setState({ ask: initialFeedbackAsk }); });
 it('browses, filters, and pages without a login or download', async () => {
   render(<WorkshopBrowser />);
   await screen.findByRole('button', {name:'Preview Test mountain'});
@@ -223,6 +224,52 @@ it('keeps a GGNetwork availability error in the preview', async () => {
   expect((screen.getByRole('button', { name: 'Download via GGNetwork' }) as HTMLButtonElement).disabled).toBe(false);
   expect((screen.getByRole('button', { name: 'Download with Steam' }) as HTMLButtonElement).disabled).toBe(false);
 });
+it('a LOGIN-SHAPED GGNetwork failure must NOT open Steam auth (source gate: only steam-sourced login errors open it)', async () => {
+  // WorkshopPreviewModal's download catch opens auth only when
+  // source === 'steam' AND the message matches the login regex
+  // (WorkshopPreviewModal.tsx:580). A GGNetwork start is never
+  // Steam-authenticated, so even a byte-identical login-shaped message
+  // from the GG path must stay in the preview as its own error.
+  useAppStore.setState({ inspectedWorkshop: item });
+  invokeMock.mockImplementation(async (cmd: string) => {
+    if (cmd === 'steam_download_workshop_item') throw new Error('Steam login required');
+    return {};
+  });
+  render(<WorkshopPreviewModal />);
+  const ggButton = await screen.findByRole('button', { name: 'Download via GGNetwork' });
+  await act(async () => { fireEvent.click(ggButton); });
+  expect(invokeMock).toHaveBeenCalledWith('steam_download_workshop_item', {
+    urlOrId: item.workshopId, source: 'ggnetwork',
+  });
+  expect(useAppStore.getState().authModalOpen).toBe(false);
+  expect(screen.getByRole('dialog', { name: 'Workshop Preview' })).toBeTruthy();
+  expect(screen.getByRole('alert').textContent).toContain('Steam login required');
+  // Contrast arm: the SAME message via the Steam button DOES open auth
+  // (pinned by the arm-2 Steam test above) — the gate is the source.
+  expect((screen.getByRole('button', { name: 'Download via GGNetwork' }) as HTMLButtonElement).disabled).toBe(false);
+});
+
+it('Application-type items suppress the GGNetwork action entirely (no GG button, no mirror note; Steam stays)', async () => {
+  // workshopTypeFromTags(preview.tags) === 'Application' hides BOTH the GG
+  // download button and the GG mirror explainer (an Application is a
+  // program from the workshop item itself; the mirror path is not offered
+  // for it), while the Steam download remains.
+  useAppStore.setState({
+    inspectedWorkshop: { ...item, tags: ['Application'] },
+    wallpapers: [],
+    guestAvailability: { '1234567890': 'available' },
+  });
+  invokeMock.mockImplementation(async (cmd: string) => cmd === 'steam_guest_availability' ? { '1234567890': 'available' } : {});
+  render(<WorkshopPreviewModal />);
+  expect(screen.getByText('Application')).toBeTruthy();
+  expect(screen.queryByRole('button', { name: 'Download via GGNetwork' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Not on GGNetwork' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Checking GGNetwork…' })).toBeNull();
+  expect(screen.queryByText(/third-party mirror/)).toBeNull();
+  const steamButton = screen.getByRole('button', { name: 'Download with Steam' }) as HTMLButtonElement;
+  expect(steamButton.disabled).toBe(false);
+});
+
 it('stale-completed leg: a completed-but-NOT-installed progress entry leaves BOTH download buttons enabled (not installed, not downloading)', async () => {
   // downloadsById holds a stale 'completed' entry (e.g. from a previous
   // install that was later deleted) while the item is absent from the
@@ -246,6 +293,192 @@ it('stale-completed leg: a completed-but-NOT-installed progress entry leaves BOT
   expect(screen.queryByRole('button', { name: 'Apply Now' })).toBeNull();
   expect(screen.queryByRole('button', { name: 'Cancel' })).toBeNull();
   expect(screen.queryByRole('button', { name: /Starting download/ })).toBeNull();
+});
+
+const INSTALLED_ID = 'workshop:1234567890';
+const installedItem = (type: string) => ({
+  wallpaperId: INSTALLED_ID, workshopId: item.workshopId, title: item.title, type,
+  userProperties: {}, adjustments: {},
+}) as never;
+const seedInstalledPreview = (type: string, monitors: Array<{ monitorId: string }>, selectedMonitorId: string | null) => {
+  useAppStore.setState({
+    inspectedWorkshop: item,
+    wallpapers: [installedItem(type)],
+    monitors: monitors as never,
+    selectedMonitorId,
+    guestAvailability: { '1234567890': 'available' },
+    downloadsById: {},
+  });
+};
+
+it('installed Apply Now (positive): selects, applies to the selected display, then closes — in that order, with no trust IPC for a scene', async () => {
+  useFeedback.setState({ toasts: [] });
+  seedInstalledPreview('scene', [{ monitorId: 'M1' }, { monitorId: 'M2' }], 'M2');
+  const selectWallpaper = vi.fn();
+  const applyMonitorSource = vi.fn(async () => {});
+  useAppStore.setState({ selectWallpaper, applyMonitorSource });
+  invokeMock.mockImplementation(async (cmd: string) => cmd === 'steam_guest_availability' ? { '1234567890': 'available' } : {});
+  render(<WorkshopPreviewModal />);
+  expect(screen.getByText('Added to your library')).toBeTruthy();
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Apply Now' })); });
+  expect(selectWallpaper).toHaveBeenCalledWith(INSTALLED_ID);
+  expect(applyMonitorSource).toHaveBeenCalledWith('M2', { kind: 'workshop', wallpaperId: INSTALLED_ID });
+  expect(selectWallpaper.mock.invocationCallOrder[0]).toBeLessThan(applyMonitorSource.mock.invocationCallOrder[0]);
+  await vi.waitFor(() => expect(useAppStore.getState().inspectedWorkshop).toBeNull());
+  await vi.waitFor(() => expect(screen.queryByRole('dialog', { name: 'Workshop Preview' })).toBeNull());
+  // A non-Application never enters the trust gate.
+  expect(invokeMock.mock.calls.some(([cmd]) => String(cmd).startsWith('application_'))).toBe(false);
+  expect(useFeedback.getState().toasts).toEqual([]);
+});
+
+it('installed Apply Now busy/error: Applying… disables + aria-busy, a re-click is a no-op, and a rejecting apply toasts and stays open', async () => {
+  useFeedback.setState({ toasts: [] });
+  seedInstalledPreview('scene', [{ monitorId: 'M1' }], 'M1');
+  const selectWallpaper = vi.fn();
+  let rejectApply!: (err: Error) => void;
+  const applyMonitorSource = vi.fn(() => new Promise<void>((_resolve, reject) => { rejectApply = reject; }));
+  useAppStore.setState({ selectWallpaper, applyMonitorSource });
+  invokeMock.mockImplementation(async (cmd: string) => cmd === 'steam_guest_availability' ? { '1234567890': 'available' } : {});
+  render(<WorkshopPreviewModal />);
+  const applyBtn = screen.getByRole('button', { name: 'Apply Now' });
+  await act(async () => { fireEvent.click(applyBtn); });
+  const busyBtn = await screen.findByRole('button', { name: 'Applying…' }) as HTMLButtonElement;
+  expect(busyBtn.disabled).toBe(true);
+  expect(busyBtn.getAttribute('aria-busy')).toBe('true');
+  await act(async () => { fireEvent.click(busyBtn); });
+  expect(applyMonitorSource).toHaveBeenCalledTimes(1);
+  await act(async () => { rejectApply(new Error('apply backend down')); });
+  await vi.waitFor(() => expect(useFeedback.getState().toasts.at(-1)).toMatchObject({
+    tone: 'error',
+    message: 'Could not set the wallpaper: apply backend down',
+  }));
+  // Busy cleared, preview kept open for a retry, selection already happened.
+  const retryBtn = await screen.findByRole('button', { name: 'Apply Now' }) as HTMLButtonElement;
+  expect(retryBtn.disabled).toBe(false);
+  expect(retryBtn.getAttribute('aria-busy')).toBe('false');
+  expect(screen.getByRole('dialog', { name: 'Workshop Preview' })).toBeTruthy();
+  expect(selectWallpaper).toHaveBeenCalledTimes(1);
+});
+
+it('installed Apply Now trust DECLINE: busy during the prompt, then the not-run toast — no select, no apply, no set_trusted, preview stays', async () => {
+  useFeedback.setState({ toasts: [] });
+  seedInstalledPreview('application', [{ monitorId: 'M1' }], 'M1');
+  const selectWallpaper = vi.fn();
+  const applyMonitorSource = vi.fn(async () => {});
+  useAppStore.setState({ selectWallpaper, applyMonitorSource });
+  let releaseAsk!: (ok: boolean) => void;
+  const askGate = new Promise<boolean>((resolve) => { releaseAsk = resolve; });
+  const askStub = vi.fn(async () => askGate);
+  useFeedback.setState({ ask: askStub as never, toasts: [] });
+  invokeMock.mockImplementation(async (cmd: string) => {
+    if (cmd === 'application_is_trusted') return false;
+    if (cmd === 'application_fingerprint') return 'fp-apply-now-decline';
+    if (cmd === 'steam_guest_availability') return { '1234567890': 'available' };
+    return {};
+  });
+  render(<WorkshopPreviewModal />);
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Apply Now' })); });
+  await vi.waitFor(() => expect(askStub).toHaveBeenCalledTimes(1));
+  const busyBtn = screen.getByRole('button', { name: 'Applying…' }) as HTMLButtonElement;
+  expect(busyBtn.disabled).toBe(true);
+  expect(busyBtn.getAttribute('aria-busy')).toBe('true');
+  await act(async () => { releaseAsk(false); });
+  await vi.waitFor(() => expect(useFeedback.getState().toasts.at(-1)).toMatchObject({
+    tone: 'info',
+    message: expect.stringContaining('was not run — it needs your trust first'),
+  }));
+  expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'application_set_trusted')).toBe(false);
+  expect(selectWallpaper).not.toHaveBeenCalled();
+  expect(applyMonitorSource).not.toHaveBeenCalled();
+  expect(screen.getByRole('dialog', { name: 'Workshop Preview' })).toBeTruthy();
+  const again = await screen.findByRole('button', { name: 'Apply Now' }) as HTMLButtonElement;
+  expect(again.disabled).toBe(false);
+});
+
+it('installed Apply Now trust CONFIRM revalidates the monitor: captured display gone during the prompt → falls back to the current SELECTION', async () => {
+  useFeedback.setState({ toasts: [] });
+  seedInstalledPreview('application', [{ monitorId: 'M1' }, { monitorId: 'M2' }], 'M1');
+  const selectWallpaper = vi.fn();
+  const applyMonitorSource = vi.fn(async () => {});
+  useAppStore.setState({ selectWallpaper, applyMonitorSource });
+  let trusted = false;
+  invokeMock.mockImplementation(async (cmd: string) => {
+    if (cmd === 'application_is_trusted') return trusted;
+    if (cmd === 'application_fingerprint') return 'fp-apply-now-confirm';
+    if (cmd === 'application_set_trusted') { trusted = true; return null; }
+    if (cmd === 'steam_guest_availability') return { '1234567890': 'available' };
+    return {};
+  });
+  // While the trust prompt is up, M1 (captured at render) is removed and the
+  // selection moves to M2: the revalidation after the trust await must not
+  // apply to the gone M1.
+  const askStub = vi.fn(async () => {
+    useAppStore.setState({ monitors: [{ monitorId: 'M2' }, { monitorId: 'M3' }] as never, selectedMonitorId: 'M2' });
+    return true;
+  });
+  useFeedback.setState({ ask: askStub as never, toasts: [] });
+  render(<WorkshopPreviewModal />);
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Apply Now' })); });
+  await vi.waitFor(() => expect(applyMonitorSource).toHaveBeenCalled());
+  expect(invokeMock).toHaveBeenCalledWith('application_set_trusted', { wallpaperId: INSTALLED_ID, expectedFingerprint: 'fp-apply-now-confirm' });
+  expect(selectWallpaper).toHaveBeenCalledWith(INSTALLED_ID);
+  expect(applyMonitorSource).toHaveBeenCalledWith('M2', { kind: 'workshop', wallpaperId: INSTALLED_ID });
+  expect(applyMonitorSource).not.toHaveBeenCalledWith('M1', expect.anything());
+  await vi.waitFor(() => expect(useAppStore.getState().inspectedWorkshop).toBeNull());
+});
+
+it('installed Apply Now monitor fallback chain ends at the FIRST display when the selection is also gone', async () => {
+  useFeedback.setState({ toasts: [] });
+  seedInstalledPreview('application', [{ monitorId: 'M1' }], 'M1');
+  const applyMonitorSource = vi.fn(async () => {});
+  useAppStore.setState({ applyMonitorSource });
+  let trusted = false;
+  invokeMock.mockImplementation(async (cmd: string) => {
+    if (cmd === 'application_is_trusted') return trusted;
+    if (cmd === 'application_fingerprint') return 'fp-apply-now-first';
+    if (cmd === 'application_set_trusted') { trusted = true; return null; }
+    if (cmd === 'steam_guest_availability') return { '1234567890': 'available' };
+    return {};
+  });
+  const askStub = vi.fn(async () => {
+    useAppStore.setState({ monitors: [{ monitorId: 'M9' }, { monitorId: 'M2' }] as never, selectedMonitorId: 'M-gone-too' });
+    return true;
+  });
+  useFeedback.setState({ ask: askStub as never, toasts: [] });
+  render(<WorkshopPreviewModal />);
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Apply Now' })); });
+  await vi.waitFor(() => expect(applyMonitorSource).toHaveBeenCalledWith('M9', { kind: 'workshop', wallpaperId: INSTALLED_ID }));
+});
+
+it('installed Apply Now with NO display left after trust: error toast, no select/apply, preview stays open', async () => {
+  useFeedback.setState({ toasts: [] });
+  seedInstalledPreview('application', [{ monitorId: 'M1' }], 'M1');
+  const selectWallpaper = vi.fn();
+  const applyMonitorSource = vi.fn(async () => {});
+  useAppStore.setState({ selectWallpaper, applyMonitorSource });
+  let trusted = false;
+  invokeMock.mockImplementation(async (cmd: string) => {
+    if (cmd === 'application_is_trusted') return trusted;
+    if (cmd === 'application_fingerprint') return 'fp-apply-now-nodisplay';
+    if (cmd === 'application_set_trusted') { trusted = true; return null; }
+    if (cmd === 'steam_guest_availability') return { '1234567890': 'available' };
+    return {};
+  });
+  const askStub = vi.fn(async () => {
+    useAppStore.setState({ monitors: [], selectedMonitorId: null });
+    return true;
+  });
+  useFeedback.setState({ ask: askStub as never, toasts: [] });
+  render(<WorkshopPreviewModal />);
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Apply Now' })); });
+  await vi.waitFor(() => expect(useFeedback.getState().toasts.at(-1)).toMatchObject({
+    tone: 'error',
+    message: 'Could not set the wallpaper: No display is available.',
+  }));
+  expect(selectWallpaper).not.toHaveBeenCalled();
+  expect(applyMonitorSource).not.toHaveBeenCalled();
+  expect(useAppStore.getState().inspectedWorkshop).toMatchObject({ workshopId: item.workshopId });
+  expect(screen.getByRole('dialog', { name: 'Workshop Preview' })).toBeTruthy();
 });
 
 it('external-retry source labelling: after a modal GG start, a pre-progress EXTERNAL retry (retrying registry) labels by the GG source, not Steam', async () => {
@@ -349,11 +582,15 @@ it('supports a direct Workshop link inside Discover and keyword search', async (
   expect(invokeMock).toHaveBeenLastCalledWith('steam_inspect_url',{urlOrId:'1234567890'});
 });
 it('does not browse a pasted direct link after the debounce, only previews it on submit', async () => {
+  // Fake timers BEFORE render (round-20 #94): mounting under the real clock
+  // leaves orphan real debounce timers that can fire mid-test; installed
+  // first, every timer the mount effects schedule lives on the fake clock.
+  vi.useFakeTimers();
   render(<WorkshopBrowser />);
   const input = screen.getByLabelText('Search Steam Workshop');
-  await screen.findByRole('button', {name:'Preview Test mountain'});
+  await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+  expect(screen.getByRole('button', {name:'Preview Test mountain'})).toBeTruthy();
   invokeMock.mockClear();
-  vi.useFakeTimers();
   try {
     fireEvent.change(input,{target:{value:'https://steamcommunity.com/sharedfiles/filedetails/?id=1234567890'}});
     await act(async () => { await vi.advanceTimersByTimeAsync(500); });
@@ -368,11 +605,12 @@ it('does not browse a pasted direct link after the debounce, only previews it on
   expect(invokeMock).toHaveBeenLastCalledWith('steam_inspect_url',{urlOrId:'1234567890'});
 });
 it('browses a typed keyword after the 450ms debounce (positive control)', async () => {
+  vi.useFakeTimers();
   render(<WorkshopBrowser />);
   const input = screen.getByLabelText('Search Steam Workshop');
-  await screen.findByRole('button', {name:'Preview Test mountain'});
+  await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+  expect(screen.getByRole('button', {name:'Preview Test mountain'})).toBeTruthy();
   invokeMock.mockClear();
-  vi.useFakeTimers();
   try {
     fireEvent.change(input,{target:{value:'mountain'}});
     await act(async () => { await vi.advanceTimersByTimeAsync(449); });
@@ -387,11 +625,12 @@ it('browses a typed keyword after the 450ms debounce (positive control)', async 
 });
 
 it('holds a keyword typed inside the debounce window while a preview opened in that window is showing, then fires it after the preview closes', async () => {
+  vi.useFakeTimers();
   render(<><WorkshopBrowser /><WorkshopPreviewModal /></>);
   const input = screen.getByLabelText('Search Steam Workshop');
-  await screen.findByRole('button', {name:'Preview Test mountain'});
+  await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+  expect(screen.getByRole('button', {name:'Preview Test mountain'})).toBeTruthy();
   invokeMock.mockClear();
-  vi.useFakeTimers();
   try {
     // Type the keyword (debounce armed for 450ms)…
     fireEvent.change(input,{target:{value:'mountain'}});
@@ -427,17 +666,18 @@ it('holds a keyword typed inside the debounce window while a SLOW preview inspec
   // a preview IS in flight) — firing it would setQuery, whose change cancels
   // the in-flight preview token and the late inspect could never open.
   let resolveInspect!: (value: typeof item) => void;
-  render(<><WorkshopBrowser /><WorkshopPreviewModal /></>);
-  const input = screen.getByLabelText('Search Steam Workshop');
-  await screen.findByRole('button', {name:'Preview Test mountain'});
-  invokeMock.mockClear();
+  vi.useFakeTimers();
   invokeMock.mockImplementation(async (cmd: string) => {
     if (cmd === 'steam_browse_workshop') return page;
     if (cmd === 'steam_guest_availability') return {};
     if (cmd === 'steam_inspect_url') return new Promise<typeof item>((resolve) => { resolveInspect = resolve; });
     return {};
   });
-  vi.useFakeTimers();
+  render(<><WorkshopBrowser /><WorkshopPreviewModal /></>);
+  const input = screen.getByLabelText('Search Steam Workshop');
+  await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+  expect(screen.getByRole('button', {name:'Preview Test mountain'})).toBeTruthy();
+  invokeMock.mockClear();
   try {
     fireEvent.change(input, { target: { value: 'mountain' } });
     await act(async () => { await vi.advanceTimersByTimeAsync(200); });
@@ -471,9 +711,11 @@ it('holds a keyword typed inside the debounce window while a SLOW preview inspec
 });
 
 it('debounces a typed keyword from page 3 with NON-default days+sort with the full query preserved (page reset to 1)', async () => {
+  vi.useFakeTimers();
   render(<WorkshopBrowser />);
   const input = screen.getByLabelText('Search Steam Workshop');
-  await screen.findByRole('button', {name:'Preview Test mountain'});
+  await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+  expect(screen.getByRole('button', {name:'Preview Test mountain'})).toBeTruthy();
   // Move EVERYTHING off default first: days (while still trending — the
   // Period control only exists there), a Scene tag, then sort. Setting the
   // sort resets page to 1 but must preserve days/tags.
@@ -491,7 +733,6 @@ it('debounces a typed keyword from page 3 with NON-default days+sort with the fu
   await act(async () => { fireEvent.click(screen.getByLabelText('Next Workshop page')); });
   expectLastBrowse({query:{search:'',sort:'newest',page:3,days:30,tags:['Scene']}});
   invokeMock.mockClear();
-  vi.useFakeTimers();
   try {
     fireEvent.change(input,{target:{value:'mountain'}});
     await act(async () => { await vi.advanceTimersByTimeAsync(449); });
@@ -581,11 +822,12 @@ it('does not reopen a preview whose inspect resolves after WorkshopBrowser becom
 });
 
 it('a keyword held behind the preview re-arms when the view becomes inactive (active=false) and fires exactly once, with no duplicate on reactivation', async () => {
+  vi.useFakeTimers();
   const view = render(<><WorkshopBrowser active /><WorkshopPreviewModal /></>);
   const input = screen.getByLabelText('Search Steam Workshop');
-  await screen.findByRole('button', { name: 'Preview Test mountain' });
+  await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+  expect(screen.getByRole('button', { name: 'Preview Test mountain' })).toBeTruthy();
   invokeMock.mockClear();
-  vi.useFakeTimers();
   try {
     fireEvent.change(input, { target: { value: 'mountain' } });
     await act(async () => { await vi.advanceTimersByTimeAsync(200); });
@@ -971,5 +1213,50 @@ it('Next/Prev step from the FLUSHED typed page draft, not the stale displayed pa
   fireEvent.change(box, { target: { value: '1' } });
   expect(prevBtn().disabled).toBe(true);
   expect(nextBtn().disabled).toBe(false);
+  expect(browseCount()).toBe(3);
+});
+
+it('commitJumpIfLeavingPager: tabbing OUT of the pager from Next/Prev blur-commits the draft; inside-pager blur does not; an empty draft resets', async () => {
+  render(<WorkshopBrowser />);
+  await screen.findByRole('button', { name: 'Preview Test mountain' });
+  const box = screen.getByRole('textbox', { name: 'Workshop page number' }) as HTMLInputElement;
+  const searchInput = screen.getByLabelText('Search Steam Workshop');
+  const nextBtn = () => screen.getByLabelText('Next Workshop page') as HTMLButtonElement;
+  const prevBtn = () => screen.getByLabelText('Previous Workshop page') as HTMLButtonElement;
+  const browseCount = () => invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_browse_workshop').length;
+  expect(box.value).toBe('1');
+  expect(browseCount()).toBe(1);
+  // Inside-pager move (Next → Prev): typed draft '3' must NOT commit.
+  fireEvent.change(box, { target: { value: '3' } });
+  await act(async () => { nextBtn().focus(); });
+  fireEvent.blur(nextBtn(), { relatedTarget: prevBtn() });
+  expect(browseCount()).toBe(1);
+  expect(box.value).toBe('3');
+  // Leaving the pager from Next (relatedTarget = the search box, outside
+  // .workshop-pagination): the draft blur-commits to page 3.
+  await act(async () => { nextBtn().focus(); });
+  fireEvent.blur(nextBtn(), { relatedTarget: searchInput });
+  // Wait for the page-3 LANDING (not just the invoke): commitJump skips
+  // while loading, and the draft already reads '3' before the commit.
+  expect(await screen.findByText(/Page 3/)).toBeTruthy();
+  expectLastBrowse({ query: expect.objectContaining({ page: 3 }) });
+  expect(browseCount()).toBe(2);
+  // Same from PREV: on page 3, type 2 (base 2 keeps Prev enabled), tab
+  // Prev → outside commits page 2.
+  fireEvent.change(box, { target: { value: '2' } });
+  await act(async () => { prevBtn().focus(); });
+  fireEvent.blur(prevBtn(), { relatedTarget: searchInput });
+  expect(await screen.findByText(/Page 2/)).toBeTruthy();
+  expect(box.value).toBe('2');
+  expectLastBrowse({ query: expect.objectContaining({ page: 2 }) });
+  expect(browseCount()).toBe(3);
+  // Empty draft on pager exit RESETS to the displayed page (no navigation):
+  // clear the box, leave via Next, and the box must show '2' again with no
+  // new browse — the stale empty text must not survive to the next visit.
+  fireEvent.change(box, { target: { value: '' } });
+  expect(box.value).toBe('');
+  await act(async () => { nextBtn().focus(); });
+  fireEvent.blur(nextBtn(), { relatedTarget: searchInput });
+  expect(box.value).toBe('2');
   expect(browseCount()).toBe(3);
 });

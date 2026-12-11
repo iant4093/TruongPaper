@@ -230,6 +230,11 @@ pub enum EffectStep {
         /// failed-effect rewrite can clear it with the rest of that
         /// effect's steps instead of copying stale buffers.
         effect_index: usize,
+        /// Whether this copy swaps the ping-pong current to `target`
+        /// (the other ping-pong buffer): a failed effect's swapping
+        /// copy must degrade to a passthrough copy into `target`, not
+        /// to a no-op that leaves the new current buffer unwritten.
+        swap: bool,
     },
     Composite {
         source: RenderTargetId,
@@ -675,24 +680,53 @@ impl EffectChainPlan {
                                 .ok()
                         })
                         .and_then(|material| material.passes.into_iter().next());
-                    let referenced = pass.target.as_deref().is_some_and(|s| references(s))
-                        || pass.source.as_deref().is_some_and(|s| references(s))
-                        || pass.bind.iter().any(|b| references(&b.name))
-                        || over.is_some_and(|o| o.textures.iter().flatten().any(|s| references(s)))
-                        || material_first.as_ref().is_some_and(|first| {
-                            first.textures.iter().flatten().any(|s| references(s))
-                                || shader_default_textures(vfs, &first.shader)
-                                    .iter()
-                                    .any(|(_, s)| references(s))
-                        });
-                    if !referenced {
-                        continue;
-                    }
-                    any_ref = true;
                     let merged = match &material_first {
                         Some(first) => merge_combos(&first.combos, over),
                         None => over.map(|o| o.combos.clone()).unwrap_or_default(),
                     };
+                    // Only references from passes that actually execute
+                    // count: a pass whose own conditions fail in its
+                    // execution context (merged material+override combos
+                    // for material passes, override combos for command
+                    // passes — mirroring the execution gates below) never
+                    // samples/writes this FBO, and neither do its binds
+                    // whose bind conditions fail. Counting them let a
+                    // gated-out pass's context activate an FBO its own
+                    // conditions deny in the active pass's context,
+                    // silently replacing the rollback with a stale read.
+                    let is_command = pass.command.as_deref().is_some_and(|c| {
+                        let c = c.trim();
+                        c.eq_ignore_ascii_case("copy") || c.eq_ignore_ascii_case("swap")
+                    });
+                    let pass_ctx: &HashMap<String, i32> = if is_command {
+                        match over {
+                            Some(o) => &o.combos,
+                            None => &merged,
+                        }
+                    } else {
+                        &merged
+                    };
+                    let pass_active = conditions_met(&pass.conditions, pass_ctx, user_props);
+                    let referenced = pass_active
+                        && (pass.target.as_deref().is_some_and(|s| references(s))
+                            || pass.source.as_deref().is_some_and(|s| references(s))
+                            || pass.bind.iter().any(|b| {
+                                references(&b.name)
+                                    && conditions_met(&b.conditions, &merged, user_props)
+                            })
+                            || over.is_some_and(|o| {
+                                o.textures.iter().flatten().any(|s| references(s))
+                            })
+                            || material_first.as_ref().is_some_and(|first| {
+                                first.textures.iter().flatten().any(|s| references(s))
+                                    || shader_default_textures(vfs, &first.shader)
+                                        .iter()
+                                        .any(|(_, s)| references(s))
+                            }));
+                    if !referenced {
+                        continue;
+                    }
+                    any_ref = true;
                     if conditions_met(&fbo.conditions, &merged, user_props) {
                         return true;
                     }
@@ -833,6 +867,7 @@ impl EffectChainPlan {
                         source,
                         target: target.clone(),
                         effect_index,
+                        swap: swaps,
                     });
                     if swaps {
                         current = target.clone();

@@ -543,7 +543,12 @@ pub fn rasterize(
                 if let Some(outlined) =
                     cached_outline_glyph(fb, glyph, &mut outline_cache, &mut raster_budget)
                 {
-                    blit(&mut bitmap, &outlined, &mut raster_budget);
+                    blit(
+                        &mut bitmap,
+                        &outlined.outlined,
+                        outlined.curve_count,
+                        &mut raster_budget,
+                    );
                 }
                 continue;
             }
@@ -568,7 +573,12 @@ pub fn rasterize(
             else {
                 continue;
             };
-            blit(&mut bitmap, &outlined, &mut raster_budget);
+            blit(
+                &mut bitmap,
+                &outlined.outlined,
+                outlined.curve_count,
+                &mut raster_budget,
+            );
         }
     }
     bitmap
@@ -590,8 +600,17 @@ type OutlineCacheKey = (usize, u32, u32, u32, u32, u32);
 /// retain unbounded curve memory for the call's duration.
 #[derive(Default)]
 struct OutlineCache {
-    map: HashMap<OutlineCacheKey, Rc<OutlinedGlyph>>,
+    map: HashMap<OutlineCacheKey, Rc<CachedOutline>>,
     bytes: usize,
+}
+
+/// A cached outline plus its curve-segment count: `OutlinedGlyph` does
+/// not expose its curves, but every `blit` replays them through the
+/// rasterizer, so the count travels with the cached value to charge
+/// each draw (cache hits included) for the replay.
+struct CachedOutline {
+    outlined: OutlinedGlyph,
+    curve_count: usize,
 }
 
 /// Curve segments one glyph outline may expand to (composite components
@@ -604,6 +623,145 @@ const MAX_OUTLINE_CACHE_BYTES: usize = 64 * 1024 * 1024;
 /// cache-miss `outline()` call (on top of the per-point curve cost), so
 /// rejected/fully-outside glyphs cannot parse unboundedly for free.
 const OUTLINE_PARSE_BASE_COST: u64 = 64;
+
+/// Expanded composite-component nodes one glyph's `glyf` component tree
+/// may touch before the outline parse is refused outright.
+const MAX_EXPANDED_GLYPH_COMPONENTS: usize = 1024;
+
+fn sfnt_be_u16(data: &[u8], at: usize) -> Option<u16> {
+    let b = data.get(at..at + 2)?;
+    Some(u16::from_be_bytes([b[0], b[1]]))
+}
+
+fn sfnt_be_u32(data: &[u8], at: usize) -> Option<u32> {
+    let b = data.get(at..at + 4)?;
+    Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+/// `(offset, end)` of an sfnt table in a raw face slice, bounds-checked.
+/// `None` for anything unrecognised (TTC containers, CFF faces without
+/// the table, malformed directories) — callers fail open to the
+/// post-parse curve cap.
+fn sfnt_table_range(data: &[u8], tag: &[u8; 4]) -> Option<(usize, usize)> {
+    if data.get(..4) == Some(b"ttcf".as_slice()) {
+        return None;
+    }
+    let num_tables = sfnt_be_u16(data, 4)? as usize;
+    for i in 0..num_tables {
+        let rec = 12usize.checked_add(i.checked_mul(16)?)?;
+        if data.get(rec..rec + 4)? != tag {
+            continue;
+        }
+        let off = sfnt_be_u32(data, rec + 8)? as usize;
+        let len = sfnt_be_u32(data, rec + 12)? as usize;
+        let end = off.checked_add(len)?;
+        if end > data.len() {
+            return None;
+        }
+        return Some((off, end));
+    }
+    None
+}
+
+/// Whether `glyph_id`'s composite expansion in the raw `glyf` table
+/// exceeds [`MAX_EXPANDED_GLYPH_COMPONENTS`] visited component nodes —
+/// checked *before* `font.outline()` expands the tree, since a small
+/// crafted composite DAG (`A` contains `B` twice, `B` contains `C`
+/// twice, …) expands exponentially while the file stays tiny, and the
+/// post-parse curve-count cap only fires after that work is paid.
+/// `ab_glyph` exposes no component metadata (`Font::glyph_bounds` is
+/// layout bounds, not outline components), so the count comes from the
+/// raw face tables (`head`/`maxp`/`loca`/`glyf`); any table shape this
+/// cannot read (CFF outlines, TTC faces, malformed offsets) fails open
+/// to the existing post-parse caps. The visit counter bounds the check
+/// itself, cycles included.
+fn glyph_expansion_exceeds_cap(data: &[u8], glyph_id: u32) -> bool {
+    let Some((glyf_off, glyf_end)) = sfnt_table_range(data, b"glyf") else {
+        return false;
+    };
+    let Some((loca_off, _loca_end)) = sfnt_table_range(data, b"loca") else {
+        return false;
+    };
+    let Some((head_off, _)) = sfnt_table_range(data, b"head") else {
+        return false;
+    };
+    let Some((maxp_off, _)) = sfnt_table_range(data, b"maxp") else {
+        return false;
+    };
+    let Some(num_glyphs) = sfnt_be_u16(data, maxp_off + 4) else {
+        return false;
+    };
+    if num_glyphs == 0 || glyph_id >= num_glyphs as u32 {
+        return false;
+    }
+    let loc_format = sfnt_be_u16(data, head_off + 50).map(|v| v as i16);
+    let glyph_range = |gid: u32| -> Option<(usize, usize)> {
+        let (a, b) = match loc_format {
+            Some(0) => (
+                sfnt_be_u16(data, loca_off + 2 * gid as usize)? as usize * 2,
+                sfnt_be_u16(data, loca_off + 2 * (gid as usize + 1))? as usize * 2,
+            ),
+            Some(1) => (
+                sfnt_be_u32(data, loca_off + 4 * gid as usize)? as usize,
+                sfnt_be_u32(data, loca_off + 4 * (gid as usize + 1))? as usize,
+            ),
+            _ => return None,
+        };
+        let start = glyf_off.checked_add(a)?;
+        let end = glyf_off.checked_add(b)?;
+        if start > end || end > glyf_end {
+            return None;
+        }
+        Some((start, end))
+    };
+    let mut visited = 0usize;
+    let mut stack = vec![glyph_id];
+    while let Some(gid) = stack.pop() {
+        visited += 1;
+        if visited > MAX_EXPANDED_GLYPH_COMPONENTS {
+            return true;
+        }
+        let Some((start, end)) = glyph_range(gid) else {
+            continue;
+        };
+        if end.saturating_sub(start) < 10 {
+            continue;
+        }
+        let contours = sfnt_be_u16(data, start).map(|v| v as i16);
+        if !matches!(contours, Some(c) if c < 0) {
+            continue;
+        }
+        // Composite glyph: walk component records (flags, glyph id, args,
+        // optional scale), pushing each referenced glyph for expansion.
+        let mut p = start + 10;
+        loop {
+            if p + 4 > end {
+                break;
+            }
+            let (Some(flags), Some(comp)) = (sfnt_be_u16(data, p), sfnt_be_u16(data, p + 2)) else {
+                break;
+            };
+            stack.push(comp as u32);
+            p += 4;
+            if flags & 0x0001 != 0 {
+                p += 2;
+            }
+            p += if flags & 0x0008 != 0 {
+                2
+            } else if flags & 0x0040 != 0 {
+                4
+            } else if flags & 0x0080 != 0 {
+                8
+            } else {
+                0
+            };
+            if flags & 0x0020 == 0 {
+                break;
+            }
+        }
+    }
+    false
+}
 
 /// `font.outline_glyph(glyph)` memoised per glyph+size+position within
 /// one `rasterize` call: `outline_glyph` re-parses the glyph curves on
@@ -623,7 +781,7 @@ fn cached_outline_glyph<F: Font>(
     glyph: ab_glyph::Glyph,
     cache: &mut OutlineCache,
     budget: &mut u64,
-) -> Option<Rc<OutlinedGlyph>> {
+) -> Option<Rc<CachedOutline>> {
     let key: OutlineCacheKey = (
         font as *const F as usize,
         glyph.id.0 as u32,
@@ -636,6 +794,14 @@ fn cached_outline_glyph<F: Font>(
         return Some(outlined.clone());
     }
     if *budget == 0 {
+        return None;
+    }
+    // Pre-outline component bound: refuse composite-expansion bombs
+    // before `outline()` pays the expansion (see
+    // `glyph_expansion_exceeds_cap`). The concrete fonts used here
+    // (`FontVec`/`FontRef`) implement `font_data()` over the raw face.
+    if glyph_expansion_exceeds_cap(font.font_data(), glyph.id.0 as u32) {
+        *budget = budget.saturating_sub(OUTLINE_PARSE_BASE_COST);
         return None;
     }
     let Some(outline) = font.outline(glyph.id) else {
@@ -652,17 +818,25 @@ fn cached_outline_glyph<F: Font>(
         })
         .sum();
     *budget = budget.saturating_sub(OUTLINE_PARSE_BASE_COST.saturating_add(curve_points as u64));
-    if outline.curves.len() > MAX_OUTLINE_CURVES {
+    let curve_count = outline.curves.len();
+    if curve_count > MAX_OUTLINE_CURVES {
         return None;
     }
+    // Capacity-based accounting: the retained allocation is the curve
+    // Vec's capacity (which the outliner may have over-allocated past
+    // `len`), not its length — charging `len` under-counted every
+    // entry whose capacity rounded up.
     let entry_bytes = 128usize.saturating_add(
         outline
             .curves
-            .len()
+            .capacity()
             .saturating_mul(std::mem::size_of::<OutlineCurve>()),
     );
     let scale_factor = font.as_scaled(glyph.scale).scale_factor();
-    let outlined = OutlinedGlyph::new(glyph, outline, scale_factor);
+    let outlined = CachedOutline {
+        outlined: OutlinedGlyph::new(glyph, outline, scale_factor),
+        curve_count,
+    };
     let rc = Rc::new(outlined);
     if cache.map.len() < 8192 && cache.bytes.saturating_add(entry_bytes) <= MAX_OUTLINE_CACHE_BYTES
     {
@@ -673,7 +847,12 @@ fn cached_outline_glyph<F: Font>(
 }
 
 /// Adds an outlined glyph's coverage into the bitmap's alpha channel.
-fn blit(bitmap: &mut TextBitmap, outlined: &ab_glyph::OutlinedGlyph, budget: &mut u64) {
+fn blit(
+    bitmap: &mut TextBitmap,
+    outlined: &ab_glyph::OutlinedGlyph,
+    curve_count: usize,
+    budget: &mut u64,
+) {
     let (width, height) = (bitmap.width, bitmap.height);
     let bounds = outlined.px_bounds();
     // Intersect the glyph bounds with the bitmap rect *before* `draw` rasterises:
@@ -714,7 +893,17 @@ fn blit(bitmap: &mut TextBitmap, outlined: &ab_glyph::OutlinedGlyph, budget: &mu
         if !(full_area >= 0.0) || full_area > *budget as f64 {
             return;
         }
-        *budget = budget.saturating_sub((full_area as u64).max(1));
+        // Per-draw curve-replay charge: `draw` replays every curve
+        // segment through the rasterizer on every blit, cache hits
+        // included (the parse charge in `cached_outline_glyph` is
+        // once per miss). Without it, a repeated glyph with many
+        // curves but a tiny pixel box replayed unboundedly for the
+        // price of its pixels alone.
+        let charge = (full_area as u64).max(1).saturating_add(curve_count as u64);
+        if charge > *budget {
+            return;
+        }
+        *budget = budget.saturating_sub(charge);
     }
     outlined.draw(|gx, gy, coverage| {
         let px = bounds.min.x as i64 + gx as i64;
@@ -821,6 +1010,25 @@ pub struct TextKey {
 /// no aggregate bound beyond the per-layer 4096^2 cap.
 pub const MAX_TEXT_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
+/// Retained entries one [`TextCache`] may hold, regardless of their
+/// byte size: thousands of tiny-bitmap entries (script-cycled strings)
+/// otherwise grew the retained key set and the linear `ensure` scan
+/// without bound while staying under the byte cap.
+pub const MAX_TEXT_CACHE_ENTRIES: usize = 256;
+
+/// Retained bytes of one cache entry: the bitmap allocation
+/// (capacity-based), the key's string allocations (`text` + style
+/// font name), and a flat allowance for the `TextKey`/`TextBitmap`
+/// values, their `String`/`Vec` headers, and the entries-vec slot.
+fn text_cache_entry_bytes(key: &TextKey, bitmap: &TextBitmap) -> usize {
+    bitmap
+        .rgba
+        .capacity()
+        .saturating_add(key.text.capacity())
+        .saturating_add(key.style.font.as_ref().map_or(0, |f| f.capacity()))
+        .saturating_add(256)
+}
+
 /// Remembers recent rasterizations so unchanged text is never drawn
 /// twice, bounded by [`MAX_TEXT_CACHE_BYTES`] of retained bitmap bytes
 /// with least-recently-used eviction.
@@ -862,11 +1070,17 @@ impl TextCache {
         }
         let bitmap = render(&key);
         self.renders += 1;
-        self.total_bytes = self.total_bytes.saturating_add(bitmap.rgba.len());
+        let entry_bytes = text_cache_entry_bytes(&key, &bitmap);
+        self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
         self.entries.push((key, bitmap));
-        while self.total_bytes > self.cap_bytes && self.entries.len() > 1 {
+        while (self.total_bytes > self.cap_bytes || self.entries.len() > MAX_TEXT_CACHE_ENTRIES)
+            && self.entries.len() > 1
+        {
+            let (evicted_key, evicted) = &self.entries[0];
+            let evicted_bytes = text_cache_entry_bytes(evicted_key, evicted);
             let (_, evicted) = self.entries.remove(0);
-            self.total_bytes = self.total_bytes.saturating_sub(evicted.rgba.len());
+            drop(evicted);
+            self.total_bytes = self.total_bytes.saturating_sub(evicted_bytes);
         }
         true
     }

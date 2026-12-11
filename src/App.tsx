@@ -287,7 +287,13 @@ export const App: React.FC = () => {
       if (active === document.body || inInspector) {
         const opener = openerRef.current;
         const openerDisabled = !!opener && 'disabled' in opener && !!(opener as HTMLButtonElement).disabled;
-        if (opener?.isConnected && !openerDisabled) opener.focus();
+        // A connected but hidden opener (unmounted view's leftover, dormant
+        // content): focusing it is a no-op that strands focus on <body>, so
+        // fall through to the heading. checkVisibility is absent in some
+        // embedded webviews/jsdom — only a definitive false blocks the try.
+        const openerVisible = !!opener && (typeof opener.checkVisibility !== 'function'
+          || opener.checkVisibility({ checkOpacity: false, checkVisibilityCSS: true }));
+        if (opener?.isConnected && !openerDisabled && openerVisible) opener.focus();
         else viewContentRef.current?.querySelector<HTMLElement>('h2[tabindex="-1"], [tabindex="-1"]')?.focus();
       }
     }
@@ -347,7 +353,14 @@ export const App: React.FC = () => {
   // Shared navigation focus landing: switching views moves focus to the
   // destination heading (the pending-nav effect above) instead of dropping
   // it to <body> when the outgoing view unmounts.
-  const navigate = (tab: StudioTab) => { pendingNavFocusRef.current = true; setActiveTab(tab); };
+  const navigate = (tab: StudioTab) => {
+    // Same-tab navigation changes nothing: arming the pending-focus flag
+    // would linger and land focus on a heading at some later unrelated
+    // drawer/tab effect instead of this switch.
+    if (tab === activeTab) return;
+    pendingNavFocusRef.current = true;
+    setActiveTab(tab);
+  };
   const navigateFromDrawer = (tab: StudioTab) => {
     // Not closeDetails: refocusing the opener would strand focus on the
     // outgoing view. The pending flag lands it on the destination heading.
@@ -355,7 +368,13 @@ export const App: React.FC = () => {
     setDetailsOpen(false);
     setActiveTab(tab);
   };
-  const openSettings = useCallback(() => setActiveTab('settings'), []);
+  // Settings via the context menu: the menu item unmounts on pick, so arm
+  // the same heading landing as navigate() instead of dropping focus.
+  const openSettings = useCallback(() => {
+    if (activeTab === 'settings') return;
+    pendingNavFocusRef.current = true;
+    setActiveTab('settings');
+  }, [activeTab]);
   // A playlist deleted from the details drawer must not leave the Playlists
   // tab's App-lifted draft open for a playlist that no longer exists.
   const clearPlaylistDraftFor = useCallback((playlistId: string) => {
@@ -375,7 +394,7 @@ export const App: React.FC = () => {
 
   const navButton = ([key, label, Icon]: (typeof STUDIO_TABS)[number]) => (
     <button key={key} type="button" aria-current={activeTab === key ? 'page' : undefined} title={label}
-      className={`nav-item ${activeTab === key ? 'is-active' : ''}`} onClick={() => setActiveTab(key)}>
+      className={`nav-item ${activeTab === key ? 'is-active' : ''}`} onClick={() => navigate(key)}>
       <Icon size={16} strokeWidth={1.6} /><span>{label}</span>
     </button>
   );

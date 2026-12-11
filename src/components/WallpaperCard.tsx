@@ -380,12 +380,13 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
             const isSpace = event.key === ' ';
             const isEnter = event.key === 'Enter';
             if (!isSpace && !isEnter) return;
+            // Modified activations (Ctrl/Cmd/Alt+Enter/Space) are the user's
+            // other commands, not this tile's apply: never preventDefault
+            // those (Ctrl+Space is, e.g., an IME switch).
+            if (event.ctrlKey || event.metaKey || event.altKey) return;
             // Space on the tile never scrolls the page, even while disabled
             // (a disabled tile's Space is then simply a no-op).
             if (isSpace) event.preventDefault();
-            // Modified activations (Ctrl/Cmd/Alt+Enter/Space) are the user's
-            // other commands, not this tile's apply.
-            if (event.ctrlKey || event.metaKey || event.altKey) return;
             if (canApply && !active && !applying) onApply(id);
           }}>
           {thumb}{chips}
@@ -394,7 +395,7 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
           <button type="button" ref={starRef} className={`wallpaper-star${favorite ? ' is-on' : ''}`} aria-pressed={favorite}
             aria-label={favorite ? `Remove ${title} from favorites` : `Add ${title} to favorites`}
             disabled={favoritePending} aria-busy={favoritePending || undefined}
-            onFocus={() => { starHadFocusRef.current = true; starAwayRef.current = false; }}
+            onFocus={() => { starHadFocusRef.current = true; starAwayRef.current = false; applyHadFocusRef.current = false; }}
             onBlur={(event) => {
               if (favoritePendingRenderRef.current) return;
               if (!(event.relatedTarget instanceof Node && event.currentTarget.closest('.wallpaper-card')?.contains(event.relatedTarget))) starHadFocusRef.current = false;
@@ -415,7 +416,7 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
         <div className="wallpaper-actions">
           <button ref={applyRef} type="button" className="button wallpaper-apply" disabled={!canApply || active || applying}
             aria-label={`${active ? 'Currently using' : applying ? 'Applying' : 'Set as wallpaper:'} ${title}`}
-            onFocus={() => { applyHadFocusRef.current = true; pointerAwayRef.current = false; applyAwayRef.current = false; }}
+            onFocus={() => { applyHadFocusRef.current = true; pointerAwayRef.current = false; applyAwayRef.current = false; starHadFocusRef.current = false; }}
             onBlur={(event) => {
               // Moving focus to a real control outside this card ends recovery
               // rights; losing it to <body> (our own disable) keeps them.
@@ -488,8 +489,8 @@ const DownloadCardBase: React.FC<DownloadCardProps> = ({
         <div className="wallpaper-actions">
           {failed ? (
             <>
-              <button type="button" className="button wallpaper-apply" disabled={retrying} aria-busy={retrying} onClick={() => onRetry(workshopId)}>{retrying ? 'Retrying…' : 'Retry'}</button>
-              <button type="button" className="button" disabled={retrying} aria-busy={retrying} onClick={() => onDismiss(workshopId)}>Dismiss</button>
+              <button type="button" className="button wallpaper-apply" disabled={retrying} aria-label={`Retry download: ${title}`} aria-busy={retrying} onClick={() => onRetry(workshopId)}>{retrying ? 'Retrying…' : 'Retry'}</button>
+              <button type="button" className="button" disabled={retrying} aria-label={`Dismiss download: ${title}`} aria-busy={retrying} onClick={() => onDismiss(workshopId)}>Dismiss</button>
             </>
           ) : (
             <button type="button" className="button wallpaper-apply" disabled={cancelling}

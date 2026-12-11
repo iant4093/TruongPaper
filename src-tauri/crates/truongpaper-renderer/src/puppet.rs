@@ -756,7 +756,8 @@ fn header_score_inner(
             // non-exempt below.
             let no_absorb_bonus = unk == 0
                 || (0x01..=0x1f).contains(&unk_bytes[3])
-                || (0x20..=0x7e).contains(&unk_bytes[3]);
+                || (0x20..=0x7e).contains(&unk_bytes[3])
+                || unk_bytes[3] >= 0x7f;
             // Distance-2 successor shift (this candidate's own +2 shift
             // parse): peer id is the candidate id shifted by two bytes and
             // the peer's last `unk` bytes swallowed the candidate name's
@@ -804,13 +805,28 @@ fn header_score_inner(
             let succ_id_2 = (((id as u32) >> 16)
                 | ((unk_bytes[0] as u32) << 16)
                 | ((unk_bytes[1] as u32) << 24)) as i32;
-            let successor_wild_exempt = (dist == 1 && peer_id == Some(succ_id_1) && !succ_credible)
-                || (dist == 2
-                    && first_empty
-                    && !succ_credible
-                    && peer_id == Some(succ_id_2)
-                    && peer_raw.is_some_and(|r| r <= cand_raw)
-                    && no_absorb_bonus);
+            // Dist-1 wild exemption carries an absorption guard: a
+            // candidate with the t-1 phantom signature — the absorption
+            // `unk` pattern (`unk != 0` with `unk[3] == 0`, the +15
+            // bonus branch) *and* a shifted, non-credible id (the
+            // phantom's id is the true id shifted left a byte) — is not
+            // the verbatim header even when its successor parse reads
+            // wild, so it must not escape the penalty. A credible-id
+            // candidate with that `unk` pattern is a verbatim header
+            // whose successor is shift residue (its `unk0` top byte
+            // makes the successor id wild) and stays exempt, as does
+            // every no-absorption candidate. The dist-2 wild exemption
+            // is symmetric with dist-1 — no raw-score comparison gates
+            // it (its successor id is non-credible shift residue by
+            // construction, like dist-1).
+            let absorption_phantom = !no_absorb_bonus && !(1..=10_000).contains(&id);
+            let successor_wild_exempt =
+                (dist == 1 && peer_id == Some(succ_id_1) && !succ_credible && !absorption_phantom)
+                    || (dist == 2
+                        && first_empty
+                        && !succ_credible
+                        && peer_id == Some(succ_id_2)
+                        && no_absorb_bonus);
             if successor_shift_exempt || successor_shift_exempt2 || successor_wild_exempt {
                 continue;
             }
@@ -925,10 +941,61 @@ fn exact_header(bytes: &[u8], pos: usize) -> bool {
     if score < 60 {
         return false;
     }
+    // Wild-successor exemption, mirroring the scoring penalty exemption
+    // in `header_score_inner`: a +1/+2 neighbour whose id is this
+    // header's own byte-shifted successor id reading outside the
+    // credible range is shift residue, not an independent header, and
+    // must not veto the verbatim parse. Both distances carry the
+    // absorption guard (no `unk != 0 && unk[3] == 0` phantom signature),
+    // and the +2 form additionally requires an empty-first candidate.
+    let pos_id = bytes
+        .get(pos..pos + 4)
+        .and_then(|b| b.try_into().ok())
+        .map(i32::from_le_bytes);
+    let pos_unk: Option<[u8; 4]> = bytes.get(pos + 4..pos + 8).and_then(|b| b.try_into().ok());
+    let pos_first_empty = bytes.get(pos + 8) == Some(&0);
+    let wild_successor = |delta: i64, nb: usize| -> bool {
+        let (Some(id), Some(unk_bytes)) = (pos_id, pos_unk) else {
+            return false;
+        };
+        let unk = i32::from_le_bytes(unk_bytes);
+        let no_absorb_bonus = unk == 0
+            || (0x01..=0x1f).contains(&unk_bytes[3])
+            || (0x20..=0x7e).contains(&unk_bytes[3])
+            || unk_bytes[3] >= 0x7f;
+        // Absorption guard, mirroring the scoring exemption: the t-1
+        // phantom signature is the absorption `unk` pattern on a
+        // shifted (non-credible) id. A credible-id candidate with that
+        // pattern is verbatim (its successor is residue), not a phantom.
+        if !no_absorb_bonus && !(1..=10_000).contains(&id) {
+            return false;
+        }
+        let succ_id_1 = (((id as u32) >> 8) | ((unk_bytes[0] as u32) << 24)) as i32;
+        if (1..=10_000).contains(&succ_id_1) {
+            return false;
+        }
+        let nb_id = bytes
+            .get(nb..nb + 4)
+            .and_then(|b| b.try_into().ok())
+            .map(i32::from_le_bytes);
+        match delta {
+            1 => nb_id == Some(succ_id_1),
+            2 => {
+                let succ_id_2 = (((id as u32) >> 16)
+                    | ((unk_bytes[0] as u32) << 16)
+                    | ((unk_bytes[1] as u32) << 24)) as i32;
+                pos_first_empty && no_absorb_bonus && nb_id == Some(succ_id_2)
+            }
+            _ => false,
+        }
+    };
     for delta in [-2i64, -1, 1, 2] {
         let Some(nb) = pos.checked_add_signed(delta as isize) else {
             continue;
         };
+        if wild_successor(delta, nb) {
+            continue;
+        }
         if let Some(ns) = header_score(bytes, nb, true) {
             if ns > score {
                 return false;

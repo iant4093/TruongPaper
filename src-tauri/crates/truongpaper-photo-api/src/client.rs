@@ -55,9 +55,13 @@ pub struct DownloadOutcome {
 /// Parses a `Retry-After` header: delta-seconds (`"120"`) or IMF-fixdate
 /// (`"Wed, 21 Oct 2026 07:28:00 GMT"`, computed against the current time).
 pub fn parse_retry_after(value: &str) -> Option<Duration> {
-    let value = value.trim();
-    if let Ok(secs) = value.parse::<u64>() {
-        return Some(Duration::from_secs(secs));
+    // Optional whitespace is HTTP OWS only (SP / HTAB): a Unicode-space trim
+    // would accept spellings no HTTP layer produces. Delta-seconds is ASCII
+    // digits only (leading zeros allowed; a leading `+` or internal spaces
+    // reject): `u64::from_str` alone accepts a leading `+`.
+    let value = value.trim_matches(|c| c == ' ' || c == '\t');
+    if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
+        return value.parse::<u64>().ok().map(Duration::from_secs);
     }
     let epoch_secs = parse_http_date_epoch_secs(value)?;
     let now_secs = std::time::SystemTime::now()
@@ -69,11 +73,39 @@ pub fn parse_retry_after(value: &str) -> Option<Duration> {
 
 /// Parses an IMF-fixdate into Unix epoch seconds (days-from-civil algorithm).
 fn parse_http_date_epoch_secs(value: &str) -> Option<i64> {
-    // "Wed, 21 Oct 2026 07:28:00 GMT"
-    let (_, rest) = value.split_once(", ")?;
-    let mut parts = rest.split(' ');
-    let day: i64 = parts.next()?.parse().ok()?;
-    let month_name = parts.next()?;
+    // "Wed, 21 Oct 2026 07:28:00 GMT" — strict IMF-fixdate: exact 29-byte
+    // layout, a valid weekday NAME token (its agreement with the calendar
+    // date is not checked, per IMF-fixdate recipient rules), 2-digit day,
+    // 4-digit year, and 2-digit time fields, all signless ASCII digits with
+    // single-space separators. Token-splitting parses (`"1"`, `"+01"`,
+    // `"10000"`, one-digit hours) must not slip through.
+    let b = value.as_bytes();
+    if !value.is_ascii() || b.len() != 29 {
+        return None;
+    }
+    if !matches!(
+        &b[0..3],
+        b"Mon" | b"Tue" | b"Wed" | b"Thu" | b"Fri" | b"Sat" | b"Sun"
+    ) {
+        return None;
+    }
+    if &b[3..5] != b", " || b[7] != b' ' || b[11] != b' ' || b[16] != b' ' || b[25] != b' ' {
+        return None;
+    }
+    if &b[26..29] != b"GMT" || b[19] != b':' || b[22] != b':' {
+        return None;
+    }
+    let two_digits = |at: usize| -> Option<i64> {
+        let hi = b.get(at)?;
+        let lo = b.get(at + 1)?;
+        if hi.is_ascii_digit() && lo.is_ascii_digit() {
+            Some(i64::from(hi - b'0') * 10 + i64::from(lo - b'0'))
+        } else {
+            None
+        }
+    };
+    let day: i64 = two_digits(5)?;
+    let month_name = &value[8..11];
     let month: i64 = match month_name {
         "Jan" => 1,
         "Feb" => 2,
@@ -89,23 +121,15 @@ fn parse_http_date_epoch_secs(value: &str) -> Option<i64> {
         "Dec" => 12,
         _ => return None,
     };
-    let year: i64 = parts.next()?.parse().ok()?;
-    let time = parts.next()?;
-    if parts.next() != Some("GMT") {
+    // Year: exactly four ASCII digits (signless, exact width enforced by
+    // the 29-byte layout plus the digit check).
+    if !b[12..16].iter().all(|c| c.is_ascii_digit()) {
         return None;
     }
-    // Strict full-consume: trailing tokens after `GMT` invalidate the date.
-    if parts.next().is_some() {
-        return None;
-    }
-    let mut time_parts = time.split(':');
-    let hour: i64 = time_parts.next()?.parse().ok()?;
-    let minute: i64 = time_parts.next()?.parse().ok()?;
-    let second: i64 = time_parts.next()?.parse().ok()?;
-    // Extra `:` fields in the time invalidate the date too.
-    if time_parts.next().is_some() {
-        return None;
-    }
+    let year: i64 = value[12..16].parse().ok()?;
+    let hour: i64 = two_digits(17)?;
+    let minute: i64 = two_digits(20)?;
+    let second: i64 = two_digits(23)?;
     if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=60).contains(&second) {
         return None;
     }
@@ -1495,6 +1519,20 @@ mod tests {
         );
         assert_eq!(parse_retry_after("-5"), None);
         assert_eq!(parse_retry_after("garbage"), None);
+        // Strict delta-seconds: ASCII digits only (leading zeros and OWS
+        // SP/HTAB trim are fine; `+`, internal spaces, Unicode spaces not).
+        assert_eq!(parse_retry_after("+120"), None);
+        assert_eq!(parse_retry_after("00120"), Some(Duration::from_secs(120)));
+        assert_eq!(parse_retry_after("\t120\t"), Some(Duration::from_secs(120)));
+        assert_eq!(parse_retry_after("12 0"), None);
+        assert_eq!(parse_retry_after("\u{00A0}120"), None);
+        // Strict IMF-fixdate widths and weekday name.
+        assert_eq!(parse_retry_after("Xyz, 21 Oct 2026 07:28:00 GMT"), None);
+        assert_eq!(parse_retry_after("Wed, 1 Oct 2026 07:28:00 GMT"), None);
+        assert_eq!(parse_retry_after("Wed, +1 Oct 2026 07:28:00 GMT"), None);
+        assert_eq!(parse_retry_after("Wed, 21 Oct 26 07:28:00 GMT"), None);
+        assert_eq!(parse_retry_after("Wed, 21 Oct 2026 7:28:00 GMT"), None);
+        assert_eq!(parse_retry_after("Wed,  21 Oct 2026 07:28:00 GMT"), None);
     }
 
     #[tokio::test]

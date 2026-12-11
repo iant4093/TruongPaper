@@ -268,7 +268,11 @@ export const PlaylistsView: React.FC<{
       const btn = draftSaveBtnRef.current;
       if (btn && !btn.disabled) { btn.focus(); return; }
     }
-    draftCardRef.current?.querySelector<HTMLElement>('input[aria-label="Playlist name"]:not(:disabled)')?.focus();
+    const nameInput = draftCardRef.current?.querySelector<HTMLElement>('input[aria-label="Playlist name"]:not(:disabled)');
+    if (nameInput) { nameInput.focus(); return; }
+    // The draft card unmounted with the settle (closeDraft on save/delete):
+    // land on the view heading instead of stranding focus on <body>.
+    document.querySelector<HTMLElement>('.view-content h2[tabindex="-1"]')?.focus();
   }, [savingDraft, importingPlaylists, deletingPlaylist]);
   // Latest-value mirrors for async completions (save/import/remove) that must not
   // act on the draft captured when they started.
@@ -594,28 +598,49 @@ export const PlaylistsView: React.FC<{
         // Adjustments roll back PER KEY (not whole-object): a key edited
         // during the restore (fresh value differs from both the imported and
         // the snapshot value, f32-tolerantly) keeps its fresh value; every
-        // other key returns to the snapshot.
-        const freshAdjustments = fresh?.adjustments as unknown as Record<string, unknown> | undefined;
+        // other key returns to the snapshot. The merge is computed from a
+        // FRESH adjustments read taken AFTER the property writes below —
+        // an edit landing during those writes must be seen by the merge,
+        // not clobbered by a whole-object invoke built from the stale read.
         const snapshotRecord = snapshotAdjustments as unknown as Record<string, unknown>;
         const importedRecord = preset.adjustments as unknown as Record<string, unknown>;
-        const mergedAdjustments: Record<string, unknown> = { ...(snapshotAdjustments as unknown as Record<string, unknown>) };
-        if (freshAdjustments) {
-          const keys = new Set([...Object.keys(snapshotRecord), ...Object.keys(importedRecord), ...Object.keys(freshAdjustments)]);
-          for (const key of keys) {
-            const freshValue = freshAdjustments[key];
-            if (freshValue !== undefined && !sameValue(freshValue, importedRecord[key]) && !sameValue(freshValue, snapshotRecord[key])) {
-              mergedAdjustments[key] = freshValue;
-            } else if (!(key in snapshotRecord)) {
-              delete mergedAdjustments[key];
+        const mergeAdjustments = (freshAdjustments: Record<string, unknown> | undefined): Record<string, unknown> => {
+          const merged: Record<string, unknown> = { ...snapshotRecord };
+          if (freshAdjustments) {
+            const keys = new Set([...Object.keys(snapshotRecord), ...Object.keys(importedRecord), ...Object.keys(freshAdjustments)]);
+            for (const key of keys) {
+              const freshValue = freshAdjustments[key];
+              if (freshValue !== undefined && !sameValue(freshValue, importedRecord[key]) && !sameValue(freshValue, snapshotRecord[key])) {
+                merged[key] = freshValue;
+              } else if (!(key in snapshotRecord)) {
+                delete merged[key];
+              }
             }
           }
-        }
+          return merged;
+        };
+        const readFreshAdjustments = (): Record<string, unknown> | undefined =>
+          useAppStore.getState().wallpapers.find((w) => w.wallpaperId === preset.wallpaperId)?.adjustments as unknown as Record<string, unknown> | undefined;
         // Adjustments roll back independently: a property-rollback failure
         // must not strand the (now imported) adjustments live as well.
         let rolledBack = true;
         try { await writeProps(effectiveRollback, true); } catch { rolledBack = false; }
+        // Drain debounced adjustment writes (bounded passes), then re-read
+        // adjustments AFTER the prop writes; invoke the merged whole object
+        // only when no adjustment write was scheduled during the invoke's
+        // own flight (generation recheck) — a write scheduled meanwhile
+        // carries a pre-rollback whole-object snapshot that would land
+        // after ours and resurrect the imported adjustments, so drain it
+        // and re-invoke the recomputed merge (its edit stays preserved).
         try {
-          await invoke('monitor_update_adjustments', { wallpaperId: preset.wallpaperId, adjustments: fresh ? mergedAdjustments : snapshotAdjustments });
+          for (let pass = 0; pass < 3; pass += 1) {
+            try { await wallpaperWrites.drain(adjustmentWriteKey(preset.wallpaperId)); } catch { /* best effort: the re-read below still sees local state */ }
+            const generationBeforeInvoke = wallpaperWrites.scheduleGeneration();
+            await invoke('monitor_update_adjustments', { wallpaperId: preset.wallpaperId, adjustments: fresh ? mergeAdjustments(readFreshAdjustments()) : snapshotAdjustments });
+            const scheduledDuringInvoke = wallpaperWrites.keysScheduledSince(adjustmentWriteKey(preset.wallpaperId), generationBeforeInvoke).length > 0
+              || wallpaperWrites.hasPending(adjustmentWriteKey(preset.wallpaperId));
+            if (!scheduledDuringInvoke) break;
+          }
         } catch { rolledBack = false; }
         return rolledBack;
       } catch {

@@ -98,6 +98,18 @@
     }
     return false;
   }
+  // Internal token for host-initiated suspends: the `suspend()` wrap below
+  // records PAGE suspends only. Without it, the host's own suspends (ctor
+  // wrap, connect wrap, pause sweep — all while `paused`) were recorded as
+  // page suspends, and the thaw then skipped resuming those contexts
+  // forever. Contexts without a `suspend` (OfflineAudioContext) resolve
+  // immediately instead of throwing into the caller's sweep.
+  let hostSuspending = false;
+  function callHostSuspend(context) {
+    if (!context || typeof context.suspend !== 'function') return Promise.resolve();
+    hostSuspending = true;
+    try { return context.suspend(); } finally { hostSuspending = false; }
+  }
   // Every AudioContext ever constructed (or observed through a node's
   // `context`), WeakRef'd like masterContexts: the pause sweep suspends
   // ALL tracked contexts, not only the destination-connected ones in
@@ -144,12 +156,23 @@
   // no longer contained in the document (shadow roots have no
   // disconnectedCallback of their own).
   const wiredShadowHosts = new WeakMap();
+  // Host -> shadow root for roots wired through the attachShadow wrap.
+  // Closed roots are unreachable via `host.shadowRoot`, so the scan needs
+  // this registry to find (and re-wire after prune) a closed root when the
+  // host is re-inserted. WeakMap: entries die with their hosts, and prune
+  // deliberately keeps the mapping so re-insertion can rewire.
+  const closedShadowRoots = new WeakMap();
   // Elements already scanned for shadow roots. Hoisted to preload scope
   // (instead of living in the observer block) so the prune path can delete a
   // disconnected host's mark: a re-inserted host must be scanned again to
   // re-wire its (pruned) shadow root.
   const scannedNodes = new WeakSet();
   let masterVolume = 0;
+  // Last adjustments object handed to `__truongpaper_apply_web_adjustments`
+  // (replayed onto subframes inserted/navigated after it landed), and the
+  // iframe elements already wired for insertion sync (below).
+  let lastAdjustments = null;
+  const syncedSubframes = new WeakSet();
   let nextId = 0;
   let paused = false;
   // Host controls below are token-gated: the token lives only in this closure and is handed
@@ -359,6 +382,37 @@
       }
     }
   } catch {}
+  // Attribute-path resets on the `<source>` element itself
+  // (`setAttribute`/`removeAttribute` for `src` bypass the IDL setter
+  // trap above — and the media-prototype attribute wraps, since a source
+  // is not a media element): route them to the parent media element's
+  // deferred-play clear, synchronously with the reset.
+  try {
+    if (typeof HTMLSourceElement !== 'undefined') {
+      const sourceProto = HTMLSourceElement.prototype;
+      const clearParentMedia = (el) => {
+        if (!paused) return;
+        try {
+          const parent = el.parentNode;
+          if (parent instanceof HTMLMediaElement) playingMedia.delete(parent);
+        } catch {}
+      };
+      if (typeof sourceProto.setAttribute === 'function') {
+        const nativeSourceSetAttribute = sourceProto.setAttribute;
+        sourceProto.setAttribute = function (name, value) {
+          if (String(name).toLowerCase() === 'src') clearParentMedia(this);
+          return nativeSourceSetAttribute.call(this, name, value);
+        };
+      }
+      if (typeof sourceProto.removeAttribute === 'function') {
+        const nativeSourceRemoveAttribute = sourceProto.removeAttribute;
+        sourceProto.removeAttribute = function (name) {
+          if (String(name).toLowerCase() === 'src') clearParentMedia(this);
+          return nativeSourceRemoveAttribute.call(this, name);
+        };
+      }
+    }
+  } catch {}
   media.play = function () {
     if (paused) {
       // Deferred page-intent play: track the element first so its
@@ -410,7 +464,7 @@
         // pause-time sweep over masterNodes only sees contexts that existed back then).
         if (paused && context.state === 'running') {
           addSuspendedContext(context);
-          context.suspend().catch(() => {});
+          callHostSuspend(context).catch(() => {});
         }
         connect.call(this, master, ...ports);
         return destination;
@@ -437,7 +491,7 @@
         trackContext(ctx);
         if (paused && ctx.state === 'running') {
           addSuspendedContext(ctx);
-          ctx.suspend().catch(() => {});
+          callHostSuspend(ctx).catch(() => {});
         }
         return ctx;
       };
@@ -463,7 +517,7 @@
       const nativeSuspend = proto.suspend;
       const wrappedSuspend = function (...args) {
         const result = nativeSuspend.apply(this, args);
-        if (paused) addPageSuspendedContext(this);
+        if (paused && !hostSuspending) addPageSuspendedContext(this);
         return result;
       };
       wrappedSuspend.__truongpaperWrapped = true;
@@ -497,6 +551,7 @@
     for (const element of activeMedia) syncMedia(element);
     document.querySelectorAll('video, audio').forEach(syncMedia);
     syncMasterNodes();
+    propagateVolumeToSubframes(masterVolume);
   });
 
   function schedule(id, frame) {
@@ -832,12 +887,59 @@
       else element.playbackRate = sign * rate;
     } catch {}
   }
+  let syncingAnimationRate = false;
   function syncAnimationRate(animation) {
+    if (syncingAnimationRate) return;
     try {
       const sign = animation.playbackRate < 0 ? -1 : 1;
-      animation.playbackRate = sign * rate;
+      syncingAnimationRate = true;
+      try { animation.playbackRate = sign * rate; } finally { syncingAnimationRate = false; }
     } catch {}
   }
+  // Playback-rate setter traps: a script assignment to `playbackRate`
+  // while paused (or while a host rate is active) delegates natively, then
+  // re-syncs the magnitude to the host rate (sign preserved) — otherwise
+  // the assigned rate runs the element against the page clock until the
+  // next sweep. `syncRate` writes through the captured native descriptor
+  // (and `syncAnimationRate` under `syncingAnimationRate`), so neither
+  // re-enters its trap.
+  try {
+    if (setRate?.set && setRate.configurable) {
+      const nativeMediaRateSet = setRate.set;
+      Object.defineProperty(media, 'playbackRate', {
+        ...setRate,
+        set(value) {
+          nativeMediaRateSet.call(this, value);
+          if (paused || rate !== 1) syncRate(this);
+        },
+      });
+    }
+  } catch {}
+  try {
+    if (typeof Animation !== 'undefined' && Animation.prototype) {
+      let rateDesc = null;
+      let rateObj = Animation.prototype;
+      while (rateObj && !rateDesc) {
+        rateDesc = Object.getOwnPropertyDescriptor(rateObj, 'playbackRate');
+        rateObj = Object.getPrototypeOf(rateObj);
+      }
+      if (rateDesc && typeof rateDesc.set === 'function' && rateDesc.configurable) {
+        const nativeAnimRateGet = rateDesc.get;
+        const nativeAnimRateSet = rateDesc.set;
+        Object.defineProperty(Animation.prototype, 'playbackRate', {
+          configurable: true,
+          enumerable: rateDesc.enumerable,
+          get() { return nativeAnimRateGet ? nativeAnimRateGet.call(this) : undefined; },
+          set(value) {
+            nativeAnimRateSet.call(this, value);
+            if (!syncingAnimationRate && (paused || rate !== 1) && this.id !== 'truongpaper-reveal') {
+              try { syncAnimationRate(this); } catch {}
+            }
+          },
+        });
+      }
+    }
+  } catch {}
   // Media inside shadow trees escapes the document listeners above: `play` does not
   // reliably compose out of a shadow root, and retargeting hides the element anyway.
   // Wire the same handler into shadow roots directly — via an `attachShadow` wrap for
@@ -852,7 +954,10 @@
   function wireShadowRoot(root) {
     if (!root || typeof root.addEventListener !== 'function' || wiredShadowRoots.has(root)) return;
     wiredShadowRoots.add(root);
-    try { wiredShadowHosts.set(root, root.host ?? null); } catch {}
+    try {
+      wiredShadowHosts.set(root, root.host ?? null);
+      if (root.host) closedShadowRoots.set(root.host, root);
+    } catch {}
     root.addEventListener('play', onPlay, true);
     // Animation/transition starts inside a shadow tree do not reliably
     // compose out to the document listeners above: sweep this root's
@@ -886,15 +991,18 @@
     // open roots (a shadow root inside a shadow root) were never wired. Walk
     // each element's open shadow root as well; observing wired roots (above)
     // covers later insertions inside them.
-    const scanForShadowRoots = (node) => {
+    const scanForShadowRoots = (node, sharedQueued) => {
       // Queue dedupe: mark every node seen *on enqueue* (whether it was
       // already scan-marked or not) in a per-scan set, so a subtree
       // reachable through several queued ancestors is walked once per
       // scan instead of re-pushing its whole descendant list from every
       // ancestor (the old push-on-pop shape) — O(n) per scan, and the
       // pruned-host rewire pre-check below still runs on the first visit
-      // to each node. Iterative stack throughout (no recursion).
-      const queued = new Set();
+      // to each node. Iterative stack throughout (no recursion). The
+      // observer callback passes one shared set for the whole batch, so
+      // a subtree reachable through several records in that callback is
+      // also walked only once (batch-level dedupe across records).
+      const queued = sharedQueued ?? new Set();
       const stack = [];
       const enqueue = (el) => {
         if (!el || (typeof el !== 'object' && typeof el !== 'function')) return;
@@ -911,12 +1019,15 @@
         // first makes the re-insertion rewire the whole subtree. Already
         // wired roots are left alone (and not re-walked).
         try {
-          if (cur.shadowRoot) {
-            if (!wiredShadowRoots.has(cur.shadowRoot)) wireShadowRoot(cur.shadowRoot);
+          // Closed roots are null via `cur.shadowRoot`; the registry from
+          // the attachShadow wrap is the only way the scan can find them.
+          const root = cur.shadowRoot || closedShadowRoots.get(cur);
+          if (root) {
+            if (!wiredShadowRoots.has(root)) wireShadowRoot(root);
             // Descend into already-wired roots too: a pruned nested host
             // below a still-wired root only rewires when the scan reaches
             // it through this root's elements.
-            enqueue(cur.shadowRoot);
+            enqueue(root);
           }
         } catch {}
         if (!scannedNodes.has(cur)) {
@@ -949,11 +1060,20 @@
           }
         }
       }
-      for (const record of records) for (const node of record.addedNodes ?? []) scanForShadowRoots(node);
+      const batchQueued = new Set();
+      for (const record of records) {
+        for (const node of record.addedNodes ?? []) {
+          syncInsertedSubframes(node);
+          scanForShadowRoots(node, batchQueued);
+        }
+      }
     });
     shadowObserver.observe(document.documentElement, { childList: true, subtree: true });
     // Roots that already existed when this preload ran (no insertion will fire).
     scanForShadowRoots(document.documentElement);
+    // Frames already present likewise get insertion sync (their load may
+    // still be in flight; a completed one's state applies immediately).
+    try { document.querySelectorAll('iframe').forEach(syncInsertedSubframe); } catch {}
   }
   document.addEventListener('animationstart', () => {
     if (rate !== 1) for (const a of collectAnimations()) { if (a.id !== 'truongpaper-reveal') syncAnimationRate(a); }
@@ -1113,6 +1233,7 @@
   }
   defineHostControl('__truongpaper_apply_web_adjustments', (token, adj) => {
     if (!hostToken || token !== hostToken) return;
+    lastAdjustments = adj;
     const next = Math.min(3, Math.max(0.1, Number(adj?.playbackSpeed ?? 1) || 1));
     if (next !== rate) {
       const now = realPerfNow();
@@ -1151,6 +1272,7 @@
     root.style.transform = zoom === 1 && x === 0 && y === 0 ? '' : `scale(${zoom}) translate(${x}vw, ${y}vh)`;
     root.style.filter = brightness === 1 && contrast === 1 && saturation === 1 && hue === 0
       ? '' : `brightness(${brightness}) contrast(${contrast}) saturate(${saturation}) hue-rotate(${hue}rad)`;
+    propagateAdjustmentsToSubframes(adj);
   });
 
   // Propagate the pause state to same-origin subframes (this preload runs
@@ -1159,15 +1281,58 @@
   // `contentWindow` access and frames without the preload have no setter:
   // both are caught/skipped here — a documented residual (a cross-origin
   // subframe's media/animations cannot be paused from this frame at all).
-  function propagatePausedToSubframes(next) {
+  function subframeWindows() {
     const frames = [];
     try { document.querySelectorAll('iframe').forEach((f) => frames.push(f)); } catch {}
     for (const root of [...wiredShadowRoots]) {
       try { root.querySelectorAll('iframe').forEach((f) => frames.push(f)); } catch {}
     }
-    for (const frameEl of frames) {
+    return frames;
+  }
+  function propagatePausedToSubframes(next) {
+    for (const frameEl of subframeWindows()) {
       try { frameEl.contentWindow?.__truongpaper_set_paused?.(hostToken, next); } catch {}
     }
+  }
+  // Volume + adjustments propagate exactly like pause (above): a subframe
+  // keeping its own defaults would keep its own speed/volume/filter while
+  // the parent frame follows the host's.
+  function propagateVolumeToSubframes(level) {
+    for (const frameEl of subframeWindows()) {
+      try { frameEl.contentWindow?.__truongpaper_set_volume?.(hostToken, level); } catch {}
+    }
+  }
+  function propagateAdjustmentsToSubframes(adj) {
+    for (const frameEl of subframeWindows()) {
+      try { frameEl.contentWindow?.__truongpaper_apply_web_adjustments?.(hostToken, adj); } catch {}
+    }
+  }
+  // Insertion/navigate sync: a frame inserted (or navigated) after the
+  // host state was set starts at this preload's defaults (unpaused, rate
+  // 1, master volume 0), so apply the current paused/rate/volume/adjustments
+  // to it on load (and immediately, for an already-complete frame whose
+  // load fired before the observer callback ran). The load listener stays
+  // on the element, so later navigations re-sync the same way.
+  function applyStateToSubframe(frameEl) {
+    try {
+      const cw = frameEl.contentWindow;
+      if (!cw) return;
+      cw.__truongpaper_set_paused?.(hostToken, paused);
+      cw.__truongpaper_set_volume?.(hostToken, masterVolume);
+      if (lastAdjustments) cw.__truongpaper_apply_web_adjustments?.(hostToken, lastAdjustments);
+    } catch {}
+  }
+  function syncInsertedSubframe(frameEl) {
+    if (!frameEl || syncedSubframes.has(frameEl)) return;
+    syncedSubframes.add(frameEl);
+    try { frameEl.addEventListener('load', () => applyStateToSubframe(frameEl)); } catch {}
+    applyStateToSubframe(frameEl);
+  }
+  function syncInsertedSubframes(node) {
+    try {
+      if (node && node.tagName === 'IFRAME') syncInsertedSubframe(node);
+      node?.querySelectorAll?.('iframe')?.forEach?.(syncInsertedSubframe);
+    } catch {}
   }
   defineHostControl('__truongpaper_set_paused', (token, next) => {
     if (!hostToken || token !== hostToken) return;
@@ -1183,9 +1348,13 @@
       // ones (`liveMasterContexts`): an unconnected running context
       // would keep advancing (and sound once connected) through the pause.
       for (const context of liveAllContexts()) {
-        if (context.state === 'running') {
+        // Contexts without a `suspend` (OfflineAudioContext, tracked via a
+        // node's `context`) are skipped, not fatal: throwing here would
+        // abort suspending the remaining contexts and the media/animation
+        // pause below.
+        if (context.state === 'running' && typeof context.suspend === 'function') {
           addSuspendedContext(context);
-          context.suspend().catch(() => {});
+          callHostSuspend(context).catch(() => {});
         }
       }
       for (const frame of frames.values()) {

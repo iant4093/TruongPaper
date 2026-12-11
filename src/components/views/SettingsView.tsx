@@ -126,7 +126,7 @@ const bumpSavingCount = (delta: number): void =>
   setSettingsBusy({ savingCount: Math.max(0, settingsBusyState.savingCount + delta) });
 
 /** Two accelerator fields saved together. */
-const GlobalShortcuts: React.FC<{ nextHotkey: string; pauseHotkey: string; disabled?: boolean; onSavingChange?: (delta: number) => void }> = ({ nextHotkey, pauseHotkey, disabled = false, onSavingChange }) => {
+const GlobalShortcuts: React.FC<{ nextHotkey: string; pauseHotkey: string; disabled?: boolean; onSavingChange?: (delta: number) => void; onSave?: (partial: Partial<AppSettings>) => Promise<void> }> = ({ nextHotkey, pauseHotkey, disabled = false, onSavingChange, onSave }) => {
   const updateSettings = useAppStore((s) => s.updateSettings);
   // Draft, saving flag and status live in the module registry: leaving the
   // Settings tab mid-edit or mid-save must not lose the typed values or the
@@ -195,7 +195,10 @@ const GlobalShortcuts: React.FC<{ nextHotkey: string; pauseHotkey: string; disab
     const preEdit = { nextHotkey, pauseHotkey };
     setSettingsBusy({ hotkeyProtection: { kind: 'self', ...attempted } });
     try {
-      await updateSettings(attempted);
+      // Through the parent's restore gate when provided: a backup restore
+      // replacing settings wholesale must not be raced by this save (the
+      // gate rejects, and the catch below surfaces it as the status).
+      await (onSave ?? updateSettings)(attempted);
       if (rustTrim(draftNextRef.current) === attempted.nextHotkey && rustTrim(draftPauseRef.current) === attempted.pauseHotkey) {
         setSettingsBusy({ hotkeyDraft: null });
       }
@@ -221,11 +224,11 @@ const GlobalShortcuts: React.FC<{ nextHotkey: string; pauseHotkey: string; disab
       <form className="card" style={{ padding: 16 }} onSubmit={(e) => void save(e)}>
         <label className="settings-field">
           <span>Next wallpaper</span>
-          <input type="text" className="button" placeholder={`CmdOrCtrl+Alt+${HOTKEY_SHIFT}Right`} value={next} disabled={saving || disabled} onChange={(e) => setSettingsBusy({ hotkeyDraft: { next: e.target.value, pause } })} />
+          <input type="text" className="button" placeholder={`CmdOrCtrl+Alt+${HOTKEY_SHIFT}Right`} value={next} disabled={saving || disabled} onChange={(e) => setSettingsBusy({ hotkeyDraft: { next: e.target.value, pause }, hotkeyStatus: null })} />
         </label>
         <label className="settings-field">
           <span>Pause / resume</span>
-          <input type="text" className="button" placeholder={`CmdOrCtrl+Alt+${HOTKEY_SHIFT}P`} value={pause} disabled={saving || disabled} onChange={(e) => setSettingsBusy({ hotkeyDraft: { next, pause: e.target.value } })} />
+          <input type="text" className="button" placeholder={`CmdOrCtrl+Alt+${HOTKEY_SHIFT}P`} value={pause} disabled={saving || disabled} onChange={(e) => setSettingsBusy({ hotkeyDraft: { next, pause: e.target.value }, hotkeyStatus: null })} />
         </label>
         <div className="view-subtitle" style={{ marginBottom: 10 }}>
           For example CmdOrCtrl+Alt+{HOTKEY_SHIFT}Right. Leave empty to turn off.
@@ -252,12 +255,17 @@ export const GpuPicker: React.FC<{ value: string; onChange: (next: string) => vo
   // Per-call token: the initial load and the post-change reload (and any
   // backoff retry) race each other, and only the newest call may publish.
   const loadTokenRef = useRef(0);
+  // Whether a good list has landed for the CURRENT value: loadFailed may
+  // only be claimed when no good list is retained (a later reload failure
+  // must not brand a retained good list "couldn't load").
+  const hasListRef = useRef(false);
   useEffect(() => {
     // A value change restarts the load from the loading placeholder, so a
     // saved adapter is never judged against the previous value's list
     // ("(not found)" only once a list for THIS value has actually landed).
     setAdapters(null);
     setLoadFailed(false);
+    hasListRef.current = false;
     let cancelled = false;
     let retryTimer: number | undefined;
     // Generation of the pending retry: a timer scheduled by a superseded
@@ -284,6 +292,7 @@ export const GpuPicker: React.FC<{ value: string; onChange: (next: string) => vo
           // Keep retrying with bounded backoff until non-empty or the
           // value changes (effect cleanup cancels).
           if (!Array.isArray(list) || list.length === 0) { scheduleRetry(attempt); return; }
+          hasListRef.current = true;
           setAdapters(list);
           setLoadFailed(false);
         })
@@ -291,7 +300,8 @@ export const GpuPicker: React.FC<{ value: string; onChange: (next: string) => vo
           if (cancelled || token !== loadTokenRef.current) return;
           // Keep the previous good list (never blank it on failure) and
           // retry with backoff until a load succeeds or the value changes.
-          setLoadFailed(true);
+          // loadFailed only when NO good list is retained for this value.
+          if (!hasListRef.current) setLoadFailed(true);
           scheduleRetry(attempt);
         });
     };
@@ -326,8 +336,11 @@ export const GpuPicker: React.FC<{ value: string; onChange: (next: string) => vo
   const named = trimmedValue.startsWith('adapter:')
     ? offerable.find((a) => asciiFold(rustTrim(a.name)) === asciiFold(rustTrim(trimmedValue.slice('adapter:'.length))))
     : undefined;
+  // Mirror the backend's kind_order (gpu_select.rs): the other named kind
+  // next, then 'other' — with only other-kind adapters the legacy value
+  // lands on the FIRST other adapter, not on 'auto'/the recommended one.
   const ofKind = value === 'integrated' || value === 'dedicated'
-    ? offerable.find((a) => a.kind === value) ?? offerable.find((a) => a.kind !== 'other')
+    ? offerable.find((a) => a.kind === value) ?? offerable.find((a) => a.kind !== 'other') ?? offerable[0]
     : undefined;
   const landed = named ?? ofKind;
   const selected = landed ? keyOf(landed)
@@ -511,6 +524,15 @@ export const SettingsView: React.FC = () => {
       .then(() => toast.success('Saved'), (err) => toast.error(err, 'Could not save'))
       .finally(() => bumpSavingCount(-1));
   };
+  /** Restore gate for the hotkey form's own save path (which does its own
+   *  status/toast, so it cannot reuse the toasting wrapper above): reject
+   *  while a backup restore is replacing settings wholesale. */
+  const saveHotkeysGated = (partial: Partial<AppSettings>): Promise<void> => {
+    if (settingsBusyState.backupAction === 'import') {
+      return Promise.reject(new Error('A backup is being restored — wait for it to finish before changing settings'));
+    }
+    return store(partial);
+  };
   const openSteamAuthModal = useAppStore((s) => s.openSteamAuthModal);
   const steamLogout = useAppStore((s) => s.steamLogout);
   const steamAccount = useAppStore((s) => s.steamAccount);
@@ -635,7 +657,7 @@ export const SettingsView: React.FC = () => {
         />
       </div>
 
-      <GlobalShortcuts nextHotkey={settings.nextHotkey} pauseHotkey={settings.pauseHotkey} disabled={controlsDisabled} onSavingChange={bumpSaving} />
+      <GlobalShortcuts nextHotkey={settings.nextHotkey} pauseHotkey={settings.pauseHotkey} disabled={controlsDisabled} onSavingChange={bumpSaving} onSave={saveHotkeysGated} />
 
       <BackupSection disabled={installing || saving} />
 

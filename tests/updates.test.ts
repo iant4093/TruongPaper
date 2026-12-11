@@ -45,11 +45,14 @@ afterEach(() => {
 
 describe('services/updates', () => {
   it('appVersion() proxies getVersion()', async () => {
+    // Distinct sentinel: a hardcoded '1.0.0' (the mock's default and the
+    // package version) would pass a resolves-to-'1.0.0' assertion alone.
+    getVersionMock.mockResolvedValue('9.8.7-sentinel-version');
     const m = await freshModule();
-    await expect(m.appVersion()).resolves.toBe('1.0.0');
-    // The proxy must actually CALL the plugin's getVersion (a hardcoded
-    // '1.0.0' return would pass the resolves assertion alone).
+    await expect(m.appVersion()).resolves.toBe('9.8.7-sentinel-version');
+    // The proxy must actually CALL the plugin's getVersion.
     expect(getVersionMock).toHaveBeenCalledTimes(1);
+    getVersionMock.mockResolvedValue('1.0.0');
   });
 
   it('returns null and notifies listeners when no update is available', async () => {
@@ -435,6 +438,35 @@ describe('services/updates', () => {
     expect(downloaded.close).toHaveBeenCalledTimes(1);
     expect(newer.install).not.toHaveBeenCalled();
     expect(invokeMock).toHaveBeenCalledWith('restart_app_after_update');
+  });
+
+  it('a throwing close() on the DEFERRED install-finally path does not reject the install', async () => {
+    const m = await freshModule();
+    const downloaded = fakeUpdate();
+    checkMock.mockResolvedValueOnce(downloaded);
+    await m.checkForUpdate();
+    // Download completes; INSTALL stays gated, then a newer check replaces
+    // the pending update so its close is deferred to the install's finally.
+    let releaseInstall!: () => void;
+    const installGate = new Promise<void>((resolve) => { releaseInstall = resolve; });
+    downloaded.install.mockImplementation(() => installGate);
+    // The deferred close THROWS synchronously when the finally runs it:
+    // closeUpdate's guard must swallow it there too (the immediate-replace
+    // pins above only cover the checkForUpdate path), so the install still
+    // resolves and the restart still fires.
+    downloaded.close.mockImplementation(() => { throw new Error('deferred close boom'); });
+    const installing = m.installUpdate(() => {});
+    await vi.waitFor(() => expect(downloaded.install).toHaveBeenCalledTimes(1));
+    const newer = fakeUpdate();
+    newer.version = '1.2.0';
+    checkMock.mockResolvedValueOnce(newer);
+    await m.checkForUpdate();
+    expect(downloaded.close).not.toHaveBeenCalled();
+    releaseInstall();
+    await expect(installing).resolves.toBeUndefined();
+    expect(downloaded.close).toHaveBeenCalledTimes(1);
+    expect(invokeMock).toHaveBeenCalledWith('restart_app_after_update');
+    expect(m.availableUpdate()?.version).toBe('1.2.0');
   });
 
   it('closes a replaced update immediately when no install is using it', async () => {

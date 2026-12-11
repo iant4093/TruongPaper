@@ -489,6 +489,13 @@ pub(crate) fn application_exe_path(
     if rel.is_empty() {
         return Err("project.json has no executable 'file'".into());
     }
+    // Windows ADS pattern (`file.exe:stream`): the spawned path must name
+    // the file itself, never a named stream of it that the default-data
+    // hash/containment checks cannot see.
+    #[cfg(windows)]
+    if rel.contains(':') {
+        return Err("Application executable 'file' must not name an alternate data stream".into());
+    }
     let exe = install_dir.join(rel);
     if !exe.is_file() || !crate::commands::library::is_strictly_within(&exe, install_dir) {
         return Err(format!(
@@ -641,6 +648,13 @@ impl Sha256 {
 /// unbounded.
 const MAX_APPLICATION_HASH_BYTES: u64 = 512 * 1024 * 1024;
 
+/// Aggregate cap on the total bytes hashed for one fingerprint (the
+/// executable plus every companion): the per-file cap alone would allow
+/// 512 companions just under it each, turning one trust check/spawn into
+/// hundreds of GiB of hashing. Beyond this total the fingerprint is
+/// refused (fail closed) instead of hashing unbounded volume.
+const MAX_TOTAL_HASH_BYTES: u64 = 512 * 1024 * 1024;
+
 /// Streaming SHA-256 of `reader`, hex-encoded, refusing more than
 /// [`MAX_APPLICATION_HASH_BYTES`].
 fn sha256_reader<R: std::io::Read>(mut reader: R) -> Result<String, String> {
@@ -688,6 +702,12 @@ fn sha256_file_hex(path: &Path) -> Result<String, String> {
 struct FileIdentity {
     len: u64,
     modified: Option<std::time::SystemTime>,
+    /// ctime (change time) on Unix: an in-place content rewrite updates it
+    /// even when mtime is restored afterwards (`utimensat` cannot set
+    /// ctime), so the memo key below changes on a timestamp-restored
+    /// rewrite instead of serving the stale fingerprint.
+    #[cfg(unix)]
+    ctime_nsec: i128,
     #[cfg(unix)]
     dev: u64,
     #[cfg(unix)]
@@ -709,7 +729,7 @@ impl FileIdentity {
             .unwrap_or(0);
         let mut key = format!("{}:{nanos}:", self.len);
         #[cfg(unix)]
-        key.push_str(&format!("{}:{}:", self.dev, self.ino));
+        key.push_str(&format!("{}:{}:{}:", self.dev, self.ino, self.ctime_nsec));
         #[cfg(windows)]
         key.push_str(&format!("{}:{}:", self.volume_serial, self.file_index));
         key
@@ -775,6 +795,11 @@ fn file_identity_for_handle(file: &std::fs::File) -> Result<FileIdentity, String
         len: meta.len(),
         modified: meta.modified().ok(),
         #[cfg(unix)]
+        ctime_nsec: {
+            use std::os::unix::fs::MetadataExt as _;
+            i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec())
+        },
+        #[cfg(unix)]
         dev: {
             use std::os::unix::fs::MetadataExt as _;
             meta.dev()
@@ -818,12 +843,19 @@ fn open_exe_no_follow(path: &Path) -> Result<std::fs::File, String> {
     Ok(file)
 }
 
-/// Short-TTL memo for [`hash_open_exe`]: trust, playability and spawn checks for the
-/// same executable can land milliseconds apart, and re-hashing up to 512 MiB several
-/// times per apply is wasteful. Keyed by (canonical path, exe identity, companion
-/// listing hash of rel-path + per-file size/mtime/inode) and expiring after
-/// [`FINGERPRINT_CACHE_TTL`], so an in-place change either changes the key (mtime/
-/// inode/size) or is caught on the next expiry — the memo never outlives the TTL.
+/// Short-TTL memo for [`hash_open_exe_inner`]: trust, playability and prompt
+/// checks for the same executable can land milliseconds apart, and re-hashing
+/// up to 512 MiB several times per apply is wasteful. Keyed by (canonical
+/// path, exe identity incl. Unix ctime, companion listing hash of rel-path +
+/// per-file size/mtime/inode) and expiring after [`FINGERPRINT_CACHE_TTL`].
+/// Honest residual: the key is metadata, not content proof — a same-size
+/// in-place rewrite that also restores mtime *and* (on platforms without a
+/// ctime in the key) cannot be distinguished inside the TTL. That is why the
+/// memo is never consulted on the spawn path: spawning always re-hashes the
+/// executable and companions from content (`allow_memo = false` in
+/// `start_wallpaper_runtime`), so a stale memo hit can at worst store a
+/// fingerprint the spawn recheck then refuses — it can never authorize
+/// launching different bytes than the one that was trusted.
 const FINGERPRINT_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 static FINGERPRINT_CACHE: LazyLock<
     parking_lot::Mutex<HashMap<PathBuf, (std::time::Instant, String, String)>>,
@@ -857,7 +889,20 @@ fn fingerprint_cache_put(canon: &Path, key: &str, fingerprint: &str) {
 /// symlink swap between the final stat and the exec itself cannot be fully excluded on every
 /// platform (on Unix a `/dev/fd` exec would close it, but is not portable); the identity +
 /// hash recheck makes the window a bare stat-to-exec race instead of a whole hash duration.
+#[allow(dead_code)] // test-only wrapper (production uses the inner fn)
 fn hash_open_exe(exe: &Path) -> Result<(String, FileIdentity), String> {
+    hash_open_exe_inner(exe, None, true)
+}
+
+/// `install_root` (when given) bounds the companion walk: ancestors of the
+/// exe's folder up to the install root are walked too (see
+/// [`companion_candidates`]). `allow_memo = false` always re-hashes from
+/// content and neither reads nor populates the memo — the spawn path.
+fn hash_open_exe_inner(
+    exe: &Path,
+    install_root: Option<&Path>,
+    allow_memo: bool,
+) -> Result<(String, FileIdentity), String> {
     // Bind the fingerprint to the *canonical* executable path (symlinks and
     // swapped path components resolved), never the caller's spelling: two
     // spellings of different files must not share a fingerprint, and the
@@ -870,19 +915,22 @@ fn hash_open_exe(exe: &Path) -> Result<(String, FileIdentity), String> {
         // Enumerate companions (bounded walk, no canonicalization per entry) and stat
         // the exe *before* the memo lookup, so a cache hit still costs a fresh
         // identity + listing pass — only the content hashing is memoized.
-        let candidates = companion_candidates(&canon)?;
+        let candidates = companion_candidates(&canon, install_root)?;
         let key_identity = file_identity_for_path(&canon)?;
         let listing_key = companion_listing_key(&candidates);
         let cache_key = format!("{}|{}", key_identity.fingerprint_key(), listing_key);
-        if let Some(cached) = fingerprint_cache_get(&canon, &cache_key) {
-            // Cache-hit identity compared to the key identity (and the listing
-            // rechecked by re-enumeration): any mismatch recomputes below.
-            let identity = file_identity_for_path(&canon)?;
-            let listing_now = companion_listing_key(&companion_candidates(&canon)?);
-            if identity == key_identity && listing_now == listing_key {
-                return Ok((cached, identity));
+        if allow_memo {
+            if let Some(cached) = fingerprint_cache_get(&canon, &cache_key) {
+                // Cache-hit identity compared to the key identity (and the listing
+                // rechecked by re-enumeration): any mismatch recomputes below.
+                let identity = file_identity_for_path(&canon)?;
+                let listing_now =
+                    companion_listing_key(&companion_candidates(&canon, install_root)?);
+                if identity == key_identity && listing_now == listing_key {
+                    return Ok((cached, identity));
+                }
+                continue;
             }
-            continue;
         }
         let mut file = open_exe_no_follow(&canon)?;
         let identity = file_identity_for_handle(&file)?;
@@ -909,7 +957,7 @@ fn hash_open_exe(exe: &Path) -> Result<(String, FileIdentity), String> {
         // exe's own `sha256:` segment stays last (the frontend extracts the exe
         // hex after the final `sha256:` for display compare only; trust storage
         // compares the *full* fingerprint — see `application_set_trusted`).
-        let companions = companion_library_fingerprints(&canon, &candidates)?;
+        let companions = companion_library_fingerprints(&canon, &candidates, identity.len)?;
         let companions_segment = companions
             .iter()
             .map(|(name, hash)| format!("{}={hash}", escape_fingerprint_name(name)))
@@ -924,12 +972,14 @@ fn hash_open_exe(exe: &Path) -> Result<(String, FileIdentity), String> {
         let key_now = format!(
             "{}|{}",
             file_identity_for_path(&canon)?.fingerprint_key(),
-            companion_listing_key(&companion_candidates(&canon)?)
+            companion_listing_key(&companion_candidates(&canon, install_root)?)
         );
         if key_now != cache_key {
             continue;
         }
-        fingerprint_cache_put(&canon, &cache_key, &fingerprint);
+        if allow_memo {
+            fingerprint_cache_put(&canon, &cache_key, &fingerprint);
+        }
         return Ok((fingerprint, identity));
     }
     Err("Application executable or companion changed while it was being checked".into())
@@ -952,6 +1002,12 @@ fn escape_fingerprint_name(name: &str) -> String {
 struct CompanionCandidate {
     rel: String,
     path: PathBuf,
+    /// Canonical target hashed for this candidate: identical to `path`
+    /// for ordinary files, but for a candidate reached through a
+    /// symlinked directory it is the resolved target path. The `rel`
+    /// name stays bound in the fingerprint, and hash time re-verifies
+    /// that `path` still canonicalizes to exactly this target.
+    hash_path: PathBuf,
 }
 
 /// Whether `name` names loadable code (.dll/.dylib/.so, incl. versioned .so).
@@ -973,22 +1029,149 @@ fn is_executable_companion_name(name: &str) -> bool {
         || lower.ends_with(".cmd")
 }
 
+/// Whether leading `bytes` identify loadable code by magic, regardless of
+/// file name/extension: ELF, Mach-O (incl. fat/fat64), or a PE/DOS image
+/// (`MZ` — the PE signature offset check is deliberately not required:
+/// over-including a file that merely starts with `MZ` only hashes it,
+/// never executes it). Name-based classification alone cannot be trusted:
+/// a library renamed to an innocuous name is still loaded by path.
+fn bytes_have_loadable_magic(bytes: &[u8]) -> bool {
+    if bytes.starts_with(&[0x7f, b'E', b'L', b'F']) {
+        return true;
+    }
+    const MACHO_MAGICS: [&[u8]; 6] = [
+        &[0xfe, 0xed, 0xfa, 0xce],
+        &[0xce, 0xfa, 0xed, 0xfe],
+        &[0xfe, 0xed, 0xfa, 0xcf],
+        &[0xcf, 0xfa, 0xed, 0xfe],
+        &[0xca, 0xfe, 0xba, 0xbe],
+        &[0xca, 0xfe, 0xba, 0xbf],
+    ];
+    if MACHO_MAGICS.iter().any(|magic| bytes.starts_with(magic)) {
+        return true;
+    }
+    bytes.starts_with(b"MZ")
+}
+
+/// Reads just enough of `path` to classify it by magic bytes. Only regular
+/// files (per a fresh metadata stat, so a FIFO/device swapped onto the
+/// path cannot block the probe) are opened, and classification failure
+/// (unreadable, vanished) reads as "not loadable": hash time binds any
+/// candidate that *is* included, and an unreadable innocuous file cannot
+/// be loaded by the executable either.
+fn file_has_loadable_magic(path: &Path) -> bool {
+    use std::io::Read as _;
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() == 0 {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 64];
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(_) => return false,
+        }
+    }
+    bytes_have_loadable_magic(&buf[..filled])
+}
+
+/// Windows: whether the file at `path` carries any named alternate data
+/// streams (anything besides the default `:$DATA`). ADS content is
+/// loadable by path (`helper.txt:evil`) while invisible to a directory
+/// listing and to the main file's hash, so presence of a named stream
+/// fails the fingerprint closed at the call sites below.
+#[cfg(windows)]
+fn windows_has_named_alternate_stream(path: &Path) -> bool {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt as _;
+
+    #[repr(C)]
+    struct Win32FindStreamData {
+        stream_size: i64,
+        c_stream_name: [u16; 296],
+    }
+    extern "system" {
+        fn FindFirstStreamW(
+            file_name: *const u16,
+            info_level: u32,
+            find_stream_data: *mut Win32FindStreamData,
+            flags: u32,
+        ) -> *mut c_void;
+        fn FindNextStreamW(
+            find_handle: *mut c_void,
+            find_stream_data: *mut Win32FindStreamData,
+        ) -> i32;
+        fn FindClose(find_handle: *mut c_void) -> i32;
+    }
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut data = Win32FindStreamData {
+        stream_size: 0,
+        c_stream_name: [0; 296],
+    };
+    // SAFETY: `wide` is a valid NUL-terminated UTF-16 path and `data` a
+    // valid out-buffer for the query; the returned handle (when valid)
+    // is closed before returning.
+    let handle = unsafe { FindFirstStreamW(wide.as_ptr(), 0, &mut data, 0) };
+    if handle.is_null() || handle as isize == -1 {
+        return false;
+    }
+    let mut found = false;
+    loop {
+        let end = data
+            .c_stream_name
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(data.c_stream_name.len());
+        let name = String::from_utf16_lossy(&data.c_stream_name[..end]);
+        if name != ":$DATA" {
+            found = true;
+            break;
+        }
+        // SAFETY: `handle` is the live stream-enumeration handle and
+        // `data` a valid out-buffer for the next record.
+        if unsafe { FindNextStreamW(handle, &mut data) } == 0 {
+            break;
+        }
+    }
+    // SAFETY: `handle` came from `FindFirstStreamW` above and is closed once.
+    unsafe { FindClose(handle) };
+    found
+}
+
 /// Whether a skipped subtree (a dot-directory, or a directory past the walk
 /// depth cap) holds any loadable/sibling-executable file. Bounded like the
 /// main walk: a subtree too large to prove clean fails closed (the caller
 /// turns the error into a fingerprint refusal) instead of being silently
-/// omitted from the fingerprint. Never descends into symlinked directories
-/// (matching the main walk's classification).
-fn skipped_dir_contains_loadable(dir: &Path) -> Result<bool, String> {
+/// omitted from the fingerprint. Symlinked directories are descended here
+/// too (bounded by the shared budget below and a visited set, so a link
+/// loop terminates in the budget error, never a hang). `probe_total` is
+/// the caller's cumulative entry budget across *all* skipped dirs in one
+/// walk: many skipped folders each just under a per-dir cap must not add
+/// up to unbounded probing work.
+fn skipped_dir_contains_loadable(dir: &Path, probe_total: &mut usize) -> Result<bool, String> {
     const MAX_PROBE_ENTRIES: usize = 16_384;
     let mut stack: Vec<PathBuf> = vec![dir.to_path_buf()];
-    let mut total_entries = 0usize;
+    let mut visited: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    if let Ok(canon) = dir.canonicalize() {
+        visited.insert(canon);
+    }
     while let Some(cur) = stack.pop() {
         for entry in std::fs::read_dir(&cur).map_err(|e| e.to_string())? {
-            total_entries += 1;
-            if total_entries > MAX_PROBE_ENTRIES {
+            *probe_total += 1;
+            if *probe_total > MAX_PROBE_ENTRIES {
                 return Err(format!(
-                    "Executable folder has more than {MAX_PROBE_ENTRIES} entries under a skipped folder; refusing to fingerprint it"
+                    "Executable folder has more than {MAX_PROBE_ENTRIES} entries under skipped folders; refusing to fingerprint it"
                 ));
             }
             let entry = entry.map_err(|e| e.to_string())?;
@@ -996,6 +1179,19 @@ fn skipped_dir_contains_loadable(dir: &Path) -> Result<bool, String> {
             if kind.is_dir() {
                 stack.push(entry.path());
                 continue;
+            }
+            if kind.is_symlink() {
+                // A symlinked directory inside the skipped subtree is
+                // descended (bounded): its loadables are just as skipped
+                // from the fingerprint as real-subdir ones.
+                if let Ok(resolved) = entry.path().canonicalize() {
+                    if std::fs::metadata(&resolved).is_ok_and(|m| m.is_dir())
+                        && visited.insert(resolved)
+                    {
+                        stack.push(entry.path());
+                        continue;
+                    }
+                }
             }
             if !(kind.is_file() || kind.is_symlink()) {
                 continue;
@@ -1016,34 +1212,99 @@ fn skipped_dir_contains_loadable(dir: &Path) -> Result<bool, String> {
             {
                 return Ok(true);
             }
+            #[cfg(windows)]
+            if kind.is_file() && windows_has_named_alternate_stream(&entry.path()) {
+                return Ok(true);
+            }
+            // Magic-byte classification (regular files by their own
+            // bytes; a symlink by its canonical target's bytes).
+            let magic_probe_path = if kind.is_symlink() {
+                entry.path().canonicalize().ok()
+            } else {
+                Some(entry.path())
+            };
+            if magic_probe_path.is_some_and(|probe| file_has_loadable_magic(&probe)) {
+                return Ok(true);
+            }
         }
     }
     Ok(false)
 }
 
-/// Companion candidates under the canonical exe's folder: loadable libraries
-/// and sibling executables, found by a bounded recursive walk (depth and total
-/// entries capped *during* the walk, before any canonicalization, so a huge
-/// folder aborts early instead of after a canonicalize-per-entry pass).
-/// Symlinked directories are never descended into and dot-directories are
-/// skipped — unless a skipped subtree (dot-directory or past the depth cap)
-/// contains loadable code, which fails closed instead of silently omitting
-/// it (see [`skipped_dir_contains_loadable`]). Sorted by relative path for a
-/// stable fingerprint. A symlinked
-/// *file* candidate fails closed (its content would live outside the trusted
-/// folder under this name), except a symlink alias of the main executable
-/// itself, which the exe hash already binds.
-fn companion_candidates(canon: &Path) -> Result<Vec<CompanionCandidate>, String> {
+/// Companion candidates for the canonical exe: loadable libraries and
+/// sibling executables, found by a bounded recursive walk (depth and total
+/// entries capped *during* the walk, so a huge folder aborts early).
+/// Classification is by name *or* exec-bit *or* magic bytes
+/// ([`file_has_loadable_magic`]) regardless of name, and on Windows a
+/// regular file carrying a named alternate data stream fails closed
+/// (see [`windows_has_named_alternate_stream`]).
+///
+/// The walk root is the exe's folder, extended to `install_root` when the
+/// caller provides one and the exe sits inside it: ancestors of the exe
+/// folder up to the install root are walked too (an exe in `bin/` can
+/// load from a sibling `lib/`), with relative paths taken from the root
+/// and the depth cap grown by the exe's depth below the root. Without a
+/// usable install root the walk stays at the exe folder (the historical
+/// behavior). Symlinked directories are descended bounded (visited
+/// canonical targets + the same depth/entry caps; candidates under them
+/// are hashed by canonical target with their walked name bound — see
+/// [`CompanionCandidate::hash_path`]). Dot-directories are skipped —
+/// unless a skipped subtree (dot-directory or past the depth cap)
+/// contains loadable code, which fails closed instead of silently
+/// omitting it (see [`skipped_dir_contains_loadable`]); dot-directories
+/// on the path from the walk root down to the exe folder itself are
+/// descended, never skipped. Sorted by relative path for a stable
+/// fingerprint. A symlinked *file* candidate fails closed (its content
+/// would live outside the trusted folder under this name), except a
+/// symlink alias of the main executable itself, which the exe hash
+/// already binds.
+fn companion_candidates(
+    canon: &Path,
+    install_root: Option<&Path>,
+) -> Result<Vec<CompanionCandidate>, String> {
     const MAX_COMPANION_LIBRARIES: usize = 512;
     const MAX_WALK_ENTRIES: usize = 16_384;
     const MAX_WALK_DEPTH: usize = 6;
-    let Some(dir) = canon.parent() else {
+    let Some(exe_dir) = canon.parent() else {
         return Ok(Vec::new());
+    };
+    // Walk root + exe-relative prefix: with a usable install root the
+    // walk starts there (ancestors of the exe folder included); the
+    // exe folder's own relative prefix exempts its ancestor chain from
+    // the dot-directory/depth skips below.
+    let (walk_root, max_depth, exe_rel_dir) = match install_root
+        .and_then(|root| root.canonicalize().ok())
+        .filter(|root| exe_dir == root.as_path() || exe_dir.starts_with(root))
+    {
+        Some(root) => {
+            let rel = exe_dir
+                .strip_prefix(&root)
+                .unwrap_or_else(|_| Path::new(""))
+                .components()
+                .filter_map(|c| match c {
+                    std::path::Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("/");
+            let depth_below = rel.split('/').filter(|part| !part.is_empty()).count();
+            (root, depth_below + MAX_WALK_DEPTH, rel)
+        }
+        None => (exe_dir.to_path_buf(), MAX_WALK_DEPTH, String::new()),
     };
     let mut candidates: Vec<CompanionCandidate> = Vec::new();
     let mut total_entries = 0usize;
-    // (directory, relative prefix, depth of this directory below the exe dir)
-    let mut stack: Vec<(PathBuf, String, usize)> = vec![(dir.to_path_buf(), String::new(), 0)];
+    // Cumulative skipped-subtree probe entries across every skipped dir.
+    let mut probe_total = 0usize;
+    // Canonical directories already descended through a symlink (loops).
+    let mut visited_symlink_dirs: std::collections::HashSet<PathBuf> =
+        std::collections::HashSet::new();
+    if let Ok(canon_root) = walk_root.canonicalize() {
+        visited_symlink_dirs.insert(canon_root);
+    }
+    // (directory, relative prefix, depth of this directory below the walk root)
+    let mut stack: Vec<(PathBuf, String, usize)> =
+        vec![(walk_root.to_path_buf(), String::new(), 0)];
     while let Some((cur, prefix, depth)) = stack.pop() {
         // Stream the directory: count (and abort over the cap) *during* the
         // walk, before collecting anything — a huge folder must not be fully
@@ -1064,10 +1325,14 @@ fn companion_candidates(canon: &Path) -> Result<Vec<CompanionCandidate>, String>
                 format!("{prefix}/{name}")
             };
             let kind = entry.file_type().map_err(|e| e.to_string())?;
+            // On the walk-root → exe-folder chain, descend regardless of
+            // dot-name/depth (the exe itself lives under there).
+            let on_exe_path = !exe_rel_dir.is_empty()
+                && (exe_rel_dir == rel || exe_rel_dir.starts_with(&format!("{rel}/")));
             if kind.is_dir() {
-                if !name.starts_with('.') && depth < MAX_WALK_DEPTH {
+                if on_exe_path || (!name.starts_with('.') && depth < max_depth) {
                     stack.push((entry.path(), rel, depth + 1));
-                } else if skipped_dir_contains_loadable(&entry.path())? {
+                } else if skipped_dir_contains_loadable(&entry.path(), &mut probe_total)? {
                     // A skipped subtree (dot-directory / past the depth cap)
                     // holding loadable code must fail closed: silently omitting
                     // it would bind a fingerprint that does not cover code the
@@ -1078,8 +1343,38 @@ fn companion_candidates(canon: &Path) -> Result<Vec<CompanionCandidate>, String>
                 }
                 continue;
             }
+            if kind.is_symlink() {
+                // A symlinked directory is descended bounded (canonical
+                // target visited-set + the global depth/entry caps):
+                // code it points at is loadable through the link name
+                // exactly like a real subfolder's. Candidates under it
+                // keep their walked relative name and are hashed by
+                // canonical target (see `hash_path` at push time).
+                if let Ok(resolved) = entry.path().canonicalize() {
+                    if std::fs::metadata(&resolved).is_ok_and(|m| m.is_dir()) {
+                        if visited_symlink_dirs.contains(&resolved) {
+                            continue;
+                        }
+                        if on_exe_path || (!name.starts_with('.') && depth < max_depth) {
+                            visited_symlink_dirs.insert(resolved);
+                            stack.push((entry.path(), rel, depth + 1));
+                        } else if skipped_dir_contains_loadable(&entry.path(), &mut probe_total)? {
+                            return Err(format!(
+                                "Executable folder contains loadable companions under skipped folder {rel}; refusing to fingerprint it"
+                            ));
+                        }
+                        continue;
+                    }
+                }
+            }
             if !(kind.is_file() || kind.is_symlink()) {
                 continue;
+            }
+            #[cfg(windows)]
+            if kind.is_file() && windows_has_named_alternate_stream(&entry.path()) {
+                return Err(format!(
+                    "Companion {rel} carries a named alternate data stream; refusing to fingerprint it"
+                ));
             }
             // Executable-bit binaries (Mach-O helpers on Unix) count as sibling
             // executables alongside .exe files; both are launchable by the main
@@ -1095,9 +1390,22 @@ fn companion_candidates(canon: &Path) -> Result<Vec<CompanionCandidate>, String>
                     .unwrap_or(false);
             #[cfg(not(unix))]
             let exec_bit = false;
+            // Magic-byte classification regardless of name: a regular
+            // file by its own bytes, a symlink by its canonical target's
+            // bytes (a symlinked *file* classified this way is then
+            // refused below unless it aliases the exe itself).
+            let magic = if kind.is_file() {
+                file_has_loadable_magic(&entry.path())
+            } else {
+                entry
+                    .path()
+                    .canonicalize()
+                    .is_ok_and(|resolved| file_has_loadable_magic(&resolved))
+            };
             if !(is_loadable_companion_name(&name)
                 || is_executable_companion_name(&name)
-                || exec_bit)
+                || exec_bit
+                || magic)
             {
                 continue;
             }
@@ -1122,7 +1430,17 @@ fn companion_candidates(canon: &Path) -> Result<Vec<CompanionCandidate>, String>
             if path == canon {
                 continue;
             }
-            candidates.push(CompanionCandidate { rel, path });
+            // Canonical target for hashing (see `hash_path`): under a
+            // symlinked directory this resolves outside the walked
+            // lexical path; ordinary files resolve to themselves. A
+            // canonicalize failure keeps the lexical path and hash time
+            // refuses the candidate closed.
+            let hash_path = path.canonicalize().unwrap_or_else(|_| path.clone());
+            candidates.push(CompanionCandidate {
+                rel,
+                path,
+                hash_path,
+            });
         }
     }
     candidates.sort_by(|a, b| a.rel.cmp(&b.rel));
@@ -1150,7 +1468,17 @@ fn companion_listing_key(candidates: &[CompanionCandidate]) -> String {
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::MetadataExt as _;
-                    format!("{}:{}:{}:{}", meta.len(), nanos, meta.dev(), meta.ino())
+                    // ctime included: a rewrite with restored mtime still
+                    // moves ctime (and usually the inode), changing the key.
+                    let ctime =
+                        i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
+                    format!(
+                        "{}:{}:{}:{}:{ctime}",
+                        meta.len(),
+                        nanos,
+                        meta.dev(),
+                        meta.ino()
+                    )
                 }
                 #[cfg(windows)]
                 {
@@ -1183,26 +1511,33 @@ fn companion_listing_key(candidates: &[CompanionCandidate]) -> String {
 }
 
 /// `(relative path, sha256)` for each companion candidate, sorted by relative
-/// path. Each file is re-verified *by name in the exe dir* at hash time: the
-/// candidate path must still canonicalize to itself (`<exe-dir>/<rel>`), so a
-/// symlink swapped in (or a stored canonical target from enumeration) is never
-/// hashed by target alone. Hashing is from a no-follow handle with the same
-/// size cap and identity recheck as the executable; any change or resolution
-/// mismatch fails the whole fingerprint closed.
+/// path. Each file is re-verified *by name* at hash time: the candidate's
+/// walked path must still canonicalize to exactly the canonical target
+/// captured at enumeration (`hash_path` — itself for ordinary files, the
+/// resolved target under a symlinked directory), so a symlink swapped in
+/// after enumeration is never hashed by (new) target alone: the walked
+/// name binds the target, and any retargeting fails closed. Hashing is
+/// from a no-follow handle on that canonical target with the same
+/// per-file size cap and identity recheck as the executable, plus the
+/// aggregate volume cap across exe + companions (`already_hashed` is the
+/// exe's length); any change or resolution mismatch fails the whole
+/// fingerprint closed.
 fn companion_library_fingerprints(
     _canon: &Path,
     candidates: &[CompanionCandidate],
+    already_hashed: u64,
 ) -> Result<Vec<(String, String)>, String> {
     let mut out = Vec::with_capacity(candidates.len());
+    let mut total_hashed = already_hashed;
     for candidate in candidates {
         let path = &candidate.path;
-        if path.canonicalize().map_err(|e| e.to_string())? != *path {
+        if path.canonicalize().map_err(|e| e.to_string())? != candidate.hash_path {
             return Err(format!(
-                "Companion {} no longer resolves to itself; refusing to fingerprint it",
+                "Companion {} no longer resolves to its enumerated target; refusing to fingerprint it",
                 candidate.rel
             ));
         }
-        let mut file = open_exe_no_follow(path)?;
+        let mut file = open_exe_no_follow(&candidate.hash_path)?;
         let identity = file_identity_for_handle(&file)?;
         if identity.len > MAX_APPLICATION_HASH_BYTES {
             return Err(format!(
@@ -1210,10 +1545,17 @@ fn companion_library_fingerprints(
                 MAX_APPLICATION_HASH_BYTES / (1024 * 1024)
             ));
         }
+        total_hashed = total_hashed.saturating_add(identity.len);
+        if total_hashed > MAX_TOTAL_HASH_BYTES {
+            return Err(format!(
+                "Executable and companion libraries exceed {} MiB in total; refusing to fingerprint them",
+                MAX_TOTAL_HASH_BYTES / (1024 * 1024)
+            ));
+        }
         let hash = sha256_reader(&mut file)?;
         if file_identity_for_handle(&file)? != identity
-            || file_identity_for_path(path)? != identity
-            || path.canonicalize().map_err(|e| e.to_string())? != *path
+            || file_identity_for_path(&candidate.hash_path)? != identity
+            || path.canonicalize().map_err(|e| e.to_string())? != candidate.hash_path
         {
             return Err("Application companion library changed while it was being checked".into());
         }
@@ -1223,16 +1565,29 @@ fn companion_library_fingerprints(
 }
 
 /// Trust fingerprint for one concrete executable path: resolved path + content hash.
+/// The companion walk is rooted at the exe's own folder (no install root
+/// known to this caller — tests and ad-hoc checks).
+#[allow(dead_code)] // test-only wrapper (production passes the install root)
 fn application_fingerprint_for_exe(exe: &Path) -> Result<String, String> {
     hash_open_exe(exe).map(|(fingerprint, _)| fingerprint)
 }
 
+/// Same, with the wallpaper's install root bounding the companion walk
+/// (ancestors of the exe folder up to the root included).
+fn application_fingerprint_for_exe_with_root(
+    exe: &Path,
+    install_root: &Path,
+) -> Result<String, String> {
+    hash_open_exe_inner(exe, Some(install_root), true).map(|(fingerprint, _)| fingerprint)
+}
+
 /// The executable an Application wallpaper would run, from its library row and `project.json`
-/// file entry (a fresh read).
+/// file entry (a fresh read), together with the row's install dir (the
+/// companion-walk root for fingerprinting).
 fn application_exe_for_db(
     db: &Arc<parking_lot::Mutex<rusqlite::Connection>>,
     wallpaper_id: &str,
-) -> Result<PathBuf, String> {
+) -> Result<(PathBuf, PathBuf), String> {
     let row = db::get_wallpaper(&db.lock(), wallpaper_id)?
         .ok_or_else(|| format!("Wallpaper '{wallpaper_id}' is not in the library"))?;
     if row.wallpaper_type != "application" {
@@ -1247,7 +1602,8 @@ fn application_exe_for_db(
         .get("file")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    application_exe_path(&install_dir, file)
+    let exe = application_exe_path(&install_dir, file)?;
+    Ok((exe, install_dir))
 }
 
 /// Full trust fingerprint (path + content hash) of the executable an Application wallpaper
@@ -1256,8 +1612,8 @@ fn application_fingerprint_for_db(
     db: &Arc<parking_lot::Mutex<rusqlite::Connection>>,
     wallpaper_id: &str,
 ) -> Result<String, String> {
-    let exe = application_exe_for_db(db, wallpaper_id)?;
-    application_fingerprint_for_exe(&exe)
+    let (exe, install_dir) = application_exe_for_db(db, wallpaper_id)?;
+    application_fingerprint_for_exe_with_root(&exe, &install_dir)
 }
 
 fn stored_application_fingerprint_for_db(
@@ -1280,8 +1636,9 @@ fn application_trust_current_for_exe_for_db(
     db: &Arc<parking_lot::Mutex<rusqlite::Connection>>,
     wallpaper_id: &str,
     exe: &Path,
+    install_dir: &Path,
 ) -> bool {
-    let Ok(fingerprint) = application_fingerprint_for_exe(exe) else {
+    let Ok(fingerprint) = application_fingerprint_for_exe_with_root(exe, install_dir) else {
         return false;
     };
     stored_application_fingerprint_for_db(db, wallpaper_id).as_deref() == Some(fingerprint.as_str())
@@ -1568,6 +1925,11 @@ fn windows_final_path(file: &std::fs::File) -> Option<String> {
     windows_final_path_raw(file).map(|raw| normalize_windows_path(&raw))
 }
 
+/// Cap on entries enumerated for one `directory`-typed property folder:
+/// past this the listing is discarded (`None`) instead of materializing an
+/// unbounded name list (and JS snapshot) for a pathological folder.
+const MAX_DIRECTORY_PROPERTY_FILES: usize = 16_384;
+
 /// File names inside the directory `handle` was opened on, enumerated *through the
 /// held handle* (never by re-resolving the path while a swap could redirect it):
 /// Unix via `fdopendir`/`readdir` on a dup of the dir fd (std has no fd-based
@@ -1577,10 +1939,28 @@ fn windows_final_path(file: &std::fs::File) -> Option<String> {
 /// swap-and-restore during enumeration could slip past both verifies).
 /// `None` when the directory cannot be enumerated as the verified one.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn list_directory_file_names(handle: &std::fs::File, _canon_dir: &Path) -> Option<Vec<String>> {
+fn list_directory_file_names(handle: &std::fs::File, canon_dir: &Path) -> Option<Vec<String>> {
     use std::ffi::{c_char, c_void, CStr};
     use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::fs::MetadataExt as _;
     use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    // Verify the held handle *is* `canon_dir` by dev/inode (not merely
+    // that it is some directory): a handle opened on a different
+    // directory than the canonical one the caller checked must never be
+    // enumerated as if it were. Re-verified after the listing, like the
+    // Windows final-path/index checks. `None` on any mismatch/failure.
+    let dir_identity = |path: &Path| {
+        std::fs::metadata(path)
+            .ok()
+            .map(|meta| (meta.dev(), meta.ino()))
+    };
+    let handle_identity =
+        |file: &std::fs::File| file.metadata().ok().map(|meta| (meta.dev(), meta.ino()));
+    let expected = dir_identity(canon_dir)?;
+    if handle_identity(handle) != Some(expected) {
+        return None;
+    }
 
     extern "C" {
         fn dup(oldfd: i32) -> i32;
@@ -1648,6 +2028,7 @@ fn list_directory_file_names(handle: &std::fs::File, _canon_dir: &Path) -> Optio
             return None;
         }
         let mut names = Vec::new();
+        let mut total_entries = 0usize;
         loop {
             // POSIX: `readdir` returns NULL at EOF *and* on error, with errno
             // set only on error. Clear errno before each call: EOF (errno
@@ -1667,6 +2048,11 @@ fn list_directory_file_names(handle: &std::fs::File, _canon_dir: &Path) -> Optio
             let name_bytes = CStr::from_ptr(name_ptr).to_bytes();
             if name_bytes == b"." || name_bytes == b".." {
                 continue;
+            }
+            total_entries += 1;
+            if total_entries > MAX_DIRECTORY_PROPERTY_FILES {
+                closedir(dir);
+                return None;
             }
             let is_file = match type_byte {
                 DT_REG => true,
@@ -1695,6 +2081,12 @@ fn list_directory_file_names(handle: &std::fs::File, _canon_dir: &Path) -> Optio
             }
         }
         closedir(dir);
+        // Post-listing identity re-verify (dev/inode vs `canon_dir`):
+        // the directory the listing came from must still be the
+        // canonical one the caller checked.
+        if handle_identity(handle) != Some(expected) || dir_identity(canon_dir) != Some(expected) {
+            return None;
+        }
         Some(names)
     }
 }
@@ -1762,6 +2154,7 @@ fn enumerate_windows_dir_file_names_nt(handle: &std::fs::File) -> Option<Vec<Str
     const STATUS_NO_MORE_FILES: i32 = 0x8000_0006u32 as i32;
 
     let mut names = Vec::new();
+    let mut total_entries = 0usize;
     // Word-allocated so the buffer base is 8-aligned for the entry casts
     // below (a `Vec<u8>` carries no such guarantee).
     let mut buffer = vec![0u64; 64 * 1024 / 8];
@@ -1813,6 +2206,10 @@ fn enumerate_windows_dir_file_names_nt(handle: &std::fs::File) -> Option<Vec<Str
                 let name_start = offset + 64;
                 let name_end = name_start.checked_add(entry.file_name_length as usize)?;
                 if name_end > info {
+                    return None;
+                }
+                total_entries += 1;
+                if total_entries > MAX_DIRECTORY_PROPERTY_FILES {
                     return None;
                 }
                 if entry.file_attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
@@ -1890,13 +2287,18 @@ fn list_directory_file_names(handle: &std::fs::File, canon_dir: &Path) -> Option
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 fn list_directory_file_names(_handle: &std::fs::File, canon_dir: &Path) -> Option<Vec<String>> {
     let entries = std::fs::read_dir(canon_dir).ok()?;
-    Some(
-        entries
-            .flatten()
-            .filter(|entry| entry.file_type().is_ok_and(|t| t.is_file()))
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .collect(),
-    )
+    let mut names = Vec::new();
+    let mut total_entries = 0usize;
+    for entry in entries.flatten() {
+        total_entries += 1;
+        if total_entries > MAX_DIRECTORY_PROPERTY_FILES {
+            return None;
+        }
+        if entry.file_type().is_ok_and(|t| t.is_file()) {
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    Some(names)
 }
 
 /// `window.__truongpaper_files_by_prop = {...};` for Web wallpapers: for every
@@ -2085,7 +2487,18 @@ async fn start_wallpaper_runtime(
             })?;
             let mut on_load_scripts = vec![on_load];
             if k == WallpaperRuntimeKind::Web {
-                if let Some(files_js) = directory_files_js(item, install_dir, &props) {
+                // Directory enumeration is blocking file I/O (capped at
+                // `MAX_DIRECTORY_PROPERTY_FILES` per folder): run it on a
+                // blocking worker, never the async runtime.
+                let (files_item, files_dir, files_props) =
+                    (item.clone(), install_dir.to_path_buf(), props.clone());
+                let files_js = tokio::task::spawn_blocking(move || {
+                    directory_files_js(&files_item, &files_dir, &files_props)
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some(files_js) = files_js {
                     on_load_scripts.insert(0, files_js);
                 }
             }
@@ -2142,6 +2555,7 @@ async fn start_wallpaper_runtime(
             // Spawn first: a launch failure must not leave the monitor marked Application
             // with no process.
             let spawn_exe = exe.clone();
+            let spawn_root = install_dir.to_path_buf();
             let process = tokio::task::spawn_blocking(move || {
                 // Hash from one open handle, compare against the trusted fingerprint, then
                 // re-stat the path against that handle's identity (size/mtime, dev+inode on
@@ -2150,7 +2564,11 @@ async fn start_wallpaper_runtime(
                 // stat-to-exec symlink swap
                 // remains theoretically possible; it is no longer a whole-hash-duration
                 // window (see `hash_open_exe`).
-                let (current, identity) = hash_open_exe(&spawn_exe)?;
+                // Spawn path: never the memo — always re-hash exe +
+                // companions from content (install-root walk included),
+                // so no metadata-keyed cache hit can authorize a launch.
+                let (current, identity) =
+                    hash_open_exe_inner(&spawn_exe, Some(&spawn_root), false)?;
                 if current != trusted {
                     return Err(
                         "Application wallpaper executable changed since it was trusted".to_string(),
@@ -2328,8 +2746,9 @@ pub(crate) async fn show_library_wallpaper(
         let db = Arc::clone(&state.db);
         let exe = exe.clone();
         let wallpaper_id_owned = wallpaper_id.to_string();
+        let install_root = install_dir.to_path_buf();
         let trusted = tokio::task::spawn_blocking(move || {
-            application_trust_current_for_exe_for_db(&db, &wallpaper_id_owned, &exe)
+            application_trust_current_for_exe_for_db(&db, &wallpaper_id_owned, &exe, &install_root)
         })
         .await
         .map_err(|e| e.to_string())?;
@@ -2374,7 +2793,7 @@ pub(crate) async fn show_library_wallpaper(
 /// The rebuild itself is [`directory_files_js`] over the effective properties, so
 /// every directory prop's snapshot is refreshed together; when it comes back empty
 /// (folder cleared / no files) the snapshot is reset to `{}` explicitly.
-fn directory_property_files_js(
+async fn directory_property_files_js(
     state: &AppState,
     wallpaper_id: &str,
     changed: &Map<String, Value>,
@@ -2403,15 +2822,20 @@ fn directory_property_files_js(
     for (key, value) in changed {
         effective.insert(key.clone(), value.clone());
     }
-    Some(
-        directory_files_js(&item, Path::new(&row.install_dir), &effective)
-            .unwrap_or_else(|| "window.__truongpaper_files_by_prop = {};".to_string()),
-    )
+    // The enumeration itself is blocking I/O: offload it (the caller is
+    // async; see `forward_properties`).
+    let install_dir = PathBuf::from(&row.install_dir);
+    let files_js =
+        tokio::task::spawn_blocking(move || directory_files_js(&item, &install_dir, &effective))
+            .await
+            .ok()
+            .flatten();
+    Some(files_js.unwrap_or_else(|| "window.__truongpaper_files_by_prop = {};".to_string()))
 }
 
 /// Forwards changed user properties (`{ key: value }`) to the live Web pages and scenes of
 /// `wallpaper_id`.
-pub(crate) fn forward_properties(
+pub(crate) async fn forward_properties(
     state: &AppState,
     wallpaper_id: &str,
     changed: &Map<String, Value>,
@@ -2437,7 +2861,7 @@ pub(crate) fn forward_properties(
         // until reload. Rebuilt over all directory props from the effective values
         // (stored user props overlaid with `changed`); an empty result resets the
         // snapshot instead of leaving the previous folder's files behind.
-        if let Some(files_js) = directory_property_files_js(state, wallpaper_id, changed) {
+        if let Some(files_js) = directory_property_files_js(state, wallpaper_id, changed).await {
             wallpaper_webview::eval_for_wallpaper(wallpaper_id, WebviewKind::Web, &files_js);
         }
         match web_properties_js(changed) {
@@ -3071,7 +3495,7 @@ pub async fn monitor_update_property(
     let scheme = key == crate::accent::SCHEME_COLOR_KEY;
     let mut changed = Map::new();
     changed.insert(key, prop_value);
-    forward_properties(&state, &wallpaper_id, &changed);
+    forward_properties(&state, &wallpaper_id, &changed).await;
     if scheme {
         crate::accent::refresh(&app);
     }
@@ -3416,6 +3840,84 @@ mod tests {
         std::fs::write(&helper, b"helper-v2").unwrap();
         assert_ne!(application_fingerprint_for_exe(&file).unwrap(), before);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn fingerprint_binds_magic_classified_companions_regardless_of_name() {
+        let root = std::env::temp_dir().join(format!(
+            "truongpaper-companions-magic-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("app.exe");
+        std::fs::write(&file, b"exe-v1").unwrap();
+        // Loadable code under innocuous names: ELF magic in a .bin and a
+        // PE/MZ header in a .txt must both be bound by content.
+        let elf = root.join("payload.bin");
+        std::fs::write(&elf, b"\x7fELF\x02\x01\x01\x00payload-v1").unwrap();
+        let pe = root.join("notes.txt");
+        std::fs::write(&pe, b"MZ\x90\x00payload-v1").unwrap();
+        let before = application_fingerprint_for_exe(&file).unwrap();
+        assert!(
+            before.contains("payload.bin=") && before.contains("notes.txt="),
+            "magic-classified companions bound regardless of name: {before}"
+        );
+        std::fs::write(&elf, b"\x7fELF\x02\x01\x01\x00payload-v2").unwrap();
+        assert_ne!(application_fingerprint_for_exe(&file).unwrap(), before);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fingerprint_binds_companions_under_symlinked_dirs_and_install_root_parents() {
+        let base = std::env::temp_dir().join(format!(
+            "truongpaper-companions-linkdir-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let install = base.join("install");
+        std::fs::create_dir_all(install.join("bin")).unwrap();
+        std::fs::create_dir_all(install.join("lib")).unwrap();
+        let file = install.join("bin/app.exe");
+        std::fs::write(&file, b"exe-v1").unwrap();
+        std::fs::write(install.join("bin/local.dll"), b"local-v1").unwrap();
+        // A companion in a sibling directory of the exe folder, inside
+        // the install root: only bound when the walk is rooted there.
+        let parent_lib = install.join("lib/parent.dll");
+        std::fs::write(&parent_lib, b"parent-v1").unwrap();
+        // A companion reached only through a symlinked directory whose
+        // target lives outside the install tree.
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let linked = outside.join("linked.dll");
+        std::fs::write(&linked, b"linked-v1").unwrap();
+        std::os::unix::fs::symlink(&outside, install.join("bin/linkdir")).unwrap();
+
+        let rooted = application_fingerprint_for_exe_with_root(&file, &install).unwrap();
+        assert!(
+            rooted.contains("bin/local.dll="),
+            "exe-folder companion bound with install-root rel path: {rooted}"
+        );
+        assert!(
+            rooted.contains("lib/parent.dll="),
+            "parent-of-exe-dir companion under the install root bound: {rooted}"
+        );
+        assert!(
+            rooted.contains("bin/linkdir/linked.dll="),
+            "companion under a symlinked dir bound by walked name: {rooted}"
+        );
+        std::fs::write(&parent_lib, b"parent-v2").unwrap();
+        assert_ne!(
+            application_fingerprint_for_exe_with_root(&file, &install).unwrap(),
+            rooted
+        );
+        std::fs::write(&linked, b"linked-v2").unwrap();
+        assert_ne!(
+            application_fingerprint_for_exe_with_root(&file, &install).unwrap(),
+            rooted
+        );
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[cfg(unix)]

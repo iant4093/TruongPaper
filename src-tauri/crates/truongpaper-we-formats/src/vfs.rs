@@ -177,7 +177,31 @@ fn compat_fold(c: char) -> Option<char> {
         | 0x33AF
         | 0x33C6
         | 0x33DE
-        | 0x33DF => '/',
+        | 0x33DF
+        // Remaining solidus skeletons (UTS #39 single-codepoint '/'
+        // skeletons that are punctuation/symbols, not letters/radicals):
+        // Philippine punctuation, caret insertion point, box diagonal,
+        // mathematical rising diagonal, big solidus, musical notation
+        // symbol, vertical kana repeat upper half, fullwidth solidus.
+        | 0x1735
+        | 0x2041
+        | 0x2571
+        | 0x27CB
+        | 0x29F8
+        | 0x1D23A
+        | 0x3033
+        | 0xFF0F => '/',
+        // Reverse-solidus skeletons (UTS #39 single-codepoint '\\'
+        // skeletons, punctuation/symbols): set minus, box back-diagonal,
+        // mathematical falling diagonal, reverse solidus operator, big
+        // reverse solidus, musical notation symbols, small/fullwidth
+        // reverse solidus.
+        0x2216 | 0x2572 | 0x27CD | 0x29F5 | 0x29F9 | 0xFE68 | 0xFF3C | 0x1D20F
+        | 0x1D23B => '\\',
+        // Tilde skeletons (UTS #39 single-codepoint '~' skeletons):
+        // swung dash, wave dash, small tilde, Greek perispomeni, fullwidth
+        // tilde, tilde operator.
+        0x2053 | 0x301C | 0x02DC | 0x1FC0 | 0xFF5E | 0x223C => '~',
         // Script capital P / estimated symbol: NFKC single letters.
         0x2118 => 'p',
         0x212E => 'e',
@@ -197,18 +221,26 @@ fn compat_fold(c: char) -> Option<char> {
         0x1F12B => 'c',
         0x1F12C => 'r',
         // Tortoise-shell bracketed S (🄪) drops its brackets; the dingbat
-        // circled/negative-circled digit zeros (🄋/🄌) fold to `0` like
-        // the other enclosed digit styles.
+        // circled/negative-circled digit zeros (🄋/🄌) and the circled
+        // zero with slash (🄍) fold to `0` like the other enclosed digit
+        // styles.
         0x1F12A => 's',
-        0x1F10B | 0x1F10C => '0',
+        0x1F10B | 0x1F10C | 0x1F10D => '0',
+        // Crossed negative-squared P (🆊) and squared small d (🆥): the
+        // enclosed-supplement singles with no range-mates above.
+        0x1F18A => 'p',
+        0x1F1A5 => 'd',
+        // Regional indicator symbols A-Z fold to their letters.
+        0x1F1E6..=0x1F1FF => char::from_u32(cp - 0x1F1E6 + 'a' as u32)?,
         // Outlined capitals + digits (U+1CCD6–U+1CCF9, contiguous).
         0x1CCD6..=0x1CCEF => char::from_u32(cp - 0x1CCD6 + 'a' as u32)?,
         0x1CCF0..=0x1CCF9 => char::from_digit(cp - 0x1CCF0, 10)?,
         // Segmented digits (🯰-🯹).
         0x1FBF0..=0x1FBF9 => char::from_digit(cp - 0x1FBF0, 10)?,
         // Small low-line forms fold to `_` (ﹳ/ﹴ/﹎/﹏, joining FE4D in
-        // the callers' explicit arms).
-        0xFE33 | 0xFE34 | 0xFE4D | 0xFE4E | 0xFE4F => '_',
+        // the callers' explicit arms), plus the UTS #39 low-line skeletons
+        // Arabic tatweel (U+0640) and NKO lajanyalan (U+07FA).
+        0xFE33 | 0xFE34 | 0xFE4D | 0xFE4E | 0xFE4F | 0x0640 | 0x07FA => '_',
         // Comma forms fold to ASCII `,`: vertical/small commas and the
         // ideographic commas (FE11/FE51/U+3001/U+FF64) that DOS layers
         // treat as comma junk.
@@ -560,7 +592,7 @@ pub fn fold_str(s: &str) -> String {
     // canonical decomposition of `İ`) folds to plain `i` before the
     // per-char mapping, which cannot see the sequence.
     let decomp = s.replace("i\u{0307}", "i").replace("I\u{0307}", "i");
-    decomp
+    let folded: String = decomp
         .chars()
         .flat_map(|c| match c {
             'ſ' => 's'.to_lowercase().collect::<Vec<_>>(),
@@ -600,8 +632,38 @@ pub fn fold_str(s: &str) -> String {
             }
             // Small presentation forms: colon, reverse solidus, underscore
             // and dollar fold to their ASCII forms (`CONIN﹩`, a fullwidth-
-            // style ADS colon spelled small-form, …).
-            '\u{FE55}' | '\u{FE13}' => ':'.to_lowercase().collect::<Vec<_>>(),
+            // style ADS colon spelled small-form, …). The colon arm also
+            // carries the remaining UTS #39 single-codepoint ':' skeletons
+            // (punctuation/symbols): vertical two-dot leader (FE30, whose
+            // NFKC `..` expansion must not hide its skeleton colon here),
+            // raised/triangular/modifier colons, ratio, two-dot
+            // punctuation, Armenian/Syriac/Hebrew/Mongolian stops,
+            // Ethiopic wordspace, runic punctuation, musical repeat dots,
+            // and the punctuation separators below.
+            '\u{FE55}'
+            | '\u{FE13}'
+            | '\u{FE30}'
+            | '\u{02F8}'
+            | '\u{A789}'
+            | '\u{2236}'
+            | '\u{205A}'
+            | '\u{02D0}'
+            | '\u{0589}'
+            | '\u{0703}'
+            | '\u{0704}'
+            | '\u{1361}'
+            | '\u{16EC}'
+            | '\u{05C3}'
+            | '\u{1803}'
+            | '\u{1809}'
+            | '\u{1D108}'
+            | '\u{0831}'
+            | '\u{10AF5}'
+            | '\u{1123A}'
+            | '\u{1393}'
+            | '\u{1015B}'
+            | '\u{11DD9}'
+            | '\u{A4FD}' => ':'.to_lowercase().collect::<Vec<_>>(),
             '\u{FE68}' => '\\'.to_lowercase().collect::<Vec<_>>(),
             '\u{FE4D}' => '_'.to_lowercase().collect::<Vec<_>>(),
             '\u{FE69}' => '$'.to_lowercase().collect::<Vec<_>>(),
@@ -616,6 +678,8 @@ pub fn fold_str(s: &str) -> String {
             | '\u{202F}'
             | '\u{205F}'
             | '\u{3000}'
+            // Braille pattern blank: its UTS #39 skeleton is a space.
+            | '\u{2800}'
             | '\u{000A}'
             | '\u{000D}'
             | '\u{000B}'
@@ -631,7 +695,12 @@ pub fn fold_str(s: &str) -> String {
                 .collect::<Vec<_>>(),
             _ => c.to_lowercase().collect::<Vec<_>>(),
         })
-        .collect()
+        .collect();
+    // Strip U+0307 AFTER folding too: an `i` produced by the fold itself
+    // (Roman numeral Ⅰ, fullwidth Ｉ, dotless ı, …) followed by a combining
+    // dot above is the decomposed dotted I just the same; the pre-fold
+    // replace above only sees a literal source `i`/`I`.
+    folded.replace("i\u{0307}", "i").replace("I\u{0307}", "i")
 }
 
 /// Compatibility shim kept for existing callers (the renderer's
@@ -668,13 +737,18 @@ pub fn fold_dos_char(c: char) -> char {
         '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
         // Dot-like full stops fold to '.': a trailing one is DOS trailing
         // junk and an embedded one splits the stem (`COM1。txt`, `．．`).
-        // The dot leaders (U+2025/U+2026/FE19/FE30) expand multi-char in
-        // `fold_str`; this per-char shim returns their first char.
-        '\u{3002}' | '\u{2024}' | '\u{2025}' | '\u{2026}' | '\u{FE19}' | '\u{FE30}'
-        | '\u{FE52}' | '\u{FF61}' => '.',
+        // The dot leaders (U+2025/U+2026/FE19) expand multi-char in
+        // `fold_str`; this per-char shim returns their first char. (FE30
+        // is a colon skeleton below, not a dot leader here.)
+        '\u{3002}' | '\u{2024}' | '\u{2025}' | '\u{2026}' | '\u{FE19}' | '\u{FE52}'
+        | '\u{FF61}' => '.',
         // Small presentation forms (see `fold_case`): ︰/﹕ → ':', ﹨ → '\\',
-        // ﹍ → '_', ﹩ → '$'.
-        '\u{FE55}' | '\u{FE13}' => ':',
+        // ﹍ → '_', ﹩ → '$'. The colon arm mirrors fold_str's UTS #39
+        // single-colon skeleton set (FE30's NFKC `..` must not win here).
+        '\u{FE55}' | '\u{FE13}' | '\u{FE30}' | '\u{02F8}' | '\u{A789}' | '\u{2236}'
+        | '\u{205A}' | '\u{02D0}' | '\u{0589}' | '\u{0703}' | '\u{0704}' | '\u{1361}'
+        | '\u{16EC}' | '\u{05C3}' | '\u{1803}' | '\u{1809}' | '\u{1D108}' | '\u{0831}'
+        | '\u{10AF5}' | '\u{1123A}' | '\u{1393}' | '\u{1015B}' | '\u{11DD9}' | '\u{A4FD}' => ':',
         '\u{FE68}' => '\\',
         '\u{FE4D}' => '_',
         '\u{FE69}' => '$',
@@ -692,6 +766,7 @@ pub fn fold_dos_char(c: char) -> char {
         | '\u{202F}'
         | '\u{205F}'
         | '\u{3000}'
+        | '\u{2800}'
         | '\u{0009}'
         | '\u{000A}'
         | '\u{000D}'
@@ -1339,7 +1414,13 @@ impl WeVirtualFileSystem {
         // alias `__VIDE~<digits>.HT…` — which Windows resolves to the same
         // directory entry — is reserved as well; an ASCII-only equality (or a
         // `~1`-only check) missed both.
-        let folded_rel = fold_case(&rel);
+        // Reserved-compare variant: two-dot leaders (U+2025, U+FE30) fold
+        // to a SINGLE dot for this comparison only, so
+        // `__video_host__‥html` is judged the reserved page. The traversal
+        // checks in `sanitize_virtual_path` keep the stock `..` folding
+        // (a leader-only segment stays a `..` traversal segment there).
+        let reserved_rel = rel.replace(['\u{2025}', '\u{FE30}'], ".");
+        let folded_rel = fold_case(&reserved_rel);
         // Strip any ADS suffix (`name.html:hidden`) and folded trailing
         // dot/space/tab/comma junk before comparing, so those spellings
         // are still judged as the reserved page.
@@ -1593,9 +1674,11 @@ mod tests {
         assert_eq!(fold_case("\u{1CCD6}\u{1CCF9}\u{1FBF0}"), "a90");
         assert_eq!(fold_case("\u{2102}\u{2113}\u{2134}\u{2145}"), "clod"); // ℂℓℴⅅ
         assert_eq!(fold_case("\u{A7F1}\u{2C7D}\u{2071}"), "svi"); // ꟱ꜝⁱ
+                                                                  // Dot leaders expand per NFKC, except FE30 whose UTS #39 skeleton
+                                                                  // is a single colon (the fold_str colon arm wins over compat).
         assert_eq!(
             fold_str("a\u{2025}b\u{2026}c\u{FE19}d\u{FE30}e"),
-            "a..b...c...d..e"
+            "a..b...c...d:e"
         );
         assert_eq!(fold_str("\u{FB05}\u{FB06}"), "stst");
         assert_eq!(fold_case("\u{2161}\u{2167}\u{2175}"), "iiviiivi");

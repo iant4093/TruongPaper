@@ -619,6 +619,40 @@ describe('GpuPicker', () => {
     await act(async () => { await new Promise<void>((resolve) => { requestAnimationFrame(() => resolve()); }); });
     expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
     expect(combo.getAttribute('aria-expanded')).toBe('true');
+    // PARTIALLY offscreen at the TOP edge (top above the viewport, bottom
+    // still inside): still reachable — must NOT close.
+    combo.getBoundingClientRect = () => rect(-20);
+    await act(async () => { window.dispatchEvent(new Event('scroll')); });
+    await act(async () => { await new Promise<void>((resolve) => { requestAnimationFrame(() => resolve()); }); });
+    expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
+    expect(combo.getAttribute('aria-expanded')).toBe('true');
+    // EXACT top edge (bottom === 0): the trigger is fully clipped at the
+    // boundary (<= 0) and closes — an off-by-one (< 0) would leave a
+    // detached menu floating at the edge.
+    combo.getBoundingClientRect = () => rect(-32);
+    await act(async () => { window.dispatchEvent(new Event('scroll')); });
+    await vi.waitFor(() => expect(screen.queryByRole('listbox')).toBeNull());
+    expect(combo.getAttribute('aria-expanded')).toBe('false');
+    // Reopen, then the EXACT right edge (left === innerWidth, >=) closes.
+    combo.getBoundingClientRect = () => rect(10);
+    await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
+    expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
+    combo.getBoundingClientRect = () => rect(10, window.innerWidth);
+    await act(async () => { window.dispatchEvent(new Event('scroll')); });
+    await vi.waitFor(() => expect(screen.queryByRole('listbox')).toBeNull());
+    expect(combo.getAttribute('aria-expanded')).toBe('false');
+    // Reopen, then the EXACT bottom edge (top === innerHeight, >=) closes.
+    combo.getBoundingClientRect = () => rect(10);
+    await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
+    expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
+    combo.getBoundingClientRect = () => rect(window.innerHeight);
+    await act(async () => { window.dispatchEvent(new Event('scroll')); });
+    await vi.waitFor(() => expect(screen.queryByRole('listbox')).toBeNull());
+    expect(combo.getAttribute('aria-expanded')).toBe('false');
+    // Reopen for the fully-offscreen horizontal phase below.
+    combo.getBoundingClientRect = () => rect(10);
+    await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
+    expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
     // Fully offscreen HORIZONTALLY (left past the viewport's right edge):
     // detached sideways closes it exactly like the vertical case.
     combo.getBoundingClientRect = () => rect(10, window.innerWidth + 50);

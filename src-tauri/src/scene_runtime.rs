@@ -1158,7 +1158,18 @@ impl SceneRuntime {
             };
             match field {
                 "text" => {
-                    self.graph.apply_layer_text(&layer, &state.text);
+                    // Script-owned text only ever preserves onto a text
+                    // layer (the same gate `apply_pulled` used when the
+                    // field was marked owned): a same-named text layer
+                    // behind a picture-first layer must not receive a
+                    // non-text layer's `thisLayer.text` scratch field via
+                    // the name-based `apply_layer_text` lookup.
+                    let is_text = self.graph.find_layer(&layer).is_some_and(|li| {
+                        matches!(self.graph.layers[li].kind, SceneLayerKind::Text { .. })
+                    });
+                    if is_text {
+                        self.graph.apply_layer_text(&layer, &state.text);
+                    }
                 }
                 _ => {
                     let Some(li) = self.graph.find_layer(&layer) else {
@@ -1613,22 +1624,22 @@ impl SceneRuntime {
         // synced only the layers whose script-side state actually landed.
         // Failed layers stay dirty and are retried next push (and surfaced
         // as an error) instead of being silently marked written.
-        let readback = match self.engine.layer_states() {
-            Ok(states) => states,
-            Err(err) => {
-                self.drop_disabled_slots(DisableContext::LayerExchange);
-                return Err(err);
-            }
-        };
+        //
+        // Read-back strikes once per exchange, per layer, enabled-owner
+        // layers only: a whole-set `layer_states()` read re-strikes inside
+        // the engine even when this exchange already struck its trap
+        // (`exchange_struck_seq` set by an earlier pull/strike in the same
+        // exchange), and an ownerless layer's trap would be attributed by
+        // the engine to its pinned last-running slot — striking an
+        // innocent script for a layer nobody owns. Per-layer reads for
+        // enabled owners attribute the trap correctly; the first trapping
+        // read marks the exchange struck and stops the read-back, and
+        // ownerless layers are accepted as synced without any read (the
+        // no-enabled-owner branch below).
+        let mut readback_struck = self.exchange_struck_seq == self.exchange_seq;
         let mut failed: Vec<String> = Vec::new();
         for s in &changed {
-            let landed = readback
-                .iter()
-                .find(|st| st.name == s.name)
-                .is_some_and(|st| st == s);
-            if landed {
-                self.synced.insert(s.name.clone(), s.clone());
-            } else if !self.layer_has_enabled_owner(&s.name) {
+            if !self.layer_has_enabled_owner(&s.name) {
                 // No enabled owner: the engine's collect/sync skip disabled
                 // owners (and ownerless layers have no script state), so
                 // this layer can never land script-side — failing it would
@@ -1637,8 +1648,30 @@ impl SceneRuntime {
                 // longer, and if the owner is re-enabled later its writes
                 // pull fresh.
                 self.synced.insert(s.name.clone(), s.clone());
-            } else {
+            } else if readback_struck {
+                // This exchange already struck its trap: no re-read (a
+                // second engine strike for the same trap would halve the
+                // frames-to-disable). The layer stays dirty and surfaces
+                // as failed below; `strike_layer_exchange` there is
+                // token-guarded to a drop-disabled pass.
                 failed.push(s.name.clone());
+            } else {
+                match self.engine.layer_state(&s.name) {
+                    Ok(Some(st)) if st == *s => {
+                        self.synced.insert(s.name.clone(), s.clone());
+                    }
+                    Ok(_) => {
+                        failed.push(s.name.clone());
+                    }
+                    Err(_) => {
+                        // The trapping read struck its attributed owner
+                        // inside the engine: mark the exchange struck so
+                        // no later read in this exchange re-strikes it.
+                        readback_struck = true;
+                        self.exchange_struck_seq = self.exchange_seq;
+                        failed.push(s.name.clone());
+                    }
+                }
             }
         }
         if failed.is_empty() {

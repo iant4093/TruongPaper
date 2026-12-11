@@ -50,6 +50,10 @@ struct WebpPrescan {
     /// (top-level or ANMF subchunk): YUV planes are allocated at the inner
     /// frame's own padded dims, which can differ from the canvas.
     vp8_padded_px: u64,
+    /// Macroblock-padded width of that same consumed VP8 frame (0 when its
+    /// header did not parse): sizes the per-column retained vecs (top
+    /// macroblock table and border planes) in the retained-peak charge.
+    vp8_padded_w: u64,
     /// Declared size of the CONSUMED VP8 stream (path-prioritized like the
     /// vendored decoder): its partitions are retained at ~2× the payload
     /// plus the per-macroblock table (see `check_decoder_limits`).
@@ -210,6 +214,16 @@ fn webp_prescan<R: BufRead + Seek>(reader: &mut R) -> WebpPrescan {
                 buf.extend_from_slice(&sizes);
             }
         }
+        // Pad the synthetic buffer like the vendored partition allocation
+        // (`vec![[0; 4]; size.div_ceil(4)]`, zero-filled): zero-pad to a
+        // 4-byte boundary plus ONE synthetic zero byte, mirroring the bool
+        // decoder's final-partial-chunk padding and its single one-past-the
+        // -end byte, so the shared probe can read the last chunk exactly as
+        // the vendored decoder would.
+        while buf.len() % 4 != 0 {
+            buf.push(0);
+        }
+        buf.push(0);
         truongpaper_we_formats::binary::vp8_partition_claimed_bytes(
             &buf,
             0,
@@ -292,8 +306,7 @@ fn webp_prescan<R: BufRead + Seek>(reader: &mut R) -> WebpPrescan {
         // the VP8X chunk's rounded size. A chunk planted in that extension is
         // reachable by the decoder, so the prescan must reach it too.
         if offset == 12 && &fourcc == b"VP8X" {
-            riff_end =
-                riff_end.saturating_add(u64::from((size as u32).saturating_add((size as u32) & 1)));
+            riff_end = riff_end.saturating_add(size.saturating_add(size & 1));
             // Retained-allocation features from the VP8X payload: animation
             // flag (byte 0, bit 1) and canvas (24-bit LE w-1/h-1 at +4/+7).
             if let Some(flags) = read_byte_at(reader, offset + 8) {
@@ -456,14 +469,15 @@ fn webp_prescan<R: BufRead + Seek>(reader: &mut R) -> WebpPrescan {
                     restore(reader);
                     return out;
                 }
-                sub = sub.saturating_add(
-                    8 + u64::from((sub_size as u32).saturating_add((sub_size as u32) & 1)),
-                );
+                sub = sub
+                    .saturating_add(8)
+                    .saturating_add(sub_size.saturating_add(sub_size & 1));
                 seen += 1;
             }
         }
-        offset =
-            offset.saturating_add(8 + u64::from((size as u32).saturating_add((size as u32) & 1)));
+        offset = offset
+            .saturating_add(8)
+            .saturating_add(size.saturating_add(size & 1));
     }
     // Path-prioritized resolution (mirroring image-webp's consumed paths):
     // only the stream the vendored decoder would actually decode charges
@@ -479,6 +493,9 @@ fn webp_prescan<R: BufRead + Seek>(reader: &mut R) -> WebpPrescan {
     };
     let set_vp8 = |reader: &mut R, out: &mut WebpPrescan, payload: u64, size: u64| {
         out.vp8_padded_px = vp8_padded_px_at(reader, payload).unwrap_or(0);
+        out.vp8_padded_w = vp8_dims_at(reader, payload)
+            .map(|(w, _)| u64::from(w.div_ceil(16).saturating_mul(16)))
+            .unwrap_or(0);
         out.vp8_payload_bytes = clamped_payload(payload, size);
         out.vp8_partition_claimed_bytes = vp8_claimed_at(reader, payload, size);
     };
@@ -799,6 +816,7 @@ fn check_decoder_limits<D: ImageDecoder>(decoder: &D, prescan: &WebpPrescan) -> 
             // macroblock (32 B entry at up-to-2× capacity, plus the old
             // buffer alive during the doubling growth) — mirroring
             // we-formats' `webp_retained_peak`.
+            let mb_cols = prescan.vp8_padded_w / 16;
             retained_peak = retained_peak
                 .saturating_add(
                     prescan
@@ -806,7 +824,20 @@ fn check_decoder_limits<D: ImageDecoder>(decoder: &D, prescan: &WebpPrescan) -> 
                         .saturating_mul(3)
                         .max(prescan.vp8_partition_claimed_bytes),
                 )
-                .saturating_add((prescan.vp8_padded_px / 256).saturating_mul(90));
+                .saturating_add((prescan.vp8_padded_px / 256).saturating_mul(90))
+                // Per-column retained vecs mirroring we-formats: the `top`
+                // macroblock table (32 B/entry) and the border planes
+                // (top y at padded width + 20, left borders 17+9+9, top
+                // u/v at 8 B/column each), plus the boxed token-probability
+                // tables (~4 KiB, allocated with the decoder).
+                .saturating_add(mb_cols.saturating_mul(32))
+                .saturating_add(
+                    prescan
+                        .vp8_padded_w
+                        .saturating_add(55)
+                        .saturating_add(mb_cols.saturating_mul(16)),
+                )
+                .saturating_add(4 * 1024);
         }
         if prescan.has_vp8l {
             if prescan.animated {
@@ -835,12 +866,12 @@ fn check_decoder_limits<D: ImageDecoder>(decoder: &D, prescan: &WebpPrescan) -> 
         }
         if prescan.meta_groups > 0 {
             // Even a single group allocates its Huffman tables (~118 KiB)
-            // plus the color cache (≤4 KiB at 10 bits).
+            // plus the color cache (≤8 KiB at 11 bits, the vendored max).
             retained_peak = retained_peak
                 .saturating_add(
                     u64::from(prescan.meta_groups).saturating_mul(VP8L_META_GROUP_BYTES),
                 )
-                .saturating_add(4 * 1024);
+                .saturating_add(8 * 1024);
         }
         retained_peak = retained_peak.saturating_add(prescan.entropy_px.saturating_mul(6));
     }

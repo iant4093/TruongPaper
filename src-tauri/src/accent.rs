@@ -264,6 +264,30 @@ mod imp {
             .any(|m| m.is_primary && m.id == monitor_id)
     }
 
+    /// Whether the entry `display_id` actually draws (the renderer's
+    /// span/pin decision, [`crate::host::WallpaperHost::routed_entry_id`])
+    /// currently holds wallpaper `wallpaper_id`.
+    fn drawn_entry_holds_wallpaper(state: &AppState, display_id: &str, wallpaper_id: &str) -> bool {
+        let drawn = state.host.routed_entry_id(display_id);
+        state.host.monitor(&drawn).is_some_and(|rt| {
+            rt.wallpaper_id.as_deref() == Some(wallpaper_id)
+                && !matches!(rt.active, ActiveRuntime::None)
+        })
+    }
+
+    /// Whether the entry `display_id` actually draws currently holds the
+    /// photo at `path`.
+    fn drawn_entry_holds_photo(state: &AppState, display_id: &str, path: &Path) -> bool {
+        let drawn = state.host.routed_entry_id(display_id);
+        state.host.monitor(&drawn).is_some_and(|rt| {
+            matches!(
+                &rt.active,
+                ActiveRuntime::Photo { path: Some(installed) }
+                    if installed.as_path() == path
+            )
+        })
+    }
+
     /// The span source `item`'s apply actually landed on, when it routed
     /// there: the routed entry is a span-eligible runtime showing this
     /// wallpaper. `None` for per-display applies (Web/Video/Application) and
@@ -271,19 +295,27 @@ mod imp {
     fn landed_span_source(
         state: &AppState,
         monitor_id: &str,
-        wallpaper_id: &str,
+        item: &WallpaperItem,
     ) -> Option<String> {
-        // Install-time routing: `wallpaper_applied` runs right after the
-        // install, so read the entry the runtime actually landed on
-        // (host snapshot of installed runtimes) instead of re-deriving
-        // apply routing from the incoming kind.
-        let routed = state.host.routed_entry_id(monitor_id);
+        // Incoming-route attribution: the install routed on the *incoming*
+        // runtime's eligibility (`route_apply` for a Scene runtime), not on
+        // what the target happens to show now — `routed_entry_id`'s pin
+        // check would report a pinned target's own entry even when this
+        // apply's runtime landed on the span source. The landed entry is
+        // then verified below to actually hold this wallpaper.
+        let incoming_is_gpu = crate::host::runtime_kind_for(&item.wallpaper_type)
+            == Ok(truongpaper_renderer::WallpaperRuntimeKind::Scene);
+        if !incoming_is_gpu {
+            return None;
+        }
+        let routed = state.host.route_apply(monitor_id, true);
         if routed == monitor_id {
             return None;
         }
         let rt = state.host.monitor(&routed)?;
-        (rt.active.span_eligible() && rt.wallpaper_id.as_deref() == Some(wallpaper_id))
-            .then_some(routed)
+        (rt.active.span_eligible()
+            && rt.wallpaper_id.as_deref() == Some(item.wallpaper_id.as_str()))
+        .then_some(routed)
     }
 
     /// `item` was just applied to `monitor_id`.
@@ -295,9 +327,16 @@ mod imp {
         // apply landed on (a scene applied *via* a secondary display draws
         // on the primary when the span source is primary, so its scheme
         // color is the primary's accent even though the target was not).
-        let on_primary = is_primary(app, monitor_id)
-            || landed_span_source(&state, monitor_id, &item.wallpaper_id)
-                .is_some_and(|routed| is_primary(app, &routed));
+        // Each candidate is verified against the entry it actually draws:
+        // a primary target pinned to another wallpaper does not draw this
+        // apply's runtime (it landed on the span source), so crediting it
+        // would tint the desktop from a wallpaper not on screen.
+        let on_primary = (is_primary(app, monitor_id)
+            && drawn_entry_holds_wallpaper(&state, monitor_id, &item.wallpaper_id))
+            || landed_span_source(&state, monitor_id, item).is_some_and(|routed| {
+                is_primary(app, &routed)
+                    && drawn_entry_holds_wallpaper(&state, &routed, &item.wallpaper_id)
+            });
         if !enabled(&state) || !on_primary {
             return;
         }
@@ -342,8 +381,17 @@ mod imp {
     ) {
         // Photos are span-eligible: a photo shown via a secondary display
         // draws from the span source, so the routed entry counts for the
-        // primary check exactly like in `wallpaper_applied`.
-        let on_primary = is_primary(app, monitor_id) || is_primary(app, routed);
+        // primary check exactly like in `wallpaper_applied`. Each candidate
+        // is verified against the entry it actually draws: a primary
+        // candidate whose drawn entry does not hold this photo (pinned to
+        // another wallpaper, or pre-install via `photo_shown` — the
+        // post-install `photo_installed` re-drives with verification) must
+        // not credit this photo's color to the primary.
+        let on_primary = (is_primary(app, monitor_id)
+            && drawn_entry_holds_photo(state, monitor_id, path))
+            || (routed != monitor_id
+                && is_primary(app, routed)
+                && drawn_entry_holds_photo(state, routed, path));
         if !enabled(state) || !on_primary {
             return;
         }
@@ -380,15 +428,19 @@ mod imp {
         decoded: Option<&RgbaImageData>,
     ) {
         PHOTO_SEQ.fetch_add(1, Ordering::AcqRel);
-        // Install-time routing: the install has landed, so attribute the
-        // photo to the entry it actually drew from (host snapshot of the
-        // installed runtimes) rather than the pre-install apply decision
-        // `photo_shown` made — a span publish between show and install
-        // must not re-attribute the accent to the wrong display.
+        // Install-time routing: resolved from the incoming photo runtime's
+        // eligibility below and verified against the entry that holds this
+        // exact photo — a span publish between show and install must not
+        // re-attribute the accent to the wrong display.
         let Some(state) = app.try_state::<AppState>() else {
             return;
         };
-        let mut routed = state.host.routed_entry_id(monitor_id);
+        // Incoming-route attribution (like `landed_span_source`): the
+        // install routed on the photo runtime's eligibility, so resolve
+        // with `route_apply` — `routed_entry_id`'s pin check would report
+        // a pinned target's own entry even when this photo landed on the
+        // span source.
+        let mut routed = state.host.route_apply(monitor_id, true);
         // Verify the routed-to source actually holds *this* photo (the
         // `landed_span_source` discipline for wallpapers): a span publish
         // or a concurrent apply landing on the source between `set_photo`
@@ -544,18 +596,25 @@ mod imp {
         // claims below still revalidate `seq` (this refresh's own capture), so
         // a pair stabilized under a *newer* sequence aborts at the claim
         // instead of landing this snapshot over newer state — but the
-        // snapshot itself is never the stale pre-change one.
+        // snapshot itself is never the stale pre-change one. The runtime is
+        // read from the primary's routed *drawn* entry (span/pin decision),
+        // not the primary's own entry: a spanned primary draws the span
+        // source's runtime, and refreshing from its own stale entry would
+        // tint from a wallpaper that is not on screen.
         let runtime = loop {
-            let Some(first) = state.host.monitor(&primary.id) else {
+            let first_drawn = state.host.routed_entry_id(&primary.id);
+            let Some(first) = state.host.monitor(&first_drawn) else {
                 supersede_queued_broadcasts_gated(Some(seq));
                 return;
             };
             let seq_seen = PHOTO_SEQ.load(Ordering::Acquire);
-            let Some(second) = state.host.monitor(&primary.id) else {
+            let second_drawn = state.host.routed_entry_id(&primary.id);
+            let Some(second) = state.host.monitor(&second_drawn) else {
                 supersede_queued_broadcasts_gated(Some(seq));
                 return;
             };
             if PHOTO_SEQ.load(Ordering::Acquire) == seq_seen
+                && first_drawn == second_drawn
                 && first.active == second.active
                 && first.wallpaper_id == second.wallpaper_id
             {

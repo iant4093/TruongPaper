@@ -485,6 +485,8 @@ fn is_jpeg(bytes: &[u8]) -> bool {
     let mut pos = 2usize; // past SOI
     let mut saw_sos = false;
     let mut saw_sof = false;
+    // SOF component ids/count, for the SOS component-relation checks.
+    let mut sof_components: Vec<u8> = Vec::new();
     while pos + 1 < bytes.len() {
         if bytes[pos] != 0xFF {
             return false;
@@ -514,6 +516,25 @@ fn is_jpeg(bytes: &[u8]) -> bool {
                 let len = u16::from_be_bytes([bytes[at], bytes[at + 1]]) as usize;
                 if len < 2 || at + len > bytes.len() {
                     return false;
+                }
+                // SOS header relations to the SOF: Ns (component count,
+                // the byte after the length) is 1..=Nf, the header length
+                // is exactly 6 + 2*Ns (length field + Ns + 2 bytes per
+                // component + Ss/Se/AhAl), and every scanned component id
+                // is an SOF component, listed once.
+                if len < 6 || at + 2 >= at + len {
+                    return false;
+                }
+                let ns = bytes[at + 2] as usize;
+                if ns == 0 || ns > sof_components.len() || len != 6 + 2 * ns {
+                    return false;
+                }
+                for i in 0..ns {
+                    let cs = bytes[at + 3 + 2 * i];
+                    if !sof_components.contains(&cs) || (0..i).any(|j| bytes[at + 3 + 2 * j] == cs)
+                    {
+                        return false;
+                    }
                 }
                 saw_sos = true;
                 // Entropy scan: FF00 is a stuffed FF, FFDn are restarts,
@@ -555,6 +576,17 @@ fn is_jpeg(bytes: &[u8]) -> bool {
                     if width == 0 || height == 0 {
                         return false;
                     }
+                    // The segment length is exactly 8 + 3*components
+                    // (length field + precision/height/width/count +
+                    // 3 bytes per component), and the count is non-zero:
+                    // a length padded past the described components (or a
+                    // bare count byte with no component specs) is not the
+                    // frame our encoder wrote.
+                    let components = bytes[at + 7] as usize;
+                    if components == 0 || len != 8 + 3 * components {
+                        return false;
+                    }
+                    sof_components = (0..components).map(|i| bytes[at + 8 + 3 * i]).collect();
                     saw_sof = true;
                 }
                 pos = at + len;

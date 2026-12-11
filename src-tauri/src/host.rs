@@ -1210,6 +1210,31 @@ impl WallpaperHost {
                         // This target landed but its guard is deferred behind a
                         // later write: mark its entries landed so a later
                         // cascade (that write's own restore) unwinds them.
+                        // Their paired fields land on this target with the
+                        // runtime installed below, so materialize them onto
+                        // this target's own entry first (seq order, latest
+                        // wins) — marking landed alone left the pre-apply
+                        // source/wallpaper/uniforms/transition under it.
+                        let mut own: Vec<((String, String), SpanSourceSnapshot)> = stash
+                            .iter()
+                            .filter(|((_, target), _)| target == monitor_id)
+                            .map(|(key, entry)| (key.clone(), entry.written.clone()))
+                            .collect();
+                        own.sort_by(|a, b| {
+                            stash[&a.0]
+                                .seq
+                                .cmp(&stash[&b.0].seq)
+                                .then_with(|| a.0.cmp(&b.0))
+                        });
+                        for (key, written) in &own {
+                            Self::materialize_written(
+                                &mut monitors,
+                                global,
+                                &connected,
+                                key,
+                                written,
+                            );
+                        }
                         for ((_, target), entry) in stash.iter_mut() {
                             if target == monitor_id {
                                 entry.landed = true;
@@ -2249,7 +2274,13 @@ impl WallpaperHost {
                         // (refreshing its `written`/`seq` unconditionally did
                         // exactly that, stranding the real head's restore).
                         // Refresh the *standing* entry's `written` instead so
-                        // its guard recognises the new transition.
+                        // its guard recognises the new transition, and update
+                        // this entry's own `written` transition (seq/landed/
+                        // previous untouched, so it stays off the head): when
+                        // this entry is later materialized onto its target,
+                        // the target must carry the transition this call set,
+                        // not the stale one from its routed write.
+                        entry.get_mut().written.transition_secs = secs;
                         refresh_standing = true;
                     }
                 }
@@ -2284,6 +2315,17 @@ impl WallpaperHost {
             // snapshot, like the other live mutators — otherwise the restore guard
             // compares stale and gives up, dangling the entry.
             Self::refresh_clobbered_written_locked(&mut stash, &affected);
+            // Entries this monitor originated as a routed target (recorded
+            // against an earlier span source) likewise carry the transition
+            // in their `written` snapshot: update their own transition too
+            // (only the standing entry above is refreshed by the helper), so
+            // a later materialization onto this monitor does not restore
+            // the pre-change transition.
+            for ((_, target), entry) in stash.iter_mut() {
+                if target == monitor_id {
+                    entry.written.transition_secs = secs;
+                }
+            }
         }
         self.bump();
     }

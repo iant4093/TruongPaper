@@ -629,6 +629,15 @@ fn top_level_object_members(json: &str) -> Option<Vec<(&str, &str)>> {
         }
         None
     };
+    // Only JSON whitespace may follow the first object's closing brace:
+    // the fallback extraction must not salvage a document that carries
+    // trailing garbage (a second payload) behind a valid first object.
+    // A legit trailing newline (or CR/LF) is whitespace and passes.
+    let trailing_is_whitespace = |from: usize| {
+        bytes[from..]
+            .iter()
+            .all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+    };
     let mut i = skip_ws(0);
     if bytes.get(i) != Some(&b'{') {
         return None;
@@ -638,7 +647,7 @@ fn top_level_object_members(json: &str) -> Option<Vec<(&str, &str)>> {
     loop {
         i = skip_ws(i);
         match bytes.get(i) {
-            Some(b'}') => return Some(members),
+            Some(b'}') => return trailing_is_whitespace(i + 1).then_some(members),
             Some(b'"') => {}
             _ => return None,
         }
@@ -683,7 +692,7 @@ fn top_level_object_members(json: &str) -> Option<Vec<(&str, &str)>> {
         i = skip_ws(value_end);
         match bytes.get(i) {
             Some(b',') => i += 1,
-            Some(b'}') => return Some(members),
+            Some(b'}') => return trailing_is_whitespace(i + 1).then_some(members),
             _ => return None,
         }
     }
@@ -718,25 +727,35 @@ where
                         // is dropped below, the earlier duplicate is dropped
                         // with it (the field takes its default) instead of
                         // resurfacing as the winning value.
-                        let mut last_span: std::collections::HashMap<&str, usize> =
+                        // Duplicate accounting by DECODED key string:
+                        // `"a"` and `"\u0061"` are the same key to the
+                        // assembled Value parse (last-wins), so the raw
+                        // spans must not be treated as distinct keys — an
+                        // earlier differently-spelled duplicate would
+                        // otherwise resurface when the last span drops.
+                        let decoded_key = |key: &str| -> String {
+                            serde_json::from_str::<String>(key).unwrap_or_else(|_| key.to_string())
+                        };
+                        let mut last_span: std::collections::HashMap<String, usize> =
                             std::collections::HashMap::new();
                         for (idx, (key, _)) in members.iter().enumerate() {
-                            last_span.insert(key, idx);
+                            last_span.insert(decoded_key(key), idx);
                         }
                         let mut kept = String::from("{");
                         let mut first = true;
                         for (idx, (key, raw)) in members.iter().enumerate() {
-                            if last_span.get(key) != Some(&idx) {
+                            if last_span.get(&decoded_key(key)) != Some(&idx) {
                                 continue;
                             }
-                            // Assembled-depth accounting: a kept member sits
-                            // one level deeper inside the assembled document
-                            // than it does standalone, so probe it wrapped
-                            // (`[raw]`) — a member that only parses at its
-                            // standalone depth is dropped here instead of
-                            // poisoning the assembled parse (which would
-                            // lose every other survivor too).
-                            let wrapped = format!("[{raw}]");
+                            // Assembled-form probe: validate the member in
+                            // the shape it will be assembled (`{key:raw}`,
+                            // additionally array-wrapped for depth margin)
+                            // — a `[raw]`-only probe misses failures that
+                            // only the assembled form hits (an invalid key
+                            // escape, or depth counted from the member
+                            // object), which would then poison the whole
+                            // assembled parse and lose every survivor.
+                            let wrapped = format!("[{{{key}:{raw}}}]");
                             if serde_json::from_str::<serde_json::Value>(&wrapped).is_ok() {
                                 if !first {
                                     kept.push(',');
@@ -809,6 +828,17 @@ where
     }
     if v.is_null() {
         return Ok(None);
+    }
+    // Finite guard: a clamped out-of-range literal (`1e308`) is a finite
+    // f64 but saturates to infinity when converted to an `f32` field
+    // (mintime/maxtime are the f32 unbound fields); treat it as missing
+    // instead of handing downstream `Some(inf)`. No `f64` unbound field
+    // exists, and non-float targets fail the conversion below to `None`
+    // either way.
+    if let Some(n) = v.as_f64() {
+        if !n.is_finite() || n.abs() > f64::from(f32::MAX) {
+            return Ok(None);
+        }
     }
     // One mistyped known field must not abort the whole scene parse: treat it as missing.
     Ok(serde_json::from_value(v).ok())
@@ -2200,6 +2230,35 @@ mod tests {
         let props = parse_user_properties(&format!("{{\"a\": {deep}, \"b\": 2}}")).unwrap();
         assert_eq!(props["b"], json!(2));
         assert!(!props.contains_key("a"));
+    }
+
+    #[test]
+    fn fallback_rejects_trailing_garbage_and_decoded_dup_resurrect() {
+        let deep = "[".repeat(400) + &"]".repeat(400);
+        // Whitespace-only trailing content still salvages in the fallback
+        // (a legit trailing newline), garbage does not.
+        let props = parse_user_properties(&format!("{{\"a\": {deep}, \"b\": 2}}\n")).unwrap();
+        assert_eq!(props["b"], json!(2));
+        assert!(parse_user_properties(&format!("{{\"a\": {deep}, \"b\": 2}} garbage")).is_err());
+        assert!(
+            parse_user_properties(&format!("{{\"a\": {deep}, \"b\": 2}}{{\"c\": 3}}")).is_err()
+        );
+        // Duplicate accounting by decoded key: the last `"a"` (spelled
+        // `"\u0061"`) is pathological and drops; the earlier plain `"a"`
+        // must not resurface as the winning value.
+        let props = parse_user_properties(&format!("{{\"a\": 1, \"\\u0061\": {deep}}}")).unwrap();
+        assert!(
+            !props.contains_key("a"),
+            "earlier duplicate resurfaced: {props:?}"
+        );
+        // Unbound finite guard: a clamped out-of-range mintime is missing,
+        // not `Some(inf)`; an ordinary value parses.
+        let scene = parse_scene_json(
+            r#"{"objects":[{"name":"x","mintime":1e400},{"name":"y","mintime":1.5}]}"#,
+        )
+        .unwrap();
+        assert_eq!(scene.objects[0].mintime, None);
+        assert_eq!(scene.objects[1].mintime, Some(1.5));
     }
 
     #[test]

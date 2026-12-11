@@ -135,19 +135,103 @@ function topmostComposedAncestor(el: Element): Element {
   }
 }
 
-/** Focus-navigation scope owner: the host of the innermost shadow tree the element
- *  belongs to in the COMPOSED tree (slotted light children belong to the slot's
- *  shadow scope), else its document. Positive tabindex sorts within this scope. */
+/** Whether `el` is a reading-flow container: a `reading-flow` declaration other
+ *  than the default `normal` (inline style text first — jsdom drops the unknown
+ *  property from computed style — then the computed value where supported). */
+function isReadingFlowContainer(el: Element): boolean {
+  try {
+    const styleAttr = (el as HTMLElement).getAttribute?.('style') ?? '';
+    if (/reading-flow\s*:\s*([^;]+)/i.test(styleAttr)) {
+      const value = /reading-flow\s*:\s*([^;]+)/i.exec(styleAttr)?.[1]?.trim().toLowerCase() ?? '';
+      if (value && value !== 'normal') return true;
+    }
+  } catch { /* fall through to computed style */ }
+  try {
+    if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+      const value = (window.getComputedStyle(el as HTMLElement) as CSSStyleDeclaration & { readingFlow?: string }).readingFlow;
+      if (value && value !== 'normal') return true;
+    }
+  } catch { /* not a reading-flow container */ }
+  return false;
+}
+
+function isPopoverElement(node: Element): boolean {
+  try { return (node as HTMLElement).hasAttribute?.('popover') ?? false; } catch { return false; }
+}
+
+/** Focus-navigation scope owner: the innermost scope boundary met walking the
+ *  COMPOSED ancestors — a `<slot>` element for assigned nodes (the slot's own
+ *  tabindex positions its assigned nodes, and the slot itself is not a stop
+ *  when assigned), a popover element for its contents (flattened after the
+ *  trigger), a reading-flow container for its children (reading order), else
+ *  the host of the innermost shadow tree, else the document. Positive tabindex
+ *  sorts within this scope. The shadow host is DEFERRED while walking to the
+ *  top of that shadow tree so a slot/popover/reading-flow boundary inside the
+ *  same shadow tree wins over the host. */
 function focusScopeOwner(el: Element): object {
   let node: Element | null = el;
   const seen = new Set<Element>();
+  let shadowCandidate: object | null = null;
   while (node && !seen.has(node)) {
     seen.add(node);
+    if (node !== el) {
+      try {
+        if (node.tagName === 'SLOT') return node;
+        if (isPopoverElement(node)) return node;
+        if (isReadingFlowContainer(node)) return node;
+      } catch { /* keep walking */ }
+    }
+    if (shadowCandidate && node === shadowCandidate) return shadowCandidate;
     const root = shadowRootOf(node);
-    if (root) return root.host ?? (root as unknown as object);
+    if (root) {
+      if (shadowCandidate) return shadowCandidate;
+      shadowCandidate = root.host ?? (root as unknown as object);
+      if (node === el && shadowCandidate === el) return shadowCandidate;
+    }
     node = composedParent(node);
   }
+  if (shadowCandidate) return shadowCandidate;
   try { return el.ownerDocument ?? el.getRootNode(); } catch { return el; }
+}
+
+/** Whether `el` is a slot with assigned ELEMENT nodes (its fallback content is
+ *  not rendered then — the assigned nodes stand in the slot's scope instead). */
+function slotHasAssignedElements(el: HTMLElement): boolean {
+  try {
+    if (el.tagName !== 'SLOT') return false;
+    const slot = el as unknown as HTMLSlotElement;
+    if (typeof slot.assignedNodes !== 'function') return false;
+    return slot.assignedNodes({ flatten: true }).some((n) => n.nodeType === 1);
+  } catch { return false; }
+}
+
+/** A `delegatesFocus` shadow host: focus delegation replaces the host as a
+ *  sequential stop — its shadow scope is entered at the host's position. */
+function isDelegatesFocusHost(el: HTMLElement): boolean {
+  try {
+    const shadow = el.shadowRoot as (ShadowRoot & { delegatesFocus?: boolean }) | null;
+    return shadow?.delegatesFocus === true;
+  } catch { return false; }
+}
+
+/** Chrome's scroll-container rule: an element with no explicit tabindex, with
+ *  scrollable overflow (`auto`/`scroll`/`overlay`) that actually overflows,
+ *  and no focusable descendants is itself a natural sequential stop. */
+function isScrollContainerStop(el: HTMLElement): boolean {
+  try {
+    if (parsedTabIndex(el) !== null) return false;
+    if (typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') return false;
+    const style = window.getComputedStyle(el);
+    const scrollable = [style.overflow, style.overflowX, style.overflowY]
+      .some((v) => v === 'auto' || v === 'scroll' || v === 'overlay');
+    if (!scrollable) return false;
+    if (!(el.scrollHeight > el.clientHeight || el.scrollWidth > el.clientWidth)) return false;
+    for (const descendant of flatElements(el)) {
+      if (descendant === el) continue;
+      try { if (descendant.matches(FOCUSABLE)) return false; } catch { /* keep scanning */ }
+    }
+    return true;
+  } catch { return false; }
 }
 
 /** Whether a flat-tree ancestor-or-self is a modal dialog whose OUTSIDE ancestors
@@ -164,19 +248,44 @@ function isModalDialogStop(node: Element): boolean {
 }
 
 /** Flat-tree inert check: `closest('[inert]')` stops at shadow boundaries, so walk
- *  composed ancestors (slots/hosts) — stopping at a modal dialog element. */
+ *  composed ancestors (slots/hosts). Only the TOPMOST modal dialog escapes
+ *  ancestor inert: an inert ancestor BELOW the first modal stop (inside the
+ *  dialog) always applies; an inert ancestor ABOVE the nearest modal stop is
+ *  ignored only when that nearest stop IS the document's topmost (last) modal
+ *  dialog — content of a lower, non-topmost modal does not escape inert
+ *  ancestors above its own dialog. */
 function hasInertAncestorOrSelf(el: Element): boolean {
   let node: Element | null = el;
   const seen = new Set<Element>();
+  let inertBeforeModal = false;
+  let inertAfterModal = false;
+  const modalStops: Element[] = [];
   while (node && !seen.has(node)) {
     seen.add(node);
     try {
-      if (node.hasAttribute?.('inert')) return true;
+      if (node.hasAttribute?.('inert')) {
+        if (modalStops.length === 0) inertBeforeModal = true;
+        else inertAfterModal = true;
+      }
     } catch { /* keep walking */ }
-    if (isModalDialogStop(node)) break;
+    if (isModalDialogStop(node)) modalStops.push(node);
     node = composedParent(node);
   }
-  return false;
+  if (inertBeforeModal) return true;
+  if (modalStops.length === 0 || !inertAfterModal) return false;
+  // The document's topmost modal dialog: the last modal stop in flat-tree
+  // order. Only when it is this element's NEAREST modal ancestor does the
+  // inert above it not apply.
+  let topmost: Element | null = null;
+  try {
+    const rootEl = el.ownerDocument?.documentElement;
+    if (rootEl) {
+      for (const candidate of flatElements(rootEl)) {
+        if (isModalDialogStop(candidate)) topmost = candidate;
+      }
+    }
+  } catch { topmost = null; }
+  return !(topmost && modalStops[0] === topmost);
 }
 
 /** Whether `el` is rendered-visible per computed style along its composed
@@ -305,6 +414,12 @@ function isTabbable(el: HTMLElement): boolean {
   // its first summary (below) and is not a stop of its own.
   const isSummarylessDetails = el.tagName === 'DETAILS'
     && ![...el.children].some((child) => child.tagName === 'SUMMARY');
+  // A slot with assigned nodes is not a stop itself: its assigned nodes are
+  // stops in the slot's scope (see `focusScopeOwner`).
+  if (el.tagName === 'SLOT' && slotHasAssignedElements(el)) return false;
+  // A delegatesFocus host is not a stop: delegation replaces it with its
+  // shadow scope, entered at the host's position.
+  if (isDelegatesFocusHost(el)) return false;
   const parsedTab = parsedTabIndex(el);
   const hasTabIndex = parsedTab !== null;
   const tabIndexAttr = el.getAttribute('tabindex');
@@ -315,6 +430,7 @@ function isTabbable(el: HTMLElement): boolean {
     || ((el.tagName === 'AUDIO' || el.tagName === 'VIDEO') && el.hasAttribute('controls'))
     || editingHost
     || el.tagName === 'IFRAME'
+    || isScrollContainerStop(el)
     || ['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA'].includes(el.tagName)
     || (el.tagName === 'A' && el.hasAttribute('href'))
     || (el.tagName === 'AREA' && isAreaInReferencedMap(el));
@@ -382,7 +498,7 @@ function isTabbable(el: HTMLElement): boolean {
         if (style.display === 'none') return false;
         if (node.hasAttribute('hidden') && style.display === '') return false;
         childOnPath = node;
-        node = node.parentElement;
+        node = composedParent(node) as HTMLElement | null;
       }
     }
   } catch { /* keep the element: the visibility checks below still apply */ }
@@ -443,7 +559,7 @@ function isTabbable(el: HTMLElement): boolean {
           if (style.visibility === 'hidden' || style.visibility === 'collapse') return false;
           visibilityDecided = true;
         }
-        node = node.parentElement;
+        node = composedParent(node) as HTMLElement | null;
       }
     } catch { /* keep the element */ }
   }
@@ -460,7 +576,7 @@ function collectFocusable(root: HTMLElement): HTMLElement[] {
     if (seen.has(node)) return;
     seen.add(node);
     try {
-      if (node.matches(FOCUSABLE)) out.push(node as HTMLElement);
+      if (node.matches(FOCUSABLE) || isScrollContainerStop(node as HTMLElement)) out.push(node as HTMLElement);
     } catch { /* selector unsupported on this node: still traverse below */ }
     const el = node as HTMLElement;
     // A negative-tabindex scope owner (shadow host / slot) is not entered: its
@@ -554,21 +670,144 @@ function tabbableIn(root: HTMLElement): HTMLElement[] {
   const groupFiltered = items.filter(
     (el) => !(isInputElement(el) && el.type === 'radio' && el.name) || radioTabStops.has(el),
   );
-  // Positive tabindex sorts WITHIN its scope owner only: group by scope (groups
-  // keep first flat-tree appearance order), sort each group positive-first.
-  const scoped = new Map<object, Array<{ el: HTMLElement; index: number; rank: number }>>();
+  // Positive tabindex sorts WITHIN its scope owner only, and scope groups are
+  // flattened RECURSIVELY at their owner position: a nested scope's items are
+  // spliced where its owner (host / slot / popover trigger / reading-flow
+  // container) sits in the containing scope's order — not appended after every
+  // containing-scope item that merely shares a first flat appearance.
+  type ScopedEntry = { el: HTMLElement; index: number; rank: number; flatPos: number };
+  const flatPosByElement = new Map<Element, number>();
+  flatElements(root).forEach((el, i) => flatPosByElement.set(el, i));
+  const flatPosOf = (el: Element): number => flatPosByElement.get(el) ?? Number.POSITIVE_INFINITY;
+  const scoped = new Map<object, ScopedEntry[]>();
   groupFiltered.forEach((el, index) => {
     const parsed = parsedTabIndex(el);
     const rankValue = parsed ?? el.tabIndex;
     const scope = focusScopeOwner(el);
     if (!scoped.has(scope)) scoped.set(scope, []);
-    scoped.get(scope)!.push({ el, index, rank: rankValue > 0 ? rankValue : Number.POSITIVE_INFINITY });
+    scoped.get(scope)!.push({ el, index, rank: rankValue > 0 ? rankValue : Number.POSITIVE_INFINITY, flatPos: flatPosOf(el) });
   });
+  const scopeOwnerElement = (scope: object): HTMLElement | null => {
+    try {
+      return scope && typeof scope === 'object' && 'tagName' in scope ? (scope as HTMLElement) : null;
+    } catch { return null; }
+  };
+  // The scope that CONTAINS `el` as a member: for a scope-owner element its own
+  // focus scope is itself, so walk one composed level up (repeatedly).
+  const containingScopeOf = (el: Element): object => {
+    let cur: Element | null = el;
+    const guard = new Set<Element>();
+    while (cur && !guard.has(cur)) {
+      guard.add(cur);
+      const scope = focusScopeOwner(cur);
+      if (scope !== cur) return scope;
+      cur = composedParent(cur);
+    }
+    try { return el.ownerDocument ?? el.getRootNode(); } catch { return el; }
+  };
+  // Popover trigger lookup: the element whose `popovertarget` names the popover.
+  const popoverTriggerFor = (popover: HTMLElement): HTMLElement | null => {
+    try {
+      const id = popover.id;
+      if (!id) return null;
+      for (const candidate of flatPosByElement.keys()) {
+        try {
+          if ((candidate as HTMLElement).getAttribute?.('popovertarget') === id) return candidate as HTMLElement;
+        } catch { /* keep scanning */ }
+      }
+    } catch { /* no trigger */ }
+    return null;
+  };
+  // Where a child scope splices in its containing scope: after its owner
+  // element — except a popover scope, which splices after its TRIGGER.
+  const anchorForScope = (scope: object): HTMLElement | null => {
+    const owner = scopeOwnerElement(scope);
+    if (!owner) return null;
+    if (isPopoverElement(owner)) return popoverTriggerFor(owner) ?? owner;
+    return owner;
+  };
+  const ownerRankOf = (el: HTMLElement | null): number => {
+    if (!el) return Number.POSITIVE_INFINITY;
+    try {
+      const rankValue = parsedTabIndex(el) ?? el.tabIndex;
+      return rankValue > 0 ? rankValue : Number.POSITIVE_INFINITY;
+    } catch { return Number.POSITIVE_INFINITY; }
+  };
   const ordered: HTMLElement[] = [];
-  for (const group of scoped.values()) {
-    group.sort((a, b) => (a.rank - b.rank) || (a.index - b.index));
-    for (const entry of group) ordered.push(entry.el);
-  }
+  const emitted = new Set<HTMLElement>();
+  const visitedScopes = new Set<object>();
+  const emitScope = (scope: object): void => {
+    if (visitedScopes.has(scope)) return;
+    visitedScopes.add(scope);
+    const entries = scoped.get(scope) ?? [];
+    const entryEls = new Set(entries.map((e) => e.el));
+    const scopeOwnerEl = scopeOwnerElement(scope);
+    const readingFlow = scopeOwnerEl ? isReadingFlowContainer(scopeOwnerEl) : false;
+    const byReadingOrder = (a: ScopedEntry, b: ScopedEntry): number => {
+      if (readingFlow) {
+        try {
+          const ra = a.el.getBoundingClientRect?.();
+          const rb = b.el.getBoundingClientRect?.();
+          if (ra && rb) {
+            if (ra.top !== rb.top) return ra.top - rb.top;
+            if (ra.left !== rb.left) return ra.left - rb.left;
+          }
+        } catch { /* fall through to flat order */ }
+      }
+      return (a.flatPos - b.flatPos) || (a.index - b.index);
+    };
+    const positiveEntries = entries.filter((e) => e.rank !== Number.POSITIVE_INFINITY)
+      .sort((a, b) => (a.rank - b.rank) || byReadingOrder(a, b));
+    const zeroEntries = entries.filter((e) => e.rank === Number.POSITIVE_INFINITY)
+      .sort(byReadingOrder);
+    const childScopes = [...scoped.keys()].filter((key) => {
+      if (key === scope) return false;
+      const owner = scopeOwnerElement(key);
+      return !!owner && containingScopeOf(owner) === scope;
+    });
+    const anchoredAfter = (anchor: Element): object[] => childScopes
+      .filter((key) => anchorForScope(key) === anchor)
+      .sort((a, b) => flatPosOf(anchorForScope(a) as Element) - flatPosOf(anchorForScope(b) as Element));
+    const emitEntry = (entry: ScopedEntry): void => {
+      if (emitted.has(entry.el)) return;
+      emitted.add(entry.el);
+      ordered.push(entry.el);
+      for (const child of anchoredAfter(entry.el)) emitScope(child);
+    };
+    const unanchored = childScopes.filter((key) => {
+      const anchor = anchorForScope(key);
+      return !anchor || !entryEls.has(anchor as HTMLElement);
+    });
+    type ScopeEvent =
+      | { kind: 'item'; rank: number; pos: number; entry: ScopedEntry }
+      | { kind: 'scope'; rank: number; pos: number; key: object };
+    const positiveScopeEvents = unanchored
+      .filter((key) => ownerRankOf(anchorForScope(key)) !== Number.POSITIVE_INFINITY)
+      .map((key): ScopeEvent => ({ kind: 'scope', rank: ownerRankOf(anchorForScope(key)), pos: flatPosOf(anchorForScope(key) as Element), key }));
+    const zeroScopeEvents = unanchored
+      .filter((key) => ownerRankOf(anchorForScope(key)) === Number.POSITIVE_INFINITY)
+      .map((key): ScopeEvent => ({ kind: 'scope', rank: Number.POSITIVE_INFINITY, pos: flatPosOf(anchorForScope(key) as Element), key }));
+    const positiveEvents: ScopeEvent[] = [
+      ...positiveEntries.map((entry): ScopeEvent => ({ kind: 'item', rank: entry.rank, pos: entry.flatPos, entry })),
+      ...positiveScopeEvents,
+    ].sort((a, b) => (a.rank - b.rank) || (a.pos - b.pos));
+    const zeroEvents: ScopeEvent[] = [
+      ...zeroEntries.map((entry): ScopeEvent => ({ kind: 'item', rank: Number.POSITIVE_INFINITY, pos: entry.flatPos, entry })),
+      ...zeroScopeEvents,
+    ].sort((a, b) => (a.pos - b.pos));
+    for (const event of [...positiveEvents, ...zeroEvents]) {
+      if (event.kind === 'item') emitEntry(event.entry);
+      else emitScope(event.key);
+    }
+    // Anchored child scopes whose anchor was not an entry of this scope and
+    // slipped the unanchored classification (anchor identity via a different
+    // object): emit any remaining child scopes now, at this scope's tail.
+    for (const child of childScopes) emitScope(child);
+  };
+  emitScope(containingScopeOf(root));
+  // Safety net: any scope not reached from the root scope appends in
+  // first-appearance order, so no tabbable item is ever dropped.
+  for (const scope of scoped.keys()) emitScope(scope);
   return ordered;
 }
 
@@ -633,10 +872,25 @@ export function useModalFocus(
         if (innerItems.length > 0 && innerActive && !innerItems.includes(innerActive as HTMLElement)) {
           event.preventDefault();
           const activeInFrame = innerActive as HTMLElement;
-          const target = event.shiftKey
-            ? [...innerItems].reverse().find((item) => !!(activeInFrame.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_PRECEDING)) ?? innerItems[innerItems.length - 1]
-            : innerItems.find((item) => !!(activeInFrame.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_FOLLOWING)) ?? innerItems[0];
-          target?.focus();
+          // Shadow-including neighbour search in the frame's composed tree,
+          // for the same reason as the main-dialog entry below.
+          const innerFlatPos = new Map<Element, number>();
+          try {
+            const innerBody = iframeElement.contentDocument?.body;
+            if (innerBody) flatElements(innerBody as HTMLElement).forEach((el, i) => innerFlatPos.set(el, i));
+          } catch { /* fall back to document positions */ }
+          const innerActivePos = innerFlatPos.get(activeInFrame);
+          let target: HTMLElement | undefined;
+          if (innerActivePos !== undefined) {
+            target = event.shiftKey
+              ? [...innerItems].reverse().find((item) => (innerFlatPos.get(item) ?? Number.POSITIVE_INFINITY) < innerActivePos)
+              : innerItems.find((item) => (innerFlatPos.get(item) ?? -1) > innerActivePos);
+          } else {
+            target = event.shiftKey
+              ? [...innerItems].reverse().find((item) => !!(activeInFrame.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_PRECEDING))
+              : innerItems.find((item) => !!(activeInFrame.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_FOLLOWING));
+          }
+          (target ?? (event.shiftKey ? innerItems[innerItems.length - 1] : innerItems[0]))?.focus();
           return;
         }
         const atInnerBoundary = innerItems.length === 0
@@ -681,9 +935,22 @@ export function useModalFocus(
         const active = activeElement as HTMLElement;
         const wraps = items.some((item) => item !== active);
         if (wraps) {
-          const target = event.shiftKey
-            ? [...items].reverse().find((item) => item !== active && !!(active.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_PRECEDING))
-            : items.find((item) => item !== active && !!(active.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_FOLLOWING));
+          // Shadow-including neighbour search: `compareDocumentPosition` does
+          // not order elements across shadow boundaries, so positions come
+          // from the composed (flat) tree of the dialog instead.
+          const flatPos = new Map<Element, number>();
+          flatElements(dialog).forEach((el, i) => flatPos.set(el, i));
+          const activePos = flatPos.get(active);
+          let target: HTMLElement | undefined;
+          if (activePos !== undefined) {
+            target = event.shiftKey
+              ? [...items].reverse().find((item) => item !== active && (flatPos.get(item) ?? Number.POSITIVE_INFINITY) < activePos)
+              : items.find((item) => item !== active && (flatPos.get(item) ?? -1) > activePos);
+          } else {
+            target = event.shiftKey
+              ? [...items].reverse().find((item) => item !== active && !!(active.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_PRECEDING))
+              : items.find((item) => item !== active && !!(active.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_FOLLOWING));
+          }
           (target ?? (event.shiftKey ? items[items.length - 1] : items[0]))?.focus();
         }
         return;

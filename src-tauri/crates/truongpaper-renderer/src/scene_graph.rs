@@ -1414,7 +1414,7 @@ impl SceneGraph {
         };
 
         let mut warnings = Vec::new();
-        let raw = match Value::parse(&text) {
+        let raw = match Value::parse_scene_lenient(&text) {
             Ok(v) => Some(v),
             Err(e) => {
                 let msg = format!("{scene_path}: raw JSON re-parse failed ({e}); using defaults");
@@ -1636,6 +1636,24 @@ impl SceneGraph {
             Vec3::ZERO,
         );
         self.clear_enabled = general.clearenabled.unwrap_or(true);
+    }
+
+    /// Re-resolves the camera (and the rest of `general`) from the
+    /// current node states: animation tracks and script write-backs move
+    /// or show/hide camera ancestors exactly like authored transforms,
+    /// so a camera composed before those writes goes stale. The
+    /// projection kind is preserved across the re-resolve.
+    fn refresh_camera(&mut self) {
+        let perspective = self.camera.projection.is_perspective();
+        // Preserve zoom: `step_animations` may have just written the
+        // animated zoom timeline value into `camera.zoom`, and
+        // `resolve_general` would recompute it from the static
+        // `general.zoom` binding, clobbering the animation. (The
+        // user-property path calls `resolve_general` directly, so a
+        // property-bound zoom still re-resolves there.)
+        let zoom = self.camera.zoom;
+        self.resolve_general(perspective);
+        self.camera.zoom = zoom;
     }
 
     fn warn(&mut self, msg: String) {
@@ -2230,6 +2248,7 @@ impl SceneGraph {
             return;
         }
         let mut transform_changed = false;
+        let mut visibility_changed = false;
         let anims = std::mem::take(&mut self.animations);
         for (li, prop, tl) in &anims {
             // Scalar holders (alpha/brightness) ignore `relative` bases; only
@@ -2246,10 +2265,17 @@ impl SceneGraph {
                 .join(" ");
             let (ok, moved) = self.apply_property_value(*li, *prop, &value);
             transform_changed |= ok && moved;
+            visibility_changed |= ok && *prop == ScriptProperty::Visible;
         }
         self.animations = anims;
         if transform_changed {
             self.recompute_world();
+        }
+        // Animated transforms/visibility on a camera ancestor move the
+        // composed camera exactly like authored ones: re-resolve it
+        // from the post-animation node states.
+        if transform_changed || visibility_changed {
+            self.refresh_camera();
         }
     }
 
@@ -2396,11 +2422,14 @@ impl SceneGraph {
     }
 
     /// Whether this layer's tint (alpha/color/brightness) can be rewritten
-    /// after load by an animation track or by any script on its object:
+    /// after load by an animation track or by any script in the scene:
     /// keyframe animations and script layer-state write-backs change the
     /// resolved layer values per frame without carrying a script/user
     /// binding on the tint property itself, so the renderer's direct-draw
     /// eligibility must treat those layers as tint-driven (FBO path).
+    /// Scripts read/write *other* layers by name (`getLayer(...)`
+    /// cross-writes), so a script on any object — not only this layer's
+    /// own — conservatively counts.
     pub fn layer_tint_may_change(&self, layer_index: usize) -> bool {
         if self.animations.iter().any(|(li, prop, _)| {
             *li == layer_index
@@ -2411,13 +2440,7 @@ impl SceneGraph {
         }) {
             return true;
         }
-        let Some(layer) = self.layers.get(layer_index) else {
-            return false;
-        };
-        self.scene
-            .objects
-            .get(layer.object_index)
-            .is_some_and(object_has_script)
+        self.scene.objects.iter().any(object_has_script)
     }
 
     /// Current per-object local TRS + own visibility from the live nodes
@@ -2824,6 +2847,9 @@ impl SceneGraph {
         if transform_changed {
             self.recompute_world();
         }
+        if ok && (transform_changed || prop == ScriptProperty::Visible) {
+            self.refresh_camera();
+        }
         ok
     }
 
@@ -3027,6 +3053,7 @@ impl SceneGraph {
             node.script_visible = Some(visible);
             node.script_driven = true;
             self.recompute_world();
+            self.refresh_camera();
             return true;
         };
         let layer = &mut self.layers[li];
@@ -3041,6 +3068,7 @@ impl SceneGraph {
             *c = layer.color;
         }
         self.recompute_world();
+        self.refresh_camera();
         true
     }
 
@@ -3097,11 +3125,15 @@ impl SceneGraph {
                 self.layers[li].transform = t;
             }
         }
-        let perspective = self.camera.projection.is_perspective();
-        self.resolve_general(perspective);
+        // Layer values BEFORE the camera: `resolve_general`'s camera
+        // composition reads each camera ancestor's current visibility
+        // from its layer, so resolving `general` first composed the
+        // camera against stale visibility after a property change.
         for li in 0..self.layers.len() {
             self.resolve_layer_values(li);
         }
+        let perspective = self.camera.projection.is_perspective();
+        self.resolve_general(perspective);
         self.recompute_world();
         Ok(())
     }

@@ -1048,6 +1048,12 @@ pub struct FrameUniformInputs {
     pub pointer: Vec2,
     /// `[left, right]` 64-band spectrum.
     pub audio_64: [[f32; 64]; 2],
+    /// Local UTC offset in seconds for `g_Daytime` (the local—not UTC—
+    /// fraction of day): a host with a platform clock passes its local
+    /// offset here; `None` (or a non-finite value) falls back to the
+    /// system local timezone via `chrono::Local`, mirroring the
+    /// timeline wall-clock fallback.
+    pub local_offset_secs: Option<f32>,
 }
 
 impl Default for FrameUniformInputs {
@@ -1056,6 +1062,7 @@ impl Default for FrameUniformInputs {
             time: 0.0,
             pointer: Vec2::splat(0.5),
             audio_64: [[0.0; 64]; 2],
+            local_offset_secs: None,
         }
     }
 }
@@ -1907,6 +1914,11 @@ struct TexHeaderDims {
     /// untrusted (they can understate the container), and probing only the
     /// first image's payload missed later images entirely.
     payload_estimate_bytes: u64,
+    /// Worst-case `AtlasPacker` buffer for a multi-image GIF sprite
+    /// sheet (0 unless the header flags a GIF with more than one
+    /// image): the packer buffer coexists with the part being decoded
+    /// and is not covered by any per-image estimate above.
+    atlas_packed_bytes: u64,
 }
 
 /// Bounded head read for payload header probes (JPEG SOF scans, PNG IHDR,
@@ -2020,6 +2032,24 @@ fn tex_first_payload<'a>(
     lz4: bool,
     decompressed_len: i32,
 ) -> Option<std::borrow::Cow<'a, [u8]>> {
+    tex_first_payload_with_head(
+        bytes,
+        payload_pos,
+        byte_count,
+        lz4,
+        decompressed_len,
+        PROBE_HEAD_BYTES,
+    )
+}
+
+fn tex_first_payload_with_head<'a>(
+    bytes: &'a [u8],
+    payload_pos: usize,
+    byte_count: i32,
+    lz4: bool,
+    decompressed_len: i32,
+    head_cap: usize,
+) -> Option<std::borrow::Cow<'a, [u8]>> {
     if byte_count < 0 {
         return None;
     }
@@ -2028,11 +2058,11 @@ fn tex_first_payload<'a>(
         if decompressed_len <= 0 {
             return None;
         }
-        if decompressed_len as usize > PROBE_HEAD_BYTES {
+        if decompressed_len as usize > head_cap {
             // Over the full-decompress bound: decode only the head — the
             // container header (PNG IHDR, JPEG SOF, MP4 `ftyp`/`moov`) is
             // what the probe reads, and it lives in the prefix.
-            return lz4_block_head(payload, PROBE_HEAD_BYTES).map(std::borrow::Cow::Owned);
+            return lz4_block_head(payload, head_cap).map(std::borrow::Cow::Owned);
         }
         lz4_flex::block::decompress(payload, decompressed_len as usize)
             .ok()
@@ -2104,11 +2134,24 @@ fn mp4_tkhd_at(buf: &[u8], box_start: usize, box_end: usize) -> Option<(i32, i32
 /// can run the same trust rule). `None` when no linked track dims exist.
 fn mp4_structural_dims(buf: &[u8]) -> Option<(i32, i32)> {
     const MAX_MOOV_RANGES: usize = 32;
+    // Count-based cap on top-level boxes marched: a buffer of minimum
+    // 8-byte boxes over the whole-file window (512 MiB) otherwise
+    // iterates tens of millions of times in the estimator probe.
+    // Hitting the cap is charged worst-case dims below (the unseen
+    // remainder could contain any track size), not the partial best.
+    const MAX_TOP_LEVEL_BOXES: usize = 100_000;
     let mut moov_ranges: Vec<(usize, usize)> = Vec::new();
     let mut moov_overflow = false;
+    let mut top_level_capped = false;
     {
         let mut pos = 0usize;
+        let mut boxes_seen = 0usize;
         while let Some((box_end, ty, payload)) = mp4_read_box(buf, pos, buf.len()) {
+            boxes_seen += 1;
+            if boxes_seen > MAX_TOP_LEVEL_BOXES {
+                top_level_capped = true;
+                break;
+            }
             if &ty == b"moov" {
                 if moov_ranges.len() >= MAX_MOOV_RANGES {
                     moov_overflow = true;
@@ -2121,6 +2164,9 @@ fn mp4_structural_dims(buf: &[u8]) -> Option<(i32, i32)> {
             }
             pos = box_end;
         }
+    }
+    if top_level_capped {
+        return Some((16384, 16384));
     }
     if moov_overflow {
         moov_ranges.clear();
@@ -2174,6 +2220,11 @@ fn mp4_structural_dims(buf: &[u8]) -> Option<(i32, i32)> {
         if visited > 10_000 {
             break;
         }
+    }
+    // Inner-walk cap hit: the unvisited remainder could hold any track
+    // size, so charge worst-case dims instead of the partial best.
+    if visited > 10_000 {
+        return Some((16384, 16384));
     }
     (area > 0).then_some(best)
 }
@@ -2719,6 +2770,13 @@ fn parse_tex_header_dims_with_cancel(
         payload_height: 0,
         payload_total_bytes: 0,
         payload_estimate_bytes: 0,
+        atlas_packed_bytes: if flags & truongpaper_we_formats::tex_flags::IS_GIF != 0
+            && image_count > 1
+        {
+            crate::sprite::MAX_PACKED_BYTES as u64
+        } else {
+            0
+        },
     };
     if image_count == 0 {
         return Some(dims);
@@ -2852,17 +2910,53 @@ fn parse_tex_header_dims_with_cancel(
             if !should_continue() {
                 break;
             }
+            // Saturation check BEFORE probing this payload: the header
+            // march totals alone (plus estimates already probed) may
+            // already exceed every budget — probing more payload heads
+            // (each an LZ4 decompression) cannot change that verdict.
+            if total
+                .saturating_add(payload_total)
+                .saturating_add(payload_estimate_total)
+                >= MAX_SCENE_TEXTURE_BYTES
+            {
+                break;
+            }
             let Some(payload) = tex_first_payload(bytes, payload_pos, byte_count, lz4, decomp)
             else {
                 continue;
             };
             let (pw, ph) = tex_payload_dims(&payload);
             if pw > 0 && ph > 0 {
+                // WebP retained charge: like the dims probe's wider
+                // retry, charge from a 256 MiB head when the 64 MiB
+                // probe head is truncated — the retained-peak sniff
+                // walks RIFF chunks, and frames/ALPH past a truncated
+                // head were silently undercharged. (Uncompressed
+                // payloads arrive whole; only LZ4 heads truncate.)
+                let wide_payload = if lz4
+                    && decomp as usize > PROBE_HEAD_BYTES
+                    && payload.len() >= PROBE_HEAD_BYTES
+                    && payload.starts_with(b"RIFF")
+                    && payload.get(8..12) == Some(b"WEBP".as_slice())
+                    && should_continue()
+                {
+                    tex_first_payload_with_head(
+                        bytes,
+                        payload_pos,
+                        byte_count,
+                        lz4,
+                        decomp,
+                        PROBE_SCAN_BYTES,
+                    )
+                } else {
+                    None
+                };
+                let charge_payload: &[u8] = wide_payload.as_deref().unwrap_or(&payload);
                 // Native-side estimate per image at the format's real
                 // bytes-per-pixel (16F/float/WebP retained planes are
                 // larger than the flat RGBA8 assumption).
                 payload_estimate_total = payload_estimate_total
-                    .saturating_add(tex_payload_native_estimate(&payload, pw, ph));
+                    .saturating_add(tex_payload_native_estimate(charge_payload, pw, ph));
             } else {
                 // No header found in the examined prefix, but the payload
                 // continues past what was scanned/decompressed: the real
@@ -2939,6 +3033,7 @@ fn tex_estimated_rgba_bytes_with_cancel(
                 .saturating_add(dims.payload_total_bytes)
                 .saturating_add(dims.mip_total_bytes)
                 .saturating_add(dims.payload_estimate_bytes)
+                .saturating_add(dims.atlas_packed_bytes)
                 .saturating_add(decompressed)
                 .saturating_add(rgba)
         };
@@ -3028,7 +3123,15 @@ pub fn predecode_textures(
             let try_reserve = |amount: u64| -> bool {
                 bytes
                     .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                        if cur == 0 || cur.saturating_add(amount) <= PREDECODE_BUDGET_BYTES {
+                        // Zero-counter waiver only for an amount that fits
+                        // the budget on its own: waiving an over-budget
+                        // amount whenever the counter happens to read 0
+                        // let one multi-GiB texture reserve — and then
+                        // read/decode — unboundedly against an empty
+                        // counter.
+                        if (cur == 0 && amount <= PREDECODE_BUDGET_BYTES)
+                            || cur.saturating_add(amount) <= PREDECODE_BUDGET_BYTES
+                        {
                             Some(cur.saturating_add(amount))
                         } else {
                             None
@@ -3047,10 +3150,18 @@ pub fn predecode_textures(
             // headroom other workers see already account for this read.
             // (Reading first let every worker pull its file into memory
             // uncounted, then race the reserve.)
-            let stat_reserve = vfs
+            let stat_size = vfs
                 .open_asset(path)
                 .map(|asset| asset.size() as u64)
                 .unwrap_or(0);
+            // A carrier larger than the whole predecode budget can never
+            // fit: reject it from predecode WITHOUT reading it into
+            // memory (the render thread decodes it on demand if needed).
+            // The reservation itself is capped at the budget.
+            if stat_size > PREDECODE_BUDGET_BYTES {
+                continue;
+            }
+            let stat_reserve = stat_size.min(PREDECODE_BUDGET_BYTES);
             if !try_reserve(stat_reserve) {
                 if bytes.load(Ordering::Relaxed) >= PREDECODE_BUDGET_BYTES {
                     break;
@@ -4619,12 +4730,36 @@ impl SceneRenderer {
             // fired): a Copy-bearing plan still has to execute its copies.
             // The composite must also be Normal-blended — any other blend
             // of the base over the scene is not a passthrough.
+            // Excluded from the skip too:
+            // - color-blend compositions: their group composite runs the
+            //   backdrop blend shader over the scene copy, which drawing
+            //   the children directly (Normal) does not reproduce;
+            // - `copybackground: false` compositions: they are isolated
+            //   groups (children accumulate on a cleared buffer and blend
+            //   as a unit), so the group target must be retained — only a
+            //   copybackground group (the default) is a true passthrough
+            //   whose children may draw straight through.
+            let copy_background = graph
+                .scene
+                .objects
+                .get(layer.object_index)
+                .and_then(|o| o.copybackground)
+                .unwrap_or(true);
             if matches!(layer.kind, SceneLayerKind::Composition { .. })
+                && !is_color_blend_mode(layer.color_blend_mode)
+                && copy_background
                 && plan.as_ref().is_some_and(|p| {
                     p.steps.is_empty() || plain_image_blend(p) == Some(BlendMode::Normal)
                 })
                 && layer.id.is_none_or(|id| !referenced.contains(&id))
             {
+                // Forward the skipped plan's warnings/diagnostics like
+                // `load_effect_layer` would — skipping must not swallow
+                // the plan's explanations for what it dropped.
+                if let Some(p) = &plan {
+                    warnings.extend(p.warnings.iter().cloned());
+                    self.diagnostics.extend(p.diagnostics.iter().cloned());
+                }
                 self.layers.push(None);
                 continue;
             }
@@ -5630,10 +5765,39 @@ impl SceneRenderer {
             for (step, gpu) in plan.steps.iter().zip(steps.iter_mut()) {
                 // Copy steps belonging to a failed effect are cleared too:
                 // they would otherwise copy the failed effect's stale
-                // buffers between its (rewritten) passes.
-                if let EffectStep::Copy { effect_index, .. } = step {
+                // buffers between its (rewritten) passes. A *swapping*
+                // copy is the exception: clearing it to a no-op would
+                // leave the new ping-pong current (its target) unwritten
+                // for the composite to read, so it degrades to a
+                // passthrough copy from the pre-copy ping-pong buffer
+                // (which holds the base/previous output) into the target.
+                if let EffectStep::Copy {
+                    effect_index,
+                    target,
+                    swap,
+                    ..
+                } = step
+                {
                     if failed_effects.contains(effect_index) {
-                        *gpu = GpuStep::Pass(None);
+                        *gpu = if *swap
+                            && matches!(target, RenderTargetId::FboA | RenderTargetId::FboB)
+                        {
+                            let source = if *target == RenderTargetId::FboA {
+                                RenderTargetId::FboB
+                            } else {
+                                RenderTargetId::FboA
+                            };
+                            GpuStep::Copy {
+                                draw: self.make_simple_draw(
+                                    device,
+                                    self.target_binding(&source, &targets, None).view,
+                                ),
+                                source,
+                                target: target.clone(),
+                            }
+                        } else {
+                            GpuStep::Pass(None)
+                        };
                     }
                     continue;
                 }
@@ -6127,10 +6291,23 @@ impl SceneRenderer {
             finite_or(self.last_pointer.y, 0.5),
         );
         self.last_pointer = pointer;
-        let daytime = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| (d.as_secs() % 86_400) as f32 / 86_400.0)
-            .unwrap_or(0.5);
+        // `g_Daytime` is the LOCAL fraction of day: the host's offset
+        // when supplied (`frame.local_offset_secs`), else the system
+        // local timezone — not UTC, which put the fraction hours out
+        // on every non-UTC host.
+        let daytime = match frame.local_offset_secs.filter(|v| v.is_finite()) {
+            Some(offset) => {
+                ((chrono::Utc::now().timestamp() as f64 + offset as f64).rem_euclid(86_400.0)
+                    / 86_400.0) as f32
+            }
+            None => {
+                use chrono::Timelike;
+                let now = chrono::Local::now();
+                ((now.hour() * 3600 + now.minute() * 60 + now.second()) as f32
+                    + now.nanosecond() as f32 / 1e9)
+                    / 86_400.0
+            }
+        };
         let general = &graph.scene.general;
         let base_values = UniformValues {
             time: frame_time,
@@ -7187,6 +7364,7 @@ mod perf_tests {
                 source: RenderTargetId::FboA,
                 target: RenderTargetId::FboB,
                 effect_index: 0,
+                swap: false,
             },
         );
         assert_eq!(plain_image_blend(&plan(steps)), None);
@@ -7222,6 +7400,7 @@ mod perf_tests {
                 source: RenderTargetId::FboA,
                 target: RenderTargetId::FboB,
                 effect_index: 0,
+                swap: false,
             },
         );
         assert!(plan_uses_target(&plan(steps), &RenderTargetId::FboB));

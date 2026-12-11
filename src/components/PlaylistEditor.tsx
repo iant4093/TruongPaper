@@ -45,7 +45,8 @@ export const PlaylistEditor: React.FC<{
   const wallpapers = useAppStore((s) => s.wallpapers);
   const photoSeconds = useAppStore((s) => s.settings?.transitionDurationSeconds ?? 1.2);
   const workshopItems = wallpapers.filter((w) => w.type !== 'photo');
-  const chosen = new Set(draft.items.flatMap((i) => (i.kind === 'workshop' ? [i.wallpaperId] : [])));
+  // `chosen` is derived stash-aware below (union of the draft view and the
+  // full stash list), so picks past the 1000 cap still read as chosen.
   const photoDraws = draft.items.filter((i) => i.kind === 'photo_api_draw').length;
   const transition: TransitionChoice = draft.transition?.type ?? 'photos';
   // Picks of the other kind survive mode toggles: stash them (per playlist) instead of
@@ -116,6 +117,10 @@ export const PlaylistEditor: React.FC<{
   const stash: PlaylistModeStash = stashProp && stashProp.playlistId === draft.playlistId
     ? stashProp
     : stashRef.current;
+  const chosen = new Set([
+    ...draft.items.flatMap((i) => (i.kind === 'workshop' ? [i.wallpaperId] : [])),
+    ...stash.workshop.flatMap((i) => (i.kind === 'workshop' ? [i.wallpaperId] : [])),
+  ]);
   // The draft's single photos_only draw is the synthetic one switchMode
   // forced in when no real photo pick is stashed: it must never be captured
   // as a real pick on the way out. Derived purely from stash+mode — whenever
@@ -132,12 +137,24 @@ export const PlaylistEditor: React.FC<{
   // lists. When the draft on screen is a capped prefix of a stash list, the
   // stash's full list wins — committing from the capped draft prefix would
   // destroy the items past the cap. Shared by switchMode/toggle/photos-per-round.
-  const fullList = (draftList: PlaylistItem[], stashList: PlaylistItem[]): PlaylistItem[] =>
-    draftList.length === 0 ? stashList
-      : stashList.length > draftList.length
-        && draftList.every((item, idx) => JSON.stringify(item) === JSON.stringify(stashList[idx]))
-        ? stashList
-        : draftList;
+  // The view-is-prefix check is a SUBSEQUENCE match, not index alignment:
+  // after appends/removals shift positions (toggle off a middle item, then
+  // append a new one at the end), the capped draft is no longer an index
+  // prefix of the stash even though every draft item is still in the stash
+  // in order — index alignment would then discard the past-cap tail.
+  const fullList = (draftList: PlaylistItem[], stashList: PlaylistItem[]): PlaylistItem[] => {
+    if (draftList.length === 0) return stashList;
+    if (stashList.length <= draftList.length) return draftList;
+    const draftJson = draftList.map((item) => JSON.stringify(item));
+    let matched = 0;
+    for (const item of stashList) {
+      if (JSON.stringify(item) === draftJson[matched]) {
+        matched += 1;
+        if (matched === draftJson.length) break;
+      }
+    }
+    return matched === draftJson.length ? stashList : draftList;
+  };
   const commitStash = (workshop: PlaylistItem[], photos: PlaylistItem[], photosExplicit?: boolean) => {
     const next: PlaylistModeStash = { playlistId: draft.playlistId, workshop, photos, photosExplicit: photosExplicit ?? photos.length > 0 };
     stashRef.current = next;
@@ -159,9 +176,6 @@ export const PlaylistEditor: React.FC<{
   const toggle = (wallpaperId: string) => {
     if (!chosen.has(wallpaperId) && draft.items.length >= MAX_PLAYLIST_ITEMS) { setLimitHit(true); return; }
     setLimitHit(false);
-    const items: PlaylistItem[] = chosen.has(wallpaperId)
-      ? draft.items.filter((i) => !(i.kind === 'workshop' && i.wallpaperId === wallpaperId))
-      : [...draft.items, { kind: 'workshop', wallpaperId }];
     // Commit from STASH-AWARE full lists (never the capped draft prefix):
     // toggle on the full workshop list so items past the cap survive.
     const nextWorkshop = chosen.has(wallpaperId)
@@ -174,6 +188,16 @@ export const PlaylistEditor: React.FC<{
       effectivePhotos,
       effectivePhotos.length > 0 || stash.photosExplicit === true,
     );
+    // Rebuild the VIEW from the full list (capped): freeing a slot by
+    // toggling off re-admits the next past-cap stash item dynamically
+    // instead of leaving the hole in the on-screen draft. On-screen photos
+    // stay the draft's own draws (an explicit zero must not gain photos).
+    const viewItems: PlaylistItem[] = draft.mode === 'photos_only'
+      ? draft.items
+      : draft.mode === 'workshop_only'
+        ? nextWorkshop
+        : [...draftPhotos, ...nextWorkshop];
+    const items = capItems(viewItems);
     noteInternalItems(items);
     onChange({ ...draft, items });
   };

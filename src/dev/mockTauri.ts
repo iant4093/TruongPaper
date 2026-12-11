@@ -1178,6 +1178,11 @@ export function createMockBackend(
     if (!input || typeof input !== 'object') {
       throw new Error('Invalid adjustments: adjustments must be an object');
     }
+    // Serde seq arity: extra elements beyond the 12 struct fields reject,
+    // like the caption-parts seq handler — never silently dropped.
+    if (Array.isArray(input) && input.length > 12) {
+      throw new Error('Invalid adjustments: adjustments must have at most 12 fields');
+    }
     const raw: Record<string, unknown> = Array.isArray(input)
       ? Object.fromEntries(
         (['volume', 'muted', 'audioSensitivity', 'playbackSpeed', 'fitMode', 'zoom',
@@ -1544,6 +1549,10 @@ export function createMockBackend(
       // defaults — so `[]` is all-defaults. Explicit undefined/holes inside the
       // array length serialize as null and reject below like wrong-typed fields.
       const queryArray = Array.isArray(args.query) ? args.query : null;
+      // Serde seq arity: extra elements beyond the 5 struct fields reject.
+      if (queryArray && queryArray.length > 5) {
+        throw new Error('Workshop browse query must have at most 5 fields');
+      }
       const query = (queryArray
         ? Object.fromEntries(
           (['search', 'sort', 'page', 'days', 'tags'] as const)
@@ -1569,8 +1578,19 @@ export function createMockBackend(
         throw new Error('Search is too long or contains control characters');
       }
       const tags = query.tags === undefined ? [] : query.tags;
-      if (!Array.isArray(tags) || tags.length > 16
-        || tags.some((tag) => typeof tag !== 'string' || !tag || [...tag].length > 80 || hasControl(tag))) {
+      // Checked BY INDEX, not `.some`: a sparse hole serializes as null on the
+      // wire and must reject — `.some` would skip the hole entirely.
+      let tagsInvalid = !Array.isArray(tags) || tags.length > 16;
+      if (Array.isArray(tags) && !tagsInvalid) {
+        for (let i = 0; i < tags.length; i += 1) {
+          const tag: unknown = tags[i] ?? null;
+          if (typeof tag !== 'string' || !tag || [...tag].length > 80 || hasControl(tag)) {
+            tagsInvalid = true;
+            break;
+          }
+        }
+      }
+      if (tagsInvalid) {
         throw new Error('Invalid Workshop filters');
       }
       const samples = [
@@ -1585,7 +1605,15 @@ export function createMockBackend(
     steam_guest_availability: (args) => {
       // Serde parity: `workshop_ids: Vec<String>` — a missing/null/non-array value
       // or any non-string entry fails deserialization instead of defaulting/coercing.
-      if (!Array.isArray(args.workshopIds) || args.workshopIds.some((id) => typeof id !== 'string')) {
+      // Checked BY INDEX: a sparse hole serializes as null and must reject —
+      // `.some` would skip it.
+      let workshopIdsInvalid = !Array.isArray(args.workshopIds);
+      if (Array.isArray(args.workshopIds) && !workshopIdsInvalid) {
+        for (let i = 0; i < args.workshopIds.length; i += 1) {
+          if (typeof (args.workshopIds[i] ?? null) !== 'string') { workshopIdsInvalid = true; break; }
+        }
+      }
+      if (workshopIdsInvalid) {
         throw new Error('steam_guest_availability: workshopIds must be an array of strings');
       }
       const ids = args.workshopIds as string[];
@@ -1625,7 +1653,7 @@ export function createMockBackend(
       const steps = [0, 12, 27, 42, 58, 73, 88, 100];
       steps.forEach((pct, i) => {
         schedule(() => {
-          if (record.cancelled || activeDownloads.get(workshopId) !== record) return;
+          if (updaterShutdownRequested || record.cancelled || activeDownloads.get(workshopId) !== record) return;
           if (pct === 100 && !wallpapers.some((w) => w.workshopId === workshopId)) {
             wallpapers = [
               ...wallpapers,
@@ -1658,6 +1686,7 @@ export function createMockBackend(
       return wallpaperId;
     },
     steam_login_qr: () => {
+      ensureNotUpdaterShutdown();
       // A newer sign-in supersedes any pending attempt (backend generation bump):
       // reject the prior QR/credentials promise instead of orphaning it.
       supersedePendingSteamLogins();
@@ -1669,7 +1698,7 @@ export function createMockBackend(
       const promise = new Promise<string>((_resolve, reject) => { rejectQrLogin = reject; });
       promise.catch(() => {}); // callers that discard the promise must not leak an unhandled rejection
       schedule(() => {
-        if (generation === steamLoginGeneration && rejectQrLogin) {
+        if (!updaterShutdownRequested && generation === steamLoginGeneration && rejectQrLogin) {
           emitEvent('steam-auth://qr-matrix', { matrix: buildDemoQrMatrix() });
         }
       }, 400);
@@ -1692,6 +1721,9 @@ export function createMockBackend(
         || [...username].some((char) => isRustWhitespace(char) || badUsernameChar(char))) {
         throw new Error('Invalid Steam account name');
       }
+      // Updater gate after validation (backend order): a shut-down sign-in
+      // refuses without superseding any pending attempt.
+      ensureNotUpdaterShutdown();
       supersedePendingSteamLogins();
       const generation = ++steamLoginGeneration;
       const promise = new Promise<string>((resolve, reject) => {
@@ -1705,7 +1737,7 @@ export function createMockBackend(
       promise.catch(() => {}); // callers that discard the promise must not leak an unhandled rejection
       schedule(
         () => {
-          if (generation === steamLoginGeneration && cancelCredentialsLogin) {
+          if (!updaterShutdownRequested && generation === steamLoginGeneration && cancelCredentialsLogin) {
             emitEvent('steam-auth://need-2fa', { kind: 'totp', prompt: 'Enter the code from your Steam Mobile Authenticator' });
           }
         },
@@ -1724,7 +1756,7 @@ export function createMockBackend(
       // cancel/logout landing in the scheduled window must still reject the promise
       // (the generation guard below then stops the account being resurrected).
       const generation = steamLoginGeneration;
-      schedule(() => { if (generation === steamLoginGeneration) finish(); }, 200);
+      schedule(() => { if (!updaterShutdownRequested && generation === steamLoginGeneration) finish(); }, 200);
       return null;
     },
     steam_logout: () => {
@@ -1852,7 +1884,12 @@ export function createMockBackend(
       });
       // Backend `switch_monitors_off` applies the Photo API fallback for real
       // (`apply_source` -> `show_photo`): draw + emit, not just a source rewrite.
-      for (const monitorId of photoFallbackMonitorIds) drawPhotoForMonitor(monitorId);
+      // Fallback applies are spawn-point gated like Rust's `switch_monitors_off`
+      // applies: after updater shutdown they refuse, and the failure is
+      // swallowed — the row deletion itself already succeeded.
+      for (const monitorId of photoFallbackMonitorIds) {
+        try { ensureNotUpdaterShutdown(); drawPhotoForMonitor(monitorId); } catch { /* gated fallback: swallowed */ }
+      }
       // Advance surviving-playlist displays to their next playable item; if none is
       // playable left, fall back to Photos like the backend does.
       for (const monitorId of viaPlaylistMonitorIds) {
@@ -1862,12 +1899,13 @@ export function createMockBackend(
         const playlist = playlists.find((p) => p.playlistId === sourceNow.playlistId);
         const index = playlist ? firstPlayablePlaylistIndex(playlist) : -1;
         if (playlist && index >= 0) {
-          showPlaylistItem(monitorId, playlist, index, false);
+          // Spawn-point gated, failures swallowed (see the photo fallback above).
+          try { ensureNotUpdaterShutdown(); showPlaylistItem(monitorId, playlist, index, false); } catch { /* gated fallback: swallowed */ }
         } else {
           playlistIndexByMonitor.delete(monitorId);
           monitors = monitors.map((m) => (m.monitorId === monitorId
             ? { ...m, activeSource: { kind: 'photo_api' } as WallpaperSource, activeWallpaperId: null } : m));
-          drawPhotoForMonitor(monitorId);
+          try { ensureNotUpdaterShutdown(); drawPhotoForMonitor(monitorId); } catch { /* gated fallback: swallowed */ }
         }
       }
       return null;
@@ -2119,7 +2157,24 @@ export function createMockBackend(
     playlist_save: (args) => {
       // Mirror the backend's save_playlist validation/clamping so the preview rejects
       // exactly what the real app would (and returns the normalized playlist).
-      const input = (args.playlist ?? {}) as Partial<Playlist>;
+      // Serde seq form is ACCEPTED: `[playlistId, name, mode, intervalSeconds,
+      // items, transition]` in struct field order, missing trailing fields
+      // taking their defaults (empty id, mixed mode, 900 interval, no items,
+      // no transition). An explicit undefined/hole within the array length
+      // serializes as null and rejects like a wrong-typed field below (the
+      // Option `transition` excepted: null is None). Extra elements beyond
+      // the 6 fields reject, like the other seq handlers.
+      const playlistArg: unknown = args.playlist ?? {};
+      if (Array.isArray(playlistArg) && playlistArg.length > 6) {
+        throw new Error('Playlist must have at most 6 fields');
+      }
+      const input = (Array.isArray(playlistArg)
+        ? Object.fromEntries(
+          (['playlistId', 'name', 'mode', 'intervalSeconds', 'items', 'transition'] as const)
+            .map((key, index) => [key, index < playlistArg.length ? (playlistArg[index] ?? null) : undefined] as const)
+            .filter(([, value]) => value !== undefined),
+        )
+        : (playlistArg as Partial<Playlist>)) as Partial<Playlist>;
       // Serde parity: `name`/`playlistId` are Rust Strings — a present non-string
       // (or a missing name) fails deserialization; never String()-coerce. The
       // backend then Rust-trims (NEL trims, FEFF kept), not JS trim.
@@ -2186,7 +2241,11 @@ export function createMockBackend(
           throw new Error('Playlist transition must be an object');
         }
         // Serde seq form is ACCEPTED: `[type, durationSeconds]` in field order
-        // (both required — a missing/short seq fails the type checks below).
+        // (both required — a missing/short seq fails the type checks below);
+        // extra elements beyond the 2 fields reject like the other seq handlers.
+        if (Array.isArray(rawTransitionValue) && rawTransitionValue.length > 2) {
+          throw new Error('Playlist transition must have at most 2 fields');
+        }
         const rawTransition = (Array.isArray(rawTransitionValue)
           ? { type: rawTransitionValue[0], durationSeconds: rawTransitionValue[1] }
           : rawTransitionValue) as Record<string, unknown>;
@@ -2194,6 +2253,12 @@ export function createMockBackend(
           throw new Error('Playlist transition type must be a string');
         }
         if (typeof rawTransition.durationSeconds !== 'number') {
+          throw new Error('Playlist transition durationSeconds must be a number');
+        }
+        // NaN/±Infinity duration rejects the WHOLE save (no f32 value exists
+        // for them on the wire) instead of clamping to the 1.2 default below —
+        // finite-but-huge values still take the rounding-boundary path.
+        if (!Number.isFinite(rawTransition.durationSeconds)) {
           throw new Error('Playlist transition durationSeconds must be a number');
         }
         const alias: Record<string, TransitionType> = {
@@ -2236,8 +2301,9 @@ export function createMockBackend(
         if (!Object.hasOwn(settings, key)) continue;
         // JSON semantics: an undefined patch value is dropped by serialization
         // (incl. fpsCap / photoCaptionByMonitor), so the key is skipped entirely
-        // instead of overwriting the stored value with undefined.
-        if (value === undefined) continue;
+        // instead of overwriting the stored value with undefined. Function and
+        // symbol values drop the same way.
+        if (value === undefined || typeof value === 'function' || typeof value === 'symbol') continue;
         const current = settings[key as keyof AppSettings];
         if (key === 'fpsCap') {
           // Backend `fps_cap` is a serde_json::Value: any JSON value deserializes
@@ -2281,12 +2347,22 @@ export function createMockBackend(
                 throw new Error('Invalid settings: photoCaptionByMonitor values must be objects');
               }
               const p = parts as Record<string, unknown>;
+              // Own-property reads ONLY: an inherited `time`/`album`/`exif`
+              // (prototype member) never existed on the wire and must not
+              // count. An own function/symbol value JSON-drops like a missing
+              // field instead of rejecting.
+              const ownPart = (part: 'time' | 'album' | 'exif'): unknown => {
+                if (!Object.hasOwn(p, part)) return undefined;
+                const value = p[part];
+                return typeof value === 'function' || typeof value === 'symbol' ? undefined : value;
+              };
               for (const part of ['time', 'album', 'exif'] as const) {
-                if (p[part] !== undefined && typeof p[part] !== 'boolean') {
+                const partValue = ownPart(part);
+                if (partValue !== undefined && typeof partValue !== 'boolean') {
                   throw new Error('Invalid settings: photoCaptionByMonitor values need boolean time/album/exif');
                 }
               }
-              normalizedParts = { time: p.time === true, album: p.album === true, exif: p.exif === true };
+              normalizedParts = { time: ownPart('time') === true, album: ownPart('album') === true, exif: ownPart('exif') === true };
             }
             // defineProperty, not assignment: a `__proto__` monitor id must land as an
             // OWN entry, not mutate the normalized object's prototype and vanish.
@@ -2332,8 +2408,25 @@ export function createMockBackend(
       return null;
     },
     update_feed_status: () => 'ok',
-    runtime_shutdown_for_update: () => { updaterShutdownRequested = true; return null; },
-    restart_app_after_update: () => { updaterShutdownRequested = true; return null; },
+    runtime_shutdown_for_update: () => {
+      updaterShutdownRequested = true;
+      // Abort everything in flight, mirroring the backend's
+      // `abort_all_and_wait`: cancel active downloads (their scheduled steps
+      // then no-op instead of emitting progress or adding the wallpaper) and
+      // settle pending QR/credentials logins as cancelled (their scheduled
+      // QR/2FA/finish steps check the flag/generation at execution).
+      for (const record of activeDownloads.values()) record.cancelled = true;
+      activeDownloads.clear();
+      settlePendingSteamLogins();
+      return null;
+    },
+    restart_app_after_update: () => {
+      updaterShutdownRequested = true;
+      for (const record of activeDownloads.values()) record.cancelled = true;
+      activeDownloads.clear();
+      settlePendingSteamLogins();
+      return null;
+    },
     runtime_get_memory_usage: () => ({ residentBytes: 164 * MB }),
     tray_is_reopenable: () => true,
     application_is_trusted: (args) => {
@@ -2539,19 +2632,25 @@ export function installBrowserPreviewMocksIfNeeded(): void {
     const args = (payload ?? {}) as Args;
     switch (cmd) {
       case 'plugin:event|listen': {
+        // The event name is a Rust String: a non-string name rejects instead
+        // of String()-coercing into a bogus subscription.
+        if (typeof args.event !== 'string') throw new Error('plugin:event|listen: event name must be a string');
         const id = Number(args.handler);
-        eventHandlers.set(String(args.event), [...(eventHandlers.get(String(args.event)) ?? []), id]);
+        eventHandlers.set(args.event, [...(eventHandlers.get(args.event) ?? []), id]);
         return id;
       }
       case 'plugin:event|unlisten': {
-        const event = String(args.event);
+        if (typeof args.event !== 'string') throw new Error('plugin:event|unlisten: event name must be a string');
+        const event = args.event;
         eventHandlers.set(event, (eventHandlers.get(event) ?? []).filter((id) => id !== Number(args.eventId)));
         return null;
       }
       case 'plugin:event|emit':
-      case 'plugin:event|emit_to':
-        dispatch(String(args.event), args.payload);
+      case 'plugin:event|emit_to': {
+        if (typeof args.event !== 'string') throw new Error('plugin:event|emit: event name must be a string');
+        dispatch(args.event, args.payload);
         return null;
+      }
       default:
         return backend.handle(cmd, args);
     }

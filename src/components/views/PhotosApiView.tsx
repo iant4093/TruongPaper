@@ -181,7 +181,10 @@ export const PhotoSchemeColorControls: React.FC<{
   return (
     <div className="settings-field" style={{ marginTop: 12 }}>
       <span>Windows color</span>
-      <Dropdown<string> label="Windows color for photos" value={mode}
+      {/* Settings not loaded yet: show a loading placeholder (value absent
+          from the options) and disable, instead of posing as "Don't change". */}
+      <Dropdown<string> label="Windows color for photos" value={settings === null ? '__loading_settings__' : mode}
+        placeholder={settings === null ? 'Loading settings…' : undefined} disabled={settings === null}
         options={[['', 'Don’t change'], ['auto', 'Match each photo'], ['custom', 'Custom color']]}
         onChange={(next) => onChange({ photoSchemeColor: next === 'custom' ? (isSixDigitHex ? custom ?? DEFAULT_PHOTO_SCHEME_COLOR : DEFAULT_PHOTO_SCHEME_COLOR) : next })} />
       {mode === 'custom' && (
@@ -189,9 +192,11 @@ export const PhotoSchemeColorControls: React.FC<{
           onChange={(hex) => onChange({ photoSchemeColor: hex })} />
       )}
       <span className="view-subtitle">
-        {turnedOff
-          ? 'Turned off in Settings › Windows color.'
-          : 'The accent color Windows uses while the main display shows photos.'}
+        {settings === null
+          ? 'Loading settings…'
+          : turnedOff
+            ? 'Turned off in Settings › Windows color.'
+            : 'The accent color Windows uses while the main display shows photos.'}
       </span>
     </div>
   );
@@ -239,6 +244,9 @@ export const PhotosApiView: React.FC = () => {
   // A counter, so the first action to finish does not re-enable buttons while another still runs.
   const [pendingActions, setPendingActions] = useState(0);
   const photoActionPending = pendingActions > 0;
+  // Synchronous mirror for async rechecks (post-confirm gates, reloads):
+  // the state counter lags a render behind a just-started mutation.
+  const pendingActionsRef = useRef(0);
   const [favoritesShown, setFavoritesShown] = useState(TILE_PAGE);
   const [queueShown, setQueueShown] = useState(TILE_PAGE);
   const favoritesSection = useRef<HTMLElement>(null);
@@ -269,7 +277,10 @@ export const PhotosApiView: React.FC = () => {
     let alive = true;
     const seq = ++albumsSeq.current;
     albumsLoadInFlightRef.current = true;
-    tombstonedAlbumsRef.current = new Set();
+    // Preserve tombstones across a reload while mutations are pending: a
+    // snapshot read before a pending remove lands still contains the
+    // removed slug, and resetting here would resurrect it in the merge.
+    if (pendingActionsRef.current === 0) tombstonedAlbumsRef.current = new Set();
     invoke<SavedAlbum[]>('photo_list_albums')
       .then((list) => {
         if (!alive || seq !== albumsSeq.current) return;
@@ -342,6 +353,7 @@ export const PhotosApiView: React.FC = () => {
   const favorites = photoStatus?.favoritePhotos ?? [];
 
   const runPhotoAction = async (action: () => Promise<void>, done?: string): Promise<boolean> => {
+    pendingActionsRef.current += 1;
     setPendingActions((n) => n + 1);
     try {
       await action();
@@ -351,6 +363,7 @@ export const PhotosApiView: React.FC = () => {
       toast.error(error);
       return false;
     } finally {
+      pendingActionsRef.current = Math.max(0, pendingActionsRef.current - 1);
       setPendingActions((n) => n - 1);
     }
   };
@@ -432,6 +445,12 @@ export const PhotosApiView: React.FC = () => {
       toast.info('Photos are downloading right now — try removing the album again in a moment.');
       return;
     }
+    // A mutation may have started while the confirm was open: recheck the
+    // synchronous pending mirror at action time, like isRefilling above.
+    if (pendingActionsRef.current > 0) {
+      toast.info('Another photo change is in progress — try removing the album again in a moment.');
+      return;
+    }
     const loadDiscarded = albumsLoadInFlightRef.current;
     tombstonedAlbumsRef.current.add(slug);
     albumsSeq.current += 1;
@@ -454,6 +473,11 @@ export const PhotosApiView: React.FC = () => {
       return;
     }
     setAlbumSubmitting(true);
+    // Through the shared pendingActions counter too (not only the local
+    // submitting flag): every other photo control gates on the counter, so
+    // an add in flight must hold them all, and reloads preserve tombstones.
+    pendingActionsRef.current += 1;
+    setPendingActions((n) => n + 1);
     const loadDiscarded = albumsLoadInFlightRef.current;
     albumsSeq.current += 1;
     try {
@@ -471,6 +495,8 @@ export const PhotosApiView: React.FC = () => {
       // Retry) instead of leaving the saved-albums area on "Loading…".
       if (loadDiscarded) { albumsLoadInFlightRef.current = false; setAlbumsLoadState('failed'); }
     } finally {
+      pendingActionsRef.current = Math.max(0, pendingActionsRef.current - 1);
+      setPendingActions((n) => n - 1);
       setAlbumSubmitting(false);
     }
   };
@@ -586,7 +612,7 @@ export const PhotosApiView: React.FC = () => {
         {mode === 'albums' && albumsLoadState === 'failed' && (
           <div role="alert" className="offline-notice" style={{ marginTop: 12, marginBottom: 0 }}>
             <span>Your saved albums could not be loaded.</span>
-            <button type="button" className="button" onClick={() => { setAlbumsLoadState('unknown'); setAlbumsRetry((n) => n + 1); }}>Retry</button>
+            <button type="button" className="button" disabled={photoActionPending || albumSubmitting} onClick={() => { setAlbumsLoadState('unknown'); setAlbumsRetry((n) => n + 1); }}>Retry</button>
           </div>
         )}
         {mode === 'albums' && noSavedAlbums && (
@@ -732,7 +758,7 @@ export const PhotosApiView: React.FC = () => {
                 onClick={() => void openExternal(safeAlbumUrl(album)).catch((err) => toast.error(err, 'Could not open the album page'))}>
                 <ExternalLink size={14} />
               </button>
-              <button type="button" className="button button-quiet" aria-label={`Remove ${album.displayName}`} disabled={photoStatus?.isRefilling}
+              <button type="button" className="button button-quiet" aria-label={`Remove ${album.displayName}`} disabled={photoActionPending || photoStatus?.isRefilling}
                 onClick={() => void removeSavedAlbum(album.albumSlug, album.displayName)}>
                 <Trash2 size={13} /> Remove…
               </button>
@@ -740,7 +766,7 @@ export const PhotosApiView: React.FC = () => {
           </div>
         ))}
       </div> : albumsLoadState === 'failed'
-        ? <p className="saved-album-hint" role="alert">Your saved albums could not be loaded. <button type="button" className="button" onClick={() => { setAlbumsLoadState('unknown'); setAlbumsRetry((n) => n + 1); }}>Retry</button></p>
+        ? <p className="saved-album-hint" role="alert">Your saved albums could not be loaded. <button type="button" className="button" disabled={photoActionPending || albumSubmitting} onClick={() => { setAlbumsLoadState('unknown'); setAlbumsRetry((n) => n + 1); }}>Retry</button></p>
         : albumsConfirmed
           ? <p className="saved-album-hint">No saved albums yet.</p>
           : <p className="saved-album-hint">Loading saved albums…</p>}
@@ -899,8 +925,11 @@ export const PhotosApiView: React.FC = () => {
             <Trash2 size={14} /> Clear cache
           </button>
           <button type="button" className="button" disabled={photoStatus?.isRefilling} onClick={() => void runPhotoAction(() => resetPhotoHistory(), 'History cleared — photos you have seen can show again. Hidden photos stay hidden.')}>
-            <History size={14} /> Show all photos again
+            <History size={14} /> Clear watch history
           </button>
+        </div>
+        <div className="view-subtitle" style={{ marginTop: 8 }}>
+          Photos you have seen can show again. Hidden photos stay hidden.
         </div>
       </div>
     </div>

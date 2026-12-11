@@ -3281,6 +3281,7 @@ impl SceneState {
         // does so ahead of the property events), so the plans are computed and
         // started with fresh state, paused first.
         self.sound_dirty = false;
+        let mut replanned = false;
         if self.sound_owner {
             if let (Some(sounds), Some(volume)) = (&mut self.sounds, self.sound_volume) {
                 sounds.set_paused(self.paused);
@@ -3289,12 +3290,18 @@ impl SceneState {
                     self.sound_plans = plans.clone();
                     sounds.play_plans(plans);
                 }
+                replanned = true;
             }
         }
         // The signature the plans (or the next owner gain's first build)
         // now reflect: record it so the gate above stays quiet until a
-        // script write moves visibility/volume again.
-        self.sound_vis_snapshot = self.runtime.sound_layer_signature();
+        // script write moves visibility/volume again. Recorded ONLY when
+        // the replan actually ran: a non-owner flush builds no plans, and
+        // recording the signature then would silence the gate while the
+        // kept plans replay stale on the next ownership gain.
+        if replanned {
+            self.sound_vis_snapshot = self.runtime.sound_layer_signature();
+        }
         false
     }
 
@@ -3732,12 +3739,27 @@ impl MonitorRenderer {
                         scene.diag.stage = 2;
                         settle_reached = true;
                         // The settle snapshot only adds when something new showed up.
-                        diagnostics_to_emit(&current, &scene.diag.last_sent).map(|messages| {
+                        // An empty payload is suppressed cross-monitor like
+                        // stage 0 (the UI keys by wallpaper alone, so an
+                        // empty replace would wipe another monitor's live
+                        // list); `last_sent` still advances.
+                        let elsewhere = scene.wallpaper_id.as_ref().map_or(0, |id| {
+                            running_elsewhere
+                                .get(id)
+                                .copied()
+                                .unwrap_or(0)
+                                .saturating_sub(1)
+                        });
+                        diagnostics_to_emit(&current, &scene.diag.last_sent).and_then(|messages| {
                             scene.diag.last_sent = messages.clone();
-                            WallpaperDiagnosticsPayload {
-                                monitor_id: self.monitor_id.clone(),
-                                wallpaper_id: scene.wallpaper_id.clone(),
-                                messages,
+                            if messages.is_empty() && elsewhere > 0 {
+                                None
+                            } else {
+                                Some(WallpaperDiagnosticsPayload {
+                                    monitor_id: self.monitor_id.clone(),
+                                    wallpaper_id: scene.wallpaper_id.clone(),
+                                    messages,
+                                })
                             }
                         })
                     }
@@ -3754,12 +3776,25 @@ impl MonitorRenderer {
                     // kept them from ever reaching the UI).
                     _ => {
                         settle_reached = true;
-                        diagnostics_to_emit(&current, &scene.diag.last_sent).map(|messages| {
+                        // Empty payloads suppressed cross-monitor like stage
+                        // 0/stage 1 (see above); `last_sent` still advances.
+                        let elsewhere = scene.wallpaper_id.as_ref().map_or(0, |id| {
+                            running_elsewhere
+                                .get(id)
+                                .copied()
+                                .unwrap_or(0)
+                                .saturating_sub(1)
+                        });
+                        diagnostics_to_emit(&current, &scene.diag.last_sent).and_then(|messages| {
                             scene.diag.last_sent = messages.clone();
-                            WallpaperDiagnosticsPayload {
-                                monitor_id: self.monitor_id.clone(),
-                                wallpaper_id: scene.wallpaper_id.clone(),
-                                messages,
+                            if messages.is_empty() && elsewhere > 0 {
+                                None
+                            } else {
+                                Some(WallpaperDiagnosticsPayload {
+                                    monitor_id: self.monitor_id.clone(),
+                                    wallpaper_id: scene.wallpaper_id.clone(),
+                                    messages,
+                                })
                             }
                         })
                     }
@@ -4460,6 +4495,9 @@ impl MonitorRenderer {
                     time: scene.runtime.elapsed(),
                     pointer: c.pos.into(),
                     audio_64: [left, right],
+                    // None: the renderer falls back to the system local
+                    // timezone for g_Daytime (chrono::Local).
+                    local_offset_secs: None,
                 },
             );
             scene.has_frame = true;

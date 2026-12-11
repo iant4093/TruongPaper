@@ -354,6 +354,54 @@ function ensureTomlTable(target, dottedKey) {
   }
   return node;
 }
+/** Resolve (creating/appending as needed) the newest element for a
+ *  `[[a.b]]` array-of-tables header: the final segment is an ARRAY that
+ *  grows one fresh object per header occurrence, and intermediate
+ *  segments walk into the LAST element when they are arrays (so
+ *  `[[fruits]]` followed by `[[fruits.variety]]` nests under the latest
+ *  fruit). A header with a prototype-polluting segment is rejected,
+ *  like table headers. Returns the new element as the current scope.
+ *  @param {Record<string, unknown>} target @param {string} dottedKey
+ *  @returns {Record<string, unknown>} */
+function ensureTomlArrayTable(target, dottedKey) {
+  const keys = tomlKeySegments(dottedKey);
+  if (!keys.length) throw new Error('unsupported empty TOML array-of-tables header (minimal TOML subset)');
+  if (keys.some((k) => PROTO_KEYS.has(k))) {
+    throw new Error(`unsupported TOML array-of-tables header "${dottedKey}": prototype-polluting segments are rejected`);
+  }
+  /** @param {unknown} node @returns {Record<string, unknown>} */
+  const asTable = (node) => {
+    if (Array.isArray(node)) {
+      if (!node.length) node.push({});
+      const last = node[node.length - 1];
+      if (last === null || typeof last !== 'object' || Array.isArray(last)) throw new Error(`unsupported TOML array-of-tables header "${dottedKey}": array element is not a table (minimal TOML subset)`);
+      return /** @type {Record<string, unknown>} */ (last);
+    }
+    if (node === null || typeof node !== 'object') throw new Error(`unsupported TOML array-of-tables header "${dottedKey}": intermediate value is not a table (minimal TOML subset)`);
+    return /** @type {Record<string, unknown>} */ (node);
+  };
+  let node = target;
+  for (const key of keys.slice(0, -1)) {
+    const existing = node[key];
+    if (existing === undefined) node[key] = {};
+    node = asTable(node[key]);
+  }
+  const lastKey = keys[keys.length - 1];
+  const existing = node[lastKey];
+  if (existing === undefined) {
+    /** @type {Array<Record<string, unknown>>} */
+    const arr = [{}];
+    node[lastKey] = arr;
+    return arr[0];
+  }
+  if (Array.isArray(existing)) {
+    /** @type {Record<string, unknown>} */
+    const obj = {};
+    existing.push(obj);
+    return obj;
+  }
+  throw new Error(`unsupported TOML array-of-tables header "${dottedKey}": "${lastKey}" is already a ${existing === null ? 'null' : typeof existing}, not an array of tables (minimal TOML subset)`);
+}
 /** Strip a `#` comment that sits outside any string (per physical line).
  *  @param {string} line @returns {string} */
 function stripTomlComment(line) {
@@ -386,7 +434,11 @@ function parseTomlMinimal(text, label) {
   const flushLine = (line) => {
     const trimmed = line.trim();
     if (!trimmed) return;
-    if (trimmed.startsWith('[[')) throw new Error(`${label}: TOML array-of-tables is outside the subset release.mjs reads — convert the config to JSON`);
+    if (trimmed.startsWith('[[') && trimmed.endsWith(']]')) {
+      // Array-of-tables: APPEND a fresh element (never clobber prior ones).
+      current = ensureTomlArrayTable(root, trimmed.slice(2, -2).trim());
+      return;
+    }
     if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
       // Merge into the existing table object when the header re-opens one
       // already populated by a subtable/dotted keys — never clobber it.
@@ -484,9 +536,43 @@ function parseJson5Minimal(text, label) {
         const c = withoutComments[i];
         if (c === "'") { closed = true; break; }
         if (c === '\\' && i + 1 < withoutComments.length) {
+          // Full JSON5 single-quote escape set: \b \f \n \r \t \v \0
+          // (not followed by a digit), \xHH, \uHHHH, \u{H...}, line
+          // continuations (backslash + LF/CR/CRLF/LS/PS dropped), and
+          // any other escaped char as itself (\' \\ \/ …).
           const esc = withoutComments[i + 1];
-          value += esc === 'n' ? '\n' : esc === 't' ? '\t' : esc === 'r' ? '\r' : esc;
-          i += 2;
+          if (esc === 'b') { value += '\b'; i += 2; }
+          else if (esc === 'f') { value += '\f'; i += 2; }
+          else if (esc === 'n') { value += '\n'; i += 2; }
+          else if (esc === 'r') { value += '\r'; i += 2; }
+          else if (esc === 't') { value += '\t'; i += 2; }
+          else if (esc === 'v') { value += '\v'; i += 2; }
+          else if (esc === '0') { value += '\u0000'; i += 2; }
+          else if (esc === 'x') {
+            const hex = withoutComments.slice(i + 2, i + 4);
+            if (!/^[0-9a-fA-F]{2}$/.test(hex)) throw new Error(`${label}: invalid JSON5 \\x escape in a single-quoted string (minimal subset)`);
+            value += String.fromCharCode(Number.parseInt(hex, 16));
+            i += 4;
+          } else if (esc === 'u' && withoutComments[i + 2] === '{') {
+            const close = withoutComments.indexOf('}', i + 3);
+            const hex = close < 0 ? '' : withoutComments.slice(i + 3, close);
+            const cp = /^[0-9a-fA-F]+$/.test(hex) ? Number.parseInt(hex, 16) : NaN;
+            if (close < 0 || !Number.isFinite(cp) || cp > 0x10ffff) throw new Error(`${label}: invalid JSON5 \\u{...} escape in a single-quoted string (minimal subset)`);
+            value += String.fromCodePoint(cp);
+            i = close + 1;
+          } else if (esc === 'u') {
+            const hex = withoutComments.slice(i + 2, i + 6);
+            if (!/^[0-9a-fA-F]{4}$/.test(hex)) throw new Error(`${label}: invalid JSON5 \\u escape in a single-quoted string (minimal subset)`);
+            value += String.fromCharCode(Number.parseInt(hex, 16));
+            i += 6;
+          } else if (esc === '\n' || esc === '\u2028' || esc === '\u2029') {
+            i += 2; // line continuation: dropped
+          } else if (esc === '\r') {
+            i += withoutComments[i + 2] === '\n' ? 3 : 2; // CRLF/CR continuation: dropped
+          } else {
+            value += esc;
+            i += 2;
+          }
           continue;
         }
         value += c;
@@ -592,32 +678,37 @@ function cargoConfigCandidates() {
   pushExclusive(cargoHome);
   return [...new Set(candidates)];
 }
-/** `include` paths declared by a parsed Cargo config, in the shapes
+/** `include` entries declared by a parsed Cargo config, in the shapes
  *  Cargo accepts: a top-level `include = ["…", …]` array, an
  *  `[include] path = "…"` / `path = ["…", …]` table, or an array of
- *  inline tables carrying `path`. Relative paths resolve against the
- *  including file's directory (`~/` against the home directory).
- *  @param {Record<string, unknown>} parsed @param {string} fromPath @returns {string[]} */
+ *  inline tables carrying `path` and optional `optional = true`.
+ *  Relative paths resolve against the including file's directory
+ *  (`~/` against the home directory). `optional: true` entries are
+ *  honoured by the caller: a MISSING optional file is silently skipped
+ *  instead of failing the build (Cargo semantics).
+ *  @param {Record<string, unknown>} parsed @param {string} fromPath
+ *  @returns {Array<{ path: string, optional: boolean }>} */
 function cargoConfigIncludePaths(parsed, fromPath) {
-  /** @type {string[]} */
-  const paths = [];
-  /** @param {unknown} value */
-  const collect = (value) => {
-    if (typeof value === 'string' && value.trim()) {
-      const trimmed = value.trim();
-      paths.push(trimmed.startsWith('~/') ? join(homedir(), trimmed.slice(2)) : resolve(dirname(fromPath), trimmed));
+  /** @type {Array<{ path: string, optional: boolean }>} */
+  const entries = [];
+  /** @param {string} raw @param {boolean} optional */
+  const push = (raw, optional) => {
+    const trimmed = raw.trim();
+    entries.push({ path: trimmed.startsWith('~/') ? join(homedir(), trimmed.slice(2)) : resolve(dirname(fromPath), trimmed), optional });
+  };
+  /** @param {unknown} value @param {boolean} [inheritedOptional] */
+  const collect = (value, inheritedOptional = false) => {
+    if (typeof value === 'string') {
+      if (value.trim()) push(value, inheritedOptional);
     } else if (Array.isArray(value)) {
-      for (const entry of value) {
-        if (typeof entry === 'string') collect(entry);
-        else if (entry && typeof entry === 'object' && !Array.isArray(entry)) collect(/** @type {Record<string, unknown>} */ (entry).path);
-      }
+      for (const entry of value) collect(entry, inheritedOptional);
+    } else if (value && typeof value === 'object') {
+      const table = /** @type {Record<string, unknown>} */ (value);
+      collect(table.path, inheritedOptional || table.optional === true);
     }
   };
   collect(parsed.include);
-  if (parsed.include && typeof parsed.include === 'object' && !Array.isArray(parsed.include)) {
-    collect(/** @type {Record<string, unknown>} */ (parsed.include).path);
-  }
-  return paths;
+  return entries;
 }
 /** `build.target` / `build.target-dir` from Cargo config files, read with
  *  the minimal TOML subset. Each key is resolved independently in lookup
@@ -660,14 +751,28 @@ function cargoConfigBuildValues() {
     }
     // Follow `include`: queued includes are real config Cargo merges, so
     // their build.target/target-dir must be visible here too. A missing
-    // include target is surfaced, never skipped silently.
+    // REQUIRED include target is surfaced (never skipped silently); a
+    // missing OPTIONAL (`optional = true`) one is skipped, per Cargo.
     const includes = cargoConfigIncludePaths(/** @type {Record<string, unknown>} */ (parsed), path);
-    for (const includePath of includes) {
-      if (!existsSync(includePath)) {
-        fail(`Cargo config ${path} includes ${includePath}, which does not exist.`);
+    /** @type {string[]} */
+    const presentIncludes = [];
+    for (const include of includes) {
+      if (!existsSync(include.path)) {
+        if (include.optional) continue;
+        fail(`Cargo config ${path} includes ${include.path}, which does not exist.`);
       }
+      presentIncludes.push(include.path);
     }
-    queue.splice(qi + 1, 0, ...includes);
+    // Include precedence (Cargo): files load LEFT-TO-RIGHT with LATER
+    // files taking precedence over earlier ones, recursing into nested
+    // includes, and the INCLUDER's own keys win over all of them. This
+    // queue is nearest/highest-precedence-first (the first file to set
+    // a key wins below), and the includer was just processed ahead of
+    // its includes — so splice the includes in REVERSE order: later
+    // includes are examined first (they win), nested includes land
+    // behind their own includer (the includer wins over nested), and
+    // the whole include subtree still precedes farther candidates.
+    queue.splice(qi + 1, 0, ...presentIncludes.reverse());
     const build = parsed.build;
     if (!build || typeof build !== 'object' || Array.isArray(build)) continue;
     if (target === undefined) {
@@ -1078,13 +1183,28 @@ if (!archives.length) {
 // The Windows updater installs the NSIS setup, never the MSI. Never fall
 // back to whatever archive happens to be first (e.g. an MSI): if the
 // preferred artifact for this target is missing, the build failed — refuse.
-let pick = isWindowsTarget
-  ? archives.find((a) => a.dir.endsWith('nsis'))
-  : archives.find((a) => a.dir.endsWith('macos'));
+// Selection is filtered to THIS release first (preferred bundle dir +
+// filename version absent-or-current + archive AND signature fresh from
+// this run + non-blank signature), then the NEWEST surviving archive
+// wins — readdir order is unspecified, and a stale leftover from an
+// earlier build must be skipped in favour of the current one rather
+// than poisoning the pick (the freshness/version gates below then
+// re-verify the winner as a belt-and-braces check).
+const preferredDirSuffix = isWindowsTarget ? 'nsis' : 'macos';
+const archiveFileVersion = (/** @type {string} */ file) => basename(file).match(/(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)/)?.[1];
+const pickCandidates = archives
+  .map((a) => ({ ...a, mtimeMs: statSync(join(a.dir, a.file)).mtimeMs }))
+  .filter((a) => a.dir.endsWith(preferredDirSuffix)
+    && (!archiveFileVersion(a.file) || archiveFileVersion(a.file) === String(version))
+    && a.mtimeMs >= startedAt
+    && a.sigMtime >= startedAt
+    && a.sig.trim())
+  .sort((x, y) => (y.mtimeMs - x.mtimeMs) || (y.sigMtime - x.sigMtime) || x.file.localeCompare(y.file));
+let pick = pickCandidates[0];
 if (!pick) {
   fail(
-    `No signed ${isWindowsTarget ? 'NSIS' : 'macOS'} updater archive found for target ${targetTriple} ` +
-      `(found: ${archives.map((a) => a.file).join(', ') || 'none'}); refusing to publish a different artifact.`,
+    `No signed ${isWindowsTarget ? 'NSIS' : 'macOS'} updater archive for version ${version} produced by this build ` +
+      `found for target ${targetTriple} (found: ${archives.map((a) => a.file).join(', ') || 'none'}); refusing to publish a different or stale artifact.`,
   );
 }
 // The signature is half the published artifact: an empty/whitespace-only

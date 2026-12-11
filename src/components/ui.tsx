@@ -12,7 +12,9 @@ export const Badge: React.FC<{ children: React.ReactNode; tone?: 'cyan' | 'muted
   <span className={`badge${tone === 'warn' ? ' badge-warn' : tone === 'cyan' ? ' badge-cyan' : tone === 'muted' ? ' badge-muted' : ''}`}>{children}</span>
 );
 
-/** A missing thumbnail remains neutral; changing the URL retries a failed image. */
+/** A missing thumbnail remains neutral; a URL that failed once on this
+ *  component is remembered, so cycling A→B→A does not retry A (and flicker
+ *  the placeholder) on every return. */
 export const Thumb: React.FC<{
   src: string | null | undefined;
   alt: string;
@@ -20,11 +22,11 @@ export const Thumb: React.FC<{
   contain?: boolean;
   lazy?: boolean;
 }> = ({ src, alt, height = 120, contain = false, lazy = false }) => {
-  const [failedUrl, setFailedUrl] = useState<string | null>(null);
+  const [failedUrls, setFailedUrls] = useState<ReadonlySet<string>>(new Set());
   const url = toAssetUrl(src);
   return <div className={contain ? 'thumbnail thumbnail-contain' : 'thumbnail'} style={{ height }}>
-    {url && failedUrl !== url
-      ? <img src={url} alt={alt} decoding="async" loading={lazy ? 'lazy' : 'eager'} draggable={false} onError={() => setFailedUrl(url)} />
+    {url && !failedUrls.has(url)
+      ? <img src={url} alt={alt} decoding="async" loading={lazy ? 'lazy' : 'eager'} draggable={false} onError={() => setFailedUrls((prev) => prev.has(url) ? prev : new Set(prev).add(url))} />
       : alt
         ? <div className="thumbnail-placeholder" role="img" aria-label={alt}><ImageIcon size={22} strokeWidth={1.2} /></div>
         : <div className="thumbnail-placeholder" aria-hidden="true"><ImageIcon size={22} strokeWidth={1.2} /></div>}
@@ -69,12 +71,16 @@ export const ToggleRow: React.FC<{ label: string; description?: string; checked:
       if (!disablingRef.current) return;
       if (outside(event)) hadFocusRef.current = false;
     };
-    // Wheel / keyboard-scroll / focusin outside during the disabled window
-    // are moves away too (focus may sit on <body> through all of them): any
-    // of them cancels the reclaim, not just pointerdown.
-    const onWheel = (event: Event) => {
+    // Wheel / touch-scroll / page-scroll (scrollbar drags fire scroll on
+    // the scroller, which may be the document itself) during the disabled
+    // window are moves away too (focus may sit on <body> through all of
+    // them): any of them cancels the reclaim regardless of target — even a
+    // wheel over the disabled toggle itself is the user scrolling away
+    // from this control's context. Keyboard-scroll / focusin outside
+    // during the disabled window cancel too.
+    const onWheel = () => {
       if (!disablingRef.current) return;
-      if (outside(event)) hadFocusRef.current = false;
+      hadFocusRef.current = false;
     };
     const onKeyDown = (event: Event) => {
       if (!disablingRef.current) return;
@@ -89,11 +95,15 @@ export const ToggleRow: React.FC<{ label: string; description?: string; checked:
     };
     document.addEventListener('pointerdown', onPointerDown, true);
     document.addEventListener('wheel', onWheel, true);
+    document.addEventListener('touchmove', onWheel, true);
+    document.addEventListener('scroll', onWheel, true);
     document.addEventListener('keydown', onKeyDown, true);
     document.addEventListener('focusin', onFocusIn, true);
     return () => {
       document.removeEventListener('pointerdown', onPointerDown, true);
       document.removeEventListener('wheel', onWheel, true);
+      document.removeEventListener('touchmove', onWheel, true);
+      document.removeEventListener('scroll', onWheel, true);
       document.removeEventListener('keydown', onKeyDown, true);
       document.removeEventListener('focusin', onFocusIn, true);
     };
@@ -131,6 +141,10 @@ export function SegmentedControl<T extends string>({ value, options, onChange, d
     if (document.activeElement !== document.body) { pendingRefocusRef.current = null; return; }
     const escaped = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(wanted) : wanted.replace(/["\\]/g, '\\$&');
     containerRef.current?.querySelector<HTMLElement>(`[data-segment-value="${escaped}"]`)?.focus();
+    // Any reclaim attempt consumes the pending refocus (found or not): a
+    // stale value must not resurrect on a later disabled cycle. A fresh
+    // focus on a segment re-records it via onFocusCapture.
+    pendingRefocusRef.current = null;
   }, [disabled]);
   // Pointer-away during the disabled window ends the pending refocus (see
   // ToggleRow): a click on a non-focusable element fires no focusin/blur
@@ -144,11 +158,11 @@ export function SegmentedControl<T extends string>({ value, options, onChange, d
       if (!disablingRef.current) return;
       if (outside(event)) pendingRefocusRef.current = null;
     };
-    // Wheel / keyboard-scroll / focusin outside during the disabled window
-    // cancel the pending refocus too (see ToggleRow).
-    const onWheel = (event: Event) => {
+    // Wheel / touch-scroll / page-scroll during the disabled window cancel
+    // the pending refocus too, regardless of target (see ToggleRow).
+    const onWheel = () => {
       if (!disablingRef.current) return;
-      if (outside(event)) pendingRefocusRef.current = null;
+      pendingRefocusRef.current = null;
     };
     const onKeyDown = (event: Event) => {
       if (!disablingRef.current) return;
@@ -163,11 +177,15 @@ export function SegmentedControl<T extends string>({ value, options, onChange, d
     };
     document.addEventListener('pointerdown', onPointerDown, true);
     document.addEventListener('wheel', onWheel, true);
+    document.addEventListener('touchmove', onWheel, true);
+    document.addEventListener('scroll', onWheel, true);
     document.addEventListener('keydown', onKeyDown, true);
     document.addEventListener('focusin', onFocusIn, true);
     return () => {
       document.removeEventListener('pointerdown', onPointerDown, true);
       document.removeEventListener('wheel', onWheel, true);
+      document.removeEventListener('touchmove', onWheel, true);
+      document.removeEventListener('scroll', onWheel, true);
       document.removeEventListener('keydown', onKeyDown, true);
       document.removeEventListener('focusin', onFocusIn, true);
     };

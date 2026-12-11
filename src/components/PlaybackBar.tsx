@@ -37,6 +37,19 @@ function usePlaybackInfo() {
   }));
 }
 
+/** One refreshLive attempt that reports whether its snapshot actually
+ *  LANDED: refreshLive resolves even when its snapshot was dropped as
+ *  superseded (seq moved), in which case the store refs are untouched.
+ *  A landed snapshot replaces the monitors/photoStatus refs, so a ref
+ *  change is the landed check available without exposing the store's
+ *  internal landed seq. A rejection is inconclusive (false), never landed. */
+const refreshLiveLanded = async (): Promise<boolean> => {
+  const before = useAppStore.getState();
+  try { await before.refreshLive(); } catch { return false; }
+  const after = useAppStore.getState();
+  return after.monitors !== before.monitors || after.photoStatus !== before.photoStatus;
+};
+
 const LoadErrors: React.FC<{
   retryingIds: ReadonlySet<string>;
   actionsDisabled: boolean;
@@ -92,11 +105,21 @@ export const PlaybackBar: React.FC = () => {
       })
       .catch(async (err) => {
         // The apply may have landed with only its follow-up refresh failing:
-        // re-read live state once, and if the captured error is gone (landed/
+        // re-read live state in a conclusive loop (a dropped refresh resolves
+        // without landing, so keep trying until a snapshot actually lands or
+        // attempts run out), and if the captured error is gone (landed/
         // cleared) the retry worked — no false error over it (mirrors Tray).
-        try { await useAppStore.getState().refreshLive(); } catch { /* fall through to the live check */ }
-        if (removalSeqRef.current !== removalSeq) return;
-        if (useAppStore.getState().wallpaperErrors[monitorId] === undefined) return;
+        // A LANDED snapshot with the monitor gone is a disconnect: suppress.
+        let landed = false;
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          landed = await refreshLiveLanded();
+          if (removalSeqRef.current !== removalSeq) return;
+          const now = useAppStore.getState();
+          if (now.wallpaperErrors[monitorId] === undefined) return;
+          if (landed && !now.monitors.some((m) => m.monitorId === monitorId)) return;
+          if (landed) break;
+        }
+        void landed;
         toast.error(err, 'Could not set wallpaper');
       })
       .finally(() => setRetryingIds((set) => { const next = new Set(set); next.delete(monitorId); return next; }));
@@ -141,24 +164,33 @@ export const PlaybackBar: React.FC = () => {
         const clearIfSnap = () => {
           if (nextSnapshotRef.current === snap) { nextSnapshotRef.current = null; setNextPending(false); }
         };
-        // Photo rotation awaits a status refresh after the rotate itself:
-        // that refresh failing does not mean the photo didn't advance.
-        // Re-read live state once; if the item identity moved, the next
-        // worked — log the refresh failure instead of toasting a false
-        // "could not go to the next one" over a successful advance.
-        try { await useAppStore.getState().refreshLive(); } catch { /* fall through to the identity check */ }
-        if (attempt !== nextAttemptRef.current) return;
-        // Non-photo advances (playlist Next) can likewise land before the
-        // enqueue reports failure: re-read live state and, if the item
-        // identity moved, the next worked — no false error toast over it.
-        const fresh = useAppStore.getState();
-        const freshMonitor = fresh.monitors.find((m) => m.monitorId === snap.monitorId);
-        const freshItem = freshMonitor?.activeWallpaperId
-          ?? currentWallpaperForMonitor(freshMonitor, fresh.wallpapers, fresh.photoStatus).photo?.id ?? null;
-        if (freshMonitor && freshItem !== snap.itemId) {
-          console.warn('Advanced but the next-item report failed', err);
-          clearIfSnap();
-          return;
+        // Photo rotation awaits a status refresh after the rotate itself,
+        // and non-photo advances can land before the enqueue reports
+        // failure: either way a failed follow-up does not mean the advance
+        // didn't land. Loop refreshLive until CONCLUSIVE: a dropped
+        // refresh resolves without landing (stale identity would false-
+        // toast), so retry while no snapshot has landed; a landed snapshot
+        // whose identity moved means the next worked (warn only), a landed
+        // snapshot with the same identity is a real failure, and a landed
+        // snapshot missing the monitor is a disconnect (suppress the toast).
+        // Attempts exhausted without landing falls through to the error.
+        for (let refreshAttempt = 0; refreshAttempt < 3; refreshAttempt += 1) {
+          const landed = await refreshLiveLanded();
+          if (attempt !== nextAttemptRef.current) return;
+          const fresh = useAppStore.getState();
+          const freshMonitor = fresh.monitors.find((m) => m.monitorId === snap.monitorId);
+          if (!freshMonitor) {
+            if (landed) { clearIfSnap(); return; }
+            continue;
+          }
+          const freshItem = freshMonitor.activeWallpaperId
+            ?? currentWallpaperForMonitor(freshMonitor, fresh.wallpapers, fresh.photoStatus).photo?.id ?? null;
+          if (freshItem !== snap.itemId) {
+            console.warn('Advanced but the next-item report failed', err);
+            clearIfSnap();
+            return;
+          }
+          if (landed) break;
         }
         toast.error(err, 'Could not go to the next one');
         clearIfSnap();
@@ -190,26 +222,39 @@ export const PlaybackBar: React.FC = () => {
         // the pre-removal source — retry once for a fresh read, and if the
         // refresh stays inconclusive suppress the "did not change" toast
         // (the apply itself resolved) instead of falsely claiming failure.
+        // refreshOk means a snapshot actually LANDED (refs changed): a
+        // resolved-but-dropped refresh proves nothing about the source, so
+        // it must not license the "did not change" toast. Loop until the
+        // source lands on 'none', a landed snapshot is conclusive, the
+        // monitor disconnects (suppress — there is no display to contradict),
+        // or attempts run out inconclusively (suppress: the apply resolved).
         let refreshOk = false;
         let freshMonitor = useAppStore.getState().monitors.find((m) => m.monitorId === monitorId);
-        for (let attempt = 0; attempt < 2 && freshMonitor?.activeSource.kind !== 'none'; attempt += 1) {
-          try { await useAppStore.getState().refreshLive(); refreshOk = true; }
-          catch { /* inconclusive: retry once, then suppress */ }
+        for (let attempt = 0; attempt < 3 && freshMonitor?.activeSource.kind !== 'none'; attempt += 1) {
+          if (!freshMonitor) break;
+          refreshOk = await refreshLiveLanded();
           freshMonitor = useAppStore.getState().monitors.find((m) => m.monitorId === monitorId);
+          if (refreshOk) break;
         }
         if (freshMonitor?.activeSource.kind === 'none') {
           toast.success(`${info.monitorName ?? 'This display'} now shows the system wallpaper`);
-        } else if (refreshOk) {
+        } else if (freshMonitor && refreshOk) {
           toast.error(new Error(`${info.monitorName ?? 'This display'} did not change`), 'Could not remove the wallpaper');
         }
       },
       async (err) => {
         // The removal may have landed with only its follow-up refresh
-        // failing: re-read live state once; if this display is now on the
-        // system wallpaper, the removal worked — no false error (mirrors Tray).
-        try { await useAppStore.getState().refreshLive(); } catch { /* fall through to the live check */ }
-        const freshMonitor = useAppStore.getState().monitors.find((m) => m.monitorId === monitorId);
-        if (freshMonitor?.activeSource.kind === 'none') return;
+        // failing: re-read live state in the same conclusive loop as the
+        // success path — until a snapshot lands (then 'none' = worked, a
+        // missing monitor = disconnect suppress, still-present source =
+        // real failure) or attempts run out on dropped refreshes.
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          const landed = await refreshLiveLanded();
+          const freshMonitor = useAppStore.getState().monitors.find((m) => m.monitorId === monitorId);
+          if (freshMonitor?.activeSource.kind === 'none') return;
+          if (landed && !freshMonitor) return;
+          if (landed) break;
+        }
         toast.error(err, 'Could not remove the wallpaper');
       },
     ));

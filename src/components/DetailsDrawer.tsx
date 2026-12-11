@@ -62,12 +62,38 @@ export const DetailsDrawer: React.FC<{
   const applyingRenderRef = useRef(false);
   applyingRenderRef.current = applying;
   const prevApplyingRef = useRef(false);
+  // Apply away flag + modal deferral mirror the card star: a click/scroll
+  // away during the flight cancels the settle refocus, and a settle under
+  // an open modal (trust prompt) defers instead of forfeiting.
+  const applyAwayRef = useRef(false);
+  const applyModalSuppressedRef = useRef(false);
+  // Settle is keyed to the wallpaper/source/monitor captured at apply
+  // start: if the selection changed mid-flight, the settle must not drop
+  // focus on the NEW selection's button.
+  const selectionKey = photoSource ? '__photo__' : playlist ? `playlist:${playlist.playlistId}` : selected?.wallpaperId ?? '';
+  const applyContextRef = useRef<{ key: string; monitorId: string | undefined } | null>(null);
+  // Remove settle is likewise keyed (captured wallpaper) + away-aware.
+  const removeAwayRef = useRef(false);
+  const removeContextRef = useRef<{ wallpaperId: string } | null>(null);
+  const modalOpenPresentApply = useAnyModalOpen();
   useEffect(() => {
     const wasApplying = prevApplyingRef.current;
     prevApplyingRef.current = applying;
-    if (!wasApplying || applying || !applyHadFocusRef.current) return;
+    // Cycle-start reset: a stale away record must not block this cycle.
+    if (!wasApplying && applying) applyAwayRef.current = false;
+    const settled = wasApplying && !applying;
+    if (modalOpenPresentApply || anyModalOpenInDom()) {
+      if (settled) applyModalSuppressedRef.current = true;
+      return;
+    }
+    const due = settled || applyModalSuppressedRef.current;
+    applyModalSuppressedRef.current = false;
+    if (!due || !applyHadFocusRef.current) return;
     applyHadFocusRef.current = false;
+    const ctx = applyContextRef.current;
+    if (ctx && (ctx.key !== selectionKey || ctx.monitorId !== monitor.id)) { applyAwayRef.current = false; return; }
     if (document.activeElement !== document.body) return;
+    if (applyAwayRef.current) { applyAwayRef.current = false; return; }
     const btn = applyBtnRef.current;
     const favBtn = favoriteBtnRef.current;
     // Skip a disabled favorite button (a favorite write in flight at apply
@@ -77,7 +103,7 @@ export const DetailsDrawer: React.FC<{
       ?? closeRef.current
       ?? document.querySelector<HTMLElement>('.view-content h2[tabindex="-1"]');
     target?.focus();
-  }, [applying, closeRef]);
+  }, [applying, closeRef, modalOpenPresentApply, selectionKey, monitor.id]);
   // Favorite toggle: guarded by the shared pending registry (a card star
   // write in flight disables this toggle and vice versa).
   const favPending = useWallpaperFavoritePending(selected?.wallpaperId ?? '');
@@ -100,26 +126,43 @@ export const DetailsDrawer: React.FC<{
     const onFocusIn = (event: FocusEvent) => {
       const target = event.target;
       if (!(target instanceof Node) || !drawerRef.current) return;
-      if (drawerRef.current.contains(target)) { favAwayRef.current = false; return; }
-      if (!inModal(target)) { favHadFocusRef.current = false; favAwayRef.current = false; }
+      if (drawerRef.current.contains(target)) { favAwayRef.current = false; applyAwayRef.current = false; removeAwayRef.current = false; return; }
+      if (!inModal(target)) {
+        favHadFocusRef.current = false; favAwayRef.current = false;
+        applyHadFocusRef.current = false; applyAwayRef.current = false;
+        removeHadFocusRef.current = false; removeAwayRef.current = false;
+      }
     };
     const onPointerDown = (event: Event) => {
       const target = event.target;
       const outside = !!(target instanceof Node && drawerRef.current && !drawerRef.current.contains(target));
-      if (outside) { if (!inModal(target)) favAwayRef.current = true; } else favAwayRef.current = false;
+      if (outside) {
+        if (!inModal(target)) {
+          favAwayRef.current = true;
+          if (applyingRenderRef.current) applyAwayRef.current = true;
+          if (removingRenderRef.current) removeAwayRef.current = true;
+        }
+      } else {
+        favAwayRef.current = false; applyAwayRef.current = false; removeAwayRef.current = false;
+      }
     };
     const onWheel = (event: Event) => {
       const target = event.target;
-      if (target instanceof Node && drawerRef.current && !drawerRef.current.contains(target) && !inModal(target)) favAwayRef.current = true;
+      if (target instanceof Node && drawerRef.current && !drawerRef.current.contains(target) && !inModal(target)) {
+        favAwayRef.current = true;
+        if (applyingRenderRef.current) applyAwayRef.current = true;
+        if (removingRenderRef.current) removeAwayRef.current = true;
+      }
     };
     const onKeyDown = (event: Event) => {
       const key = (event as KeyboardEvent).key;
       if (key !== 'PageDown' && key !== 'PageUp' && key !== 'Home' && key !== 'End' && key !== ' ' && key !== 'Spacebar'
         && key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== 'ArrowUp' && key !== 'ArrowDown') return;
-      if (!favPendingRenderRef.current) return;
       if (document.activeElement !== document.body && event.target !== document.body) return;
       if (inModal(event.target as Node)) return;
-      favAwayRef.current = true;
+      if (favPendingRenderRef.current) favAwayRef.current = true;
+      if (applyingRenderRef.current) applyAwayRef.current = true;
+      if (removingRenderRef.current) removeAwayRef.current = true;
     };
     document.addEventListener('focusin', onFocusIn);
     document.addEventListener('pointerdown', onPointerDown, true);
@@ -141,7 +184,9 @@ export const DetailsDrawer: React.FC<{
     const settled = sameId && prev.pending && !favPending;
     prevFavPendingRef.current = { id: currentId, pending: favPending };
     if (cycleStart) favAwayRef.current = false;
-    if (!sameId) favModalSuppressedRef.current = false;
+    // Selection reset: the previous wallpaper's had-focus/away records must
+    // not pair with the new wallpaper's settle.
+    if (!sameId) { favModalSuppressedRef.current = false; favHadFocusRef.current = false; favAwayRef.current = false; }
     if (modalOpenPresent || anyModalOpenInDom()) {
       if (settled) favModalSuppressedRef.current = true;
       return;
@@ -171,7 +216,10 @@ export const DetailsDrawer: React.FC<{
     if (!wasRemoving || removing) return;
     const outcome = removeOutcomeRef.current;
     removeOutcomeRef.current = null;
-    if (document.activeElement !== document.body) { removeHadFocusRef.current = false; return; }
+    if (document.activeElement !== document.body) { removeHadFocusRef.current = false; removeAwayRef.current = false; return; }
+    // Away-aware: a click/scroll away during the remove flight cancels the
+    // refocus (success included — App's drawer-close restore owns that path).
+    if (removeAwayRef.current) { removeAwayRef.current = false; removeHadFocusRef.current = false; return; }
     if (outcome === 'success') {
       removeHadFocusRef.current = false;
       (closeRef.current ?? document.querySelector<HTMLElement>('.view-content h2[tabindex="-1"]'))?.focus();
@@ -179,8 +227,14 @@ export const DetailsDrawer: React.FC<{
     }
     if (!removeHadFocusRef.current) return;
     removeHadFocusRef.current = false;
-    removeBtnRef.current?.focus();
-  }, [removing, closeRef]);
+    // Keyed settle: selection changed mid-flight — drop instead of focusing
+    // the new wallpaper's Remove button.
+    const ctx = removeContextRef.current;
+    if (ctx && ctx.wallpaperId !== (selected?.wallpaperId ?? '')) return;
+    const btn = removeBtnRef.current;
+    if (btn && !btn.disabled) btn.focus();
+    else (closeRef.current ?? document.querySelector<HTMLElement>('.view-content h2[tabindex="-1"]'))?.focus();
+  }, [removing, closeRef, selected?.wallpaperId]);
 
   if (!photoSource && !selected && !playlist) return null;
   const title = photoSource ? 'Ian Truong Photography' : playlist ? playlist.name : selected!.title;
@@ -192,6 +246,7 @@ export const DetailsDrawer: React.FC<{
 
   const apply = async () => {
     if (!monitor.id || current || applying) return;
+    applyContextRef.current = { key: selectionKey, monitorId: monitor.id };
     setApplying(true);
     try {
       if (selected?.type === 'application' && !await ensureApplicationTrusted(selected)) {
@@ -205,6 +260,8 @@ export const DetailsDrawer: React.FC<{
   };
   const remove = async () => {
     if (!selected || removingRef.current || favPendingRenderRef.current) return;
+    removeContextRef.current = { wallpaperId: selected.wallpaperId };
+    removeAwayRef.current = false;
     removingRef.current = true;
     setRemoving(true);
     removeOutcomeRef.current = 'cancel';
@@ -244,7 +301,7 @@ export const DetailsDrawer: React.FC<{
             <span className="inspector-current"><Check size={14} /> Current on this display</span>
           ) : (
             <button type="button" ref={applyBtnRef} className="button button-primary" disabled={!monitor.id || applying}
-              onFocus={() => { applyHadFocusRef.current = true; }}
+              onFocus={() => { applyHadFocusRef.current = true; favHadFocusRef.current = false; }}
               onBlur={(event) => {
                 if (applyingRenderRef.current) return;
                 if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) applyHadFocusRef.current = false;
@@ -254,8 +311,8 @@ export const DetailsDrawer: React.FC<{
             </button>
           )}
           {selected && (
-            <button type="button" ref={favoriteBtnRef} className="button" aria-pressed={!!selected.isFavorite} disabled={favPending} aria-busy={favPending || undefined}
-              onFocus={() => { favHadFocusRef.current = true; favAwayRef.current = false; }}
+            <button type="button" ref={favoriteBtnRef} className="button" aria-pressed={!!selected.isFavorite} disabled={favPending || removing} aria-busy={favPending || undefined}
+              onFocus={() => { favHadFocusRef.current = true; favAwayRef.current = false; applyHadFocusRef.current = false; }}
               onBlur={(event) => {
                 if (favPendingRenderRef.current) return;
                 if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) favHadFocusRef.current = false;
@@ -291,7 +348,7 @@ export const DetailsDrawer: React.FC<{
             onPropertyChange={(k, v) => setLocalWallpaperProperty(selected.wallpaperId, k, v)}
             onAdjustmentChange={(next) => setLocalWallpaperAdjustments(selected.wallpaperId, next)} />
           <div className="inspector-danger">
-            <button type="button" ref={removeBtnRef} className="button button-danger-quiet" disabled={removing} aria-busy={removing}
+            <button type="button" ref={removeBtnRef} className="button button-danger-quiet" disabled={removing || favPending} aria-busy={removing}
               onFocus={() => { removeHadFocusRef.current = true; }}
               onBlur={(event) => {
                 if (removingRenderRef.current) return;

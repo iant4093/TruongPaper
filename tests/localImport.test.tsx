@@ -194,6 +194,14 @@ it('disables every instance while an import is pending, then re-enables them', a
   await vi.waitFor(() => expect(triggers().every((b) => b.disabled)).toBe(true));
   expect(triggers()[0].textContent).toContain('Importing…');
   expect(triggers()[1].textContent).toContain('Importing…');
+  // Simulate the real-browser focus drop: disabling the FOCUSED trigger
+  // drops focus to <body> in a browser, but jsdom keeps activeElement on
+  // the disabled button — blur it ourselves before the import settles so
+  // the restore below is proven against an actually-lost focus, not a
+  // button jsdom never dropped.
+  document.body.tabIndex = -1; // a focusable <body> for jsdom's focus()
+  await act(async () => { document.body.focus(); });
+  expect(document.activeElement).toBe(document.body);
   await act(async () => { releaseImport(item); });
   await vi.waitFor(() => expect(triggers().every((b) => !b.disabled)).toBe(true));
   expect(useAppStore.getState().selectedWallpaperId).toBe('local:clip-1234abcd');
@@ -201,6 +209,7 @@ it('disables every instance while an import is pending, then re-enables them', a
   // import settles, instead of being stranded on <body> after the
   // disabled-while-busy render dropped it.
   await vi.waitFor(() => expect(document.activeElement).toBe(triggers()[0]));
+  document.body.removeAttribute('tabindex');
 });
 
 it('reports failures through onError when the caller provides one', async () => {

@@ -184,7 +184,10 @@ pub fn region_defaults_to_12_hour(region: &str) -> bool {
 /// extension, and must never match.
 fn unicode_extension_value(locale: &str, key: &str) -> Option<String> {
     let base = locale.split('@').next().unwrap_or_default();
-    let subtags: Vec<&str> = base.split('-').collect();
+    // Split on both separators: locales reach this function in mixed
+    // forms (`en_US-u-hc-h23`, `en-US_u_hc_h23`) where `-`-only splitting
+    // leaves the `u` singleton glued to a neighbouring subtag.
+    let subtags: Vec<&str> = base.split(['-', '_']).collect();
     let mut u_at = None;
     for (idx, s) in subtags.iter().enumerate() {
         if s.len() == 1 && s.eq_ignore_ascii_case("x") {
@@ -496,6 +499,203 @@ fn likely_region(language: &str, script: Option<&str>) -> Option<&'static str> {
         ),
         "sg" => Some("CF"),
         "vo" => Some("001"),
+        // Aramaic/Bantawa/Limbu (CLDR 49: `arc-Armi-IR`, `bap-Deva-NP`,
+        // `lif-Deva-NP`), with their 12-hour script variants guarded:
+        // `arc-Hatr-IQ`/`arc-Nbat-JO`/`arc-Palm-SY`, `bap-Krai-IN`,
+        // `lif-Limb-IN`.
+        "arc" => Some(
+            if matches!(script, Some(s) if s.eq_ignore_ascii_case("Hatr")) {
+                "IQ"
+            } else if matches!(script, Some(s) if s.eq_ignore_ascii_case("Nbat")) {
+                "JO"
+            } else if matches!(script, Some(s) if s.eq_ignore_ascii_case("Palm")) {
+                "SY"
+            } else {
+                "IR"
+            },
+        ),
+        "bap" => Some(
+            if matches!(script, Some(s) if s.eq_ignore_ascii_case("Krai")) {
+                "IN"
+            } else {
+                "NP"
+            },
+        ),
+        "lif" => Some(
+            if matches!(script, Some(s) if s.eq_ignore_ascii_case("Limb")) {
+                "IN"
+            } else {
+                "NP"
+            },
+        ),
+        // Script-crossing languages (CLDR 49): bare `hnj` is `hnj-Hmnp-US`
+        // (`h`); `hnj-Hmng-LA` is 24-hour. Bare `man` is `man-Latn-GM`
+        // (`h`); `man-Nkoo-GN` is 24-hour. Bare `mey` is `mey-Arab-DZ`
+        // (`h`); `mey-Latn-SN` is 24-hour. Bare `pnt` is `pnt-Grek-GR`
+        // (`h`); `pnt-Cyrl-RU` / `pnt-Latn-TR` by script are 24-hour.
+        // Bare `unr` is `unr-Beng-IN` (`h`); `unr-Deva-NP` is 24-hour.
+        "hnj" => Some(
+            if matches!(script, Some(s) if s.eq_ignore_ascii_case("Hmng")) {
+                "LA"
+            } else {
+                "US"
+            },
+        ),
+        "man" => Some(
+            if matches!(script, Some(s) if s.eq_ignore_ascii_case("Nkoo")) {
+                "GN"
+            } else {
+                "GM"
+            },
+        ),
+        "mey" => Some(
+            if matches!(script, Some(s) if s.eq_ignore_ascii_case("Latn")) {
+                "SN"
+            } else {
+                "DZ"
+            },
+        ),
+        "pnt" => Some(
+            if matches!(script, Some(s) if s.eq_ignore_ascii_case("Cyrl")) {
+                "RU"
+            } else if matches!(script, Some(s) if s.eq_ignore_ascii_case("Latn")) {
+                "TR"
+            } else {
+                "GR"
+            },
+        ),
+        "unr" => Some(
+            if matches!(script, Some(s) if s.eq_ignore_ascii_case("Deva")) {
+                "NP"
+            } else {
+                "IN"
+            },
+        ),
+        // CLDR 49 main-data languages: every language with `common/main`
+        // locale data whose language-only likelySubtags entry maximizes
+        // to a region that is not a bare 12-hour (`h`) region above, and
+        // that was not already listed — 110 languages (e.g. `gsw-Latn-CH`,
+        // `dsb`/`hsb-Latn-DE`, `nso-Latn-ZA`, `pap-Latn-CW`,
+        // `ary-Arab-MA`, `mfe-Latn-MU`, `tok-Latn-001`), grouped by
+        // their maximized region. Languages maximizing to a 12-hour
+        // region are intentionally absent: the caller falls back to
+        // `US`, which is also 12-hour, so the answer is unchanged.
+        "blo" => Some("BJ"),
+        "hrx" | "kgp" | "yrl" => Some("BR"),
+        "gsw" | "wae" => Some("CH"),
+        "arn" => Some("CL"),
+        "agq" | "bas" | "bss" | "dua" | "ewo" | "jgo" | "ken" | "kkj" | "ksf" | "mgo" | "mua"
+        | "nmg" | "nnh" | "yav" => Some("CM"),
+        "kea" => Some("CV"),
+        "pap" => Some("CW"),
+        "dsb" | "frr" | "hsb" | "ksh" | "nds" => Some("DE"),
+        "smn" | "sms" => Some("FI"),
+        "nqo" | "sus" => Some("GN"),
+        "bew" => Some("ID"),
+        "bqi" | "lrc" | "mzn" | "sdh" => Some("IR"),
+        "lij" | "lld" | "lmo" | "mhn" | "pms" => Some("IT"),
+        "dav" | "ebu" | "guz" | "kam" | "kln" | "luo" | "luy" | "mas" | "mer" | "saq" => Some("KE"),
+        "sgs" => Some("LT"),
+        "ltg" => Some("LV"),
+        "ary" | "rif" | "shi" | "tzm" | "zgh" => Some("MA"),
+        "khq" | "ses" => Some("ML"),
+        "rhg" | "shn" => Some("MM"),
+        "mfe" => Some("MU"),
+        "mgh" | "seh" | "vmw" => Some("MZ"),
+        "dje" | "twq" => Some("NE"),
+        "ann" | "cch" | "kaj" | "kcg" | "pcm" => Some("NG"),
+        "suz" => Some("NP"),
+        "prg" | "szl" => Some("PL"),
+        "ady" | "bua" | "kbd" | "mdf" | "myv" | "sah" | "tyv" | "xdq" => Some("RU"),
+        "sma" | "smj" => Some("SE"),
+        "dyo" => Some("SN"),
+        "lzz" => Some("TR"),
+        "asa" | "bez" | "jmc" | "kde" | "ksb" | "lag" | "rof" | "rwk" | "sbp" | "vun" => Some("TZ"),
+        "cgg" | "nyn" | "teo" | "xog" => Some("UG"),
+        "kaa" => Some("UZ"),
+        "blt" => Some("VN"),
+        "nso" => Some("ZA"),
+        "bem" => Some("ZM"),
+        "isv" | "jbo" | "tok" => Some("001"),
+        // Undetermined language with a script: CLDR 49 `und_<Script>`
+        // likelySubtags entries, all of them, grouped by maximized
+        // region (`und-Hans-CN`, `und-Cyrl-RU`, `und-Hebr-IL`,
+        // `und-Thai-TH`, ...). Bare `und` (no script) keeps the
+        // caller's US fallback (`und` maximizes to `en-Latn-US`).
+        "und" => {
+            let script = script?;
+            let lower = script.to_ascii_lowercase();
+            let mut chars = lower.chars();
+            let canonical = match chars.next() {
+                Some(first) => first.to_ascii_uppercase().to_string() + chars.as_str(),
+                None => lower,
+            };
+            match canonical.as_str() {
+                "Elba" | "Todr" | "Vith" => Some("AL"),
+                "Armn" => Some("AM"),
+                "Aghb" => Some("AZ"),
+                "Beng" | "Cakm" | "Mroo" | "Sylo" => Some("BD"),
+                "Glag" => Some("BG"),
+                "Cans" => Some("CA"),
+                "Bamu" => Some("CM"),
+                "Hani" | "Hans" | "Jurc" | "Kits" | "Lisu" | "Mani" | "Marc" | "Mong" | "Ougr"
+                | "Phag" | "Phlp" | "Plrd" | "Seal" | "Tale" | "Talu" | "Tang" | "Tibt"
+                | "Yiii" => Some("CN"),
+                "Cpmn" | "Cprt" => Some("CY"),
+                "Arab" | "Copt" | "Egyp" => Some("EG"),
+                "Ethi" => Some("ET"),
+                "Brai" | "Dupl" => Some("FR"),
+                "Shaw" => Some("GB"),
+                "Geor" | "Yezi" => Some("GE"),
+                "Adlm" | "Nkoo" => Some("GN"),
+                "Grek" | "Lina" | "Linb" => Some("GR"),
+                "Hung" => Some("HU"),
+                "Bali" | "Batk" | "Bugi" | "Java" | "Kawi" | "Maka" | "Rjng" | "Sund" => Some("ID"),
+                "Ogam" => Some("IE"),
+                "Hebr" | "Samr" => Some("IL"),
+                "Ahom" | "Bhks" | "Brah" | "Deva" | "Dogr" | "Gong" | "Gonm" | "Gran" | "Gujr"
+                | "Guru" | "Khoj" | "Knda" | "Krai" | "Kthi" | "Lepc" | "Limb" | "Mahj"
+                | "Mlym" | "Modi" | "Mtei" | "Nagm" | "Nand" | "Olck" | "Onao" | "Orya"
+                | "Saur" | "Shrd" | "Sidd" | "Sind" | "Sora" | "Takr" | "Taml" | "Telu"
+                | "Tirh" | "Tnsa" | "Tols" | "Toto" | "Tutg" | "Wara" | "Wcho" => Some("IN"),
+                "Hatr" | "Pcun" | "Syrc" | "Xsux" => Some("IQ"),
+                "Armi" | "Avst" | "Elym" | "Mand" | "Phli" | "Prti" | "Xpeo" => Some("IR"),
+                "Ital" => Some("IT"),
+                "Nbat" => Some("JO"),
+                "Hira" | "Jpan" | "Kana" => Some("JP"),
+                "Khmr" => Some("KH"),
+                "Hang" | "Jamo" | "Kore" => Some("KR"),
+                "Hmng" | "Laoo" => Some("LA"),
+                "Phnx" => Some("LB"),
+                "Sinh" => Some("LK"),
+                "Bass" | "Vaii" => Some("LR"),
+                "Tfng" => Some("MA"),
+                "Kali" | "Mymr" | "Pauc" | "Rohg" => Some("MM"),
+                "Orkh" | "Soyo" | "Zanb" => Some("MN"),
+                "Diak" | "Thaa" => Some("MV"),
+                "Medf" => Some("NG"),
+                "Gukh" | "Newa" | "Sunu" => Some("NP"),
+                "Buhd" | "Hano" | "Tagb" | "Tglg" => Some("PH"),
+                "Khar" | "Mult" => Some("PK"),
+                "Cyrl" | "Perm" => Some("RU"),
+                "Narb" => Some("SA"),
+                "Berf" | "Merc" | "Mero" => Some("SD"),
+                "Runr" => Some("SE"),
+                "Mend" => Some("SL"),
+                "Gara" => Some("SN"),
+                "Osma" => Some("SO"),
+                "Palm" | "Ugar" => Some("SY"),
+                "Lana" | "Thai" => Some("TH"),
+                "Cari" | "Hluw" | "Lyci" | "Lydi" | "Sidt" => Some("TR"),
+                "Bopo" | "Hanb" | "Hant" => Some("TW"),
+                "Goth" => Some("UA"),
+                "Cher" | "Hmnp" | "Osge" | "Sgnw" => Some("US"),
+                "Chrs" | "Sogd" | "Sogo" => Some("UZ"),
+                "Cham" | "Tavt" | "Tayo" => Some("VN"),
+                "Sarb" => Some("YE"),
+                _ => None,
+            }
+        }
         _ => None,
     }
 }
@@ -525,37 +725,83 @@ pub fn locale_defaults_to_12_hour(locale: &str) -> bool {
         }
     }
     let base = locale.split('@').next().unwrap_or_default();
+    // POSIX charset suffix (`en_US.UTF-8`, `de_DE.ISO8859-1@euro`): the
+    // `.UTF-8`-style segment is glued to the last language/script/region
+    // subtag (`US.UTF-8`, `Hans.UTF-8`), which would defeat the exact
+    // length checks below and drop the region (`es_MX.UTF-8` would fall
+    // back to `es_ES`) or the script (`zh_Hant.UTF-8` to bare `zh`).
+    // Strip it before splitting; `@`-variant keywords are parsed from the
+    // full locale separately and are unaffected.
+    let base = base.split('.').next().unwrap_or_default();
     let subtags: Vec<&str> = base.split(['_', '-']).collect();
-    let language = subtags
+    let first_lower = subtags
         .first()
         .copied()
         .unwrap_or_default()
         .to_ascii_lowercase();
+    let second_lower = subtags.get(1).map(|s| s.to_ascii_lowercase());
+    // Grandfathered tags whose language spans two subtags (`i-hak` /
+    // `i_hak` -> `hak`, `i-lux` -> `lb`, `art-lojban` -> `jbo`): the
+    // second subtag is language, not a script/region candidate, and the
+    // leading `i`/`art` must not be taken as the extension singleton
+    // that ends the pre-extension region/script scan below.
+    let grandfathered_language = match (first_lower.as_str(), second_lower.as_deref()) {
+        ("i", Some("hak")) => Some("hak"),
+        ("i", Some("lux")) => Some("lb"),
+        ("art", Some("lojban")) => Some("jbo"),
+        _ => None,
+    };
+    let language_start = if grandfathered_language.is_some() {
+        2
+    } else {
+        1
+    };
     // Legacy ISO language codes canonicalize before any lookup (`in` is
     // Indonesian `id`, not a region; `iw`/`ji`/`jw`/`mo` likewise, as are
-    // the Serbo-Croatian aliases `scc`->`sr`, `scr`->`hr` and
-    // `sh`->`sr_Latn` — the last keeps language `sr` with an implied
-    // `Latn` script, applied below when no script subtag is present).
-    let sh_implies_latn = language == "sh";
-    let language = match language.as_str() {
-        "in" => "id".to_string(),
-        "iw" => "he".to_string(),
-        "ji" => "yi".to_string(),
-        "jw" => "jv".to_string(),
-        "mo" => "ro".to_string(),
-        "scc" => "sr".to_string(),
-        "scr" => "hr".to_string(),
-        "sh" => "sr".to_string(),
-        _ => language,
+    // the Serbo-Croatian aliases `scc`->`sr`, `scr`->`hr`, `sh`->`sr_Latn`
+    // and `hbs`->`sr_Latn` — the `Latn` ones keep language `sr` with an
+    // implied `Latn` script, applied below when no script subtag is
+    // present — plus `cnr`->`sr_ME`, whose implied `ME` region is applied
+    // below when no explicit region is present). ISO 639-2/3 aliases and
+    // the Mandarin/variety code canonicalize too (`cmn`->`zh`, `fra`->`fr`,
+    // `deu`->`de`, `spa`->`es`, `arm`->`hy`).
+    let latn_implying_alias = first_lower == "sh" || first_lower == "hbs";
+    let cnr_implies_me = first_lower == "cnr";
+    let language = if let Some(grandfathered) = grandfathered_language {
+        grandfathered.to_string()
+    } else {
+        match first_lower.as_str() {
+            "in" => "id".to_string(),
+            "iw" => "he".to_string(),
+            "ji" => "yi".to_string(),
+            "jw" => "jv".to_string(),
+            "mo" => "ro".to_string(),
+            "scc" => "sr".to_string(),
+            "scr" => "hr".to_string(),
+            "sh" | "hbs" | "cnr" => "sr".to_string(),
+            "cmn" => "zh".to_string(),
+            "fra" => "fr".to_string(),
+            "deu" => "de".to_string(),
+            "spa" => "es".to_string(),
+            "arm" => "hy".to_string(),
+            _ => first_lower,
+        }
     };
     // Only pre-extension subtags name script/region: after the first
     // singleton (e.g. `-u-` in `en-US-u-hc-h23`) tokens are extension
     // keys/values, so `hc`/`rg` must not be misread as a region subtag.
+    // The scan starts after the language subtag(s): a grandfathered
+    // leading `i` is one of the language subtags, not that singleton.
     let extension_at = subtags
         .iter()
-        .position(|s| s.len() == 1)
+        .enumerate()
+        .skip(language_start)
+        .find(|(_, s)| s.len() == 1)
+        .map(|(idx, _)| idx)
         .unwrap_or(subtags.len());
-    let rest = subtags.get(1..extension_at.max(1)).unwrap_or_default();
+    let rest = subtags
+        .get(language_start..extension_at.max(language_start))
+        .unwrap_or_default();
     let region_from_subtag = rest.iter().copied().find(|sub| {
         (sub.len() == 2 && sub.bytes().all(|b| b.is_ascii_alphabetic()))
             || (sub.len() == 3 && sub.bytes().all(|b| b.is_ascii_digit()))
@@ -564,9 +810,14 @@ pub fn locale_defaults_to_12_hour(locale: &str) -> bool {
         .iter()
         .copied()
         .find(|sub| sub.len() == 4 && sub.bytes().all(|b| b.is_ascii_alphabetic()))
-        .or(if sh_implies_latn { Some("Latn") } else { None });
+        .or(if latn_implying_alias {
+            Some("Latn")
+        } else {
+            None
+        });
     let region = region_override(locale)
         .or_else(|| region_from_subtag.map(|r| r.to_ascii_uppercase()))
+        .or_else(|| cnr_implies_me.then_some("ME".to_string()))
         .or_else(|| likely_region(&language, script_from_subtag).map(str::to_string))
         // US fallback only for `en` (mapped above) and unknown languages.
         .unwrap_or_else(|| "US".to_string());
@@ -741,6 +992,21 @@ mod tests {
         // Script subtags are skipped when looking for the region.
         assert!(locale_defaults_to_12_hour("zh_Hans_US"));
         assert!(!locale_defaults_to_12_hour("de_DE"));
+        // Mixed separators in the Unicode extension (`_` and `-` alike).
+        assert_eq!(
+            unicode_extension_value("en_US_u_hc_h23", "hc").as_deref(),
+            Some("h23")
+        );
+        assert!(!locale_defaults_to_12_hour("en_US_u_hc_h23"));
+        assert!(locale_defaults_to_12_hour("en-US_u-hc_h12"));
+        assert!(!locale_defaults_to_12_hour("en_US-u_rg_gbzzzz"));
+        // POSIX charset suffixes must not swallow the region/script.
+        assert!(!locale_defaults_to_12_hour("en_GB.UTF-8"));
+        assert!(locale_defaults_to_12_hour("es_MX.UTF-8"));
+        assert!(locale_defaults_to_12_hour("zh_Hant.UTF-8"));
+        assert!(!locale_defaults_to_12_hour("de_DE.ISO8859-1"));
+        assert!(!locale_defaults_to_12_hour("en_US.UTF-8@rg=GBZZ"));
+        assert!(locale_defaults_to_12_hour("fr_FR.UTF-8@hc=h12"));
     }
 
     #[test]
@@ -831,6 +1097,85 @@ mod tests {
         assert!(locale_defaults_to_12_hour("pi_Deva"));
         assert!(!locale_defaults_to_12_hour("pi_Latn"));
         assert!(!locale_defaults_to_12_hour("pi"));
+        // CLDR 49 main-data languages maximizing to a 24-hour region
+        // (110 languages, complete list): none may fall back to US.
+        for lang in [
+            "ady", "agq", "ann", "arn", "ary", "asa", "bas", "bem", "bew", "bez", "blo", "blt",
+            "bqi", "bss", "bua", "cch", "cgg", "dav", "dje", "dsb", "dua", "dyo", "ebu", "ewo",
+            "frr", "gsw", "guz", "hrx", "hsb", "isv", "jbo", "jgo", "jmc", "kaa", "kaj", "kam",
+            "kbd", "kcg", "kde", "kea", "ken", "kgp", "khq", "kkj", "kln", "ksb", "ksf", "ksh",
+            "lag", "lij", "lld", "lmo", "lrc", "ltg", "luo", "luy", "lzz", "mas", "mdf", "mer",
+            "mfe", "mgh", "mgo", "mhn", "mua", "myv", "mzn", "nds", "nmg", "nnh", "nqo", "nso",
+            "nyn", "pap", "pcm", "pms", "prg", "rhg", "rif", "rof", "rwk", "sah", "saq", "sbp",
+            "sdh", "seh", "ses", "sgs", "shi", "shn", "sma", "smj", "smn", "sms", "sus", "suz",
+            "szl", "teo", "tok", "twq", "tyv", "tzm", "vmw", "vun", "wae", "xdq", "xog", "yav",
+            "yrl", "zgh",
+        ] {
+            assert!(!locale_defaults_to_12_hour(lang), "{lang}");
+        }
+        // Aramaic/Bantawa/Limbu: default 24-hour regions, 12-hour scripts.
+        assert!(!locale_defaults_to_12_hour("arc"));
+        assert!(locale_defaults_to_12_hour("arc_Hatr"));
+        assert!(locale_defaults_to_12_hour("arc_Nbat"));
+        assert!(locale_defaults_to_12_hour("arc_Palm"));
+        assert!(!locale_defaults_to_12_hour("bap"));
+        assert!(locale_defaults_to_12_hour("bap_Krai"));
+        assert!(!locale_defaults_to_12_hour("lif"));
+        assert!(locale_defaults_to_12_hour("lif_Limb"));
+        // Script-crossing languages: the script-guarded variant decides.
+        assert!(!locale_defaults_to_12_hour("hnj_Hmng")); // LA
+        assert!(locale_defaults_to_12_hour("hnj")); // Hmnp/US
+        assert!(locale_defaults_to_12_hour("hnj_Hmnp"));
+        assert!(!locale_defaults_to_12_hour("man_Nkoo")); // GN
+        assert!(locale_defaults_to_12_hour("man")); // GM
+        assert!(locale_defaults_to_12_hour("man_Latn"));
+        assert!(!locale_defaults_to_12_hour("mey_Latn")); // SN
+        assert!(locale_defaults_to_12_hour("mey")); // DZ
+        assert!(locale_defaults_to_12_hour("mey_Arab"));
+        assert!(!locale_defaults_to_12_hour("pnt_Cyrl")); // RU
+        assert!(!locale_defaults_to_12_hour("pnt_Latn")); // TR
+        assert!(locale_defaults_to_12_hour("pnt")); // Grek/GR
+        assert!(locale_defaults_to_12_hour("pnt_Grek"));
+        assert!(!locale_defaults_to_12_hour("unr_Deva")); // NP
+        assert!(locale_defaults_to_12_hour("unr")); // Beng/IN
+                                                    // Undetermined language + script: CLDR `und_<Script>` entries.
+        assert!(!locale_defaults_to_12_hour("und_Hans")); // CN
+        assert!(!locale_defaults_to_12_hour("und_Cyrl")); // RU
+        assert!(!locale_defaults_to_12_hour("und_Hebr")); // IL
+        assert!(!locale_defaults_to_12_hour("und_Thai")); // TH
+        assert!(!locale_defaults_to_12_hour("und_Tfng")); // MA
+        assert!(!locale_defaults_to_12_hour("und_Adlm")); // GN
+        assert!(!locale_defaults_to_12_hour("und_Hmng")); // LA
+        assert!(locale_defaults_to_12_hour("und_Deva")); // IN
+        assert!(locale_defaults_to_12_hour("und_Hant")); // TW
+        assert!(locale_defaults_to_12_hour("und_Arab")); // EG
+        assert!(locale_defaults_to_12_hour("und_Latn")); // no entry: US fallback
+        assert!(locale_defaults_to_12_hour("und"));
+        // Language aliases canonicalize before the likely-region lookup
+        // (hbs->sr_Latn, cnr->sr_ME, cmn->zh, fra->fr, deu->de, spa->es,
+        // arm->hy, i_hak/i-hak->hak, i_lux/i-lux->lb,
+        // art_lojban/art-lojban->jbo): all 24-hour, not the US fallback.
+        for lang in [
+            "hbs",
+            "cnr",
+            "cmn",
+            "fra",
+            "deu",
+            "spa",
+            "arm",
+            "i_hak",
+            "i-hak",
+            "i_lux",
+            "i-lux",
+            "art_lojban",
+            "art-lojban",
+        ] {
+            assert!(!locale_defaults_to_12_hour(lang), "{lang}");
+        }
+        assert!(locale_defaults_to_12_hour("cmn_Hant")); // zh_Hant -> TW
+        assert!(locale_defaults_to_12_hour("i_hak_Hant")); // hak_Hant -> TW
+        assert!(locale_defaults_to_12_hour("i-hak-Hant"));
+        assert!(locale_defaults_to_12_hour("cnr_US")); // explicit region wins
         assert!(locale_defaults_to_12_hour("en")); // en -> US fallback
         assert!(locale_defaults_to_12_hour("xx")); // unknown -> US fallback
         assert!(locale_defaults_to_12_hour("")); // empty -> US fallback

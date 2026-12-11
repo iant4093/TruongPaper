@@ -83,6 +83,11 @@ export const TrayApp: React.FC = () => {
     void initAppListeners({ light: true })
       .then((fn) => {
         initFailedRef.current = false;
+        // A successful (re)init clears the init-failure error it supersedes,
+        // seq-guarded so a newer action's error is never erased. The focus
+        // handler's refresh seq is captured before this effect runs, so a
+        // focus-triggered retry's own seq is the latest capture here.
+        if (!cancelled && seq === refreshSeqRef.current) setActionError(null);
         if (cancelled) fn();
         else cleanup = fn;
       })
@@ -101,38 +106,55 @@ export const TrayApp: React.FC = () => {
   // The popover keeps its own store, so reload edits made in Studio each time it opens.
   useEffect(() => {
     let unlisten: (() => void) | undefined;
+    let windowFocusFallback: (() => void) | null = null;
     let cancelled = false;
+    const onFocused = () => {
+      // A failed listener init retries on focus (once per failure).
+      if (initFailedRef.current) {
+        initFailedRef.current = false;
+        setInitAttempt((n) => n + 1);
+      }
+      // Only what changes while the popover is closed; library and settings arrive by event.
+      // Seq-guarded: a stale refresh must not clear a newer action's error
+      // (or overwrite it with its own) when it finally settles.
+      const seq = ++refreshSeqRef.current;
+      refreshLive()
+        .then(() => { if (seq === refreshSeqRef.current) setActionError(null); })
+        .catch((error) => { if (seq === refreshSeqRef.current) setActionError(String(error)); });
+      // Never move focus behind a pending trust prompt: it owns focus while open.
+      // The store slot alone isn't enough — the wrapper-held prompt stays mounted
+      // (with its backdrop) while a confirm is in flight after the slot cleared.
+      const promptOpen = !!useAppStore.getState().pendingUntrustedApplication
+        || !!document.querySelector('.tray-shell .modal-backdrop');
+      if (!promptOpen) nextRef.current?.focus();
+    };
     void getCurrentWebviewWindow()
-      .onFocusChanged(({ payload: focused }) => {
-        if (focused) {
-          // A failed listener init retries on focus (once per failure).
-          if (initFailedRef.current) {
-            initFailedRef.current = false;
-            setInitAttempt((n) => n + 1);
-          }
-          // Only what changes while the popover is closed; library and settings arrive by event.
-          // Seq-guarded: a stale refresh must not clear a newer action's error
-          // (or overwrite it with its own) when it finally settles.
-          const seq = ++refreshSeqRef.current;
-          refreshLive()
-            .then(() => { if (seq === refreshSeqRef.current) setActionError(null); })
-            .catch((error) => { if (seq === refreshSeqRef.current) setActionError(String(error)); });
-          // Never move focus behind a pending trust prompt: it owns focus while open.
-          // The store slot alone isn't enough — the wrapper-held prompt stays mounted
-          // (with its backdrop) while a confirm is in flight after the slot cleared.
-          const promptOpen = !!useAppStore.getState().pendingUntrustedApplication
-            || !!document.querySelector('.tray-shell .modal-backdrop');
-          if (!promptOpen) nextRef.current?.focus();
+      .onFocusChanged(({ payload: focused }) => { if (focused) onFocused(); })
+      .then((fn) => {
+        if (cancelled) { fn(); return; }
+        unlisten = fn;
+        // Already focused when registration lands: no false→true transition
+        // will ever fire for this focus, so a failed init would otherwise
+        // never retry while the popover sits open and focused.
+        let focusedNow = false;
+        try { focusedNow = document.hasFocus(); } catch { focusedNow = !document.hidden; }
+        if (focusedNow && initFailedRef.current) {
+          initFailedRef.current = false;
+          setInitAttempt((n) => n + 1);
         }
       })
-      .then((fn) => {
-        if (cancelled) fn();
-        else unlisten = fn;
-      })
-      .catch(() => {});
+      .catch(() => {
+        // Registration failure must not silently disable focus handling
+        // forever: fall back to the DOM window focus event with the same
+        // retry + refresh + focus behavior.
+        if (cancelled) return;
+        windowFocusFallback = onFocused;
+        window.addEventListener('focus', windowFocusFallback);
+      });
     return () => {
       cancelled = true;
       unlisten?.();
+      if (windowFocusFallback) window.removeEventListener('focus', windowFocusFallback);
     };
   }, [refreshLive]);
 
@@ -417,8 +439,8 @@ export const TrayApp: React.FC = () => {
                 type="button"
                 className="button"
                 style={{ flex: 1 }}
-                disabled={favoritePendingId === currentPhoto.id}
-                aria-busy={favoritePendingId === currentPhoto.id}
+                disabled={favoritePendingId !== null}
+                aria-busy={favoritePendingId !== null}
                 onClick={() => {
                   if (favoritePendingId !== null) return;
                   const photoId = currentPhoto.id;

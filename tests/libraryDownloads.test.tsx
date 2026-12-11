@@ -88,7 +88,7 @@ describe('Library downloads', () => {
     const card = (await screen.findByText('Aurora Peaks')).closest('article')!;
     expect(card.className).toContain('is-failed');
     expect(within(card).getByText('No space left')).toBeTruthy();
-    await act(async () => { fireEvent.click(within(card).getByRole('button', { name: 'Retry' })); });
+    await act(async () => { fireEvent.click(within(card).getByRole('button', { name: /^Retry download:/ })); });
     expect(attempts).toEqual(['123']);
     // The retry restarts the download in the mock backend, whose progress steps
     // arrive on timers; re-seed the failure so Dismiss is what removes it below.
@@ -103,10 +103,27 @@ describe('Library downloads', () => {
     const allFilter = screen.getByRole('button', { name: 'All' });
     allFilter.focus();
     expect(document.activeElement).toBe(allFilter);
-    await act(async () => { fireEvent.click(within(failed).getByRole('button', { name: 'Dismiss' })); });
+    await act(async () => { fireEvent.click(within(failed).getByRole('button', { name: /^Dismiss download:/ })); });
     expect(screen.queryByText('Broken Peaks')).toBeNull();
     expect(useAppStore.getState().downloadsById['456']).toBeUndefined();
     expect(document.activeElement).toBe(allFilter);
+    expect(document.activeElement).not.toBe(screen.getByRole('textbox', { name: 'Search library' }));
+    // BODY-focus leg: focus on <body> itself (blur the All filter first)
+    // while Dismiss is clicked programmatically — recovery may only reclaim
+    // focus lost FROM the card, so even after flushed rAF frames it must
+    // NOT steal focus from <body> to Search.
+    await act(async () => {
+      useAppStore.setState({ downloadsById: { '456': { workshopId: '456', title: 'Broken Peaks', progressPercent: 30, state: 'error', error: 'No space left' } } });
+    });
+    const failedBody = (await screen.findByText('Broken Peaks')).closest('article')!;
+    allFilter.blur();
+    expect(document.activeElement).toBe(document.body);
+    await act(async () => { fireEvent.click(within(failedBody).getByRole('button', { name: /^Dismiss download:/ })); });
+    expect(screen.queryByText('Broken Peaks')).toBeNull();
+    expect(useAppStore.getState().downloadsById['456']).toBeUndefined();
+    await act(async () => { await new Promise<void>((resolve) => { requestAnimationFrame(() => resolve()); }); });
+    await act(async () => { await new Promise<void>((resolve) => { requestAnimationFrame(() => resolve()); }); });
+    expect(document.activeElement).toBe(document.body);
     expect(document.activeElement).not.toBe(screen.getByRole('textbox', { name: 'Search library' }));
     // Re-seed the same failure for the FOCUSED-dismiss leg below.
     await act(async () => {
@@ -117,7 +134,7 @@ describe('Library downloads', () => {
     // must be RECOVERED to the Search box (not dropped on <body>) — asserted
     // after the click below, with the pre-click focus pinned here so the
     // recovery cannot pass vacuously from focus never having been on Dismiss.
-    const dismissBtn = within(failedAgain).getByRole('button', { name: 'Dismiss' }) as HTMLButtonElement;
+    const dismissBtn = within(failedAgain).getByRole('button', { name: /^Dismiss download:/ }) as HTMLButtonElement;
     dismissBtn.focus();
     expect(document.activeElement).toBe(dismissBtn);
     await act(async () => { fireEvent.click(dismissBtn); });
@@ -143,7 +160,7 @@ describe('Library downloads', () => {
     await act(async () => {
       useAppStore.setState({ downloadsById: { '123': { workshopId: '123', title: 'Aurora Peaks', progressPercent: 30, state: 'error', error: 'Network died' } } });
     });
-    expect(within(downloading).getByRole('button', { name: 'Retry' })).toBeTruthy();
+    expect(within(downloading).getByRole('button', { name: /^Retry download:/ })).toBeTruthy();
     expect(document.activeElement).toBe(allFilter);
     // Focused flip: focus the card's Cancel button while downloading (pinned
     // precondition, so the assertion cannot pass vacuously from focus never
@@ -160,7 +177,7 @@ describe('Library downloads', () => {
     await act(async () => {
       useAppStore.setState({ downloadsById: { '123': { workshopId: '123', title: 'Aurora Peaks', progressPercent: 30, state: 'error', error: 'Network died' } } });
     });
-    expect(within(downloading).getByRole('button', { name: 'Retry' })).toBeTruthy();
+    expect(within(downloading).getByRole('button', { name: /^Retry download:/ })).toBeTruthy();
     expect(within(downloading).queryByRole('button', { name: 'Cancel download: Aurora Peaks' })).toBeNull();
     expect(document.activeElement).toBe(cancelBtn);
     expect(cancelBtn.textContent).toBe('Retry');
@@ -169,14 +186,14 @@ describe('Library downloads', () => {
     // Reverse flip with the SECOND button (Dismiss) focused: Dismiss
     // genuinely unmounts (downloading renders only Cancel), focus drops to
     // <body>, and the downloadsById transition effect recovers it to Search.
-    const dismissBtn = within(downloading).getByRole('button', { name: 'Dismiss' }) as HTMLButtonElement;
+    const dismissBtn = within(downloading).getByRole('button', { name: /^Dismiss download:/ }) as HTMLButtonElement;
     dismissBtn.focus();
     expect(document.activeElement).toBe(dismissBtn);
     await act(async () => {
       useAppStore.setState({ downloadsById: { '123': { workshopId: '123', title: 'Aurora Peaks', progressPercent: 30, state: 'downloading' } } });
     });
     expect(within(downloading).getByRole('button', { name: 'Cancel download: Aurora Peaks' })).toBeTruthy();
-    expect(within(downloading).queryByRole('button', { name: 'Dismiss' })).toBeNull();
+    expect(within(downloading).queryByRole('button', { name: /^Dismiss download:/ })).toBeNull();
     await vi.waitFor(() => expect(document.activeElement).toBe(searchBox));
   });
 
@@ -354,11 +371,11 @@ describe('Library downloads', () => {
       downloadsById: { '123': { workshopId: '123', title: 'Aurora Peaks', progressPercent: 30, state: 'error', error: 'No space left' } },
     });
     const card = (await screen.findByText('Aurora Peaks')).closest('article')!;
-    const retryBtn = within(card).getByRole('button', { name: 'Retry' }) as HTMLButtonElement;
+    const retryBtn = within(card).getByRole('button', { name: /^Retry download:/ }) as HTMLButtonElement;
     retryBtn.focus();
     expect(document.activeElement).toBe(retryBtn);
     await act(async () => { fireEvent.click(retryBtn); });
-    await vi.waitFor(() => expect(within(card).getByRole('button', { name: /Retrying/ })).toBeTruthy());
+    await vi.waitFor(() => expect(within(card).getByRole('button', { name: /^Retry download:/ }).textContent).toBe('Retrying…'));
     // Tab away mid-retry…
     const allFilter = screen.getByRole('button', { name: 'All' });
     allFilter.focus();
@@ -366,7 +383,7 @@ describe('Library downloads', () => {
     // …then the retry settles back to an enabled Retry: focus stays where
     // the user put it (recovery reclaims only focus lost to <body>).
     await act(async () => { releaseRetry(); });
-    await vi.waitFor(() => expect(within(card).getByRole('button', { name: 'Retry' })).toBeTruthy());
+    await vi.waitFor(() => expect(within(card).getByRole('button', { name: /^Retry download:/ })).toBeTruthy());
     await act(async () => { await new Promise<void>((resolve) => { requestAnimationFrame(() => resolve()); }); });
     expect(document.activeElement).toBe(allFilter);
   });
@@ -383,7 +400,7 @@ describe('Library downloads', () => {
       downloadsById: { '123': { workshopId: '123', title: 'Aurora Peaks', progressPercent: 30, state: 'error', error: 'No space left' } },
     });
     const card = (await screen.findByText('Aurora Peaks')).closest('article')!;
-    const retryBtn = within(card).getByRole('button', { name: 'Retry' }) as HTMLButtonElement;
+    const retryBtn = within(card).getByRole('button', { name: /^Retry download:/ }) as HTMLButtonElement;
     retryBtn.focus();
     expect(document.activeElement).toBe(retryBtn);
     await act(async () => { fireEvent.click(retryBtn); });
@@ -392,14 +409,14 @@ describe('Library downloads', () => {
     searchBox.focus();
     searchBox.blur();
     expect(document.activeElement).toBe(document.body);
-    await vi.waitFor(() => expect(within(card).getByRole('button', { name: /Retrying/ })).toBeTruthy());
+    await vi.waitFor(() => expect(within(card).getByRole('button', { name: /^Retry download:/ }).textContent).toBe('Retrying…'));
     await act(async () => { rejectRetry(new Error('network down before progress')); });
     // Retrying cleared on REJECT settle: an enabled Retry button is back.
     await vi.waitFor(() => {
-      const btn = within(card).getByRole('button', { name: 'Retry' }) as HTMLButtonElement;
+      const btn = within(card).getByRole('button', { name: /^Retry download:/ }) as HTMLButtonElement;
       expect(btn.disabled).toBe(false);
     });
-    expect(within(card).queryByRole('button', { name: /Retrying/ })).toBeNull();
+    expect(within(card).queryByText('Retrying…')).toBeNull();
     // Focus lost to <body> during the flight is recovered to Search — the
     // rejection path must run the same focus recovery as a resolve.
     await vi.waitFor(() => expect(document.activeElement).toBe(searchBox));
@@ -417,7 +434,7 @@ describe('Library downloads', () => {
     const card = (await screen.findByText('Aurora Peaks')).closest('article')!;
     // Establish focus on Retry first: the retrying state disables it (focus
     // drops to <body>), and the retry SETTLE must recover focus to Search.
-    const retryBtn = within(card).getByRole('button', { name: 'Retry' }) as HTMLButtonElement;
+    const retryBtn = within(card).getByRole('button', { name: /^Retry download:/ }) as HTMLButtonElement;
     retryBtn.focus();
     expect(document.activeElement).toBe(retryBtn);
     await act(async () => { fireEvent.click(retryBtn); });
@@ -432,11 +449,11 @@ describe('Library downloads', () => {
     // by focus never having been lost at all.
     expect(document.activeElement).toBe(document.body);
     // While the retry runs the button shows Retrying… and ignores more clicks.
-    await vi.waitFor(() => expect(within(card).getByRole('button', { name: /Retrying/ })).toBeTruthy());
-    fireEvent.click(within(card).getByRole('button', { name: /Retrying/ }));
+    await vi.waitFor(() => expect(within(card).getByRole('button', { name: /^Retry download:/ }).textContent).toBe('Retrying…'));
+    fireEvent.click(within(card).getByRole('button', { name: /^Retry download:/ }));
     expect(attempts).toEqual(['123']);
     await act(async () => { releaseRetry(); });
-    await vi.waitFor(() => expect(within(card).getByRole('button', { name: 'Retry' })).toBeTruthy());
+    await vi.waitFor(() => expect(within(card).getByRole('button', { name: /^Retry download:/ })).toBeTruthy());
     expect(attempts).toEqual(['123']);
     await vi.waitFor(() => expect(document.activeElement).toBe(screen.getByRole('textbox', { name: 'Search library' })));
   });
@@ -460,13 +477,15 @@ describe('DownloadCard', () => {
     const onDismiss = vi.fn();
     render(<DownloadCard workshopId="9" title="T" preview={null} percent={10} failed error="Boom" retrying
       onCancel={vi.fn()} onRetry={onRetry} onDismiss={onDismiss} />);
-    const button = screen.getByRole('button', { name: 'Retrying…' }) as HTMLButtonElement;
+    const button = screen.getByRole('button', { name: /^Retry download:/ }) as HTMLButtonElement;
     expect(button.disabled).toBe(true);
     expect(button.getAttribute('aria-busy')).toBe('true');
-    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+    // The accessible name stays "Retry download: T"; the Retrying… state
+    // is the button TEXT (and disabled/aria-busy), not a renamed button.
+    expect(button.textContent).toBe('Retrying…');
     // Dismiss is inert too while retrying: a mid-retry dismiss must not drop
     // the card out from under the running retry.
-    const dismiss = screen.getByRole('button', { name: 'Dismiss' }) as HTMLButtonElement;
+    const dismiss = screen.getByRole('button', { name: /^Dismiss download:/ }) as HTMLButtonElement;
     expect(dismiss.disabled).toBe(true);
     expect(dismiss.getAttribute('aria-busy')).toBe('true');
   });
@@ -476,10 +495,10 @@ describe('DownloadCard', () => {
     const onDismiss = vi.fn();
     render(<DownloadCard workshopId="9" title="T" preview={null} percent={10} failed error="Boom"
       onCancel={vi.fn()} onRetry={onRetry} onDismiss={onDismiss} />);
-    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    fireEvent.click(screen.getByRole('button', { name: /^Retry download:/ }));
     expect(onRetry).toHaveBeenCalledTimes(1);
     expect(onRetry).toHaveBeenCalledWith('9');
-    fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
+    fireEvent.click(screen.getByRole('button', { name: /^Dismiss download:/ }));
     expect(onDismiss).toHaveBeenCalledTimes(1);
     expect(onDismiss).toHaveBeenCalledWith('9');
     expect(screen.queryByRole('button', { name: 'Cancel download: T' })).toBeNull();

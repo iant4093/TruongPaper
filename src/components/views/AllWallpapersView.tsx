@@ -143,12 +143,36 @@ export const AllWallpapersView: React.FC<{
     return map;
   }, [playlists, wallpapers, photoPreview]);
   const installedTypes = useMemo(() => new Set(wallpapers.map((w) => w.type)), [wallpapers]);
-  const filters = useMemo(() => TYPE_FILTERS.filter(([type]) => installedTypes.has(type)), [installedTypes]);
+  // Segmented options include the STORED filter value even when no entry
+  // matches it right now (a type not installed yet, playlists not loaded):
+  // a missing option would leave NO button pressed while the stored
+  // selection says otherwise. The stored type joins in canonical order.
+  const filters = useMemo(() => TYPE_FILTERS.filter(([type]) => installedTypes.has(type) || type === selectedFilter), [installedTypes, selectedFilter]);
   const filter = selectedFilter === 'all' || selectedFilter === 'favorites' || (selectedFilter === 'playlists' && playlists.length > 0) || installedTypes.has(selectedFilter as WallpaperType) ? selectedFilter : 'all';
   // Mirror for async settles: a favorite write settling after a filter
   // switch must judge the CURRENT filter, not the click-time one.
   const filterRef = useRef(filter);
   filterRef.current = filter;
+  // Shared away tracking for the favorite settle below (mirrors the cards'
+  // own star away flags): a pointer/wheel/focus move outside any card
+  // during the write cancels the parent's search recovery.
+  const favoriteAwayRef = useRef(false);
+  useEffect(() => {
+    const insideCard = (target: EventTarget | null) =>
+      target instanceof Element && !!target.closest?.('.wallpaper-card');
+    const onAway = (event: Event) => { if (!insideCard(event.target)) favoriteAwayRef.current = true; };
+    const onFocusIn = (event: FocusEvent) => {
+      favoriteAwayRef.current = !insideCard(event.target);
+    };
+    document.addEventListener('pointerdown', onAway, true);
+    document.addEventListener('wheel', onAway, true);
+    document.addEventListener('focusin', onFocusIn, true);
+    return () => {
+      document.removeEventListener('pointerdown', onAway, true);
+      document.removeEventListener('wheel', onAway, true);
+      document.removeEventListener('focusin', onFocusIn, true);
+    };
+  }, []);
   const search = deferredQuery.trim().toLowerCase();
   const favoriteCount = useMemo(() => wallpapers.filter((w) => w.isFavorite).length, [wallpapers]);
 
@@ -190,6 +214,35 @@ export const AllWallpapersView: React.FC<{
   // capture below): the transition recovery may only reclaim focus lost
   // from a download card, never steal it back from wherever the user went.
   const downloadCardHadFocusRef = useRef(false);
+  // Recovery rights end on any move away from the download cards: a
+  // pointerdown/wheel on a non-focusable element outside fires no focusin,
+  // and a focusin outside the root never reaches the capture below — both
+  // would otherwise leave a stale had-focus that a later settle steals back.
+  // Pointer/wheel away during a cancel/retry flight (separate from the
+  // had-focus record's focusin clearing): cancels that settle's recovery.
+  const downloadAwayRef = useRef(false);
+  useEffect(() => {
+    const insideDownloadCard = (target: EventTarget | null) =>
+      target instanceof Element && !!target.closest?.('.wallpaper-card.is-downloading');
+    const clearIfOutside = (event: Event) => {
+      if (!insideDownloadCard(event.target)) downloadCardHadFocusRef.current = false;
+    };
+    const awayIfOutside = (event: Event) => {
+      if (!insideDownloadCard(event.target)) downloadAwayRef.current = true;
+    };
+    document.addEventListener('pointerdown', clearIfOutside, true);
+    document.addEventListener('pointerdown', awayIfOutside, true);
+    document.addEventListener('wheel', clearIfOutside, true);
+    document.addEventListener('wheel', awayIfOutside, true);
+    document.addEventListener('focusin', clearIfOutside, true);
+    return () => {
+      document.removeEventListener('pointerdown', clearIfOutside, true);
+      document.removeEventListener('pointerdown', awayIfOutside, true);
+      document.removeEventListener('wheel', clearIfOutside, true);
+      document.removeEventListener('wheel', awayIfOutside, true);
+      document.removeEventListener('focusin', clearIfOutside, true);
+    };
+  }, []);
   useEffect(() => {
     const prev = prevDownloadsRef.current;
     const changed = Object.keys(prev).some((id) => !downloadsById[id] || downloadsById[id].state !== prev[id].state);
@@ -210,24 +263,32 @@ export const AllWallpapersView: React.FC<{
   // focus to <body>; when the settle re-enables it (not-found / rejected /
   // pre-progress failures never touch downloadsById, so the effect above does
   // not fire) recovery must land on search instead of staying lost.
-  const recoverDownloadFocus = useCallback(() => {
+  const recoverDownloadFocus = useCallback((hadFocusAtInitiation: boolean) => {
+    // Initiation guard: only recover when focus was actually in a download
+    // card at the moment the action STARTED (captured by the caller); the
+    // settle-time ref reading would miss the disable-drop itself, which
+    // clears the record. A pointer/wheel away during the flight cancels.
+    if (!hadFocusAtInitiation) return;
     requestAnimationFrame(() => {
+      if (downloadAwayRef.current) return;
       if (document.activeElement === document.body) searchRef.current?.focus();
     });
   }, []);
   const cancelDownload = useCallback((workshopId: string) => {
+    const hadFocusAtInitiation = downloadCardHadFocusRef.current;
+    downloadAwayRef.current = false;
     setCancelling((set) => new Set(set).add(workshopId));
     cancelWorkshopDownload(workshopId)
       .then((found) => {
         if (found) return;
         setCancelling((set) => { const next = new Set(set); next.delete(workshopId); return next; });
         toast.info('That download is not running yet. Try again in a moment.');
-        recoverDownloadFocus();
+        recoverDownloadFocus(hadFocusAtInitiation);
       })
       .catch((e) => {
         setCancelling((set) => { const next = new Set(set); next.delete(workshopId); return next; });
         toast.error(e, 'Could not cancel the download');
-        recoverDownloadFocus();
+        recoverDownloadFocus(hadFocusAtInitiation);
       });
   }, [cancelWorkshopDownload, recoverDownloadFocus]);
   // Shared with the Workshop view's Downloads list (one registry keyed by
@@ -236,12 +297,14 @@ export const AllWallpapersView: React.FC<{
   const retryingDownloads = useRetryingDownloads();
   const retryDownload = useCallback((workshopId: string) => {
     if (isDownloadRetrying(workshopId)) return;
+    const hadFocusAtInitiation = downloadCardHadFocusRef.current;
+    downloadAwayRef.current = false;
     markDownloadRetrying(workshopId);
     downloadWorkshopItem(workshopId)
       .catch((e) => { if (!isCancelMessage(e)) toast.error(e, 'Download failed'); })
       .finally(() => {
         clearDownloadRetrying(workshopId);
-        recoverDownloadFocus();
+        recoverDownloadFocus(hadFocusAtInitiation);
       });
   }, [downloadWorkshopItem, recoverDownloadFocus]);
 
@@ -280,6 +343,9 @@ export const AllWallpapersView: React.FC<{
   }, [selectPhotoSource, selectPlaylist, selectWallpaper]);
   const details = useCallback((id: string) => { select(id); onOpenDetails(); }, [select, onOpenDetails]);
   const favorite = useCallback((id: string, next: boolean) => {
+    // New write cycle: a stale away record from before it must not block
+    // this settle's recovery (away moves DURING the flight set it again).
+    favoriteAwayRef.current = false;
     return setWallpaperFavorite(id, next).then(
       () => {
         toast.success(next ? 'Added to favorites' : 'Removed from favorites');
@@ -288,12 +354,22 @@ export const AllWallpapersView: React.FC<{
         // reclaim focus actually lost to <body>, never steal it from wherever
         // the user has since put it (same body-only guard as the failure path),
         // and only when the CURRENT filter (at settle time) is Favorites.
-        if (!next && filterRef.current === 'favorites' && document.activeElement === document.body) searchRef.current?.focus();
+        // Deferred one frame so the CARD's pending clears first and its star
+        // refocus wins when the card survives; away-aware (shared tracking
+        // above) so a click/scroll away during the flight is respected.
+        if (!next && filterRef.current === 'favorites') {
+          requestAnimationFrame(() => {
+            if (document.activeElement === document.body && !favoriteAwayRef.current) searchRef.current?.focus();
+          });
+        }
       },
       (err) => {
         toast.error(err, 'Could not update favorites');
-        // If the failed update cost the card its focus, land on search, not <body>.
-        if (document.activeElement === document.body) searchRef.current?.focus();
+        // If the failed update cost the card its focus, land on search, not
+        // <body> — deferred for the same card-first/away reasons as above.
+        requestAnimationFrame(() => {
+          if (document.activeElement === document.body && !favoriteAwayRef.current) searchRef.current?.focus();
+        });
       },
     );
   }, [setWallpaperFavorite]);
@@ -310,6 +386,28 @@ export const AllWallpapersView: React.FC<{
     });
   }, [dismissDownload]);
 
+  // Offline-retry away tracking: a pointer/wheel/focus move outside the
+  // offline notice DURING the retry flight cancels its search recovery
+  // (focus on <body> after a click-away must not be stolen back at settle).
+  const offlineRetryInFlightRef = useRef(false);
+  const offlineRetryAwayRef = useRef(false);
+  useEffect(() => {
+    const insideNotice = (target: EventTarget | null) =>
+      target instanceof Element && !!target.closest?.('.offline-notice');
+    const onAway = (event: Event) => {
+      if (!offlineRetryInFlightRef.current) return;
+      if (!insideNotice(event.target)) offlineRetryAwayRef.current = true;
+    };
+    document.addEventListener('pointerdown', onAway, true);
+    document.addEventListener('wheel', onAway, true);
+    document.addEventListener('focusin', onAway, true);
+    return () => {
+      document.removeEventListener('pointerdown', onAway, true);
+      document.removeEventListener('wheel', onAway, true);
+      document.removeEventListener('focusin', onAway, true);
+    };
+  }, []);
+
   const canApply = !!activeMonitorId;
   const loaded = useAppStore((s) => s.loaded);
   const loadFailed = useAppStore((s) => s.loadFailed);
@@ -322,17 +420,48 @@ export const AllWallpapersView: React.FC<{
   // When the empty state unmounts (e.g. after an import from it), focus would fall to
   // <body>; move it to the search box instead.
   const wasEmptyLibrary = useRef(false);
+  // Per-block had-focus records for the reclaim effects below: each block
+  // (empty state / load-error / soft playlist failure) may reclaim focus
+  // on unmount ONLY when its own control actually held focus — a body
+  // focus left by a click-away elsewhere must not be stolen to search.
+  const emptyHadFocusRef = useRef(false);
+  const loadFailedHadFocusRef = useRef(false);
+  const softFailedHadFocusRef = useRef(false);
   useEffect(() => {
-    // Only reclaim focus actually lost to <body> (the unmounted empty state
-    // held it) — never steal it from wherever the user has moved since.
-    if (wasEmptyLibrary.current && !emptyLibrary && document.activeElement === document.body) searchRef.current?.focus();
+    const blockOf = (target: EventTarget | null): string | null =>
+      target instanceof Element ? (target.closest?.('[data-focus-block]')?.getAttribute('data-focus-block') ?? null) : null;
+    const clearExcept = (event: Event) => {
+      const block = blockOf(event.target);
+      if (block !== 'empty') emptyHadFocusRef.current = false;
+      if (block !== 'load-failed') loadFailedHadFocusRef.current = false;
+      if (block !== 'soft-failed') softFailedHadFocusRef.current = false;
+    };
+    document.addEventListener('pointerdown', clearExcept, true);
+    document.addEventListener('wheel', clearExcept, true);
+    document.addEventListener('focusin', clearExcept, true);
+    return () => {
+      document.removeEventListener('pointerdown', clearExcept, true);
+      document.removeEventListener('wheel', clearExcept, true);
+      document.removeEventListener('focusin', clearExcept, true);
+    };
+  }, []);
+  useEffect(() => {
+    // Only reclaim focus actually lost to <body> FROM the empty state (its
+    // control held focus) — never steal it from wherever the user moved since.
+    if (wasEmptyLibrary.current && !emptyLibrary) {
+      if (emptyHadFocusRef.current && document.activeElement === document.body) searchRef.current?.focus();
+      emptyHadFocusRef.current = false;
+    }
     wasEmptyLibrary.current = emptyLibrary;
   }, [emptyLibrary]);
   // The load-error block's Retry button unmounts when the retry succeeds:
   // move focus to the search box instead of dropping it on <body>.
   const wasLoadFailed = useRef(false);
   useEffect(() => {
-    if (wasLoadFailed.current && !loadFailed && document.activeElement === document.body) searchRef.current?.focus();
+    if (wasLoadFailed.current && !loadFailed) {
+      if (loadFailedHadFocusRef.current && document.activeElement === document.body) searchRef.current?.focus();
+      loadFailedHadFocusRef.current = false;
+    }
     wasLoadFailed.current = loadFailed;
   }, [loadFailed]);
   // Soft playlist failure: the library loaded but playlist_list failed
@@ -344,7 +473,10 @@ export const AllWallpapersView: React.FC<{
   const showSoftPlaylistsFailed = softPlaylistsFailed && (filter === 'all' || filter === 'playlists');
   const wasSoftPlaylistsFailed = useRef(false);
   useEffect(() => {
-    if (wasSoftPlaylistsFailed.current && !softPlaylistsFailed && document.activeElement === document.body) searchRef.current?.focus();
+    if (wasSoftPlaylistsFailed.current && !softPlaylistsFailed) {
+      if (softFailedHadFocusRef.current && document.activeElement === document.body) searchRef.current?.focus();
+      softFailedHadFocusRef.current = false;
+    }
     wasSoftPlaylistsFailed.current = softPlaylistsFailed;
   }, [softPlaylistsFailed]);
   // `loaded && !loadFailed` is not proof the playlist list actually arrived:
@@ -404,13 +536,17 @@ export const AllWallpapersView: React.FC<{
           <span>{OFFLINE_NOTICE}</span>
           <button type="button" className="button" onClick={(event) => {
               const hadFocus = document.activeElement === event.currentTarget;
+              offlineRetryInFlightRef.current = true;
+              offlineRetryAwayRef.current = false;
               void retryPhotoNow()
                 .catch((e) => toast.error(e, 'Could not reconnect'))
                 .finally(() => {
+                  offlineRetryInFlightRef.current = false;
                   // Success takes the offline notice (and this focused button) down:
-                  // don't leave focus stranded on <body>.
+                  // don't leave focus stranded on <body> — unless the user
+                  // deliberately moved away during the flight (away tracking).
                   if (hadFocus) requestAnimationFrame(() => {
-                    if (document.activeElement === document.body) searchRef.current?.focus();
+                    if (document.activeElement === document.body && !offlineRetryAwayRef.current) searchRef.current?.focus();
                   });
                 });
             }}>Retry now</button>
@@ -429,10 +565,10 @@ export const AllWallpapersView: React.FC<{
       <div className="library-filters">
         <SegmentedControl<LibraryFilter> label="Library filter" value={selectedFilter}
           options={[['all', 'All'], ['favorites', favoriteCount ? `Favorites (${favoriteCount})` : 'Favorites'],
-            ...(playlists.length ? [['playlists', `Playlists (${playlists.length})`] as const] : []), ...filters]} onChange={setFilter} />
+            ...(playlists.length || selectedFilter === 'playlists' ? [['playlists', playlists.length ? `Playlists (${playlists.length})` : 'Playlists'] as const] : []), ...filters]} onChange={setFilter} />
       </div>
       {emptyLibrary && (
-        <div className="empty-state" role="status">
+        <div className="empty-state" role="status" data-focus-block="empty" onFocusCapture={() => { emptyHadFocusRef.current = true; }}>
           <Images size={24} />
           <div>Your library is empty besides Photography.</div>
           <div className="empty-actions">
@@ -442,14 +578,14 @@ export const AllWallpapersView: React.FC<{
         </div>
       )}
       {loadFailed && (
-        <div className="view-loading" role="alert">
+        <div className="view-loading" role="alert" data-focus-block="load-failed" onFocusCapture={() => { loadFailedHadFocusRef.current = true; }}>
           {loaded ? 'Could not refresh your library.' : 'Could not load your library.'}
           <button type="button" className="button" style={{ marginLeft: 10 }}
             onClick={() => void refreshAll().catch(() => {})}>Retry</button>
         </div>
       )}
       {showSoftPlaylistsFailed && (
-        <div className="view-loading" role="alert">
+        <div className="view-loading" role="alert" data-focus-block="soft-failed" onFocusCapture={() => { softFailedHadFocusRef.current = true; }}>
           Could not load your playlists.
           <button type="button" className="button" style={{ marginLeft: 10 }}
             onClick={() => void refreshAll().catch(() => {})}>Retry</button>

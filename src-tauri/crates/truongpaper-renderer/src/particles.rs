@@ -708,6 +708,20 @@ impl ParticleSystemInstance {
         // the per-emitter indexing below panic — resize to the current
         // emitter count (existing debt kept by index, new emitters 0).
         self.emit_accumulators.resize(spec.emitter.len(), 0.0);
+        // Same for the instantaneous bursts: an emitter added by a spec
+        // swap starts with its full burst remaining (mirroring the
+        // constructor), not the `unwrap_or(0)` miss that silently
+        // dropped it — and the aggregate-flag zip below then covers
+        // every emitter instead of stopping at the old length and
+        // setting `spawned_instantaneous` while a burst is unspent.
+        if self.instantaneous_remaining.len() < spec.emitter.len() {
+            let old_len = self.instantaneous_remaining.len();
+            self.instantaneous_remaining.resize(spec.emitter.len(), 0);
+            for e_idx in old_len..spec.emitter.len() {
+                self.instantaneous_remaining[e_idx] = spec.emitter[e_idx].instantaneous as usize;
+            }
+        }
+        self.instantaneous_remaining.truncate(spec.emitter.len());
         for (e_idx, emitter) in spec.emitter.iter().enumerate() {
             let mut to_spawn = 0usize;
             // This emitter's own unspent instantaneous burst (per-emitter tracking: a
@@ -1927,6 +1941,31 @@ mod round13_tests {
         late.emitting = true;
         late.step(0.016, Vec3::ZERO);
         assert_eq!(late.particles.len(), 5);
+    }
+
+    #[test]
+    fn round15_added_emitter_instantaneous_burst_is_resized_and_gates_flag() {
+        // Spec swap adds a second emitter with an instantaneous burst:
+        // its remaining burst is initialised from the new emitter (not
+        // dropped as 0), and the aggregate flag must not be set while
+        // that burst is still unspent (maxcount caps the spend here).
+        let mut sys =
+            system(r#"{"maxcount":3,"emitter":[{"name":"boxrandom","rate":0,"instantaneous":0}]}"#);
+        sys.step(0.016, Vec3::ZERO);
+        assert!(!sys.spawned_instantaneous);
+        sys.spec = std::sync::Arc::new(
+            ParticleFile::from_json_str(
+                r#"{"maxcount":3,"emitter":[{"name":"boxrandom","rate":0,"instantaneous":0},{"name":"boxrandom","rate":0,"instantaneous":5}]}"#,
+            )
+            .unwrap(),
+        );
+        sys.step(0.016, Vec3::ZERO);
+        assert_eq!(sys.particles.len(), 3);
+        assert!(
+            !sys.spawned_instantaneous,
+            "added emitter still has unspent burst"
+        );
+        assert_eq!(sys.instantaneous_remaining, vec![0, 2]);
     }
 
     #[test]

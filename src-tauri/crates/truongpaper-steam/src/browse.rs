@@ -513,6 +513,117 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
     // unquoted) inside a `<script` tag, with whitespace before the attribute name — so a
     // `data-id="…valve-ssr-data…"` or a stray earlier "id" cannot shadow the real tag.
     let lower_bytes = lower.as_bytes();
+    /// Decodes ONE HTML character reference at `i` (an `&` must be there):
+    /// numeric decimal/hex references (the tokenizer consumes digits and
+    /// an optional `;`) and the named references that can appear in the
+    /// attribute values this scanner compares (the marker `id` value and
+    /// the annotation-xml `encoding`). Returns the decoded char plus the
+    /// index just past the reference, or `None` for an ambiguous
+    /// ampersand (literal text). Named-reference names are matched in
+    /// both their spec case and the all-lowercase form the lowercased
+    /// attribute copy produces (`tag_attrs` reads lowercased bytes); the
+    /// extra lowercase names only decode to punctuation that cannot
+    /// spell the marker, so they cannot forge a match.
+    fn decode_char_ref_at(bytes: &[u8], i: usize) -> Option<(char, usize)> {
+        if bytes.get(i) != Some(&b'&') {
+            return None;
+        }
+        if bytes.get(i + 1) == Some(&b'#') {
+            let mut j = i + 2;
+            let hex = matches!(bytes.get(j), Some(b'x' | b'X'));
+            if hex {
+                j += 1;
+            }
+            let start = j;
+            let mut val: u32 = 0;
+            let mut overflow = false;
+            while let Some(&b) = bytes.get(j) {
+                let digit = match b {
+                    b'0'..=b'9' => Some((b - b'0') as u32),
+                    b'a'..=b'f' if hex => Some((b - b'a') as u32 + 10),
+                    b'A'..=b'F' if hex => Some((b - b'A') as u32 + 10),
+                    _ => None,
+                };
+                let Some(digit) = digit else { break };
+                let radix = if hex { 16 } else { 10 };
+                match val.checked_mul(radix).and_then(|v| v.checked_add(digit)) {
+                    Some(v) => val = v,
+                    None => overflow = true,
+                }
+                j += 1;
+            }
+            if j == start {
+                return None;
+            }
+            if bytes.get(j) == Some(&b';') {
+                j += 1;
+            }
+            // Codepoint mapping for the meanings these comparisons can
+            // hit: NUL, surrogates, and out-of-range become U+FFFD (the
+            // tokenizer's replacements); other values decode as-is (the
+            // C1 numeric-reference remap cannot produce marker/encoding
+            // characters).
+            let ch = if overflow || val == 0 {
+                '\u{FFFD}'
+            } else {
+                char::from_u32(val).unwrap_or('\u{FFFD}')
+            };
+            return Some((ch, j));
+        }
+        let mut j = i + 1;
+        while j < bytes.len() && bytes[j].is_ascii_alphanumeric() {
+            j += 1;
+        }
+        if j == i + 1 || bytes.get(j) != Some(&b';') {
+            return None;
+        }
+        let ch = match &bytes[i + 1..j] {
+            b"amp" => '&',
+            b"lt" => '<',
+            b"gt" => '>',
+            b"quot" => '"',
+            b"apos" => '\'',
+            b"Tab" | b"tab" => '\t',
+            b"NewLine" | b"newline" => '\n',
+            b"colon" => ':',
+            b"comma" => ',',
+            b"period" => '.',
+            b"sol" => '/',
+            b"plus" => '+',
+            b"equals" => '=',
+            b"semi" => ';',
+            b"lowbar" => '_',
+            b"hyphen" => '\u{2010}',
+            _ => return None,
+        };
+        Some((ch, j + 1))
+    }
+
+    /// Decodes every character reference in an attribute VALUE (the
+    /// tokenizer's attribute-value states decode references; names do
+    /// not get this treatment). Used by `tag_attrs` so the encoding/font
+    /// searches compare decoded values.
+    fn decode_attr_char_refs(value: &str) -> String {
+        if !value.contains('&') {
+            return value.to_string();
+        }
+        let bytes = value.as_bytes();
+        let mut out = String::with_capacity(value.len());
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'&' {
+                if let Some((ch, next)) = decode_char_ref_at(bytes, i) {
+                    out.push(ch);
+                    i = next;
+                    continue;
+                }
+            }
+            let ch_len = value[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+            out.push_str(&value[i..i + ch_len]);
+            i += ch_len;
+        }
+        out
+    }
     // Tag start = the nearest `<script` (with a name boundary after it) that opens a
     // tag still open at `at`: scanning backwards for `<script` (not merely the last
     // `<`, which may sit inside a quoted attribute value) and requiring no unquoted
@@ -720,6 +831,12 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                         depths.pop();
                     }
                 }
+                "input" | "keygen" | "textarea" | "select" => {
+                    // In-select starters: input/textarea/keygen pop through
+                    // the open select, and a fresh select replaces it; the
+                    // token is then reprocessed with no stale select open.
+                    foreign_html_close_in_segment(open, depths, depth, "select");
+                }
                 "button" => {
                     foreign_html_close_in_segment(open, depths, depth, "p");
                     foreign_html_close_in_segment(open, depths, depth, "button");
@@ -766,7 +883,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             tag: &str,
             special: &[&str],
         ) -> bool {
-            const SPECIFIC: [&str; 29] = [
+            const SPECIFIC: [&str; 32] = [
                 "address",
                 "article",
                 "aside",
@@ -788,6 +905,9 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 "menu",
                 "nav",
                 "ol",
+                "pre",
+                "listing",
+                "search",
                 "section",
                 "summary",
                 "ul",
@@ -923,9 +1043,9 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         ];
         // Void HTML elements: never left open as the current node (a void
         // special inside foreign content pops immediately).
-        const VOID_HTML_TAGS: [&str; 17] = [
+        const VOID_HTML_TAGS: [&str; 18] = [
             "area", "base", "basefont", "bgsound", "br", "col", "embed", "frame", "hr", "img",
-            "input", "link", "meta", "param", "source", "track", "wbr",
+            "input", "keygen", "link", "meta", "param", "source", "track", "wbr",
         ];
         // HTML "special" category elements (subset sufficient for the
         // current-node test above): an end tag for one of these inside
@@ -1047,6 +1167,12 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         let mut raw_tag = String::new();
         let mut script_escape = 0u8;
         let mut template_depth = 0usize;
+        // Foreign-stack sizes when the current (outermost) template opened:
+        // the `</template>` foreign end-tag walk only considers foreign
+        // elements opened INSIDE the template (above the HTML template
+        // element on the open-element stack).
+        let mut template_foreign_base = 0usize;
+        let mut template_root_base = 0usize;
         // Nested contexts INSIDE template contents: a script/style element or a
         // comment within a template has its own raw/comment state (a literal
         // `</template>` inside such a script's text must not close the template).
@@ -1142,7 +1268,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                     }
                 }
                 if !name.is_empty() {
-                    out.push((name, value));
+                    out.push((name, decode_attr_char_refs(&value)));
                 }
             }
             out
@@ -1414,7 +1540,19 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                                 .last()
                                                 .map(|(_, k, _)| *k)
                                                 .unwrap_or(0);
-                                            let actual_ns = if !foreign_stack.is_empty()
+                                            let actual_ns = if tname == "svg"
+                                                && !t_below
+                                                && foreign_elem_stack.last().is_some_and(
+                                                    |(n, _, ns)| {
+                                                        n == "annotation-xml" && ns == "math"
+                                                    },
+                                                ) {
+                                                // Dispatcher clause (main
+                                                // scanner): `svg` under a
+                                                // MathML annotation-xml is a
+                                                // genuine SVG element.
+                                                "svg".to_string()
+                                            } else if !foreign_stack.is_empty()
                                                 && t_cur_kind == 0
                                                 && !t_below
                                             {
@@ -1524,14 +1662,18 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                                 }
                                             }
                                         } else if !self_closing {
+                                            // FIRST `encoding` attribute only
+                                            // (the tokenizer drops duplicates):
+                                            // a later HTML encoding cannot
+                                            // override an earlier plain one.
                                             let encoding_html = tname == "annotation-xml"
-                                                && tag_attrs(&lower_bytes[ns..k]).iter().any(
-                                                    |(n, v)| {
-                                                        n == "encoding"
-                                                            && (v == "text/html"
-                                                                || v == "application/xhtml+xml")
-                                                    },
-                                                );
+                                                && tag_attrs(&lower_bytes[ns..k])
+                                                    .iter()
+                                                    .find(|(n, _)| n == "encoding")
+                                                    .is_some_and(|(_, v)| {
+                                                        v == "text/html"
+                                                            || v == "application/xhtml+xml"
+                                                    });
                                             let parent_ns = foreign_elem_stack
                                                 .last()
                                                 .map(|(_, _, ns)| ns.clone())
@@ -1693,7 +1835,34 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                         i += raw_end.len();
                         continue;
                     }
-                    if !end_tag_at(i, &raw_end) || !foreign_stack.is_empty() {
+                    if end_tag_at(i, &raw_end) && template_depth == 1 {
+                        // Foreign end-tag walk for a depth-1 `</template>`:
+                        // walking the open-element stack top-down, a FOREIGN
+                        // element named `template` opened inside this
+                        // template matches first and closes only itself (the
+                        // HTML template stays open — text-consume here);
+                        // otherwise the walk reaches the HTML template
+                        // element and the token goes to the in-template
+                        // rules: fall through to the generic raw-end
+                        // handling below, closing the template AND every
+                        // foreign element opened inside it.
+                        let blocked = foreign_elem_stack
+                            [template_foreign_base.min(foreign_elem_stack.len())..]
+                            .iter()
+                            .any(|(n, _, _)| n == "template");
+                        if blocked {
+                            i += 1;
+                            continue;
+                        }
+                        foreign_elem_stack.truncate(template_foreign_base);
+                        foreign_stack.truncate(template_root_base);
+                        let html_keep = foreign_html_depths
+                            .iter()
+                            .position(|d| *d > template_root_base)
+                            .unwrap_or(foreign_html_depths.len());
+                        foreign_html_open.truncate(html_keep);
+                        foreign_html_depths.truncate(html_keep);
+                    } else if !end_tag_at(i, &raw_end) || !foreign_stack.is_empty() {
                         i += 1;
                         continue;
                     }
@@ -1799,6 +1968,19 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                         .zip(foreign_html_depths.iter())
                         .any(|(_, d)| *d == foreign_stack.len());
                     let at_integration_point = !below_html && cur_kind != 0;
+                    // In-select mode (foreign content): an HTML `select`
+                    // open in the current segment switches token handling
+                    // to the in-select rules — most start tags (incl.
+                    // svg/math roots) are ignored there, and input/
+                    // keygen/textarea/a fresh select pop through it.
+                    let in_select_now = {
+                        let seg_start = foreign_html_segment_start(
+                            &foreign_html_open,
+                            &foreign_html_depths,
+                            foreign_stack.len(),
+                        );
+                        foreign_html_open[seg_start..].iter().any(|n| n == "select")
+                    };
                     // A `<frameset>` token processed as HTML while
                     // frameset-ok is "not ok" is ignored outright: it must
                     // neither latch frameset context nor be inserted below.
@@ -1878,7 +2060,10 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                 }
                             }
                         }
-                    } else if (tag_name == "svg" || tag_name == "math") && !self_closing {
+                    } else if (tag_name == "svg" || tag_name == "math")
+                        && !self_closing
+                        && !in_select_now
+                    {
                         // Per-element entries: EVERY svg/math start tag
                         // pushes (also nested inside foreign content), so
                         // an inner `</svg>` pops only the inner element
@@ -1892,7 +2077,21 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                         // node the new element takes that node's namespace
                         // (an `svg` in MathML content is a MathML element,
                         // so a `desc` below it is a MathML desc).
-                        let actual_ns = if was_foreign && !at_integration_point && !below_html {
+                        let actual_ns = if tag_name == "svg"
+                            && !below_html
+                            && foreign_elem_stack
+                                .last()
+                                .is_some_and(|(n, _, ns)| n == "annotation-xml" && ns == "math")
+                        {
+                            // Tree-construction dispatcher: an `svg` start
+                            // tag under a MathML annotation-xml element
+                            // (ANY encoding) is processed by the HTML rules
+                            // and inserts a genuine SVG element — it does
+                            // NOT take the parent (MathML) namespace, so a
+                            // `desc`/`title` below it is an SVG integration
+                            // point.
+                            "svg".to_string()
+                        } else if was_foreign && !at_integration_point && !below_html {
                             foreign_elem_stack
                                 .last()
                                 .map(|(_, _, ns)| ns.clone())
@@ -1908,7 +2107,9 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                         // point): the HTML solidus-ignored rule below
                         // does not apply to foreign-root elements, so it
                         // must never fall through into the HTML-inserted
-                        // bookkeeping and stay open there.
+                        // bookkeeping and stay open there. An svg/math
+                        // start tag in in-select mode is likewise ignored
+                        // outright (no foreign root is pushed).
                     } else if was_foreign {
                         // Conditional font breakout: `<font>` breaks out
                         // only with a color/face/size attribute present.
@@ -1925,7 +2126,27 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                 || (at_integration_point
                                     && !(cur_kind == 2
                                         && (tag_name == "mglyph" || tag_name == "malignmark"))));
-                        if html_inserted {
+                        // In-select mode: most start tags are ignored
+                        // outright (no HTML insertion, no foreign element,
+                        // no breakout pop); the select-content tokens
+                        // (option/optgroup/hr/script/template and the
+                        // select-popping input/keygen/textarea/select)
+                        // still process normally.
+                        let in_select_ignored = in_select_now
+                            && !matches!(
+                                tag_name.as_str(),
+                                "html"
+                                    | "option"
+                                    | "optgroup"
+                                    | "hr"
+                                    | "script"
+                                    | "template"
+                                    | "textarea"
+                                    | "input"
+                                    | "keygen"
+                                    | "select"
+                            );
+                        if html_inserted && !in_select_ignored {
                             // An HTML element inside foreign content becomes
                             // the current node until its end tag. The
                             // self-closing solidus is IGNORED at integration
@@ -1967,17 +2188,19 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                 foreign_html_open.push(eff_name.to_string());
                                 foreign_html_depths.push(foreign_stack.len());
                             }
-                        } else if !self_closing && !frameset_ignored {
+                        } else if !in_select_ignored && !self_closing && !frameset_ignored {
                             // A foreign element of the enclosing root's
                             // namespace: track it (with its integration
                             // kind) as the current foreign node.
+                            // FIRST `encoding` attribute only (duplicates
+                            // are dropped by the tokenizer), value decoded.
                             let encoding_html = tag_name == "annotation-xml"
-                                && tag_attrs(&lower_bytes[cur_tag_start..i]).iter().any(
-                                    |(n, v)| {
-                                        n == "encoding"
-                                            && (v == "text/html" || v == "application/xhtml+xml")
-                                    },
-                                );
+                                && tag_attrs(&lower_bytes[cur_tag_start..i])
+                                    .iter()
+                                    .find(|(n, _)| n == "encoding")
+                                    .is_some_and(|(_, v)| {
+                                        v == "text/html" || v == "application/xhtml+xml"
+                                    });
                             let parent_ns = foreign_elem_stack
                                 .last()
                                 .map(|(_, _, ns)| ns.clone())
@@ -2021,22 +2244,52 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                         // tokens, in frameset and in after-frameset alike.
                         frameset_context = true;
                     }
-                    if processed_as_html
-                        && !matches!(
-                            tag_name.as_str(),
-                            "html"
-                                | "head"
-                                | "body"
-                                | "frameset"
-                                | "base"
-                                | "link"
-                                | "meta"
-                                | "script"
-                                | "style"
-                                | "title"
-                                | "noscript"
-                                | "template"
-                        )
+                    // Frameset-ok setters are ENUMERATED by the in-body
+                    // rules (plus template's in-head rule): only these
+                    // start tags set it "not ok" — ordinary content tags
+                    // (div, p, span, headings, address, …) do NOT, so a
+                    // `<frameset>` after them still latches. `input` sets
+                    // it only when its first (decoded) `type` is not
+                    // "hidden"; `image` is renamed to `img` first, so it
+                    // sets it too. An end tag `</br>` is reprocessed as a
+                    // `br` start tag and sets it as well.
+                    let input_sets_frameset_ok = tag_name == "input" && {
+                        let attrs = tag_attrs(&lower_bytes[cur_tag_start..i]);
+                        attrs
+                            .iter()
+                            .find(|(n, _)| n == "type")
+                            .map(|(_, v)| v.as_str())
+                            != Some("hidden")
+                    };
+                    let frameset_ok_setter = matches!(
+                        tag_name.as_str(),
+                        "body"
+                            | "template"
+                            | "pre"
+                            | "listing"
+                            | "li"
+                            | "dd"
+                            | "dt"
+                            | "button"
+                            | "applet"
+                            | "marquee"
+                            | "object"
+                            | "table"
+                            | "area"
+                            | "br"
+                            | "embed"
+                            | "img"
+                            | "image"
+                            | "keygen"
+                            | "wbr"
+                            | "hr"
+                            | "textarea"
+                            | "xmp"
+                            | "iframe"
+                            | "select"
+                    ) || input_sets_frameset_ok;
+                    if (processed_as_html && frameset_ok_setter)
+                        || (tag_closing && tag_name == "br" && current_is_html)
                     {
                         frameset_ok = false;
                     }
@@ -2057,6 +2310,10 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                         raw_tag = tag_name.clone();
                         script_escape = 0;
                         template_depth = if tag_name == "template" { 1 } else { 0 };
+                        if tag_name == "template" {
+                            template_foreign_base = foreign_elem_stack.len();
+                            template_root_base = foreign_stack.len();
+                        }
                         template_nested.clear();
                         template_in_comment = false;
                         template_in_bogus_comment = false;
@@ -2136,16 +2393,11 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 // open markup. Opening a tag here would swallow a following
                 // real tag as bogus attributes.
                 if !lower_bytes.get(j).is_some_and(|b| b.is_ascii_alphabetic()) {
-                    if !matches!(lower_bytes[i], b' ' | b'\t' | b'\n' | 0x0C | b'\r')
-                        && (foreign_stack.is_empty()
-                            || foreign_html_open
-                                .iter()
-                                .zip(foreign_html_depths.iter())
-                                .any(|(_, d)| *d == foreign_stack.len())
-                            || foreign_elem_stack.last().is_some_and(|(_, k, _)| *k != 0))
-                    {
-                        frameset_ok = false;
-                    }
+                    // A `<` that opens no tag is a (non-whitespace) text
+                    // character: in-body (and foreign-content) character
+                    // rules set frameset-ok "not ok" for it wherever this
+                    // data-state text occurs.
+                    frameset_ok = false;
                     i += 1;
                     continue;
                 }
@@ -2165,14 +2417,10 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 i = j;
                 continue;
             }
-            if !matches!(lower_bytes[i], b' ' | b'\t' | b'\n' | 0x0C | b'\r')
-                && (foreign_stack.is_empty()
-                    || foreign_html_open
-                        .iter()
-                        .zip(foreign_html_depths.iter())
-                        .any(|(_, d)| *d == foreign_stack.len())
-                    || foreign_elem_stack.last().is_some_and(|(_, k, _)| *k != 0))
-            {
+            // Body/foreign text rule: ASCII-whitespace characters do not
+            // touch frameset-ok; any other character token sets it "not
+            // ok" (in-body and foreign-content rules alike).
+            if !matches!(lower_bytes[i], b' ' | b'\t' | b'\n' | 0x0C | b'\r') {
                 frameset_ok = false;
             }
             i += 1;
@@ -2219,25 +2467,58 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         }
     };
     let is_marker_at = |at: usize| -> bool {
-        let Some(tag_start) = marker_context_ok(at) else {
-            return false;
-        };
-        // End boundary: the marker must be the WHOLE id value — the MATCHING
-        // closing quote (an `id="valve-ssr-data'` mismatched-quote decoy ends
-        // somebody else's string, not this value), or (unquoted) whitespace/`>`
-        // right after. A `/` does NOT terminate an unquoted value (it is part of
-        // the value: `id=valve-ssr-data/` is a different id).
-        // `valve-ssr-dataX` / `valve-ssr-data-extra` are different values.
-        let end = at + "valve-ssr-data".len();
         let opening_quote = (at > 0)
             .then(|| lower_bytes[at - 1])
             .filter(|b| *b == b'"' || *b == b'\'');
-        match (opening_quote, lower_bytes.get(end)) {
-            (Some(q), Some(&b)) if b == q => {}
-            (Some(_), _) => return false,
-            (None, Some(&b)) if b.is_ascii_whitespace() || b == b'>' => {}
-            _ => return false,
+        // Decoded-value boundary (cheap; runs before the forward context
+        // scan so stray `v`/`&` candidates die here): the attribute value
+        // starting at `at` must DECODE (character references included —
+        // `id="valve-ssr-&#100;ata"` carries the marker in a browser) to
+        // exactly `valve-ssr-data`, terminated by the MATCHING closing
+        // quote (an `id="valve-ssr-data'` mismatched-quote decoy ends
+        // somebody else's string, not this value) or, unquoted,
+        // whitespace/`>` right after. A `/` does NOT terminate an
+        // unquoted value (it is part of the value:
+        // `id=valve-ssr-data/` is a different id), and any extra decoded
+        // char (`valve-ssr-dataX`, `…-extra`) is a different value.
+        {
+            let src = html.as_bytes();
+            let target = "valve-ssr-data";
+            let mut idx = at;
+            let mut decoded_len = 0usize;
+            let mut terminated = false;
+            while let Some(&b) = src.get(idx) {
+                match opening_quote {
+                    Some(q) if b == q => {
+                        terminated = true;
+                        break;
+                    }
+                    None if b.is_ascii_whitespace() || b == b'>' => {
+                        terminated = true;
+                        break;
+                    }
+                    _ => {}
+                }
+                let (ch, next) = if b == b'&' {
+                    decode_char_ref_at(src, idx).unwrap_or(('&', idx + 1))
+                } else if b < 0x80 {
+                    (b as char, idx + 1)
+                } else {
+                    return false;
+                };
+                if target.chars().nth(decoded_len) != Some(ch) {
+                    return false;
+                }
+                decoded_len += 1;
+                idx = next;
+            }
+            if !terminated || decoded_len != target.len() {
+                return false;
+            }
         }
+        let Some(tag_start) = marker_context_ok(at) else {
+            return false;
+        };
         // The script tag start (`tag_start`, from the forward scanner
         // above) is used for the boundary/id-count checks below; the old
         // state-free backward search could land on a `<script` spelled
@@ -2314,10 +2595,14 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
     // Candidate positions come from the lowercased copy (tag/attribute NAMES are
     // case-insensitive), but the id VALUE match is case-sensitive: only the exact
     // `valve-ssr-data` spelling in the original document is the marker.
-    let marker = lower
-        .match_indices("valve-ssr-data")
-        .map(|(at, _)| at)
-        .find(|&at| html[at..].starts_with("valve-ssr-data") && is_marker_at(at))
+    // Candidate value starts: every `v` in the lowercased copy and every
+    // `&` (a numeric reference can decode to the leading `v`, and any
+    // char of the marker can be reference-encoded). `is_marker_at`'s
+    // decoded-value check is case-sensitive on the ORIGINAL text and
+    // rejects almost every candidate before the forward context scan.
+    let marker = (0..lower_bytes.len())
+        .filter(|&at| lower_bytes[at] == b'v' || lower_bytes[at] == b'&')
+        .find(|&at| is_marker_at(at))
         .context(
             "Steam changed its Workshop page format. Try again later or import a direct link.",
         )?;
@@ -2703,6 +2988,10 @@ mod tests {
             // a `<script>` under `<svg>` in template contents is a foreign
             // element, not HTML script data.
             "<template><svg><script id=\"valve-ssr-data\">{}</script></svg></template>",
+            // A FOREIGN `template` element inside the template matches the
+            // `</template>` foreign end-tag walk first: it closes only
+            // itself, the script under the svg stays foreign/inert.
+            "<template><svg><template></template><script id=\"valve-ssr-data\">{}</script></svg></template>",
             // Opposite-namespace insertion: the `svg` element inside MathML
             // content is a MathML element, so the `desc` below it is a
             // MathML desc (plain foreign), and the script under it is a
@@ -2750,9 +3039,21 @@ mod tests {
             // SVG `title` is an HTML integration point but NOT RCDATA: a
             // script token inside it is processed as HTML.
             format!("<svg><title>{real}</title></svg>"),
-            // Frameset-ok is "not ok" after the div, so the frameset token
-            // is ignored and the real marker inside it still counts.
-            format!("<div></div><frameset>{real}</frameset>"),
+            // Frameset-ok is "not ok" after `pre` (an enumerated setter),
+            // so the frameset token is ignored there and the real marker
+            // inside it still counts. (A plain `div` does NOT set it —
+            // asserted as a negative below.)
+            format!("<pre></pre><frameset>{real}</frameset>"),
+            // Dispatcher clause: `svg` under a MathML annotation-xml (any
+            // encoding) is a genuine SVG element, so `desc` below it is an
+            // HTML integration point and the script is HTML.
+            format!("<math><annotation-xml><svg><desc>{real}</desc></svg></annotation-xml></math>"),
+            // In-select (foreign): an `svg` start tag inside an HTML
+            // select is ignored, so the script token stays in-select HTML.
+            format!("<svg><foreignObject><select><svg>{real}</svg></select></foreignObject></svg>"),
+            // `</template>` inside foreign content walks to the HTML
+            // template element and closes it (and the svg inside it).
+            format!("<template><svg></template>{real}"),
         ] {
             let page = parse_browse_page(&positive)
                 .unwrap_or_else(|e| panic!("positive case {positive:?} rejected: {e}"));
@@ -2766,6 +3067,14 @@ mod tests {
         assert!(
             parse_browse_page(&framed).is_err(),
             "script inside frameset context must be ignored"
+        );
+        // A `div` does not set frameset-ok "not ok" (only the enumerated
+        // in-body setters do), so the frameset after it still latches and
+        // the marker inside is frameset-context script text.
+        let div_framed = format!("<div></div><frameset>{real}</frameset>");
+        assert!(
+            parse_browse_page(&div_framed).is_err(),
+            "frameset after a non-setter tag must latch frameset context"
         );
         // Mismatched-quote decoy: the forward scanner merges the decoy tag
         // and the real opener into one tag (the decoy's quoted id value
@@ -2809,6 +3118,17 @@ mod tests {
         let page = parse_browse_page(&spaced).expect("spaced `=` marker page parses");
         assert_eq!(page.items.len(), 1);
         assert_eq!(page.items[0].preview.title, "Ocean");
+        // Character references in the id value decode before matching:
+        // `valve-ssr-&#100;ata` and leading-numeric forms carry the marker.
+        for encoded in [
+            real.replacen("valve-ssr-data", "valve-ssr-&#100;ata", 1),
+            real.replacen("valve-ssr-data", "&#118;alve-ssr-data", 1),
+            real.replacen("valve-ssr-data", "valve&#45;ssr&#x2d;data", 1),
+        ] {
+            let page = parse_browse_page(&encoded).expect("char-ref encoded marker page parses");
+            assert_eq!(page.items.len(), 1, "encoded marker: {encoded}");
+            assert_eq!(page.items[0].preview.title, "Ocean");
+        }
     }
 
     #[test]

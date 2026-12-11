@@ -300,7 +300,14 @@ function readSelectedMonitor(): string | null {
 /** Mint the next cross-window selected-monitor token: never blindly `Date.now()` —
  *  always past both this window's last minted token AND the last token applied from
  *  another window, so a re-emit (init restore, tray rebuild, disconnect repair)
- *  cannot land at or below a peer's already-applied seq and be dropped there. */
+ *  cannot land at or below a peer's already-applied seq and be dropped there.
+ *  All emits (explicit selection, landing repairs, init restore) go through this
+ *  one mint. RESIDUAL equal-seq risk (unfixable without a protocol change — the
+ *  backend compares the numeric seq only): two windows minting in the same
+ *  millisecond for DIFFERENT monitors produce equal seqs; both sides then apply
+ *  last-arriving, which can leave the two windows showing each other's selection
+ *  (a swap) until the next selection. A `[timestamp, windowId]` pair token would
+ *  close this but needs a backend protocol change. */
 function mintSelectedMonitorSeq(): number {
   selectedMonitorSeq = Math.max(Date.now(), selectedMonitorSeq + 1, appliedSelectedMonitorSeq + 1);
   appliedSelectedMonitorSeq = selectedMonitorSeq;
@@ -449,10 +456,21 @@ export const useAppStore = create<AppState>((set, get) => {
   /** Wallpaper ids deleted through `deleteWallpaper`: a download-completion landing
    *  must not resurrect one that was deleted while its list fetch was in flight. */
   const deletedWallpaperTombstones = new Set<string>();
+  /** Counts of `library_delete_wallpaper` invokes not yet settled, per id.
+   *  A snapshot landing spends tombstones only for ids whose delete invoke has
+   *  already settled: a snapshot read while that delete was still in flight
+   *  may predate the row deletion, so its carrying the id proves nothing about
+   *  a legit re-add — spending then would unblock a later stale resurrection
+   *  of an id the in-flight delete is about to remove. */
+  const wallpaperDeleteInvokeInFlight = new Map<string, number>();
   /** An authoritative landing that actually (re-)adds an id spends its delete
-   *  tombstone: later stale snapshots must not treat the re-added id as deleted. */
+   *  tombstone: later stale snapshots must not treat the re-added id as deleted.
+   *  Ids with a delete invoke still in flight are skipped (see above). */
   const spendDeletedWallpaperTombstones = (ids: Iterable<string>): void => {
-    for (const id of ids) deletedWallpaperTombstones.delete(id);
+    for (const id of ids) {
+      if ((wallpaperDeleteInvokeInFlight.get(id) ?? 0) > 0) continue;
+      deletedWallpaperTombstones.delete(id);
+    }
   };
   /** Latest `setWallpaperFavorite` call per wallpaper, so a slow older success cannot
    *  overwrite a newer toggle's value (and a still-latest success can restore its own). */
@@ -482,6 +500,10 @@ export const useAppStore = create<AppState>((set, get) => {
   /** Trust prompts parked behind an occupied slot for a DIFFERENT monitor, in arrival
    *  order. Only the latest apply for its monitor may be promoted when the slot frees. */
   let queuedUntrustedApplications: Array<{ pending: PendingUntrustedApplication; seq: number }> = [];
+  /** In-flight `confirmApplicationTrust` runs by wallpaper id: a concurrent
+   *  second call for the same wallpaper shares the first run's outcome instead
+   *  of resolving immediately against the already-cleared pending slot. */
+  const confirmTrustInFlightByWallpaper = new Map<string, Promise<void>>();
   /** Arrival tracking for `wallpaper://diagnostics`: a `loadAll` landing prunes only
    *  ids absent from BOTH the landed list and the arrivals during its flight. */
   let diagnosticsArrivalSeq = 0;
@@ -513,6 +535,12 @@ export const useAppStore = create<AppState>((set, get) => {
    *  order must not let an older write's read overwrite a newer write's confirmed
    *  value (only `seq >= confirmedSettingsSeq` may advance it). */
   let confirmedSettingsSeq = 0;
+  /** Global chain serializing `settings_update` invokes (like the per-wallpaper
+   *  favorite chain): each write's invoke waits for the previous write's invoke
+   *  to settle, so backend hits land in call order even when an older invoke is
+   *  slow. The optimistic apply still happens immediately at call time; only
+   *  the invoke is chained. Never rejects (tails swallow), drained freely. */
+  let settingsUpdateChain: Promise<void> = Promise.resolve();
   const noteConfirmedSettings = (seq: number, settings: AppSettings): void => {
     if (seq >= confirmedSettingsSeq) {
       confirmedSettings = settings;
@@ -521,11 +549,19 @@ export const useAppStore = create<AppState>((set, get) => {
   };
   /** After a monitors landing repaired the selection (selected display gone), persist
    *  + broadcast the repair like a user `selectMonitor` — via the emit helper, whose
-   *  path has no same-id early return. No-op when the landing kept the selection. */
-  const emitSelectedMonitorRepairIfChanged = (previousId: string | null): void => {
+   *  path has no same-id early return. No-op when the landing kept the selection.
+   *  GDI-migration guard: a repair caused by an UNKNOWN previous id (one never in
+   *  the pre-landing monitor list — e.g. a stale localStorage GDI name after the
+   *  backend migrated display ids and its own persisted selection) must NOT be
+   *  emitted or persisted: the `monitors[0]` fallback is not a user selection and
+   *  broadcasting it with a fresh seq would overwrite the backend's migrated
+   *  selection. Only a repair of a previously KNOWN selection is emitted; the
+   *  localStorage copy otherwise moves only on an explicit `selectMonitor` or an
+   *  explicit selection event from another window. */
+  const emitSelectedMonitorRepairIfChanged = (previousId: string | null, previousWasKnown: boolean): void => {
     try {
       const nextId = get().selectedMonitorId;
-      if (nextId && nextId !== previousId) {
+      if (nextId && nextId !== previousId && previousWasKnown) {
         writeJson(SELECTED_MONITOR_KEY, nextId);
         emitSelectedMonitorSelection(nextId);
       }
@@ -985,6 +1021,8 @@ export const useAppStore = create<AppState>((set, get) => {
           ? []
           : get().monitors.map((m) => m.monitorId).filter((id) => !snapshotMonitorIds.has(id));
         const selectedBeforeLanding = get().selectedMonitorId;
+        const selectedWasKnownBeforeLanding = selectedBeforeLanding !== null
+          && get().monitors.some((m) => m.monitorId === selectedBeforeLanding);
         set((state) => {
           // Landed-empty is landed: a slice whose landed seq moved during the
           // flight keeps its (possibly empty) live value — array emptiness is
@@ -1019,7 +1057,7 @@ export const useAppStore = create<AppState>((set, get) => {
         // This authoritative snapshot actually landed for wallpapers: ids it carries
         // spend any earlier delete tombstone (a discarded/stale snapshot spends none).
         if (!wallpapersStale) spendDeletedWallpaperTombstones(wallpapers.map((w) => w.wallpaperId));
-        emitSelectedMonitorRepairIfChanged(selectedBeforeLanding);
+        emitSelectedMonitorRepairIfChanged(selectedBeforeLanding, selectedWasKnownBeforeLanding);
         // Landed-data epochs: this landing is fresher than any list fetch that
         // started before it (e.g. download completion), so those stale checks fire.
         // Per-monitor: only the displays this snapshot actually landed (not the
@@ -1066,6 +1104,8 @@ export const useAppStore = create<AppState>((set, get) => {
         ? []
         : get().monitors.map((m) => m.monitorId).filter((id) => !snapshotMonitorIds.has(id));
       const selectedBeforeLanding = get().selectedMonitorId;
+      const selectedWasKnownBeforeLanding = selectedBeforeLanding !== null
+        && get().monitors.some((m) => m.monitorId === selectedBeforeLanding);
       set((state) => {
         // Landed-empty is landed (see the light path): the landed seq moving
         // during the flight means a live landing owns the slice, empty or not.
@@ -1135,7 +1175,7 @@ export const useAppStore = create<AppState>((set, get) => {
       relaunchInvalidatedRefreshLive();
       if (!settingsStale) noteConfirmedSettings(settingsSeq, settings);
       if (!wallpapersStale) spendDeletedWallpaperTombstones(wallpapers.map((w) => w.wallpaperId));
-      emitSelectedMonitorRepairIfChanged(selectedBeforeLanding);
+      emitSelectedMonitorRepairIfChanged(selectedBeforeLanding, selectedWasKnownBeforeLanding);
       if (savedAlbums) void migrateLegacyLists(savedAlbums);
   };
 
@@ -1152,6 +1192,7 @@ export const useAppStore = create<AppState>((set, get) => {
       queuedUntrustedApplications = rest;
       if (deletedWallpaperTombstones.has(head.pending.wallpaperId)) continue;
       if (applySeqByMonitor.get(head.pending.monitorId) !== head.seq) continue;
+      if (!get().monitors.some((m) => m.monitorId === head.pending.monitorId)) continue;
       set({ pendingUntrustedApplication: head.pending });
       return;
     }
@@ -1273,6 +1314,27 @@ export const useAppStore = create<AppState>((set, get) => {
     steamLoginAttempt: 0,
     pendingUntrustedApplication: null,
     confirmApplicationTrust: async (wallpaperId) => {
+      // In-flight dedup: a concurrent call for the same wallpaper shares this
+      // run's outcome; a call for a different wallpaper waits for the running
+      // confirm to settle first, then re-reads the pending slot.
+      const existingSameRun = confirmTrustInFlightByWallpaper.get(wallpaperId);
+      if (existingSameRun) return existingSameRun;
+      const existingOtherRun = [...confirmTrustInFlightByWallpaper.values()][0];
+      if (existingOtherRun) {
+        try { await existingOtherRun; } catch { /* the other run's outcome is not ours */ }
+        return get().confirmApplicationTrust(wallpaperId);
+      }
+      let resolveSharedRun!: () => void;
+      let rejectSharedRun!: (error: unknown) => void;
+      const sharedRun = new Promise<void>((resolve, reject) => {
+        resolveSharedRun = resolve;
+        rejectSharedRun = reject;
+      });
+      void sharedRun.catch(() => {});
+      confirmTrustInFlightByWallpaper.set(wallpaperId, sharedRun);
+      let runFailed = false;
+      let runError: unknown;
+      try {
       const pending = get().pendingUntrustedApplication;
       if (!pending || pending.wallpaperId !== wallpaperId) return;
       set({ pendingUntrustedApplication: null });
@@ -1298,7 +1360,13 @@ export const useAppStore = create<AppState>((set, get) => {
           promoteQueuedUntrustedApplication();
           return;
         }
-        if (!get().pendingUntrustedApplication) {
+        const occupant = get().pendingUntrustedApplication;
+        // Mirror `parkUntrusted`: an occupant whose applySeq is no longer the
+        // latest for ITS monitor is stale — evict it and take the slot instead
+        // of queueing behind a ghost.
+        const occupantStale = occupant !== null && occupant.applySeq !== undefined
+          && applySeqByMonitor.get(occupant.monitorId) !== occupant.applySeq;
+        if (!occupant || occupantStale) {
           set({ pendingUntrustedApplication: candidate });
           return;
         }
@@ -1398,15 +1466,17 @@ export const useAppStore = create<AppState>((set, get) => {
         throw error;
       }
       // Recheck tombstone + parked apply seq before replaying. Deleted meanwhile:
-      // drop the replay silently (resolve, no spurious error — the wallpaper is
-      // gone). Superseded: a newer apply for this monitor started while trust was
+      // drop the replay (CancelledError below — silent, but not a success — the
+      // wallpaper is gone). Superseded: a newer apply for this monitor started while trust was
       // being recorded owns the display now — the trust stands (the user confirmed
       // it), but replaying would overwrite newer intent, and reporting success
       // would lie to the caller, so reject with the cancelled indication callers
       // already handle (no success toast, no error toast).
       if (deletedWallpaperTombstones.has(wallpaperId)) {
         promoteQueuedUntrustedApplication();
-        return;
+        // Not a success: the replay never ran. CancelledError is the silent
+        // refusal callers already swallow (no success or error toast).
+        throw new CancelledError();
       }
       if (!stillLatestParkedApply()) {
         promoteQueuedUntrustedApplication();
@@ -1416,6 +1486,17 @@ export const useAppStore = create<AppState>((set, get) => {
         await get().applyMonitorSource(pending.monitorId, pending.source);
       } finally {
         promoteQueuedUntrustedApplication();
+      }
+      } catch (error) {
+        runFailed = true;
+        runError = error;
+        throw error;
+      } finally {
+        if (confirmTrustInFlightByWallpaper.get(wallpaperId) === sharedRun) {
+          confirmTrustInFlightByWallpaper.delete(wallpaperId);
+        }
+        if (runFailed) rejectSharedRun(runError);
+        else resolveSharedRun();
       }
     },
     dismissUntrustedApplication: () => {
@@ -1463,6 +1544,8 @@ export const useAppStore = create<AppState>((set, get) => {
         ]);
         livePhotoLandedSeq += 1;
         const selectedBeforeLanding = get().selectedMonitorId;
+        const selectedWasKnownBeforeLanding = selectedBeforeLanding !== null
+          && get().monitors.some((m) => m.monitorId === selectedBeforeLanding);
         set((state) => ({
           photoStatus,
           // A volume change still waiting to be sent wins over the value read just before it.
@@ -1474,7 +1557,7 @@ export const useAppStore = create<AppState>((set, get) => {
             ? state.selectedMonitorId
             : monitors[0]?.monitorId ?? null,
         }));
-        emitSelectedMonitorRepairIfChanged(selectedBeforeLanding);
+        emitSelectedMonitorRepairIfChanged(selectedBeforeLanding, selectedWasKnownBeforeLanding);
       } finally {
         // Record an invalidated settle independently of the in-flight slot: a load
         // still in flight must relaunch this refresh after it lands even though the
@@ -1523,6 +1606,12 @@ export const useAppStore = create<AppState>((set, get) => {
             livePhotoLandedSeq += 1;
             if (wallpaper && !(get().wallpapers.some((w) => w.wallpaperId === wallpaper.wallpaperId) && hasPendingWrites(wallpaper.wallpaperId))) {
               liveWallpapersLandedSeq += 1;
+              // A `wallpaper://changed` event naming this wallpaper is an
+              // authoritative re-add (the backend is showing it): spend its
+              // delete tombstone so later stale snapshots do not treat the
+              // re-added id as deleted. Skipped while a delete invoke for the
+              // id is still in flight (the spend helper guards that).
+              spendDeletedWallpaperTombstones([wallpaper.wallpaperId]);
             }
             set((state) => ({
               // An error newer than this (queued) change survives the flush.
@@ -1591,7 +1680,14 @@ export const useAppStore = create<AppState>((set, get) => {
         // The seq token orders selections across windows: a stale event arriving after a
         // newer selection was already applied must not revert it.
         listen<{ monitorId: string; seq?: number }>(SELECTED_MONITOR_EVENT, ({ payload }) => {
-          if (!payload?.monitorId) return;
+          // Garbage validation mirroring the backend listener: a non-string or
+          // blank/whitespace-only `monitorId`, or a present-but-invalid `seq`
+          // (non-number, non-integer, negative, non-finite), ignores the event
+          // ENTIRELY — no selection change and no seq record, so a garbage
+          // token cannot block a later legitimate event.
+          if (!payload || typeof payload.monitorId !== 'string' || !payload.monitorId.trim()) return;
+          if (payload.seq !== undefined
+            && (typeof payload.seq !== 'number' || !Number.isSafeInteger(payload.seq) || payload.seq < 0)) return;
           if (typeof payload.seq === 'number') {
             if (payload.seq < appliedSelectedMonitorSeq) return;
             // Equal seq applies only when it carries a DIFFERENT monitor than the
@@ -1684,7 +1780,7 @@ export const useAppStore = create<AppState>((set, get) => {
               if (!stale) {
                 // This authoritative snapshot carries the item, so any earlier delete
                 // tombstone for it is spent (a fresh re-download landed legitimately).
-                for (const item of listed) deletedWallpaperTombstones.delete(item.wallpaperId);
+                spendDeletedWallpaperTombstones(listed.map((item) => item.wallpaperId));
               }
               set((state) => {
                 if (stale) {
@@ -1765,7 +1861,9 @@ export const useAppStore = create<AppState>((set, get) => {
         // its setting at startup): emit the restored selection once so the
         // backend listener applies + persists it.
         const restoredMonitorId = get().selectedMonitorId;
-        if (restoredMonitorId) {
+        // Only a restored id that is a live monitor migrates into the backend:
+        // an unknown id (stale localStorage GDI name) is not re-emitted.
+        if (restoredMonitorId && get().monitors.some((m) => m.monitorId === restoredMonitorId)) {
           // Minted past the last applied token (never a blind `Date.now()`), through
           // the shared emit helper (no same-id early return).
           emitSelectedMonitorSelection(restoredMonitorId);
@@ -1923,7 +2021,7 @@ export const useAppStore = create<AppState>((set, get) => {
       const stale = liveWallpapersLandedSeq !== startWallpapersLandedSeq;
       liveWallpapersLandedSeq += 1;
       if (!stale) {
-        for (const item of listed) deletedWallpaperTombstones.delete(item.wallpaperId);
+        spendDeletedWallpaperTombstones(listed.map((item) => item.wallpaperId));
       }
       set((state) => {
         const candidates = stale
@@ -1968,9 +2066,23 @@ export const useAppStore = create<AppState>((set, get) => {
 
     deleteWallpaper: async (wallpaperId) => {
       deletedWallpaperTombstones.add(wallpaperId);
+      // Track this delete invoke as unsettled until it settles (either path):
+      // snapshot landings must not spend tombstones for ids whose delete invoke
+      // is still in flight (see `spendDeletedWallpaperTombstones`).
+      wallpaperDeleteInvokeInFlight.set(wallpaperId, (wallpaperDeleteInvokeInFlight.get(wallpaperId) ?? 0) + 1);
+      let deleteInvokeSettled = false;
+      const markDeleteInvokeSettled = (): void => {
+        if (deleteInvokeSettled) return;
+        deleteInvokeSettled = true;
+        const remaining = (wallpaperDeleteInvokeInFlight.get(wallpaperId) ?? 1) - 1;
+        if (remaining <= 0) wallpaperDeleteInvokeInFlight.delete(wallpaperId);
+        else wallpaperDeleteInvokeInFlight.set(wallpaperId, remaining);
+      };
       try {
         await invoke('library_delete_wallpaper', { wallpaperId });
+        markDeleteInvokeSettled();
       } catch (error) {
+        markDeleteInvokeSettled();
         // The library entry can be gone even when its files could not be deleted (locked on
         // Windows), and the backend has already scrubbed playlists/monitors by then —
         // but only for post-row failures (see the `rowGone` check below): reload the
@@ -1994,10 +2106,17 @@ export const useAppStore = create<AppState>((set, get) => {
           ? !listed.some((w) => w.wallpaperId === wallpaperId)
           : errorMessage(error).startsWith('Removed from library but');
         if (!rowGone) {
-          // Row still there: leave local state intact. When the re-list confirmed
-          // the row's presence, drop this attempt's tombstone so later landings
-          // are not blocked by a delete that never happened.
-          if (listed !== null) deletedWallpaperTombstones.delete(wallpaperId);
+          // Row still there: leave local state intact. Drop this attempt's
+          // tombstone when the row's intactness is PROVEN — the re-list
+          // confirmed its presence, or the re-list failed but the error itself
+          // proves a pre-row abort from THIS call (the row was absent at the
+          // preamble, or recording the pending deletion failed before anything
+          // was touched) — so later landings are not blocked by a delete that
+          // never happened. A generic/uncertain error with a failed re-list
+          // proves neither: keep the tombstone.
+          const provesPreRow = /is not in the library/.test(errorMessage(error))
+            || errorMessage(error).startsWith('Could not record the pending deletion');
+          if (listed !== null || provesPreRow) deletedWallpaperTombstones.delete(wallpaperId);
           throw error;
         }
         // Wallpaper/monitor data that landed while this re-list was in flight is
@@ -2180,6 +2299,8 @@ export const useAppStore = create<AppState>((set, get) => {
             ...get().monitors.map((m) => m.monitorId).filter((id) => !reloadMonitorIds.has(id)),
           ]);
           const selectedBeforeLanding = get().selectedMonitorId;
+          const selectedWasKnownBeforeLanding = selectedBeforeLanding !== null
+            && get().monitors.some((m) => m.monitorId === selectedBeforeLanding);
           set((state) => {
             // Local paused state and any unsent volume debounce win over this reload.
             const mergedMonitors = mergeLiveMonitors(state.monitors, monitors, true, pendingVolumes, pendingVolumeSeq);
@@ -2193,7 +2314,7 @@ export const useAppStore = create<AppState>((set, get) => {
               policyStateByMonitor: mergePolicySeed(state.policyStateByMonitor, monitors, startPolicySeq),
             };
           });
-          emitSelectedMonitorRepairIfChanged(selectedBeforeLanding);
+          emitSelectedMonitorRepairIfChanged(selectedBeforeLanding, selectedWasKnownBeforeLanding);
         }
       } catch { /* the next refresh will catch up */ }
       // The row was deleted but a display refresh failed backend-side: the local
@@ -2341,6 +2462,8 @@ export const useAppStore = create<AppState>((set, get) => {
           // from the backend list so the trust gate below still runs instead of
           // falling through to a generic backend refusal with no trust prompt.
           const pendingWrites = capturePendingWrites(get().wallpapers);
+          const startWallpapersLandedSeq = liveWallpapersLandedSeq;
+          const tombstonesAtStart = new Set(deletedWallpaperTombstones);
           try {
             const listed = await invoke<WallpaperItem[]>('library_list_wallpapers');
             const fetched = Array.isArray(listed)
@@ -2348,13 +2471,35 @@ export const useAppStore = create<AppState>((set, get) => {
               : undefined;
             if (fetched) {
               wallpaper = fetched;
-              if (!deletedWallpaperTombstones.has(fetched.wallpaperId)) {
-                // A landed upsert: bump the landed epoch (like every other landing)
-                // so an in-flight loadAll snapshot predating it reads as stale.
-                liveWallpapersLandedSeq += 1;
+              // Tombstone discipline with the at-fetch-start capture: a tombstone
+              // that existed BEFORE this fetch means the fetched row is a legit
+              // re-add — spend the tombstone and upsert. A tombstone added DURING
+              // the fetch (a delete landed while the list was in flight) wins:
+              // skip the upsert entirely.
+              const tombstonedDuringFetch = deletedWallpaperTombstones.has(fetched.wallpaperId)
+                && !tombstonesAtStart.has(fetched.wallpaperId);
+              if (!tombstonedDuringFetch) {
+                if (tombstonesAtStart.has(fetched.wallpaperId)) {
+                  spendDeletedWallpaperTombstones([fetched.wallpaperId]);
+                }
+                // Landed-seq discipline: data that landed during the fetch is
+                // fresher than this snapshot. Only upsert when the id is still
+                // ABSENT locally; when it landed during the flight, skip the
+                // fetched fields instead of overwriting the fresher local ones.
+                const landedDuringFetch = liveWallpapersLandedSeq !== startWallpapersLandedSeq;
+                const presentNow = get().wallpapers.some((w) => w.wallpaperId === fetched.wallpaperId);
+                const skipFetchedFields = landedDuringFetch && presentNow;
+                if (!skipFetchedFields) {
+                  // A landed upsert: bump the landed epoch (like every other landing)
+                  // so an in-flight loadAll snapshot predating it reads as stale.
+                  liveWallpapersLandedSeq += 1;
+                }
                 // Pending-aware merge (not a wholesale replace): a debounced edit
                 // that arrived locally for this id during the fetch keeps its value.
                 set((state) => {
+                  if (skipFetchedFields && state.wallpapers.some((w) => w.wallpaperId === fetched.wallpaperId)) {
+                    return state;
+                  }
                   const merged = mergeListedWallpapers(state.wallpapers, [fetched], pendingWrites)[0];
                   return { wallpapers: merged ? upsertWallpaper(state.wallpapers, merged) : state.wallpapers };
                 });
@@ -2470,6 +2615,8 @@ export const useAppStore = create<AppState>((set, get) => {
         // replaced from the fetched list. Landing the whole list would overwrite a
         // newer apply on another display that landed while this fetch was in flight.
         const selectedBeforeLanding = get().selectedMonitorId;
+        const selectedWasKnownBeforeLanding = selectedBeforeLanding !== null
+          && get().monitors.some((m) => m.monitorId === selectedBeforeLanding);
         set((state) => {
           const fresh = monitors.find((m) => m.monitorId === monitorId);
           let mergedMonitors: MonitorInfo[];
@@ -2507,12 +2654,17 @@ export const useAppStore = create<AppState>((set, get) => {
               : mergedMonitors[0]?.monitorId ?? null,
           };
         });
-        emitSelectedMonitorRepairIfChanged(selectedBeforeLanding);
+        emitSelectedMonitorRepairIfChanged(selectedBeforeLanding, selectedWasKnownBeforeLanding);
       };
       // Recheck the apply seq AFTER every library-fetch/trust await and BEFORE the
       // backend apply: a newer apply for this display superseded this one meanwhile,
       // and invoking now would overwrite the newer intent on the display.
       if (applySeqByMonitor.get(monitorId) !== seq) throw new CancelledError();
+      // Deleted during the awaits above: never invoke the backend apply for a
+      // tombstoned wallpaper — silent cancellation (no spurious error toast).
+      if (source.kind === 'workshop' && deletedWallpaperTombstones.has(source.wallpaperId)) {
+        throw new CancelledError();
+      }
       try {
         await invoke('monitor_apply_wallpaper', { monitorId, source });
       } catch (error) {
@@ -2727,7 +2879,13 @@ export const useAppStore = create<AppState>((set, get) => {
       // Show the change at once; the backend value replaces it when the write returns.
       if (before) set({ settings: { ...before, ...partial } });
       try {
-        await invoke('settings_update', { settings: partial });
+        // Serialized globally: this invoke waits for the previous write's
+        // `settings_update` invoke to settle (the optimistic value above is
+        // already shown). The chain tail never rejects, so a failed predecessor
+        // does not block this write.
+        const chainedUpdate = settingsUpdateChain.then(() => invoke('settings_update', { settings: partial }));
+        settingsUpdateChain = chainedUpdate.then(() => undefined, () => undefined);
+        await chainedUpdate;
         const settings = await invoke<AppSettings>('settings_get');
         // This read is backend-confirmed whichever write is latest (like favorites):
         // a superseded success still advances the rollback target to what the

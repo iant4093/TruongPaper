@@ -129,6 +129,20 @@ function conditionEquals(a: ConditionValue, b: ConditionValue): boolean {
   // a null prop == the literal 'null').
   if (a === undefined || b === undefined) return a === undefined && b === undefined;
   if ((a as unknown) === null || (b as unknown) === null) return (a as unknown) === null && (b as unknown) === null;
+  // Array (ToPrimitive) equality: array==array is REFERENCE equality in JS
+  // (distinct split results are never equal — String() comparison here
+  // wrongly equated them by their joined text); array vs a scalar goes
+  // through join(',') first, and array==bool/number is the NUMERIC
+  // conversion of that joined string ([1]==true, [0]==false, [1,2]==true → false).
+  if (Array.isArray(a) && Array.isArray(b)) return a === b;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    const arr = (Array.isArray(a) ? a : b) as string[];
+    const other = Array.isArray(a) ? b : a;
+    const prim = arr.join(',');
+    if (typeof other === 'boolean') return Number(prim) === (other ? 1 : 0);
+    if (typeof other === 'number') return Number(prim) === other;
+    return prim === String(other);
+  }
   const ab = asBool(a);
   const bb = asBool(b);
   if (ab !== null && bb !== null) return ab === bb;
@@ -152,6 +166,11 @@ function conditionEquals(a: ConditionValue, b: ConditionValue): boolean {
  *  (not numerically, which would make '10' > '2' false-by-accident via NaN);
  *  everything else compares numerically with bool encodings normalized. */
 function conditionRelational(op: string, lhs: ConditionValue, rhs: ConditionValue): boolean | null {
+  // ToPrimitive first: an array operand compares as its join(',') string
+  // (array vs string is then lexicographic; array vs number numeric on
+  // Number(join)) — Number(array) on the raw array skipped the string path.
+  if (Array.isArray(lhs)) lhs = lhs.join(',');
+  if (Array.isArray(rhs)) rhs = rhs.join(',');
   // Bool encodings normalize on BOTH sides first (so 'True' > 'false', '1' >=
   // 'true', ' 0.0 ' < '1' compare as bools), instead of falling into the raw
   // lexicographic string path below.
@@ -383,6 +402,22 @@ function tokenizeCondition(condition: string): ConditionToken[] | null {
       const intPart = num[0].split(/[.eE]/)[0];
       if (intPart.length > 1 && intPart[0] === '0' && intPart.includes('_') && !/^0[xXbBoO]/.test(intPart)) return null;
       const rawNumber = num[0].replace(/_/g, '');
+      // A legacy-octal integer part (leading zero, all octal digits) with a
+      // fraction, exponent, or trailing dot (`010.5`, `010e2`, `010.`) is a
+      // JS syntax error — fail open for the whole condition instead of
+      // reading it as a decimal. (Leading-zero parts containing 8/9 are
+      // NonOctal decimals and stay valid: `019.5`, `08e2`.)
+      const decIntPart = rawNumber.split(/[.eE]/)[0];
+      if (rawNumber.length > decIntPart.length && decIntPart.length > 1 && /^0[0-7]+$/.test(decIntPart)) return null;
+      // A purely numeric property name referenced as `123.value` tokenizes
+      // as a property reference, not the number 123 followed by a stray
+      // member (which used to fail the whole condition open).
+      const valueSuffix = /^\s*\.\s*value(?![A-Za-z0-9_])/.exec(condition.slice(i + num[0].length));
+      if (valueSuffix && /^\d+$/.test(num[0])) {
+        tokens.push({ kind: 'prop', name: num[0] });
+        i += num[0].length + valueSuffix[0].length;
+        continue;
+      }
       // JS legacy-octal semantics: a plain leading-zero integer of octal
       // digits is octal (010 === 8); one containing 8/9 (08, 019) or with
       // a fraction/exponent is decimal.
@@ -1065,6 +1100,9 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
         return;
       }
       if (event.key === 'Control' || event.key === 'Shift' || event.key === 'Alt' || event.key === 'Meta') return;
+      // Dead-key compositions and unidentified keys are not a chosen
+      // shortcut: ignore them and stay armed for the real key choice.
+      if (event.key === 'Dead' || event.key === 'Unidentified') return;
       event.preventDefault();
       event.stopPropagation();
       const keyName = event.key === ' ' ? 'space' : event.key.toLowerCase();
@@ -1219,8 +1257,10 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
             // fewer places (precision 2 = 1 place). Without the field, a
             // fraction slider shows 2 places and an integer slider none.
             const precisionRaw = Number((prop as unknown as { precision?: unknown }).precision);
+            // Clamp to toFixed's 0..100 range: a huge precision value would
+            // make toFixed throw a RangeError at render.
             const sliderDecimals = Number.isFinite(precisionRaw) && precisionRaw >= 1
-              ? Math.floor(precisionRaw) - 1
+              ? Math.min(100, Math.max(0, Math.floor(precisionRaw) - 1))
               : prop.fraction ? 2 : 0;
             return (
               <label key={prop.key} className="property-field">

@@ -62,7 +62,11 @@ export const LocalImport: React.FC<{
     pressTokenRef.current += 1;
   };
 
-  const reportError = (message: string) => { if (onError) onError(message); else onStatus?.(message); };
+  // A throwing parent callback must never escape the import flow (it would
+  // strand the busy mark / skip the refocus): report guarded.
+  const reportError = (message: string) => {
+    try { if (onError) onError(message); else onStatus?.(message); } catch { /* parent callback threw: swallowed */ }
+  };
   // Focus only once the trigger is enabled again (the busy render disables it),
   // and only reclaim focus that is still unsettled on <body> (or was on the
   // trigger when the import started and has not since landed on a real
@@ -100,10 +104,11 @@ export const LocalImport: React.FC<{
       menuPointerDownRef.current = !!(target instanceof Node && root.current?.contains(target));
       const item = target instanceof Element ? target.closest<HTMLElement>('.menu-popover .menu-item') : null;
       pressedItemRef.current = item;
-      const insideEl = target instanceof Element && root.current?.contains(target)
-        ? target.closest<HTMLElement>('.menu-item, .menu-popover, button')
-        : null;
-      pressedInsideRef.current = insideEl && root.current?.contains(insideEl) ? insideEl : null;
+      // pressedInside is the pressed ITEM element only: wider ancestors
+      // (the popover padding, the trigger button) made the drag-off rect
+      // check fire for presses that never targeted an item.
+      const insideEl = item && root.current?.contains(item) ? item : null;
+      pressedInsideRef.current = insideEl;
       menuItemPressRef.current = !!item;
       pressedPointerIdRef.current = pid;
       pressTokenRef.current += 1;
@@ -216,40 +221,45 @@ export const LocalImport: React.FC<{
   const pick = async (kind: 'folder' | 'video') => {
     if (busyRef.current) return;
     setChoosing(false);
-    let selected: string | string[] | null;
+    // Shared busy BEFORE the file dialog opens: while the dialog is up the
+    // other LocalImport instance must stay inert too, instead of opening a
+    // second dialog over it. The finally below clears it on every path
+    // (dialog error, cancel, import success/failure) and refocuses.
+    setSharedBusy(true);
+    let hadTriggerFocusAtStart = document.activeElement === triggerRef.current;
     try {
-      selected = kind === 'folder'
-        ? await open({ directory: true, multiple: false, title: 'Choose a Wallpaper Engine item folder' })
-        : await open({ directory: false, multiple: false, filters: VIDEO_FILTER, title: 'Choose a video' });
-    } catch (err) {
-      reportError(err instanceof Error ? err.message : String(err));
-      triggerRef.current?.focus();
-      return;
-    }
-    const path = Array.isArray(selected) ? selected[0] : selected;
-    if (!path) { triggerRef.current?.focus(); return; }
-    const hadTriggerFocusAtStart = document.activeElement === triggerRef.current;
-    // Busy + status inside the try: a throwing onStatus must not strand
-    // the shared busy mark (the finally clears it either way).
-    let importedItem: WallpaperItem | null = null;
-    try {
-      setSharedBusy(true);
-      onStatus?.('Copying into your library…');
-      importedItem = await importLocalWallpaper(path);
-    } catch (err) {
-      reportError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSharedBusy(false);
-    }
-    // Success callbacks OUTSIDE the import try/catch: the import succeeded,
-    // so a throwing onImported/onStatus must not be reported as an import
-    // failure. The trigger refocus still runs (finally).
-    try {
+      let selected: string | string[] | null;
+      try {
+        selected = kind === 'folder'
+          ? await open({ directory: true, multiple: false, title: 'Choose a Wallpaper Engine item folder' })
+          : await open({ directory: false, multiple: false, filters: VIDEO_FILTER, title: 'Choose a video' });
+      } catch (err) {
+        reportError(err instanceof Error ? err.message : String(err));
+        hadTriggerFocusAtStart = true;
+        return;
+      }
+      const path = Array.isArray(selected) ? selected[0] : selected;
+      if (!path) { hadTriggerFocusAtStart = true; return; }
+      hadTriggerFocusAtStart = document.activeElement === triggerRef.current;
+      let importedItem: WallpaperItem | null = null;
+      try {
+        // The "Copying" status in its OWN try before the import: a throwing
+        // onStatus must never block (or be reported as failing) the import.
+        try { onStatus?.('Copying into your library…'); } catch { /* status only */ }
+        importedItem = await importLocalWallpaper(path);
+      } catch (err) {
+        reportError(err instanceof Error ? err.message : String(err));
+      }
+      // Success callbacks OUTSIDE the import try/catch, each in its own
+      // try: the import succeeded, so a throwing onImported must not be
+      // reported as an import failure nor swallow the success status (and
+      // vice versa).
       if (importedItem) {
-        onImported?.(importedItem);
-        onStatus?.(`Imported “${importedItem.title}”.`);
+        try { onImported?.(importedItem); } catch { /* success already landed */ }
+        try { onStatus?.(`Imported “${importedItem.title}”.`); } catch { /* status only */ }
       }
     } finally {
+      setSharedBusy(false);
       refocusTrigger(hadTriggerFocusAtStart);
     }
   };
@@ -257,6 +267,11 @@ export const LocalImport: React.FC<{
   return (
     <span className="local-import" ref={root}>
       <button ref={triggerRef} type="button" className="button" aria-haspopup="menu" aria-expanded={choosing} disabled={busy}
+        onKeyDown={(event) => {
+          // Holding Enter/Space must not machine-gun the menu open/closed
+          // on auto-repeat clicks: only the initial press activates.
+          if (event.repeat && (event.key === 'Enter' || event.key === ' ' || event.key === 'Spacebar')) event.preventDefault();
+        }}
         onClick={() => {
           const next = !choosing;
           setChoosing(next);

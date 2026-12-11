@@ -40,7 +40,9 @@ export const SteamAuthModal: React.FC = () => {
         if (attempt !== startAttemptRef.current) return;
         if (document.activeElement !== document.body) return;
         const target = focusTarget();
-        if (target?.isConnected) target.focus();
+        // A disabled target (e.g. the password input mid-sign-in) cannot
+        // take focus: fall back to the heading instead of a silent no-op.
+        if (target?.isConnected && !(target as HTMLInputElement).disabled) target.focus();
         else (titleRef.current ?? closeBtnRef.current)?.focus();
       }, 0);
     });
@@ -59,6 +61,7 @@ export const SteamAuthModal: React.FC = () => {
   const titleRef = useRef<HTMLHeadingElement | null>(null);
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
   const qrButtonHadFocusRef = useRef(false);
+  const passwordHadFocusRef = useRef(false);
 
   // Every close path also drops the local "verifying" latch, so reopening (or a new
   // 2FA prompt) never starts stuck on Verifying… from an abandoned attempt. The
@@ -89,6 +92,16 @@ export const SteamAuthModal: React.FC = () => {
       titleRef.current?.focus();
     }
   }, [steamSigningIn, qrMatrix, tab]);
+  // Password mid-flight heading fallback (mirror of the QR effect above):
+  // submitting disables the password form at signing-in START, dropping
+  // its focused control to <body> for the whole flight — land on the
+  // heading at start, not only at settle.
+  useEffect(() => {
+    if (tab === 'password' && steamSigningIn && !need2Fa && passwordHadFocusRef.current && document.activeElement === document.body) {
+      passwordHadFocusRef.current = false;
+      titleRef.current?.focus();
+    }
+  }, [steamSigningIn, need2Fa, tab]);
 
   useEffect(() => {
     const canvas = qrCanvasRef.current;
@@ -203,6 +216,14 @@ export const SteamAuthModal: React.FC = () => {
           <div>
             {!need2Fa ? (
               <form
+                onFocusCapture={() => { passwordHadFocusRef.current = true; }}
+                onBlurCapture={(e) => {
+                  // The disable-blur at signing-in start must keep the record
+                  // (the heading-fallback effect above consumes it).
+                  if (steamSigningIn) return;
+                  const next = e.relatedTarget as Node | null;
+                  if (!(next instanceof Node && e.currentTarget.contains(next))) passwordHadFocusRef.current = false;
+                }}
                 onSubmit={(e) => {
                   e.preventDefault();
                   const typed = password;

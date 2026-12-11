@@ -1472,13 +1472,20 @@ pub async fn show(
             // went to the dying page. Only a fully delivered set loops —
             // a failed eval takes the reload-home path below instead.
             let mut scripts_delivered;
+            // Bounded adoption: a reuse landing during every eval round
+            // would otherwise loop forever re-delivering scripts. After
+            // the cap, mark loaded with the latest store in `WINDOWS`
+            // (the reuse's own delivery/replay covers the newest spec);
+            // the delivered set is the last fully evaled round.
+            let mut adoption_rounds = 0u32;
             loop {
+                adoption_rounds += 1;
                 let mut delivered = true;
                 for js in &handler_scripts {
                     delivered &= eval_with_retry(&window, js);
                 }
                 scripts_delivered = delivered;
-                if !delivered {
+                if !delivered || adoption_rounds >= 8 {
                     break;
                 }
                 let current = WINDOWS
@@ -1518,6 +1525,12 @@ pub async fn show(
             // below, passed that gate for a page that then failed both.
             page_loaded.store(true, Ordering::Release);
             page_started.store(false, Ordering::Release);
+            // Any successful finish clears the pacing streak, even a
+            // pre-insert first load whose handler found no `WINDOWS`
+            // entry yet (the streak lives outside it): tying the clear
+            // to the entry block below left pre-insert failures pacing
+            // a page that had since loaded fine.
+            HOME_FAILURE_STREAK.lock().remove(&load_label);
             if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == load_label) {
                 w.loaded = true;
                 // Fresh page: its stage cover is up again (reveal pending) and
@@ -1530,7 +1543,6 @@ pub async fn show(
                 w.home_queued_at = None;
                 w.finished_home_failures = 0;
                 w.finished_home_at = None;
-                HOME_FAILURE_STREAK.lock().remove(&load_label);
                 // The bridge re-sends the pause and audio state for the fresh page.
                 w.paused_sent = None;
                 w.audio_sent = None;
@@ -1773,6 +1785,23 @@ pub async fn show(
             host_token,
         },
     );
+    // Recheck the started/loaded pair after the insert, under the
+    // `WINDOWS` lock: a load that Started *during* the insert (its handler
+    // found no entry and could only set the atomics) must not be masked by
+    // the clean snapshot inserted above — mark it awaiting-home here. A
+    // Started landing after this recheck finds the entry and sets the
+    // awaiting state itself (its handler takes the same lock).
+    {
+        let mut windows = WINDOWS.lock();
+        if load_started.load(Ordering::Acquire) && !loaded.load(Ordering::Acquire) {
+            if let Some(w) = windows.values_mut().find(|w| w.label == label) {
+                w.loaded = false;
+                w.awaiting_home = true;
+                w.home_queued_generation = Some(w.load_generation);
+                w.home_queued_at = Some(Instant::now());
+            }
+        }
+    }
     #[cfg(target_os = "macos")]
     {
         if !attach_to_desktop(app, window, physical) {
@@ -2451,16 +2480,28 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
         if changed {
             // 0. Retry forwarded scripts whose live eval failed last pass
             // (see `EVAL_RETRIES`): token-checked per incarnation; a
-            // failure re-queues and dirties the next pass.
+            // failure re-queues and dirties the next pass. Sequence-checked
+            // against the window's recorded load-script history: a retry
+            // whose exact script is no longer in the history was
+            // superseded by a newer forward for the same property/script
+            // key (`record_on_load_script` strips superseded keys), so
+            // replaying it would revert the newer value — drop it. A
+            // script still recorded (no newer same-key forward landed)
+            // retries as before.
             {
                 let pending: Vec<(String, String, String)> =
                     std::mem::take(&mut *EVAL_RETRIES.lock());
                 for (label, token, js) in pending {
-                    let current = WINDOWS
-                        .lock()
-                        .values()
-                        .find(|w| w.label == label)
-                        .is_some_and(|w| w.host_token == token);
+                    let current = {
+                        let windows = WINDOWS.lock();
+                        windows
+                            .values()
+                            .find(|w| w.label == label)
+                            .is_some_and(|w| {
+                                w.host_token == token
+                                    && w.on_load_scripts.iter().any(|recorded| recorded == &js)
+                            })
+                    };
                     if current && !eval(&app, &label, &js) {
                         queue_eval_retry(&label, &token, &js);
                         dispatch_dirty = true;
@@ -2570,10 +2611,14 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
                         // entry (this incarnation only) instead of dirty-
                         // spinning every pass on a home navigation that can
                         // never land — the monitor rebuilds from no entry.
+                        // Then the full `destroy` cleanup path (suspend gate
+                        // + failure streak + window close attempt), not a
+                        // partial manual copy: a hand-rolled removal here
+                        // leaked the label's `SUSPEND_GATE` entry forever.
                         WINDOWS
                             .lock()
                             .retain(|_, w| !(w.label == label && w.host_token == token));
-                        HOME_FAILURE_STREAK.lock().remove(&label);
+                        destroy(&app, &label);
                         continue;
                     };
                     if navigate_home(&window, &home_url) {

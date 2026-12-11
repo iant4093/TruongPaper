@@ -294,6 +294,13 @@ pub struct RotationScheduler {
     /// persists ahead of the rollback change, in order), and when a
     /// manual/source takeover discards the deferred entries.
     revision_deferred_positions: std::collections::BTreeSet<String>,
+    /// Queued position changes whose origin is revision-deferred, tracked
+    /// per entry so a drain that releases them without a recorded success
+    /// (retry-exhaustion rollback removes the monitor's deferred mark)
+    /// can still re-queue a failed persist *with* the deferred mark
+    /// instead of treating the unshown advance as freely persistable.
+    /// Free (manual/source-change/rollback) entries are absent here.
+    deferred_origin_positions: std::collections::BTreeSet<(String, String, usize)>,
     /// Playlist position before the latest unconfirmed advance, per monitor. Restored (in memory
     /// and in the DB) when the rotation that advanced it exhausts its retries, so the persisted
     /// position never permanently desyncs from the displayed item.
@@ -336,6 +343,7 @@ impl RotationScheduler {
             positions: HashMap::new(),
             position_changes: Vec::new(),
             revision_deferred_positions: std::collections::BTreeSet::new(),
+            deferred_origin_positions: std::collections::BTreeSet::new(),
             position_prev: HashMap::new(),
             next_wake: None,
             playable_workshop_ids: None,
@@ -405,6 +413,20 @@ impl RotationScheduler {
                     // whenever the rollback did not apply (source changed
                     // or monitor gone); keeping it holds those entries
                     // until a manual/source takeover discards them.
+                    // The queued advances being released keep their
+                    // deferred origin per entry: a failed persist of one
+                    // re-queues it with the mark (see
+                    // `take_persistable_position_changes_with_origins`),
+                    // while the rollback change queued below is free.
+                    if self.revision_deferred_positions.contains(&plan.monitor_id) {
+                        let deferred: Vec<(String, String, usize)> = self
+                            .position_changes
+                            .iter()
+                            .filter(|change| change.0 == plan.monitor_id)
+                            .cloned()
+                            .collect();
+                        self.deferred_origin_positions.extend(deferred);
+                    }
                     self.revision_deferred_positions.remove(&plan.monitor_id);
                     if let Some(s) = self.monitors.get_mut(&plan.monitor_id) {
                         s.playlist_index = prev.1;
@@ -537,7 +559,11 @@ impl RotationScheduler {
     /// position, drained as freely persistable *before* execution, was
     /// never revision-deferred: restoring the mark for it would strand it
     /// queued indefinitely (no revision success will ever release it), so
-    /// it stays releasable on the next tick.
+    /// it stays releasable on the next tick. A deferred advance released
+    /// by a rollback (its monitor mark is gone, but its per-entry origin
+    /// in `deferred_origin_positions` survives) is revision-deferred for
+    /// this purpose: it re-queues with the mark, while the rollback
+    /// change itself stays freely persistable.
     fn queue_position_change_with_origin(
         &mut self,
         monitor_id: String,
@@ -546,6 +572,11 @@ impl RotationScheduler {
         revision_deferred: bool,
     ) {
         let entry = (monitor_id.clone(), playlist_id, index);
+        if revision_deferred {
+            self.deferred_origin_positions.insert(entry.clone());
+        } else {
+            self.deferred_origin_positions.remove(&entry);
+        }
         if !self.position_changes.contains(&entry) {
             self.position_changes.push(entry);
         }
@@ -578,6 +609,7 @@ impl RotationScheduler {
 
     /// Positions to persist: `(monitor_id, playlist_id, index)`.
     pub fn take_position_changes(&mut self) -> Vec<(String, String, usize)> {
+        self.deferred_origin_positions.clear();
         std::mem::take(&mut self.position_changes)
     }
 
@@ -588,10 +620,28 @@ impl RotationScheduler {
     /// `position_changes` and are marked deferred: they persist only after
     /// an executed success is recorded (see
     /// [`Self::take_deferred_position_changes`]).
+    #[cfg(test)]
     fn take_persistable_position_changes(
         &mut self,
         plans: &[PlannedRotation],
     ) -> Vec<(String, String, usize)> {
+        self.take_persistable_position_changes_with_origins(plans)
+            .into_iter()
+            .map(|(change, _)| change)
+            .collect()
+    }
+
+    /// The `take_persistable_position_changes` drain keeping each drained
+    /// change's origin: `true` for a revision-deferred advance (including
+    /// one released by a rollback, whose monitor mark is already gone),
+    /// `false` for a freely persistable change. `run_tick` forwards the
+    /// origin to the persist re-queue so a failed rollback-released
+    /// advance regains the deferred mark instead of becoming freely
+    /// persistable ahead of the rollback.
+    fn take_persistable_position_changes_with_origins(
+        &mut self,
+        plans: &[PlannedRotation],
+    ) -> Vec<((String, String, usize), bool)> {
         let mut persist = Vec::new();
         let mut held = Vec::new();
         for change in std::mem::take(&mut self.position_changes) {
@@ -606,9 +656,11 @@ impl RotationScheduler {
                 || self.revision_deferred_positions.contains(monitor_id);
             if revision_pending {
                 self.revision_deferred_positions.insert(monitor_id.clone());
+                self.deferred_origin_positions.insert(change.clone());
                 held.push(change);
             } else {
-                persist.push(change);
+                let deferred_origin = self.deferred_origin_positions.remove(&change);
+                persist.push((change, deferred_origin));
             }
         }
         self.position_changes = held;
@@ -626,6 +678,9 @@ impl RotationScheduler {
         let mut kept = Vec::new();
         for change in std::mem::take(&mut self.position_changes) {
             if change.0 == monitor_id {
+                // Origin transfers to the caller's persist re-queue
+                // (`queue_position_change` restores it on failure).
+                self.deferred_origin_positions.remove(&change);
                 taken.push(change);
             } else {
                 kept.push(change);
@@ -641,6 +696,8 @@ impl RotationScheduler {
     /// which must never persist afterwards.
     fn discard_deferred_position(&mut self, monitor_id: &str) {
         self.revision_deferred_positions.remove(monitor_id);
+        self.deferred_origin_positions
+            .retain(|(id, _, _)| id != monitor_id);
         self.position_changes.retain(|(id, _, _)| id != monitor_id);
     }
 
@@ -840,14 +897,22 @@ impl RotationScheduler {
                             }
                         }
                     }
+                    // The playlist-restart flag applies only to the noted
+                    // monitor (or to every direct target of a global note):
+                    // absent routed siblings above already reverted their
+                    // index to the displayed item via `position_prev`, like
+                    // the present-monitor sibling path — a restart note for
+                    // the span source must not also reset them to item 0.
+                    let restart_target = note.monitor_id.is_none()
+                        || note.monitor_id.as_deref() == Some(id.as_str());
                     if let Some(s) = self.monitors.get_mut(&id) {
                         s.last_rotation = now;
                         s.wake_pending = false;
                         s.restore_pending = true;
-                        if note.restart_playlist {
+                        if note.restart_playlist && restart_target {
                             s.restart_playlist_pending = true;
                         }
-                    } else if note.restart_playlist {
+                    } else if note.restart_playlist && restart_target {
                         // No schedule entry yet (the monitor was absent from
                         // every tick so far): record the restart itself so
                         // seeding on its first appearance starts at the
@@ -2391,7 +2456,23 @@ fn take_manual_notes_with_snapshot() -> (Vec<ManualNote>, ManualGenerationsSnaps
 fn routed_entry_for_group(host: &crate::host::WallpaperHost, monitor_id: &str) -> String {
     let installed = host.routed_entry_id(monitor_id);
     if installed != monitor_id {
-        installed
+        return installed;
+    }
+    // `route_apply` deliberately ignores the target's *current* pinned
+    // runtime (it keys on the incoming runtime), but group membership must
+    // follow the host decision table for what is drawn: a Web/Video/
+    // Application-pinned own entry draws per-display, never via the span
+    // source, so it is not grouped with the source. Only an unpinned
+    // target falls back to the apply-time route decision.
+    let pinned = host.monitor(monitor_id).is_some_and(|rt| {
+        matches!(
+            rt.active,
+            crate::host::ActiveRuntime::Webview { .. }
+                | crate::host::ActiveRuntime::Application { .. }
+        )
+    });
+    if pinned {
+        monitor_id.to_string()
     } else {
         host.route_apply(monitor_id, true)
     }
@@ -2402,8 +2483,13 @@ fn routed_entry_for_group(host: &crate::host::WallpaperHost, monitor_id: &str) -
 /// from the same snapshot held under the lock, so a manual bump landing
 /// afterwards is absent from both the snapshot and the groups and drops the
 /// plan at execute via [`manual_generation_current_routed`]. Candidates are
-/// the caller's ids (tick + live monitors) plus every host-entry id, the
-/// same set the photo manual-note expansion locks/bumps. The routed reads
+/// the caller's ids (tick + live monitors) plus every host-entry id, every
+/// noted monitor id, and every id peeked from the not-yet-drained
+/// disconnected list — the same set the photo manual-note expansion
+/// locks/bumps, extended so a disconnected/pruned sibling (no host entry,
+/// not in the tick) still lands in its span source's group. Group keys are
+/// the tick monitors, the noted ids, and every routed source id, so an
+/// absent source's group exists even when no tick monitor names it. The routed reads
 /// happen while `MANUAL_GENERATIONS` is held (lock order generations ->
 /// host stash/monitors): manual bumps land under that lock after their
 /// install writes have released the host locks, so no path holds them in
@@ -2417,22 +2503,55 @@ fn take_manual_notes_with_snapshot_and_routed_groups(
     ManualGenerationsSnapshot,
     HashMap<String, Vec<(String, u64)>>,
 ) {
+    // Peek (do not drain: `run_tick` drains right after this call) the
+    // disconnected ids so a sibling pruned from the host snapshot is still
+    // a group candidate. Peeked before the generations lock so no new
+    // lock nesting is introduced.
+    let disconnected_peek = DISCONNECTED.lock().clone();
     let generations = MANUAL_GENERATIONS.lock();
     let snapshot = manual_generations_snapshot(&generations);
     let notes = std::mem::take(&mut *MANUAL_NOTES.lock());
     let mut groups: HashMap<String, Vec<(String, u64)>> = HashMap::new();
     if let Some(host) = host {
         let mut candidates: Vec<String> = candidate_ids.to_vec();
-        for (id, _) in host.monitors_snapshot() {
+        let push_candidate = |id: String, candidates: &mut Vec<String>| {
             if !candidates.contains(&id) {
                 candidates.push(id);
             }
+        };
+        for (id, _) in host.monitors_snapshot() {
+            push_candidate(id, &mut candidates);
+        }
+        for note in &notes {
+            if let Some(id) = &note.monitor_id {
+                push_candidate(id.clone(), &mut candidates);
+            }
+        }
+        for id in disconnected_peek {
+            push_candidate(id, &mut candidates);
         }
         let routed_of: HashMap<String, String> = candidates
             .iter()
             .map(|id| (id.clone(), routed_entry_for_group(host, id)))
             .collect();
-        for monitor_id in tick_monitor_ids {
+        // Keys: tick monitors, noted ids, and routed source ids — so a
+        // group keyed by an absent span source exists for the absent-note
+        // handling in `plan_inner` (which scans every group), even when
+        // the source is neither in this tick nor itself noted.
+        let mut group_keys: Vec<String> = tick_monitor_ids.to_vec();
+        for note in &notes {
+            if let Some(id) = &note.monitor_id {
+                if !group_keys.contains(id) {
+                    group_keys.push(id.clone());
+                }
+            }
+        }
+        for routed in routed_of.values() {
+            if !group_keys.contains(routed) {
+                group_keys.push(routed.clone());
+            }
+        }
+        for monitor_id in &group_keys {
             let routed = routed_of
                 .get(monitor_id)
                 .cloned()
@@ -2677,6 +2796,24 @@ async fn run_tick(
     let tick_monitor_ids: Vec<String> = monitors.iter().map(|m| m.monitor_id.clone()).collect();
     let mut routed_candidates = tick_monitor_ids.clone();
     routed_candidates.extend(live.iter().cloned());
+    // Absent/pruned ids the scheduler still holds state for (schedule
+    // entries, pending retries, rollback bases, failure counts, deferred
+    // marks, entry-less restarts) must be group candidates too: a manual
+    // note for their span source cleans that state in `plan_inner`, but
+    // only if the drain-time group still names them.
+    for id in scheduler
+        .monitors
+        .keys()
+        .chain(scheduler.position_prev.keys())
+        .chain(scheduler.failures.keys())
+        .chain(scheduler.revision_deferred_positions.iter())
+        .chain(scheduler.pending_playlist_restarts.iter())
+        .chain(scheduler.retries.iter().map(|(plan, _)| &plan.monitor_id))
+    {
+        if !routed_candidates.contains(id) {
+            routed_candidates.push(id.clone());
+        }
+    }
     let (manual_notes, manual_snapshot, routed_groups) =
         take_manual_notes_with_snapshot_and_routed_groups(
             Some(&state.host),
@@ -2709,7 +2846,8 @@ async fn run_tick(
             && !outcome.still_running
             && !outcome.revision_dropped
             && !outcome.superseded
-            && !scheduler.is_stale(&plan);
+            && !scheduler.is_stale(&plan)
+            && manual_generation_current_routed(&plan, None);
         let monitor_id = plan.monitor_id.clone();
         note_outcome(scheduler, plan, outcome, Instant::now());
         if executed_success {
@@ -2752,11 +2890,13 @@ async fn run_tick(
     // at whatever the edited playlist now holds in that slot. Deferred
     // changes stay queued in the scheduler and are persisted below, only
     // on an executed, non-stale success outcome.
-    let changes = scheduler.take_persistable_position_changes(&plans);
-    // Freely persistable (manual/source-change) changes: a failed write
-    // re-queues without restoring the deferred mark, so the next tick
-    // retries them as persistable instead of stranding them.
-    persist_position_changes(&state, scheduler, changes, false);
+    let changes = scheduler.take_persistable_position_changes_with_origins(&plans);
+    // Per-entry origins: freely persistable (manual/source-change and
+    // rollback) changes re-queue without the deferred mark so the next
+    // tick retries them as persistable, while a rollback-released
+    // deferred advance re-queues *with* the mark (see
+    // `take_persistable_position_changes_with_origins`).
+    persist_position_changes_with_origins(&state, scheduler, changes);
     if stopped() {
         return;
     }
@@ -2765,7 +2905,8 @@ async fn run_tick(
             && !outcome.still_running
             && !outcome.revision_dropped
             && !outcome.superseded
-            && !scheduler.is_stale(&plan);
+            && !scheduler.is_stale(&plan)
+            && manual_generation_current_routed(&plan, None);
         let monitor_id = plan.monitor_id.clone();
         note_outcome(scheduler, plan, outcome, Instant::now());
         if executed_success {
@@ -2787,11 +2928,30 @@ fn persist_position_changes(
     changes: Vec<(String, String, usize)>,
     revision_deferred: bool,
 ) {
+    persist_position_changes_with_origins(
+        state,
+        scheduler,
+        changes
+            .into_iter()
+            .map(|change| (change, revision_deferred))
+            .collect(),
+    );
+}
+
+/// [`persist_position_changes`] with each change's own origin: a failed
+/// write re-queues with the deferred mark only for deferred-origin
+/// entries (post-success drains and rollback-released deferred
+/// advances), not for freely persistable ones.
+fn persist_position_changes_with_origins(
+    state: &AppState,
+    scheduler: &mut RotationScheduler,
+    changes: Vec<((String, String, usize), bool)>,
+) {
     if changes.is_empty() {
         return;
     }
     let conn = state.db.lock();
-    for (monitor, playlist, index) in changes {
+    for ((monitor, playlist, index), revision_deferred) in changes {
         if let Err(err) = crate::db::save_playlist_position(&conn, &monitor, &playlist, index) {
             tracing::warn!("rotation scheduler: cannot save position of {monitor}: {err}");
             scheduler.queue_position_change_with_origin(
@@ -4785,6 +4945,143 @@ mod tests {
         assert_eq!(host.routed_entry_id("SIB"), "SIB");
         assert_eq!(routed_entry_for_group(&host, "SIB"), "SRC");
         assert_eq!(routed_entry_for_group(&host, "SRC"), "SRC");
+    }
+
+    #[test]
+    fn routed_group_entry_stays_on_a_pinned_own_entry() {
+        let host = crate::host::WallpaperHost::new();
+        host.set_span_source(Some("SRC".into()));
+        // SIB draws its own pinned Web runtime per-display: the host
+        // decision table keeps it on its own entry, so the group fallback
+        // must not route it to the span source either.
+        host.set_runtime(
+            "SIB",
+            crate::host::ActiveRuntime::Webview {
+                kind: crate::host::WebviewKind::Web,
+                label: "SIB".into(),
+                preview_path: None,
+            },
+            crate::models::UniversalAdjustments::default(),
+            false,
+        );
+        assert_eq!(host.routed_entry_id("SIB"), "SIB");
+        assert_eq!(routed_entry_for_group(&host, "SIB"), "SIB");
+        assert_eq!(routed_entry_for_group(&host, "SRC"), "SRC");
+    }
+
+    #[test]
+    fn routed_groups_include_a_disconnected_sibling_from_the_drain_snapshot() {
+        let _guard = MANUAL_NOTES_TEST_LOCK.lock();
+        // Drain leftovers from any earlier test under the same lock.
+        let _ = take_manual_notes_with_snapshot();
+        let _ = take_disconnected();
+        let host = crate::host::WallpaperHost::new();
+        host.set_span_source(Some("SRC-DISC".into()));
+        // SIB is disconnected/pruned: no host entry, not a tick monitor,
+        // not a caller candidate. Its id is only in the not-yet-drained
+        // disconnected list and the scheduler's known ids.
+        note_monitor_disconnected("SIB-DISC");
+        note_manual_rotation(Some("SRC-DISC"), false);
+        // Not a caller candidate: only the disconnected peek can add it.
+        let candidates = vec!["SRC-DISC".to_string()];
+        let tick = vec!["SRC-DISC".to_string()];
+        let (notes, _snapshot, groups) =
+            take_manual_notes_with_snapshot_and_routed_groups(Some(&host), &candidates, &tick);
+        assert!(
+            notes
+                .iter()
+                .any(|note| note.monitor_id.as_deref() == Some("SRC-DISC")),
+            "the noted source drained with the snapshot: {notes:?}"
+        );
+        let _ = take_disconnected();
+        let group = groups
+            .get("SRC-DISC")
+            .expect("span source group keyed at drain time");
+        assert!(
+            group.iter().any(|(id, _)| id == "SIB-DISC"),
+            "disconnected sibling retained in the source group: {group:?}"
+        );
+        assert!(
+            group.iter().any(|(id, _)| id == "SRC-DISC"),
+            "span source itself in its group: {group:?}"
+        );
+    }
+
+    #[test]
+    fn absent_sibling_does_not_get_the_noted_monitors_playlist_restart() {
+        let _guard = MANUAL_NOTES_TEST_LOCK.lock();
+        let t0 = Instant::now();
+        let p = playlist(PlaylistMode::Mixed, vec![ws("a"), ws("b"), ws("c")]);
+        let ticks = vec![playlist_tick("SRC", &p), playlist_tick("SIB", &p)];
+        let mut sch = RotationScheduler::new(0);
+        sch.restore_positions(HashMap::from([
+            ("SRC".to_string(), ("p1".to_string(), 0)),
+            ("SIB".to_string(), ("p1".to_string(), 1)),
+        ]));
+        let launch = sch.plan(t0, &ticks, 0, false); // SRC 0->1, SIB 1->2
+        assert_eq!(sch.playlist_index("SIB"), Some(2));
+        assert!(launch.iter().any(|plan| plan.monitor_id == "SIB"));
+        let groups: HashMap<String, Vec<(String, u64)>> = [(
+            "SRC".to_string(),
+            vec![("SRC".to_string(), 0), ("SIB".to_string(), 0)],
+        )]
+        .into_iter()
+        .collect();
+        sch.note_manual(ManualNote {
+            monitor_id: Some("SRC".into()),
+            restart_playlist: true,
+        });
+        let _plans = sch.plan_inner(
+            secs(t0, 1),
+            &[playlist_tick("SRC", &p)],
+            0,
+            false,
+            None,
+            None,
+            Some(&groups),
+        );
+        // SRC (noted, present) restarts at the first item; absent SIB only
+        // reverts to its displayed item (1) — no restart flag, no reset to 0.
+        assert_eq!(sch.playlist_index("SRC"), Some(0));
+        assert_eq!(sch.playlist_index("SIB"), Some(1));
+        assert!(
+            !sch.monitors.get("SIB").unwrap().restart_playlist_pending,
+            "sibling must not inherit the restart flag"
+        );
+    }
+
+    #[test]
+    fn rollback_released_deferred_advance_requeues_with_the_deferred_mark() {
+        let _guard = MANUAL_NOTES_TEST_LOCK.lock();
+        let t0 = Instant::now();
+        let p = playlist(PlaylistMode::Mixed, vec![ws("a"), ws("b"), ws("c")]);
+        let ticks = [playlist_tick("A", &p)];
+        let mut sch = RotationScheduler::new(0);
+        let launch = sch.plan(t0, &ticks, 0, false); // advance 0 -> 1, deferred
+        assert!(sch.take_persistable_position_changes(&launch).is_empty());
+        assert!(sch.revision_deferred_positions.contains("A"));
+        for _ in 0..=MAX_RETRIES {
+            sch.note_failed(launch[0].clone(), t0);
+        }
+        // Rollback released the mark; the queued pre-advance keeps its
+        // deferred origin while the rollback change itself is free.
+        assert!(!sch.revision_deferred_positions.contains("A"));
+        let drained = sch.take_persistable_position_changes_with_origins(&[]);
+        assert_eq!(
+            drained,
+            vec![
+                (("A".to_string(), "p1".to_string(), 1), true),
+                (("A".to_string(), "p1".to_string(), 0), false),
+            ]
+        );
+        // A failed persist of the deferred advance restores the mark, so
+        // it is held (not freely persistable) on the next tick.
+        sch.queue_position_change_with_origin("A".into(), "p1".into(), 1, true);
+        assert!(sch.revision_deferred_positions.contains("A"));
+        assert!(
+            sch.take_persistable_position_changes(&[]).is_empty(),
+            "re-queued deferred advance stays held"
+        );
     }
 
     #[test]

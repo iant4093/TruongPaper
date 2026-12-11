@@ -165,9 +165,36 @@ fn normal_matrix(model: Mat4) -> Mat4 {
             return model;
         }
         let sign = det.signum();
+        // Per-axis rescale at extreme anisotropy: a uniform rescale by
+        // the largest cofactor entry leaves the smallest axis' entries
+        // below the shader normalisation floor (their squares underflow
+        // in `length()`, losing that axis entirely) once the axis ratio
+        // passes ~1e12. Normalising each axis column by its own largest
+        // entry keeps every axis representable; within-axis directions
+        // (and the det sign) are preserved, at the cost of the
+        // cross-axis magnitude ratio that no f32 matrix could carry
+        // through the shader's normalisation anyway.
+        let col_scale =
+            [0usize, 1, 2].map(|col| (0..3).fold(0.0f64, |m, row| m.max(cof[row * 3 + col].abs())));
+        let (max_col, min_col) = col_scale
+            .iter()
+            .fold((0.0f64, f64::INFINITY), |(mx, mn), &s| {
+                if s > 0.0 {
+                    (mx.max(s), mn.min(s))
+                } else {
+                    (mx, mn)
+                }
+            });
+        let extreme_anisotropy = min_col.is_finite() && min_col > 0.0 && max_col / min_col > 1e12;
         let mut scaled = [0f32; 9];
         for (i, &c) in cof.iter().enumerate() {
-            let v = ((c / scale) * sign) as f32;
+            let col = i % 3;
+            let divisor = if extreme_anisotropy && col_scale[col] > 0.0 {
+                col_scale[col]
+            } else {
+                scale
+            };
+            let v = ((c / divisor) * sign) as f32;
             if !v.is_finite() {
                 return model;
             }
@@ -1427,6 +1454,22 @@ mod tests {
         assert_ne!(k0, k1);
         assert_ne!(k0, (0, 64, 32));
         assert_ne!(k1, (0, 64, 32));
+    }
+
+    #[test]
+    fn round15_normal_matrix_extreme_anisotropy_per_axis_rescale() {
+        // Ratio 1e13 > 1e12: per-axis normalisation keeps each axis at
+        // unit magnitude instead of leaving the x axis at 1e-13 under a
+        // uniform rescale.
+        let n = normal_matrix(Mat4::from_scale(Vec3::new(1e13, 1.0, 1.0)));
+        assert_eq!(n.x_axis, Vec4::new(1.0, 0.0, 0.0, 0.0));
+        assert_eq!(n.y_axis, Vec4::new(0.0, 1.0, 0.0, 0.0));
+        assert_eq!(n.z_axis, Vec4::new(0.0, 0.0, 1.0, 0.0));
+        // Moderate anisotropy stays exact (no rescale path): the inverse
+        // axis scales are preserved as-is.
+        let n = normal_matrix(Mat4::from_scale(Vec3::new(1e6, 1.0, 1.0)));
+        assert!((n.x_axis.x - 1e-6).abs() < 1e-12, "{n:?}");
+        assert_eq!(n.y_axis.y, 1.0);
     }
 
     #[test]

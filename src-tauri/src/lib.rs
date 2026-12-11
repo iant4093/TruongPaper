@@ -188,7 +188,7 @@ fn startup_fail(
 fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let clock = StartupClock(std::time::Instant::now());
     // Studio is created hidden (tauri.conf.json), so a login start never flashes it.
-    if !std::env::args().any(|a| a == AUTOSTART_ARG) {
+    if !std::env::args_os().any(|a| a.as_os_str() == std::ffi::OsStr::new(AUTOSTART_ARG)) {
         if let Some(window) = app.get_webview_window("main") {
             let _ = window.show();
             let _ = window.set_focus();

@@ -715,12 +715,23 @@ fn vp8_header_dims(bytes: &[u8], payload: usize, size: usize) -> Option<(u32, u3
 }
 
 /// Bounded VP8 boolean-decoder probe mirroring image-webp's header parse
-/// up to `num_partitions` (first-partition bytes only; a parse that runs
-/// past the complete 4-byte chunks fails closed to the first-partition
-/// allocation). See [`vp8_partition_claimed_bytes`].
+/// up to `num_partitions` (first-partition bytes only; the final partial
+/// chunk loads byte-by-byte plus the vendored one-past-the-end synthetic
+/// zero byte, and a parse that runs past even that fails closed to the
+/// first-partition allocation). See [`vp8_partition_claimed_bytes`].
 struct Vp8BoolProbe<'a> {
     data: &'a [u8],
+    /// Index of the next FULL 4-byte chunk to load.
     chunk_index: usize,
+    /// Bytes of the final partial chunk (the vendored decoder pops the
+    /// partial last chunk out of its chunk vec and loads it byte-by-byte
+    /// from `final_bytes`), or empty slots past its length.
+    final_bytes: [u8; 3],
+    final_pos: usize,
+    /// Remaining final bytes; `0` still allows the vendored decoder's ONE
+    /// synthetic zero byte past the end (libwebp compatibility), after
+    /// which reads fail closed. `-1` = exhausted / empty input.
+    final_remaining: i32,
     value: u64,
     range: u32,
     bit_count: i32,
@@ -728,9 +739,22 @@ struct Vp8BoolProbe<'a> {
 
 impl<'a> Vp8BoolProbe<'a> {
     fn new(data: &'a [u8]) -> Self {
+        // Mirror the vendored `ArithmeticDecoder::init`: full chunks stay
+        // in the chunk vec; the final partial chunk (data.len() % 4 bytes)
+        // becomes `final_bytes`. An empty buffer fails init there (the pop
+        // finds nothing), so no byte — not even the synthetic one — loads.
+        let full_chunks = data.len() / 4;
+        let rem = data.len() % 4;
+        let mut final_bytes = [0u8; 3];
+        if rem > 0 {
+            final_bytes[..rem].copy_from_slice(&data[full_chunks * 4..]);
+        }
         Self {
             data,
             chunk_index: 0,
+            final_bytes,
+            final_pos: 0,
+            final_remaining: if data.is_empty() { -1 } else { rem as i32 },
             value: 0,
             range: 255,
             bit_count: -8,
@@ -739,11 +763,28 @@ impl<'a> Vp8BoolProbe<'a> {
 
     fn bit(&mut self, probability: u32) -> Option<bool> {
         if self.bit_count < 0 {
-            let start = self.chunk_index.checked_mul(4)?;
-            let chunk = self.data.get(start..start.checked_add(4)?)?;
-            self.chunk_index += 1;
-            self.value = (self.value << 32) | u64::from(u32::from_be_bytes(chunk.try_into().ok()?));
-            self.bit_count += 32;
+            let full_chunks = self.data.len() / 4;
+            if self.chunk_index < full_chunks {
+                let start = self.chunk_index.checked_mul(4)?;
+                let chunk = self.data.get(start..start.checked_add(4)?)?;
+                self.chunk_index += 1;
+                self.value =
+                    (self.value << 32) | u64::from(u32::from_be_bytes(chunk.try_into().ok()?));
+                self.bit_count += 32;
+            } else if self.final_remaining > 0 {
+                let byte = self.final_bytes[self.final_pos];
+                self.final_pos += 1;
+                self.final_remaining -= 1;
+                self.value = (self.value << 8) | u64::from(byte);
+                self.bit_count += 8;
+            } else if self.final_remaining == 0 {
+                // The one synthetic zero byte past the end.
+                self.final_remaining -= 1;
+                self.value <<= 8;
+                self.bit_count += 8;
+            } else {
+                return None;
+            }
         }
         let split = 1 + (((self.range - 1) * probability) >> 8);
         let bigsplit = u64::from(split) << (self.bit_count as u32);
@@ -1301,6 +1342,21 @@ pub fn webp_retained_peak(bytes: &[u8], w: u32, h: u32) -> Option<u64> {
                 .max(retained.vp8_partition_claimed_bytes),
         );
         extra = extra.saturating_add((padded_px / 256).saturating_mul(90));
+        // Per-column retained vecs the macroblock vec charge does not cover:
+        // the `top` macroblock table (one ~32 B MacroBlock per column),
+        // the border planes (`top_border_y` is `vw + 20` bytes, the left
+        // borders are 17/9/9 bytes, `top_border_u/v` are 8 bytes per
+        // column), and the boxed token-probability trees (~4 KiB, allocated
+        // with the decoder before any header parse).
+        let mb_width = u64::from(vw).div_ceil(16);
+        extra = extra
+            .saturating_add(mb_width.saturating_mul(32))
+            .saturating_add(
+                u64::from(vw)
+                    .saturating_add(55)
+                    .saturating_add(mb_width.saturating_mul(16)),
+            )
+            .saturating_add(4 * 1024);
     }
     if retained.vp8l {
         extra = extra.saturating_add(px / 2);
@@ -1317,10 +1373,11 @@ pub fn webp_retained_peak(bytes: &[u8], w: u32, h: u32) -> Option<u64> {
     }
     if retained.meta_groups > 0 {
         // A single group still allocates its Huffman tables (~118 KiB)
-        // plus the color cache (≤4 KiB at 10 bits).
+        // plus the color cache (≤8 KiB at 11 bits, the vendored maximum:
+        // `read_color_cache` accepts 1..=11 bits × 4-byte entries).
         extra = extra
             .saturating_add(u64::from(retained.meta_groups).saturating_mul(VP8L_META_GROUP_BYTES))
-            .saturating_add(4 * 1024);
+            .saturating_add(8 * 1024);
     }
     Some(extra)
 }

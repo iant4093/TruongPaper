@@ -299,12 +299,32 @@ export function Dropdown<T extends string | number>({
     };
   }, [open]);
 
-  // Keep open/active reconciled with the options and disabled state: shrinking options
-  // clamp the active index, empty/disabled options close the menu.
+  // Keep open/active reconciled with the options and disabled state. The
+  // active option is tracked by VALUE identity across options changes: an
+  // insert/remove/reorder before the active row must move the highlight
+  // (and aria-activedescendant / Enter's choice) with the same option, not
+  // leave the index pointing at whatever now sits there. The previous
+  // commit's options+active are snapshotted after this reconcile runs.
+  const prevOptionsRef = useRef<ReadonlyArray<Option<T>> | null>(null);
+  const prevActiveRef = useRef(0);
   useEffect(() => {
     if (disabled || options.length === 0) { setOpen(false); return; }
-    setActive((current) => Math.min(current, options.length - 1));
+    const prevOptions = prevOptionsRef.current;
+    const prevValue = prevOptions && prevActiveRef.current < prevOptions.length
+      ? prevOptions[prevActiveRef.current]?.[0]
+      : undefined;
+    const found = prevValue !== undefined ? options.findIndex(([key]) => key === prevValue) : -1;
+    if (found >= 0) setActive(found);
+    else setActive((current) => Math.min(current, options.length - 1));
   }, [options, disabled]);
+  useEffect(() => {
+    prevOptionsRef.current = options;
+    prevActiveRef.current = active;
+  }, [options, active]);
+  // True from an Enter-choose until that Enter press ends (keyup): closes
+  // the hole where the repeat guard below keys off the CURRENT open state,
+  // which the choose just flipped to closed.
+  const enterChooseHeldRef = useRef(false);
 
   const onKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
     const { key } = event;
@@ -315,6 +335,10 @@ export function Dropdown<T extends string | number>({
     // click activation, which would reopen it).
     const wasOpen = open;
     if (wasOpen && event.repeat && (key === 'Enter' || key === ' ')) { event.preventDefault(); return; }
+    // BEFORE any open-state branch: an Enter repeat of the very press that
+    // just chose (menu now closed) is still that press — always suppress
+    // it, so the button's native repeat click cannot reopen the menu.
+    if (event.repeat && key === 'Enter' && enterChooseHeldRef.current) { event.preventDefault(); return; }
     if (key === 'Escape' && open) {
       // Gated on the shared escape stack like the document handler: a newer
       // layer (modal/confirm over this dropdown) owns Escape, and this
@@ -342,6 +366,7 @@ export function Dropdown<T extends string | number>({
       // Holding Enter must not re-choose on auto-repeat.
       if (key === 'Enter' && event.repeat) { event.preventDefault(); return; }
       event.preventDefault();
+      if (key === 'Enter') enterChooseHeldRef.current = true;
       choose(active);
     } else if (key.length === 1 && key !== ' ' && !event.metaKey && !event.ctrlKey && !event.altKey) {
       const now = Date.now();
@@ -402,6 +427,7 @@ export function Dropdown<T extends string | number>({
           setOpen(!open);
         }}
         onKeyDown={onKeyDown}
+        onKeyUp={(event) => { if (event.key === 'Enter') enterChooseHeldRef.current = false; }}
       >
         <span>{options[selected]?.[1] ?? placeholder}</span>
         <ChevronDown size={14} aria-hidden="true" />

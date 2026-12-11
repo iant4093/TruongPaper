@@ -259,6 +259,21 @@ fn tail_hash(tail: &str) -> String {
     format!("{hash:08x}")
 }
 
+/// Hash seed for the `DISPLAY#CONN-…` fallback id used when no device path
+/// could be read at all: the adapter LUID plus the primary discriminator
+/// (which already carries the per-adapter target id). Target ids are
+/// per-adapter, so without the adapter two panels on different adapters
+/// whose target lookups both failed would hash to the same `CONN` id and
+/// only be told apart by the volatile GDI-name fallback. The LUID is
+/// session-scoped — normally excluded everywhere else because it is
+/// reassigned on reboot/driver restart — but with no device path there
+/// is no stable adapter segment to use instead, and this branch is
+/// already a degraded fallback.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn conn_fallback_hash_seed(adapter_low: u32, adapter_high: i32, primary: &str) -> String {
+    format!("{adapter_low:x}:{adapter_high:x}:{primary}")
+}
+
 /// Stable id for one panel: `base` plus a hash of its own suffix input (see
 /// [`uid_with_adapter_suffix`]), applied consistently to every panel (identical or
 /// not, first enumerated or not) whenever a suffix exists. A panel's id therefore
@@ -303,7 +318,7 @@ fn suffix_duplicate_stable_ids(entries: &mut [DisplayIdentity], discriminators: 
             e.stable_id = format!("{}-{}", e.stable_id, tail_hash(&discriminators[i]));
         }
     }
-    // Second pass: anything still duplicated gets its (unique) GDI name too.
+    // Second pass: anything still duplicated gets its GDI name too.
     let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for e in entries.iter() {
         *counts.entry(e.stable_id.clone()).or_default() += 1;
@@ -312,6 +327,29 @@ fn suffix_duplicate_stable_ids(entries: &mut [DisplayIdentity], discriminators: 
         if counts.get(e.stable_id.as_str()).copied().unwrap_or(0) > 1 {
             let base = e.stable_id.clone();
             e.stable_id = format!("{base}#{}", e.gdi_name);
+        }
+    }
+    // Third pass: cloned displays share one GDI name across their
+    // per-target entries, so the GDI suffix above is identical for every
+    // clone target of an otherwise-colliding clone group and the ids are
+    // still duplicates. Append a per-clone ordinal (position within the
+    // still-colliding group) so each clone entry is unique this session.
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for e in entries.iter() {
+        *counts.entry(e.stable_id.clone()).or_default() += 1;
+    }
+    if counts.values().all(|&n| n <= 1) {
+        return;
+    }
+    let mut clone_ordinals: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for e in entries.iter_mut() {
+        if counts.get(e.stable_id.as_str()).copied().unwrap_or(0) > 1 {
+            let base = e.stable_id.clone();
+            let ordinal = clone_ordinals.entry(base.clone()).or_default();
+            *ordinal += 1;
+            let ordinal = *ordinal;
+            e.stable_id = format!("{base}#{ordinal}");
         }
     }
 }
@@ -551,9 +589,19 @@ mod windows_impl {
                 // which would be renumbered on reconnect; all others keep
                 // their ids.
                 let discriminator = connector_discriminator(path, None);
+                // No device path: seed the CONN hash with the adapter
+                // LUID as well as the (per-adapter) target id, or two
+                // target-lookup failures on different adapters with the
+                // same target id collide here (see
+                // `conn_fallback_hash_seed`).
+                let adapter = path.targetInfo.adapterId;
                 let stable_id = format!(
                     "DISPLAY#CONN-{}",
-                    super::tail_hash(&primary_discriminator(path, None))
+                    super::tail_hash(&super::conn_fallback_hash_seed(
+                        adapter.LowPart,
+                        adapter.HighPart,
+                        &primary_discriminator(path, None),
+                    ))
                 );
                 discriminators.push(discriminator);
                 out.push(DisplayIdentity {
@@ -873,6 +921,52 @@ mod tests {
         let mut single = vec![entry(r"\\.\DISPLAY1")];
         suffix_duplicate_stable_ids(&mut single, &[discs[0].clone()]);
         assert_eq!(single[0].stable_id, "DISPLAY#DEL41B8");
+    }
+
+    #[test]
+    fn conn_fallback_seed_distinguishes_adapters() {
+        // Same per-adapter target id, different adapter LUIDs: the CONN
+        // hash seed must differ (and be stable for the same adapter).
+        assert_ne!(
+            conn_fallback_hash_seed(0x1111, 0, "7:"),
+            conn_fallback_hash_seed(0x2222, 0, "7:")
+        );
+        assert_ne!(
+            conn_fallback_hash_seed(0x1111, 0, "7:"),
+            conn_fallback_hash_seed(0x1111, 1, "7:")
+        );
+        assert_eq!(
+            conn_fallback_hash_seed(0x1111, 0, "7:"),
+            conn_fallback_hash_seed(0x1111, 0, "7:")
+        );
+        assert_ne!(
+            tail_hash(&conn_fallback_hash_seed(0x1111, 0, "7:")),
+            tail_hash(&conn_fallback_hash_seed(0x2222, 0, "7:"))
+        );
+    }
+
+    #[test]
+    fn clone_group_fallback_is_unique_per_clone() {
+        // Cloned targets share one GDI name and (pathologically) one
+        // discriminator: the GDI suffix alone cannot separate them, so
+        // each clone entry must still end up with a unique id.
+        let entry = DisplayIdentity {
+            gdi_name: r"\\.\DISPLAY1".to_string(),
+            stable_id: "DISPLAY#DEL41B8".to_string(),
+            friendly_name: None,
+        };
+        let mut entries = vec![entry.clone(), entry.clone(), entry];
+        let discs = vec![
+            "512::".to_string(),
+            "512::".to_string(),
+            "512::".to_string(),
+        ];
+        suffix_duplicate_stable_ids(&mut entries, &discs);
+        let mut ids: Vec<&str> = entries.iter().map(|e| e.stable_id.as_str()).collect();
+        let total = ids.len();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), total, "clone ids not unique: {entries:?}");
     }
 
     #[test]

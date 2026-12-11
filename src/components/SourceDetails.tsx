@@ -329,8 +329,20 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     setSaving(true);
     setPlaylistsBusy({ savingDraft: true });
     const savingFor = draft.playlistId;
+    const submittedDraft = draft;
     let succeeded = false;
-    try { await savePlaylist(draft); succeeded = true; toast.success(`Saved “${draft.name}”`); }
+    try {
+      const returned = await savePlaylist(submittedDraft);
+      succeeded = true;
+      // Consume the normalized returned playlist: the edit-base token moves
+      // to the RETURNED copy, so the post-settle exact-match (draft equals
+      // the incoming publish) includes the backend-normalized form instead
+      // of warning "changed elsewhere" over our own save; an untouched
+      // draft adopts it outright (trimmed name, normalized items).
+      baseJsonRef.current = JSON.stringify(returned);
+      if (JSON.stringify(draftRef.current) === JSON.stringify(submittedDraft)) setDraft(returned);
+      toast.success(`Saved “${submittedDraft.name}”`);
+    }
     catch (err) { toast.error(err, 'Could not save the playlist'); }
     finally {
       savingRef.current = false;
@@ -348,6 +360,11 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
       const pendingFor = pendingResetRef.current;
       if (pendingFor !== null && pendingFor === playlistRef.current.playlistId
         && (succeeded || pendingFor !== savingFor)) {
+        // Failed save after a mid-flight switch: applying the reset throws
+        // the failed save's edits away, so warn instead of discarding silently.
+        if (!succeeded && JSON.stringify(draftRef.current) !== JSON.stringify(playlistRef.current)) {
+          toast.error(new Error(`Your unsaved edits to “${draftRef.current.name}” were discarded because a different playlist is now shown.`), 'Playlist changed');
+        }
         pendingResetRef.current = null;
         baseJsonRef.current = JSON.stringify(playlistRef.current);
         setDraft(playlistRef.current);
@@ -361,6 +378,8 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     if (savingRef.current || deletingRef.current || isAnyPlaylistsBusy()) return;
     if (!(await confirmAction(`Delete the playlist “${playlist.name}”?`, 'Delete playlist'))) return;
     if (savingRef.current || deletingRef.current || isAnyPlaylistsBusy()) return;
+    const deletingFor = playlist.playlistId;
+    let deletedOk = false;
     deletingRef.current = true;
     setDeleting(true);
     setPlaylistsBusy({ deletingPlaylist: true });
@@ -379,6 +398,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     };
     try {
       await deletePlaylist(playlist.playlistId);
+      deletedOk = true;
       onPlaylistDeleted?.(playlist.playlistId);
       // Close only if the panel still shows the deleted playlist: switching
       // selection mid-delete must not close the drawer on the new playlist.
@@ -392,6 +412,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
       const message = err instanceof Error ? err.message : String(err);
       const rowGone = !useAppStore.getState().playlists.some((existing) => existing.playlistId.trim() === playlist.playlistId.trim());
       if (message.startsWith('Playlist deleted, but') && rowGone) {
+        deletedOk = true;
         onPlaylistDeleted?.(playlist.playlistId);
         if (playlistRef.current.playlistId === playlist.playlistId) onClose();
         toast.info(message, undoDelete);
@@ -403,6 +424,19 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
       deletingRef.current = false;
       setDeleting(false);
       setPlaylistsBusy({ deletingPlaylist: false });
+      // Apply the deferred reset like save()'s finally: a publish/selection
+      // change deferred while deleting must land now (success, or failure
+      // after a switch), with the same discarded-edits warning on failure.
+      const pendingFor = pendingResetRef.current;
+      if (pendingFor !== null && pendingFor === playlistRef.current.playlistId
+        && (deletedOk || pendingFor !== deletingFor)) {
+        if (!deletedOk && JSON.stringify(draftRef.current) !== JSON.stringify(playlistRef.current)) {
+          toast.error(new Error(`Your unsaved edits to “${draftRef.current.name}” were discarded because a different playlist is now shown.`), 'Playlist changed');
+        }
+        pendingResetRef.current = null;
+        baseJsonRef.current = JSON.stringify(playlistRef.current);
+        setDraft(playlistRef.current);
+      }
     }
   };
 

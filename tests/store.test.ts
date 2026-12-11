@@ -372,19 +372,25 @@ describe('store → invoke() contract', () => {
     let reads = 0;
     invokeMock.mockImplementation(async (cmd: string) => {
       if (cmd === 'settings_update') { updates += 1; if (updates === 1) await firstGate; return null; }
-      // The second write finishes first, so its read is the first one; the older
-      // write then re-reads and would publish the stale { fpsCap: 30 } last.
-      if (cmd === 'settings_get') { reads += 1; return reads === 1 ? { fpsCap: 60, qualityPreset: 'high' } : { fpsCap: 30, qualityPreset: 'low' }; }
+      // Settings writes serialize: the first write settles (and reads) before
+      // the second invoke fires. Its read returns the pre-second-write backend
+      // state ({ fpsCap: 30 }); the seq guard must keep it from publishing
+      // over the newer optimistic value. The second read is the fresh state.
+      if (cmd === 'settings_get') { reads += 1; return reads === 1 ? { fpsCap: 30, qualityPreset: 'low' } : { fpsCap: 60, qualityPreset: 'high' }; }
       return null;
     });
     const first = useAppStore.getState().updateSettings({ fpsCap: 30 });
     expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 30 });
     const second = useAppStore.getState().updateSettings({ fpsCap: 60 });
     expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 60 });
-    await second;
-    expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 60, qualityPreset: 'high' });
+    // Serialized: the second invoke has not fired while the first is held.
+    await vi.waitFor(() => expect(updates).toBe(1));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(updates).toBe(1);
     releaseFirst();
     await first;
+    expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 60 });
+    await second;
     expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 60, qualityPreset: 'high' });
   });
 
@@ -392,6 +398,8 @@ describe('store → invoke() contract', () => {
     useAppStore.setState({ settings: { fpsCap: 30, qualityPreset: 'low' } as never });
     let releaseFirst!: () => void;
     const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    let releaseRead!: () => void;
+    const readGate = new Promise<void>((resolve) => { releaseRead = resolve; });
     let updates = 0;
     let reads = 0;
     invokeMock.mockImplementation(async (cmd: string) => {
@@ -400,17 +408,23 @@ describe('store → invoke() contract', () => {
         if (updates === 1) { await firstGate; throw new Error('older write failed'); }
         return null;
       }
-      // The newer write's read lands first (fresh 60); the older write's
-      // failure path would re-read the stale 30 if its seq guard were missing.
-      if (cmd === 'settings_get') { reads += 1; return reads === 1 ? { fpsCap: 60, qualityPreset: 'high' } : { fpsCap: 30, qualityPreset: 'low' }; }
+      // Serialized order: the older write fails first and, being superseded,
+      // its rollback path does not read/publish at all; the newer write's
+      // success read is read #1 (gated so the intermediate state is visible).
+      if (cmd === 'settings_get') { reads += 1; await readGate; return { fpsCap: 60, qualityPreset: 'high' }; }
       return null;
     });
     const first = useAppStore.getState().updateSettings({ fpsCap: 30 });
     const second = useAppStore.getState().updateSettings({ fpsCap: 60 });
-    await second;
-    expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 60, qualityPreset: 'high' });
+    await vi.waitFor(() => expect(updates).toBe(1));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(updates).toBe(1);
     releaseFirst();
     await expect(first).rejects.toThrow('older write failed');
+    // The superseded failure did not roll back over the newer optimistic value.
+    expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 60 });
+    releaseRead();
+    await second;
     expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 60, qualityPreset: 'high' });
   });
 
@@ -1213,9 +1227,18 @@ describe('shared display selection', () => {
     expect(useAppStore.getState().selectedMonitorId).toBe('M5');
     handler({ payload: { monitorId: 'M5', seq: seq + 1 } });
     expect(useAppStore.getState().selectedMonitorId).toBe('M5');
-    // The next newer seq applies again.
-    handler({ payload: { monitorId: 'M6', seq: seq + 2 } });
+    // Equal-seq same-monitor drop, observable: diverge the CURRENT
+    // selection from the last-applied monitor (M5) first, then replay the
+    // equal-seq M5 echo. If the equal-seq same-monitor guard were deleted,
+    // the replay would pass the remaining checks (M5 is not the current
+    // selection) and revert the diverged M6 selection — with the guard it
+    // is dropped and M6 stands.
+    useAppStore.setState({ selectedMonitorId: 'M6' });
+    handler({ payload: { monitorId: 'M5', seq: seq + 1 } });
     expect(useAppStore.getState().selectedMonitorId).toBe('M6');
+    // The next newer seq applies again.
+    handler({ payload: { monitorId: 'M7', seq: seq + 2 } });
+    expect(useAppStore.getState().selectedMonitorId).toBe('M7');
     expect(emitMock).not.toHaveBeenCalled();
   });
 

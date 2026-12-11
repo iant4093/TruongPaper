@@ -1293,7 +1293,22 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
             if user_deleted(&target, &entry.path()) {
                 // The user deleted this wallpaper: the backup must not come
                 // back (nor may stale siblings of it), marker included.
-                let _ = std::fs::remove_dir_all(entry.path());
+                // The marker and siblings are only removed once the backup
+                // dir is actually gone: a failed removal (locked files)
+                // retains the generation marker so the next recovery pass
+                // still knows this backup was user-deleted instead of
+                // discarding the evidence and guessing.
+                if let Err(err) = std::fs::remove_dir_all(entry.path()) {
+                    if std::fs::symlink_metadata(entry.path()).is_ok() {
+                        tracing::warn!(
+                            "could not remove user-deleted backup {} ({err}); \
+                             retaining its generation marker for the next recovery pass",
+                            entry.path().display()
+                        );
+                        release_deleting(&name, token);
+                        continue;
+                    }
+                }
                 remove_backup_generation_marker(&entry.path());
                 cleanup_stale_backup_siblings(&entry.path());
             } else {
@@ -1814,13 +1829,28 @@ async fn verify_or_restore_previous_copy(target: &Path, backup: &Path) -> bool {
 async fn rollback_and_verify(target: &Path, backup: &Path) -> bool {
     let (rollback_dir, rollback_backup) = (target.to_path_buf(), backup.to_path_buf());
     tokio::task::spawn_blocking(move || {
+        // Track whether a backup ever existed *explicitly*, before any
+        // rollback attempt: inferring it afterwards from absence would
+        // call a first install whose target removal failed "verified"
+        // (backup absent because it never existed, refused copy present),
+        // which is exactly the wrong-folder state this check must refuse.
+        let had_backup = std::fs::symlink_metadata(&rollback_backup).is_ok();
         match rollback_installed_target(&rollback_dir, &rollback_backup) {
             Ok(()) => true,
             Err(err) => {
                 tracing::warn!("download rollback failed: {err}; retrying once before verifying");
                 let _ = rollback_installed_target(&rollback_dir, &rollback_backup);
-                std::fs::symlink_metadata(&rollback_backup).is_err()
-                    && std::fs::symlink_metadata(&rollback_dir).is_ok()
+                if had_backup {
+                    // Previous copy restored iff the backup was consumed by
+                    // the rename back and something is at the target.
+                    std::fs::symlink_metadata(&rollback_backup).is_err()
+                        && std::fs::symlink_metadata(&rollback_dir).is_ok()
+                } else {
+                    // First install: verified iff the new copy is gone
+                    // (and no backup materialized meanwhile).
+                    std::fs::symlink_metadata(&rollback_dir).is_err()
+                        && std::fs::symlink_metadata(&rollback_backup).is_err()
+                }
             }
         }
     })
@@ -2286,14 +2316,17 @@ pub async fn steam_download_workshop_item(
                          on photos instead of reapplying onto the wrong folder"
                     );
                 }
-            } else if matches!(installed, Ok(false)) && existed {
-                // Cancel-aborted retry: `Ok(false)` claims no swap happened,
-                // but an earlier `install_staged` attempt may have moved the
+            } else if (matches!(installed, Ok(false)) || installed.is_err()) && existed {
+                // Cancel-aborted retry / failed install: `Ok(false)` claims
+                // no swap happened and `Err` claims the install failed, but
+                // an earlier `install_staged` attempt may have moved the
                 // previous copy aside and failed to restore it (the retry
                 // then aborted on the cancel flag instead of completing the
-                // restore). Verify before reporting the folder untouched:
-                // restore from the kept backup when the target is gone, and
-                // reapply the released monitors only if a copy is back.
+                // restore), stranding the backup with the target missing or
+                // holding a partial copy. Verify/restore exactly as for
+                // `Ok(false)` before reporting the folder untouched: restore
+                // from the kept backup when the target is gone, and reapply
+                // the released monitors only if a copy is back.
                 let restored =
                     verify_or_restore_previous_copy(&out_dir, &backup_dir).await;
                 should_reapply = restored;
@@ -2394,19 +2427,32 @@ pub async fn steam_download_workshop_item(
             let mut rollback_verified = true;
             if rollback_if_cancelled(&installed) {
                 let (rollback_dir, rollback_backup) = (out_dir.clone(), backup_dir.clone());
-                let (target_left, backup_left) = tokio::task::spawn_blocking(move || {
-                    if let Err(err) = rollback_installed_target(&rollback_dir, &rollback_backup) {
-                        tracing::warn!("download rollback failed: {err}");
-                    }
-                    (
-                        std::fs::symlink_metadata(&rollback_dir).is_ok(),
-                        std::fs::symlink_metadata(&rollback_backup).is_ok(),
-                    )
-                })
-                .await
-                .unwrap_or((true, true));
-                rollback_verified =
-                    (target_left && !backup_left) || (!target_left && !backup_left);
+                let (had_backup, target_left, backup_left) =
+                    tokio::task::spawn_blocking(move || {
+                        // Explicit backup tracking, captured before the
+                        // rollback: "both gone" only verifies a first
+                        // install (no backup ever existed); with a backup
+                        // it means the previous copy vanished unverified.
+                        let had_backup =
+                            std::fs::symlink_metadata(&rollback_backup).is_ok();
+                        if let Err(err) =
+                            rollback_installed_target(&rollback_dir, &rollback_backup)
+                        {
+                            tracing::warn!("download rollback failed: {err}");
+                        }
+                        (
+                            had_backup,
+                            std::fs::symlink_metadata(&rollback_dir).is_ok(),
+                            std::fs::symlink_metadata(&rollback_backup).is_ok(),
+                        )
+                    })
+                    .await
+                    .unwrap_or((true, true, true));
+                rollback_verified = if had_backup {
+                    target_left && !backup_left
+                } else {
+                    !target_left && !backup_left
+                };
                 if !target_left && !backup_left {
                     // The commit already upserted this item's row and cleared
                     // its pending-delete tombstone; with both folders gone
@@ -2433,6 +2479,22 @@ pub async fn steam_download_workshop_item(
                              pending-delete record could not be restored: {err}"
                         );
                     }
+                }
+            } else if installed.is_err() && existed {
+                // Failed install (same treatment as the earlier cancel
+                // checkpoint's `Ok(false)`): the previous copy may be
+                // stranded at the backup with the target missing or holding
+                // a partial copy — verify/restore it before any reapply
+                // instead of defaulting to "verified".
+                rollback_verified =
+                    verify_or_restore_previous_copy(&out_dir, &backup_dir).await;
+                if !rollback_verified {
+                    tracing::warn!(
+                        "download for {workshop_id} was cancelled and its failed \
+                         install's previous copy could not be verified/restored; \
+                         leaving the released monitors on photos instead of \
+                         reapplying onto a missing or partial folder"
+                    );
                 }
             }
             if rollback_verified {

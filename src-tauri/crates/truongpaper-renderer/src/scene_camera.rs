@@ -250,14 +250,29 @@ fn fov_value(v: &Value, props: &UserPropertyMap) -> Option<f32> {
             .filter(|v| !v.is_null())
             .cloned();
         match resolve_json_binding(&current, props) {
-            serde_json::Value::Number(n) => return n.as_f64().map(|n| n as f32),
-            serde_json::Value::String(s) => match s.trim().parse::<f32>() {
-                Ok(n) => return Some(n),
-                Err(_) => match binding_default {
-                    Some(inner) => current = inner,
-                    None => return None,
-                },
-            },
+            // Finite-only: a numeric resolution that overflows f32
+            // (`1e39` → ∞) is a failed conversion, so it takes the
+            // binding default like every other non-numeric kind below
+            // (mirroring `resolve_bound_value`'s poison guard) instead
+            // of returning Some(∞) for the caller's range filter.
+            serde_json::Value::Number(n) => {
+                match n.as_f64().map(|v| v as f32).filter(|v| v.is_finite()) {
+                    Some(f) => return Some(f),
+                    None => match binding_default {
+                        Some(inner) => current = inner,
+                        None => return None,
+                    },
+                }
+            }
+            serde_json::Value::String(s) => {
+                match s.trim().parse::<f32>().ok().filter(|v| v.is_finite()) {
+                    Some(n) => return Some(n),
+                    None => match binding_default {
+                        Some(inner) => current = inner,
+                        None => return None,
+                    },
+                }
+            }
             serde_json::Value::Bool(_) => match binding_default {
                 Some(inner) => current = inner,
                 None => return None,
@@ -272,7 +287,15 @@ fn fov_value(v: &Value, props: &UserPropertyMap) -> Option<f32> {
                     }
                 }
             }
-            _ => return None,
+            // Every remaining resolution kind (array/vector-string
+            // misresolution, null, …) is non-numeric for an f32 target:
+            // mirror `resolve_bound_value` and take the binding default
+            // (re-resolved next round), or fail to the caller's default
+            // when the binding carries none.
+            _ => match binding_default {
+                Some(inner) => current = inner,
+                None => return None,
+            },
         }
     }
     None
@@ -813,6 +836,26 @@ mod tests {
         let mut props = UserPropertyMap::new();
         props.insert("flag".into(), serde_json::json!(true));
         assert_eq!(fov_value(&v, &props), Some(50.0));
+    }
+
+    #[test]
+    fn round15_fov_array_and_overflow_resolutions_take_binding_default() {
+        // An array-valued user property is non-numeric for f32: the
+        // binding default (50) wins, re-resolved, not None.
+        let v = Value::parse(r#"{"user":"camfov","value":50}"#).unwrap();
+        let mut props = UserPropertyMap::new();
+        props.insert("camfov".into(), serde_json::json!([1, 2, 3]));
+        assert_eq!(fov_value(&v, &props), Some(50.0));
+        // A plain array (no binding) has no default to take.
+        let v = Value::parse(r#"[50]"#).unwrap();
+        assert_eq!(fov_value(&v, &props), None);
+        // Overflow numeric resolutions (beyond f32) likewise fall back
+        // to the binding default instead of Some(inf).
+        props.insert("camfov".into(), serde_json::json!("1e39"));
+        let v = Value::parse(r#"{"user":"camfov","value":50}"#).unwrap();
+        assert_eq!(fov_value(&v, &props), Some(50.0));
+        let v = Value::parse(r#"1e39"#).unwrap();
+        assert_eq!(fov_value(&v, &props), None);
     }
 
     #[test]

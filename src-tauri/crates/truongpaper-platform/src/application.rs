@@ -727,7 +727,11 @@ mod imp {
         /// and skip the re-find entirely for this pass (returning `None`
         /// here, retrying next pass) rather than searching with a
         /// fail-empty list and overwriting the stored HWND with `None`.
-        fn current_window(&self) -> Option<HWND> {
+        /// The second return value distinguishes that pid-query-failure
+        /// `None` from a genuine no-window-found `None`, so `attach` can
+        /// treat the former like its other ownership-unknown (`None`)
+        /// branches and mark a reattach pending for the retry.
+        fn current_window(&self) -> (Option<HWND>, bool) {
             let pids = match self.pids_result() {
                 Ok(pids) => pids,
                 Err(err) => {
@@ -735,7 +739,7 @@ mod imp {
                         "application wallpaper: job pid query failed ({err}); \
                          keeping the stored window and skipping the re-find this pass"
                     );
-                    return None;
+                    return (None, true);
                 }
             };
             let stored = *self.hwnd.lock();
@@ -745,12 +749,12 @@ mod imp {
                 if unsafe { IsWindow(Some(hwnd)) }.as_bool()
                     && pids.contains(&Self::window_owner_pid(hwnd))
                 {
-                    return Some(hwnd);
+                    return (Some(hwnd), false);
                 }
             }
             let found = find_window_of(&pids);
             *self.hwnd.lock() = found.map(|h| h.0 as isize);
-            found
+            (found, false)
         }
 
         /// Puts the wallpaper window behind the desktop icons on its monitor. `false` when there
@@ -772,7 +776,18 @@ mod imp {
                     return false;
                 }
             }
-            let Some(hwnd) = self.current_window() else {
+            let (current_window, pid_query_failed) = self.current_window();
+            let Some(hwnd) = current_window else {
+                if pid_query_failed {
+                    // Unknown ownership (failed/overflowing pid query):
+                    // same treatment as the ownership-`None` branches
+                    // below — keep the stored HWND, skip acting this
+                    // pass, and mark a reattach pending so the retry
+                    // (next sync/resume) re-runs this attach instead of
+                    // believing the window is still attached. A genuine
+                    // no-window-found result does not set it here.
+                    self.reattach_pending.store(true, Ordering::Release);
+                }
                 // No window to attach, but this pass holds the attach lock:
                 // consume any deferred suspend/resume request now instead of
                 // bypassing the completion hook below via this early return.

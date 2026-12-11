@@ -182,7 +182,11 @@ pub fn build_backup(conn: &Connection, settings: Value) -> Result<Backup, String
             .map_err(s)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(s)?;
-        photo_favorites.extend(rows.into_iter().map(|id| id.trim().to_string()));
+        photo_favorites.extend(
+            rows.into_iter()
+                .map(|id| id.trim().to_string())
+                .filter(|id| !id.is_empty()),
+        );
     }
     let pending: Vec<String> =
         truongpaper_core::get_setting(conn, truongpaper_core::SETTING_PENDING_FAVORITES)
@@ -254,7 +258,58 @@ pub(crate) fn list_presets(
         .collect())
 }
 
-/// Parses and validates backup text (size cap, format, version).
+/// Per-entry tolerant list parse: each array element is deserialized on its
+/// own, malformed entries are skipped and tallied instead of rejecting the
+/// whole backup (one corrupt playlist must not lose every other collection).
+/// A field that is present but not an array counts as one skipped entry.
+fn tolerant_entry_list<T: serde::de::DeserializeOwned>(value: Option<&Value>) -> (Vec<T>, usize) {
+    let Some(value) = value.filter(|v| !v.is_null()) else {
+        return (Vec::new(), 0);
+    };
+    let Some(entries) = value.as_array() else {
+        return (Vec::new(), 1);
+    };
+    let mut out = Vec::with_capacity(entries.len());
+    let mut skipped = 0usize;
+    for entry in entries {
+        match serde_json::from_value(entry.clone()) {
+            Ok(parsed) => out.push(parsed),
+            Err(_) => skipped += 1,
+        }
+    }
+    (out, skipped)
+}
+
+/// Per-entry tolerant map parse over `value`'s object entries: a malformed
+/// value is skipped (and tallied) without dropping its valid siblings. A
+/// field present but not an object counts as one skipped entry.
+fn tolerant_entry_map<T: serde::de::DeserializeOwned>(
+    value: Option<&Value>,
+) -> (BTreeMap<String, T>, usize) {
+    let Some(value) = value.filter(|v| !v.is_null()) else {
+        return (BTreeMap::new(), 0);
+    };
+    let Some(entries) = value.as_object() else {
+        return (BTreeMap::new(), 1);
+    };
+    let mut out = BTreeMap::new();
+    let mut skipped = 0usize;
+    for (key, entry) in entries {
+        match serde_json::from_value(entry.clone()) {
+            Ok(parsed) => {
+                out.insert(key.clone(), parsed);
+            }
+            Err(_) => skipped += 1,
+        }
+    }
+    (out, skipped)
+}
+
+/// Parses and validates backup text (size cap, format, version). The
+/// top-level format/version stay strict, but each collection entry is
+/// parsed tolerantly (see [`tolerant_entry_list`]/[`tolerant_entry_map`]):
+/// malformed entries are skipped and tallied in one warning, never
+/// rejecting the whole file.
 pub fn parse_backup(text: &str) -> Result<Backup, String> {
     if text.len() as u64 > MAX_BACKUP_BYTES {
         return Err("Backup file is larger than 10 MB".into());
@@ -272,7 +327,74 @@ pub fn parse_backup(text: &str) -> Result<Backup, String> {
         Some(v) => return Err(format!("Unsupported backup version {v}")),
         None => return Err("Backup has no version".into()),
     }
-    serde_json::from_value(value).map_err(|e| format!("Invalid backup: {e}"))
+    let Some(obj) = value.as_object() else {
+        return Err("Invalid backup: top level is not an object".into());
+    };
+    let get = |key: &str| obj.get(key);
+    let (playlists, mut skipped) = tolerant_entry_list::<Playlist>(get("playlists"));
+    let (monitor_sources, n) = tolerant_entry_map::<WallpaperSource>(get("monitorSources"));
+    skipped += n;
+    let (favorites, n) = tolerant_entry_list::<String>(get("favorites"));
+    skipped += n;
+    let (saved_albums, n) = tolerant_entry_list::<SavedAlbumBackup>(get("savedAlbums"));
+    skipped += n;
+    let (photo_favorites, n) = tolerant_entry_list::<String>(get("photoFavorites"));
+    skipped += n;
+    let (wallpaper_properties, n) =
+        tolerant_entry_map::<Map<String, Value>>(get("wallpaperProperties"));
+    skipped += n;
+    let (wallpaper_adjustments, n) =
+        tolerant_entry_map::<UniversalAdjustments>(get("wallpaperAdjustments"));
+    skipped += n;
+    // Presets nest a list per wallpaper: tolerate per preset, not just per key.
+    let mut wallpaper_presets: BTreeMap<String, Vec<WallpaperPreset>> = BTreeMap::new();
+    match get("wallpaperPresets").filter(|v| !v.is_null()) {
+        None => {}
+        Some(Value::Object(by_wallpaper)) => {
+            for (key, presets) in by_wallpaper {
+                let (parsed_presets, n) = tolerant_entry_list::<WallpaperPreset>(Some(presets));
+                skipped += n;
+                wallpaper_presets.insert(key.clone(), parsed_presets);
+            }
+        }
+        Some(_) => skipped += 1,
+    }
+    let (library_index, n) = tolerant_entry_list::<LibraryIndexEntry>(get("libraryIndex"));
+    skipped += n;
+    // Scalar/singleton fields fall back to their defaults when malformed, on
+    // the same tolerant terms (a bad `photoFilter` loses only the filter).
+    let created_at = get("createdAt").and_then(Value::as_i64).unwrap_or(0);
+    let settings = get("settings").filter(|v| !v.is_null()).cloned();
+    let photo_filter = get("photoFilter").filter(|v| !v.is_null()).and_then(|v| {
+        match serde_json::from_value::<PhotoFilterBackup>(v.clone()) {
+            Ok(parsed) => Some(parsed),
+            Err(_) => {
+                skipped += 1;
+                None
+            }
+        }
+    });
+    if skipped > 0 {
+        tracing::warn!(
+            "backup import: skipped {skipped} malformed entries while parsing the backup file"
+        );
+    }
+    Ok(Backup {
+        format: BACKUP_FORMAT.to_string(),
+        version: BACKUP_VERSION,
+        created_at,
+        settings,
+        playlists,
+        monitor_sources,
+        favorites,
+        saved_albums,
+        photo_favorites,
+        photo_filter,
+        wallpaper_properties,
+        wallpaper_adjustments,
+        wallpaper_presets,
+        library_index,
+    })
 }
 
 /// Monitor sources stored by an import, so the caller can refresh what is shown.
@@ -493,10 +615,9 @@ pub fn apply_backup(
     // entries: whitespace-colliding keys for one wallpaper share one counter,
     // so the per-wallpaper cap cannot be reset by re-spelling the key.
     let mut preset_counts: BTreeMap<String, usize> = BTreeMap::new();
-    // Preset ids attempted past the caps (trimmed): duplicates are skipped
-    // before the property cleaning/serialization below, so a crafted backup
-    // repeating one preset id cannot force repeated cleaning under the lock.
-    // Ids dropped by the caps are not marked seen (see at the insert point).
+    // Preset ids already stored (trimmed): duplicates are skipped before
+    // the property cleaning/serialization below. Ids dropped by the caps or
+    // by the blob check are not marked seen (see at the insert point).
     let mut seen_preset_ids: BTreeSet<String> = BTreeSet::new();
     'preset_wallpapers: for (raw_id, presets) in &backup.wallpaper_presets {
         let id = raw_id.trim();
@@ -526,13 +647,13 @@ pub fn apply_backup(
                 preset_per_wallpaper_dropped += 1;
                 continue;
             }
-            // Dedupe before cleaning/serialization: a repeat of an id already
-            // attempted past the caps is skipped without re-cleaning it. The
-            // id is marked seen here (after the caps, so a cap-dropped entry
-            // never consumes the id for a later valid wallpaper), covering
-            // repeats of inserted, pre-existing (`INSERT OR IGNORE` no-op)
-            // and oversized-blob presets alike.
-            if !seen_preset_ids.insert(preset_id.to_string()) {
+            // Dedupe check before cleaning/serialization: a repeat of an id
+            // already stored is skipped without re-cleaning it. The id is
+            // only *marked* seen once this entry is actually stored (after
+            // the blob check, at the insert below): an oversized-blob entry
+            // must not consume the id for a later valid entry under another
+            // wallpaper spelling that carries valid properties.
+            if seen_preset_ids.contains(preset_id) {
                 continue;
             }
             let mut clean_props: Map<String, Value> = Map::new();
@@ -556,6 +677,9 @@ pub fn apply_backup(
                 oversized_preset_blobs += 1;
                 continue;
             }
+            // Stored (or already present as an `INSERT OR IGNORE` no-op):
+            // only now is the id marked seen for later repeats.
+            seen_preset_ids.insert(preset_id.to_string());
             let inserted = conn
                 .execute(
                     "INSERT OR IGNORE INTO wallpaper_presets
@@ -822,9 +946,10 @@ pub fn apply_backup(
 /// the batch runs in its own transaction here, so pending-cap accounting and
 /// the truncation warning happen on both paths.
 fn restore_photo_favorites(conn: &Connection, favorite_ids: &[String]) -> Result<(), String> {
-    if favorite_ids.is_empty() {
-        return Ok(());
-    }
+    // No early return for an empty import list: `restore_inner` still
+    // normalizes the stored pending favorites (trim/dedupe/drop-empty) and
+    // writes a dirty list back, so an import with no photo favorites cleans
+    // the pending list instead of leaving the dirt for every later reader.
     // Mirrors core `restore_favorites` (MAX_PENDING_FAVORITES = 10_000 there),
     // including in autocommit (own transaction) so the pending-cap accounting
     // below — existing pending count included — and its truncation warning
@@ -857,12 +982,13 @@ fn restore_photo_favorites(conn: &Connection, favorite_ids: &[String]) -> Result
                     params![photo_id],
                 )
                 .map_err(s)?;
-            if updated == 0 && !pending.iter().any(|id| id == photo_id) {
+            if updated == 0 && !seen_pending.contains(photo_id) {
                 // The cap accounts the *existing* pending list (loaded above):
                 // ids beyond it are truncated, tallied here and warned once by
                 // the caller instead of being dropped silently.
                 if pending.len() < MAX_PENDING_FAVORITES {
                     pending.push(photo_id.clone());
+                    seen_pending.insert(photo_id.clone());
                     pending_dirty = true;
                 } else {
                     dropped += 1;

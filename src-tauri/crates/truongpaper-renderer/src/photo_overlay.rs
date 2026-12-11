@@ -536,6 +536,11 @@ fn draw_line(
         let bh = (bounds.max.y as f64 - bounds.min.y as f64).ceil();
         let area = bw * bh;
         if !area.is_finite() || area < 0.0 || area > *budget as f64 {
+            // Drain on reject: the attempted charge is spent either
+            // way, so remaining glyphs hit the loop's budget-exhausted
+            // early-out instead of each paying an outline parse only
+            // to be rejected again against the same small remainder.
+            *budget = 0;
             return false;
         }
         *budget = budget.saturating_sub((area as u64).max(1));

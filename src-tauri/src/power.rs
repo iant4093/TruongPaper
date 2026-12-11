@@ -315,10 +315,21 @@ mod platform {
                     let state = *(buffer.0 as *const i32);
                     // Via `record`, like the remote reseed: a state change caught here
                     // (inside the registration retry) is a real transition.
-                    record(
-                        if state == 4 { "pause" } else { "resume" },
-                        "console_disconnect",
-                    );
+                    if state == 4 {
+                        record("pause", "console_disconnect");
+                    } else if state == 0 && unsafe { GetSystemMetrics(SM_REMOTESESSION) } != 0 {
+                        // WTSActive (0) over a Remote Desktop session describes the
+                        // *remote* session being active, not the console session
+                        // being connected: the console may still be disconnected
+                        // (fast-user-switching / remote takeover). Seeding a
+                        // resume here would clear a recorded console-disconnect
+                        // flag, and the later remote-disconnect resume would then
+                        // un-suspend rendering on a desktop nobody is watching.
+                        // Leave the console flag untouched (the remote flag,
+                        // seeded by `seed_remote_state`, carries this state).
+                    } else {
+                        record("resume", "console_disconnect");
+                    }
                 }
                 WTSFreeMemory(buffer.0 as *mut c_void);
             }

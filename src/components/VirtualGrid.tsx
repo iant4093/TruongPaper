@@ -60,7 +60,10 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
     if (typeof window === 'undefined') return;
     let media: MediaQueryList | null = null;
     try { media = window.matchMedia?.('(max-width: 1150px)') ?? null; } catch { media = null; }
-    const update = () => setNarrowViewport(!!media?.matches || window.innerWidth <= 1150);
+    // The media query alone decides when it exists: it sees fractional
+    // CSS widths (1150.5px is not ≤1150px) that the rounded innerWidth
+    // would misjudge. innerWidth is only the no-matchMedia fallback.
+    const update = () => setNarrowViewport(media ? media.matches : window.innerWidth <= 1150);
     update();
     window.addEventListener('resize', update);
     media?.addEventListener?.('change', update);

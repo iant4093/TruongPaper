@@ -260,6 +260,16 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
   })();
   const paginationBasePage = flushedJumpPage ?? displayedPage;
   const stepPage = (delta: number) => changePage(paginationBasePage + delta);
+  // Tabbing OUT of the pager from a Prev/Next button (either direction)
+  // blur-commits the typed jump page, mirroring PageJump's own input-blur
+  // commit to a non-pager target: without it, a draft typed in the jump
+  // box and tabbed through the step buttons silently never commits.
+  const commitJumpIfLeavingPager = (event: React.FocusEvent<HTMLButtonElement>) => {
+    const next = event.relatedTarget as Node | null;
+    const pager = event.currentTarget.closest('.workshop-pagination');
+    if (next instanceof Node && pager?.contains(next)) return;
+    if (flushedJumpPage !== null && flushedJumpPage !== displayedPage) changePage(flushedJumpPage);
+  };
 
   return <div ref={top} className="workshop-discover"
     onFocusCapture={(event) => {
@@ -330,9 +340,9 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
       {/* mousedown preventDefault: keep the jump input's blur commit (and
           the loading-disable it triggers) from pre-empting the click —
           the click handler flushes the typed page first, then steps. */}
-      <button className="button" aria-label="Previous Workshop page" disabled={loading || paginationBasePage <= 1} onMouseDown={(e) => e.preventDefault()} onClick={() => stepPage(-1)}><ChevronLeft size={15} />Previous</button>
+      <button className="button" aria-label="Previous Workshop page" disabled={loading || paginationBasePage <= 1} onMouseDown={(e) => e.preventDefault()} onBlur={commitJumpIfLeavingPager} onClick={() => stepPage(-1)}><ChevronLeft size={15} />Previous</button>
       <PageJump page={error ? query.page : data.page} totalPages={data.totalPages} disabled={loading || !!error} onGo={changePage} value={jumpDraft} onValueChange={setJumpDraft} />
-      <button className="button" aria-label="Next Workshop page" disabled={loading || !!error || paginationBasePage >= data.totalPages} onMouseDown={(e) => e.preventDefault()} onClick={() => stepPage(1)}>Next<ChevronRight size={15} /></button>
+      <button className="button" aria-label="Next Workshop page" disabled={loading || !!error || paginationBasePage >= data.totalPages} onMouseDown={(e) => e.preventDefault()} onBlur={commitJumpIfLeavingPager} onClick={() => stepPage(1)}>Next<ChevronRight size={15} /></button>
     </div>}
   </div>;
 };

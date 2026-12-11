@@ -1116,6 +1116,23 @@ pub(crate) async fn rotate_photo_next(
     // queued photo command must not overwrite a Workshop apply.
     let (locked_ids, _apply) =
         lock_photo_action_monitors(host.as_deref(), &preselect_ids, &candidate_ids).await;
+    // Re-read the portrait flags now that the apply locks are held: the
+    // entry-time live list can be stale by a monitor rotation/reconnect
+    // that displaced the lock wait, and the flags drive each target's
+    // `required_orientation` below. A target no longer in the live list
+    // keeps its entry-time flag (it fails the checks below regardless).
+    let live_after_locks = live_monitor_orientations(app);
+    let targets: Vec<(String, bool)> = targets
+        .into_iter()
+        .map(|(id, portrait)| {
+            let refreshed = live_after_locks
+                .iter()
+                .find(|(live_id, _)| live_id == &id)
+                .map(|(_, p)| *p)
+                .unwrap_or(portrait);
+            (id, refreshed)
+        })
+        .collect();
     let current = crate::db::monitor_sources(&state.db.lock())?;
     let targets: Vec<(String, bool)> = targets
         .into_iter()
@@ -2692,7 +2709,27 @@ pub async fn photo_blacklist_and_skip(
     let (file_to_delete, affected_monitors) = {
         let conn = state.db.lock();
         let path = blacklist_photo(&conn, &state.app_data_dir, &photo_id).map_err(e)?;
-        let mons = monitors_showing_photo(&conn, &photo_id).map_err(e)?;
+        let mut mons = monitors_showing_photo(&conn, &photo_id).map_err(e)?;
+        // Union the DB assignments with the host entries that were showing
+        // this photo at entry (`photo_paths_at_entry`, snapshot above): a
+        // span-routed or entryless-assignment display can be drawing the
+        // photo while its `monitor_assignments.current_photo_id` row is
+        // missing/stale, and it must still get a replacement (or the clear
+        // below) instead of leaving the blacklisted file on screen. With
+        // no cache row there is no path to compare, so fall back to a
+        // file-stem match on the photo id (the cache layout names files
+        // by photo id).
+        for (mid, shown_path) in &photo_paths_at_entry {
+            let shows_blacklisted = match &path {
+                Some(want) => shown_path == want,
+                None => shown_path
+                    .file_stem()
+                    .is_some_and(|stem| stem == photo_id.as_str()),
+            };
+            if shows_blacklisted && !mons.contains(mid) {
+                mons.push(mid.clone());
+            }
+        }
         // Clear the assignment in the same critical section: if no replacement photo is
         // available, no monitor may keep pointing at (and status-showing) the deleted photo.
         conn.execute(
@@ -2900,6 +2937,11 @@ pub async fn photo_clear_cache(
     app: AppHandle,
     state: State<'_, PhotoServiceState>,
 ) -> Result<(), String> {
+    // User-asked cache clear: end any quiet (nothing-new) refill backoff so
+    // the next rotation refills immediately instead of holding the stale
+    // "nothing new" verdict over a just-emptied cache (mirrors
+    // `photo_trigger_refill` / `photo_retry_now`).
+    state.quiet_filters.lock().clear();
     let files_to_remove = {
         let conn = state.db.lock();
         let displayed_ids = list_displayed_photo_ids(&conn).map_err(e)?;

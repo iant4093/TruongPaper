@@ -181,6 +181,22 @@ globalThis.Vec3 = Vec3;
 globalThis.Vec4 = Vec4;
 globalThis.shared = {};
 globalThis.__layers = {};
+// Closure-authoritative layers registry (like the `__parents` holder
+// below): the global binding is locked at lockdown, so when a script
+// freezes the registry object the runtime replaces it wholesale through
+// this holder and host/script-facing readers use the holder, never the
+// (possibly wedged) global object.
+let __layersObj = globalThis.__layers;
+__ObjectDefineProperty(globalThis, '__layersHolder', {
+    value: (tk) => (tk === __tkOuter ? __layersObj : undefined),
+    writable: false, configurable: false, enumerable: false,
+});
+__ObjectDefineProperty(globalThis, '__setLayersHolder', {
+    value: (tk, obj) => {
+        if (tk === __tkOuter && obj && (typeof obj === 'object' || typeof obj === 'function')) __layersObj = obj;
+    },
+    writable: false, configurable: false, enumerable: false,
+});
 globalThis.__scripts = {};
 globalThis.__audioBuffers = {
     16: { left: new Float32Array(16), right: new Float32Array(16), average: new Float32Array(16) },
@@ -192,6 +208,23 @@ globalThis.__audioBuffers = {
 // per-frame audio write path must never invoke script accessors.
 for (const r of [16, 32, 64]) __ObjectFreeze(globalThis.__audioBuffers[r]);
 __ObjectFreeze(globalThis.__audioBuffers);
+// Closure holder for the audio-buffer registry (same pattern as
+// `__layersObj` above): the runtime recreates the whole registry through
+// this holder when a script detaches a buffer's ArrayBuffer, and
+// `registerAudioBuffers` reads the holder so later callers get the live
+// buffers. (References captured before a detach stay detached — that
+// script's own doing, struck by the runtime's detach detection.)
+let __audioBuffersObjRef = globalThis.__audioBuffers;
+__ObjectDefineProperty(globalThis, '__audioBuffersHolder', {
+    value: (tk) => (tk === __tkOuter ? __audioBuffersObjRef : undefined),
+    writable: false, configurable: false, enumerable: false,
+});
+__ObjectDefineProperty(globalThis, '__setAudioBuffersHolder', {
+    value: (tk, obj) => {
+        if (tk === __tkOuter && obj && (typeof obj === 'object' || typeof obj === 'function')) __audioBuffersObjRef = obj;
+    },
+    writable: false, configurable: false, enumerable: false,
+});
 
 globalThis.engine = {
     frametime: 0.0166,
@@ -201,7 +234,7 @@ globalThis.engine = {
     canvasSize: new Vec2(1920, 1080),
     userProperties: {},
     registerAudioBuffers(res) {
-        return globalThis.__audioBuffers[res] || globalThis.__audioBuffers[64];
+        return __audioBuffersObjRef[res] || __audioBuffersObjRef[64];
     },
     isDesktopDevice() { return true; },
     isWallpaper() { return true; },
@@ -228,12 +261,12 @@ const __ownNames = (o) => {
 };
 globalThis.thisScene = {
     getLayer(name) {
-        const layers = __ownData(globalThis, '__layers');
+        const layers = __layersObj;
         const l = __ownData(layers, name);
         return l === undefined ? null : l;
     },
     getLayerByID(id) {
-        const layers = __ownData(globalThis, '__layers');
+        const layers = __layersObj;
         for (const k of __ownNames(layers)) {
             const l = __ownData(layers, k);
             if (l !== undefined && __ownData(l, 'id') === id) return l;
@@ -241,7 +274,7 @@ globalThis.thisScene = {
         return null;
     },
     enumerateLayers() {
-        const layers = __ownData(globalThis, '__layers');
+        const layers = __layersObj;
         const out = [];
         for (const k of __ownNames(layers)) {
             const l = __ownData(layers, k);
@@ -499,6 +532,7 @@ globalThis.__WEColor = {
             const outer = curSlot;
             const prevStamp = drainStamp;
             let completed = false;
+            let threw = false;
             drainStamp = stamped;
             setCurSlot(stamped);
             try {
@@ -523,15 +557,24 @@ globalThis.__WEColor = {
                 } catch {}
                 completed = true;
                 return result;
+            } catch (e) {
+                // Ordinary (catchable) throw: mark it so the finally below
+                // restores the previous stamp instead of leaking this
+                // wrapper's stamp into later timer/drain attribution.
+                threw = true;
+                throw e;
             } finally {
                 curSlot = outer;
-                // Restore the previous stamp on NORMAL completion so a
-                // later unstamped job in the same drain cannot inherit this
-                // wrapper's stamp (timer attribution reads it as a
-                // fallback). On an interrupted (hanging) completion the
-                // stamp deliberately STAYS: it is the creator attribution
-                // the host drain strikes (see `guarded` in Rust).
-                if (completed) drainStamp = prevStamp;
+                // Restore the previous stamp on normal completion AND on an
+                // ordinary throw, so a later unstamped job in the same
+                // drain cannot inherit this wrapper's stamp (timer
+                // attribution reads it as a fallback). The one case that
+                // deliberately STAYS stamped is the host deadline's
+                // interrupt: QuickJS marks that error uncatchable, so it
+                // skips the catch above, runs only this finally, and the
+                // stamp remains the creator attribution the host drain
+                // strikes (see `guarded` in Rust).
+                if (completed || threw) drainStamp = prevStamp;
             }
         };
     };
@@ -586,7 +629,19 @@ globalThis.__WEColor = {
             }
             return __reflectApply(__reflectConstruct, undefined, [__origFinalizationRegistry, args, new.target || __FinalizationRegistryWrapper]);
         };
-        __FinalizationRegistryWrapper.prototype = __origFinalizationRegistry.prototype;
+        // Fresh prototype inheriting the original's (so register/unregister
+        // still resolve on instances, whose [[Prototype]] is this object
+        // via the newTarget) with `constructor` pointing at the WRAPPER:
+        // the original constructor must not leak through
+        // `FinalizationRegistry.prototype.constructor`. The original
+        // prototype is frozen here because lockdown only sees the wrapper
+        // (and its fresh prototype), never the original.
+        const __frProto = __objCreate(__origFinalizationRegistry.prototype);
+        __objDefineProperty(__frProto, 'constructor', {
+            value: __FinalizationRegistryWrapper, writable: true, configurable: true, enumerable: false,
+        });
+        __FinalizationRegistryWrapper.prototype = __frProto;
+        try { __objFreeze(__origFinalizationRegistry.prototype); } catch {}
         globalThis.FinalizationRegistry = __FinalizationRegistryWrapper;
     }
     // Bounded-depth JSON wrappers. Native JSON.parse/stringify recurse in
@@ -683,6 +738,15 @@ globalThis.__WEColor = {
     // not cover native C execution.
     const MAX_REGEXP_PATTERN_CHARS = 2048;
     const MAX_REGEXP_INPUT_CHARS = 65536;
+    // Captured `RegExp.prototype.source` getter: `__reGuard` reads the
+    // pattern ONLY through this (proto-source) getter, never through an
+    // own `source` shadow/accessor a script planted on the instance.
+    const __reSourceGet = (() => {
+        try {
+            const d = __objGetOwnPropertyDescriptor(RegExp.prototype, 'source');
+            return d ? d.get : undefined;
+        } catch { return undefined; }
+    })();
     const __reCheckCatastrophic = (src) => {
         const stack = [{ unb: false, nested: false, alt: false }];
         const top = () => stack[stack.length - 1];
@@ -796,9 +860,13 @@ globalThis.__WEColor = {
         }
     };
     const __reGuard = (self, subject) => {
-        let src = ownSlot(self, 'source');
-        if (typeof src !== 'string') {
-            try { src = self.source; } catch {}
+        // Descriptor-safe proto-source read via the captured getter:
+        // an own shadowed `source` accessor/data property on the instance
+        // is IGNORED (the old ownSlot read took its value, and the
+        // `self.source` fallback would have invoked its getter).
+        let src = undefined;
+        if (__reSourceGet) {
+            try { src = __callVia(__reSourceGet, self, []); } catch {}
         }
         let subj = subject;
         let subjLen = undefined;
@@ -836,6 +904,97 @@ globalThis.__WEColor = {
             ? function (a, b) { return __callVia(orig, this, [__reGuard(this, a), b]); }
             : function (a) { return __callVia(orig, this, [__reGuard(this, a)]); };
         __objDefineProperty(__reProto, sym, { value: wrapper, writable: true, configurable: true, enumerable: false });
+    }
+    // Bounded BigInt surface: the constructor (string pre-check by radix
+    // digit count + post-check on the result), `toString` (hex-length
+    // pre-check before any decimal conversion), and asUintN/asIntN mask
+    // widths all cap the value at 1_000_000 bits with a RangeError.
+    // Residual (documented, like the RegExp/JSON ones above): the `**`,
+    // `*`, `/`, `%`, `<<` OPERATORS have no JS hook to pre-check operands
+    // or results — a single native pow/mul on already-large operands is
+    // bounded only by the 64 MiB runtime memory limit (allocation failure
+    // inside the operation) and the interrupt deadline polled between VM
+    // instructions.
+    if (typeof globalThis.BigInt === 'function') {
+        const __origBigInt = globalThis.BigInt;
+        const __origBigIntToString = __origBigInt.prototype ? __origBigInt.prototype.toString : undefined;
+        const __MAX_BIGINT_HEX_DIGITS = 250000; // 1_000_000 bits
+        const __bigintHexLen = (v) => {
+            try { return __callVia(__origBigIntToString, v, [16]).length; }
+            catch { return Infinity; }
+        };
+        if (typeof __origBigIntToString === 'function') {
+            __objDefineProperty(__origBigInt.prototype, 'toString', {
+                value: function (radix) {
+                    // Any radix serializes the same magnitude: cap on the
+                    // hex length (a linear-time conversion) BEFORE paying
+                    // for a quadratic decimal conversion of a huge value.
+                    // A hex conversion that THROWS (wrong receiver type)
+                    // delegates to the native call so the proper native
+                    // error surfaces instead of our RangeError.
+                    let hexLen;
+                    try { hexLen = __callVia(__origBigIntToString, this, [16]).length; }
+                    catch { return __callVia(__origBigIntToString, this, [radix]); }
+                    if (hexLen > __MAX_BIGINT_HEX_DIGITS) {
+                        throw new RangeError('BigInt too large');
+                    }
+                    return __callVia(__origBigIntToString, this, [radix]);
+                },
+                writable: true, configurable: true, enumerable: false,
+            });
+        }
+        const __BigIntWrapper = function (v) {
+            if (new.target) throw new TypeError('BigInt is not a constructor');
+            if (typeof v === 'string') {
+                // Radix-aware digit pre-check: reject oversized digit
+                // strings before the native parse pays for them (the
+                // result post-check below enforces the same bit cap for
+                // every other input type).
+                let t = v.trim();
+                if (t.startsWith('+') || t.startsWith('-')) t = t.slice(1);
+                let digits = t;
+                let cap = 301030; // decimal digits in 1_000_000 bits
+                if (t.startsWith('0x') || t.startsWith('0X')) { digits = t.slice(2); cap = 250000; }
+                else if (t.startsWith('0b') || t.startsWith('0B')) { digits = t.slice(2); cap = 1000000; }
+                else if (t.startsWith('0o') || t.startsWith('0O')) { digits = t.slice(2); cap = 333334; }
+                if (digits.length > cap) throw new RangeError('BigInt too large');
+            }
+            const result = __reflectApply(__origBigInt, undefined, [v]);
+            if (__bigintHexLen(result) > __MAX_BIGINT_HEX_DIGITS) {
+                throw new RangeError('BigInt too large');
+            }
+            return result;
+        };
+        try { __objDefineProperty(__BigIntWrapper, 'name', { value: 'BigInt' }); } catch {}
+        const __checkBigIntMask = (bits) => {
+            let bn;
+            if (typeof bits === 'bigint') bn = bits > 1000000n ? Infinity : bits < 0n ? -1 : Number(bits);
+            else bn = __NumberFn(bits); // mirrors the native coercion (throws propagate)
+            if (bn > 1000000) throw new RangeError('BigInt too large');
+            // Negative/NaN widths fall through: the native call rejects.
+        };
+        if (typeof __origBigInt.asUintN === 'function') {
+            __BigIntWrapper.asUintN = function (bits, val) {
+                __checkBigIntMask(bits);
+                return __reflectApply(__origBigInt.asUintN, undefined, [bits, val]);
+            };
+        }
+        if (typeof __origBigInt.asIntN === 'function') {
+            __BigIntWrapper.asIntN = function (bits, val) {
+                __checkBigIntMask(bits);
+                return __reflectApply(__origBigInt.asIntN, undefined, [bits, val]);
+            };
+        }
+        // Fresh prototype with the wrapper as `constructor` (hide the
+        // original, like the FinalizationRegistry wrapper); freeze the
+        // original prototype (lockdown only sees the wrapper's).
+        const __bigintProto = __objCreate(__origBigInt.prototype);
+        __objDefineProperty(__bigintProto, 'constructor', {
+            value: __BigIntWrapper, writable: true, configurable: true, enumerable: false,
+        });
+        __BigIntWrapper.prototype = __bigintProto;
+        try { __objFreeze(__origBigInt.prototype); } catch {}
+        globalThis.BigInt = __BigIntWrapper;
     }
     // Descriptor-safe `engine.runtime` read: a script-replaced `engine` object
     // (getter/Proxy/accessor-scripted runtime) must not run getters or `valueOf`
@@ -876,10 +1035,26 @@ globalThis.__WEColor = {
     const clear = (h) => { if (typeof h === 'function') h(); else __mapDelete(timers, h); };
     globalThis.engine.clearTimeout = clear;
     globalThis.engine.clearInterval = clear;
+    // Post-execution holder-wedge noting: the runtime closure owns the
+    // wedge trackers (userProperties / __parents / __layers), reached
+    // through the token-guarded global it publishes. Noting after timer
+    // and handler execution attributes a holder wedged by THAT dispatch
+    // to its slot, not just wedges seen after update/init.
+    const noteHolders = (slotKey) => {
+        try {
+            const f = ownSlot(globalThis, '__noteHolders');
+            if (typeof f === 'function') __callVia(f, undefined, [__tk, slotKey]);
+        } catch {}
+    };
     // Returns [slowSlots, failedSlots] so the host breaker can count timer misbehavior
     // against the owning slot instead of letting it stall every frame unattributed.
     globalThis.__fireTimers = function (tk, keys) {
         if (tk !== __tk) return [[], []];
+        // Restore the CALLER's slot when done (like __callAll): `__step`
+        // attributes its remaining setup steps to the slot current when
+        // timers fire, and clearing to undefined would unattribut­e them
+        // (or leave the last timer's slot current via setCurSlot).
+        const outer = curSlot;
         const slow = [], failed = [];
         const now = engineRuntimeNow();
         for (const [id, t] of __reflectApply(__MapProtoEntries, timers, [])) {
@@ -912,9 +1087,10 @@ globalThis.__WEColor = {
             // the callback the live record {fn, delay, due, slot, …} as
             // `this`, letting it read/mutate host timer state.
             try { __callVia(t.fn, globalThis, []); } catch (e) { failed.push(t.slot); __log('error', `[timer] ${safeStr(e)}`); }
-            finally { curSlot = undefined; }
+            finally { noteHolders(t.slot); curSlot = outer; }
             if (t.slot !== undefined && __now() - started > (globalThis.__slowMs ?? 100)) slow.push(t.slot);
         }
+        curSlot = outer;
         return [slow, failed];
     };
     // Per-handler argument clone: handlers must not share one mutable arg object (the first
@@ -945,10 +1121,13 @@ globalThis.__WEColor = {
     };
     // Host-side helper: call `fname(arg)` on every slot that exports it; one failing script
     // must not take down the others. Returns [slowSlots, failedSlots] (see __fireTimers).
+    // Returns [slowSlots, failedSlots, ranCleanSlots]: ranClean lists the
+    // slots whose handler actually RAN and neither threw nor overran the
+    // slow threshold (the cursor path clears only those slots' strikes).
     globalThis.__callAll = function (tk, fname, arg, keys) {
-        if (tk !== __tk) return [[], []];
+        if (tk !== __tk) return [[], [], []];
         const outer = curSlot;
-        const slow = [], failed = [];
+        const slow = [], failed = [], ranClean = [];
         // Iterate Rust's registered-slot snapshot, reading the closure-private
         // slot registry — never the (frozen) visible `__scripts` object, whose
         // entries a script could otherwise add ghosts to or delete/replace.
@@ -964,22 +1143,30 @@ globalThis.__WEColor = {
             const tombstoned = typeof isDisabledFn === 'function' && isDisabledFn(__tk, k) === true;
             if (!slot || ownSlot(slot, 'disabled') === true || tombstoned) { curSlot = outer; continue; }
             const started = __now();
+            let handlerRan = false;
+            let handlerThrew = false;
             try {
                 const exports = ownSlot(slot, 'exports');
                 const f = exports ? ownSlot(exports, fname) : undefined;
                 if (typeof f !== 'function') continue;
                 // Stamped entry wrapper: stamps async entries + returned-promise
                 // reactions to this slot (see stampContinuation).
+                handlerRan = true;
                 stampContinuation(f)(cloneCallArg(arg));
             } catch (e) {
+                handlerThrew = true;
                 failed.push(k);
                 __log('error', `[${k}] ${fname}: ${safeStr(e)}`);
             } finally {
+                // Wedge noting after handler execution (still attributed
+                // to this slot), then restore the caller's slot.
+                if (handlerRan) noteHolders(k);
                 curSlot = outer;
             }
             if (__now() - started > (globalThis.__slowMs ?? 100)) slow.push(k);
+            else if (handlerRan && !handlerThrew) ranClean.push(k);
         }
-        return [slow, failed];
+        return [slow, failed, ranClean];
     };
     globalThis.engine.isScreensaver = function () { return false; };
     globalThis.engine.isRunningInEditor = function () { return false; };
@@ -1081,7 +1268,7 @@ globalThis.__layerStubs = function () {
         getTransformMatrix() {
             // Descriptor-safe registry reads (see `__ownData` above): no
             // live getters on `__layers`/`__parents` entries.
-            const layers = __ownData(globalThis, '__layers');
+            const layers = __layersObj;
             const parents = __parentsObj;
             let m = globalThis.__localMatrix(this), cur = __ownData(parents, __ownData(this, 'name')), hops = 0;
             while (cur !== undefined && __ownData(layers, cur) !== undefined && hops++ < 256) {
@@ -1093,7 +1280,7 @@ globalThis.__layerStubs = function () {
         getVideoTexture() { return this.__video || (this.__video = globalThis.__videoStub()); },
         getParent() {
             const parents = __parentsObj;
-            const layers = __ownData(globalThis, '__layers');
+            const layers = __layersObj;
             const p = __ownData(parents, __ownData(this, 'name'));
             if (p === undefined) return null;
             const l = __ownData(layers, p);
@@ -1102,7 +1289,7 @@ globalThis.__layerStubs = function () {
         getChildren() {
             const me = __ownData(this, 'name');
             const parents = __parentsObj;
-            const layers = __ownData(globalThis, '__layers');
+            const layers = __layersObj;
             const out = [];
             for (const k of __ownNames(parents)) {
                 const child = __ownData(layers, k);
@@ -1198,6 +1385,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     const __NumberFn = g.Number, __StringFn = g.String, __NumberIsFinite = g.Number.isFinite;
     const __MathMax = g.Math.max, __MathMin = g.Math.min;
     const __DateCtor = g.Date;
+    const __Float32Array = g.Float32Array;
     const __DateGetHours = g.Date.prototype.getHours, __DateGetMinutes = g.Date.prototype.getMinutes, __DateGetSeconds = g.Date.prototype.getSeconds;
     const __JSONStringify = g.JSON.stringify, __JSONParse = g.JSON.parse;
     const __ObjectProtoHasOwn = g.Object.prototype.hasOwnProperty;
@@ -1254,11 +1442,27 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         value: (tk, name) => { if (tk === __tk && typeof name === 'string') __setAdd(hostLayerNames, name); },
         writable: false, configurable: false, enumerable: false,
     });
+    // Token-guarded holder-wedge noting for the timers closure's dispatch
+    // paths (`__fireTimers`/`__callAll`): after a timer/handler executes,
+    // the slot that just ran is checked as the possible wedger of the
+    // merge holders — wedges were previously noted only after update/init.
+    __objDefineProperty(g, '__noteHolders', {
+        value: (tk, slotKey) => { if (tk === __tk) noteHoldersAfterSlot(slotKey); },
+        writable: false, configurable: false, enumerable: false,
+    });
     // Canonical host objects captured at init: a script replacing `globalThis.engine` /
     // `input` / `__audioBuffers` afterwards cannot redirect the per-frame writes below.
     // `let`, not `const`: the primitive-field repair in `__step` may replace a wedged
     // holder object wholesale (see `setPrimitiveField`).
     let engineObj = g.engine, inputObj = g.input, audioBuffersObj = g.__audioBuffers;
+    // Detached-buffer test for the audio write path: a typed array whose
+    // ArrayBuffer was transferred away reports `buffer.detached` (and
+    // length 0). Reading `.buffer`/`.detached` goes through the frozen
+    // intrinsic prototypes, never script accessors on the (frozen) entry.
+    const isDetachedArray = (t) => {
+        try { return !!t && !!t.buffer && t.buffer.detached === true; }
+        catch { return true; }
+    };
     const safeStr = __tpSafeStr;
     // Layer state is read between scripts, when no script is "running" to blame. So only own
     // data properties and plain values are read: a getter, or an object with valueOf/toString,
@@ -1300,6 +1504,24 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     })();
     let parentsWedger = undefined;
     let parentsHealthy = true;
+    // Same wedge tracking for the `__layers` registry (frozen by a script):
+    // `defineLayerEntry` replaces a wedged registry wholesale through the
+    // bootstrap holder, and the tracked wedger is drained into the next
+    // `__sync`/`collect` struck list (exactly once).
+    let layersCanonical = (() => {
+        const getLayers = own(g, '__layersHolder');
+        const v = typeof getLayers === 'function' ? getLayers(__tk) : undefined;
+        return v !== undefined ? v : own(g, '__layers');
+    })();
+    let layersWedger = undefined;
+    let layersHealthy = true;
+    let pendingLayersWedgers = [];
+    const getLayersObj = () => {
+        const getLayers = own(g, '__layersHolder');
+        let v = undefined;
+        try { v = typeof getLayers === 'function' ? getLayers(__tk) : own(g, '__layers'); } catch {}
+        return v !== undefined ? v : layersCanonical;
+    };
     const holderHealthy = (h) => {
         try {
             return !!h && (typeof h === 'object' || typeof h === 'function') && __objIsExtensible(h);
@@ -1321,9 +1543,17 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         else if (parentsHealthy) parentsWedger = slotKey;
         parentsHealthy = healthy;
     };
+    const noteLayersHolder = (slotKey) => {
+        const target = getLayersObj();
+        const healthy = holderHealthy(target);
+        if (healthy) layersCanonical = target;
+        else if (layersHealthy) layersWedger = slotKey;
+        layersHealthy = healthy;
+    };
     const noteHoldersAfterSlot = (slotKey) => {
         try { noteUserPropsHolder(slotKey); } catch {}
         try { noteParentsHolder(slotKey); } catch {}
+        try { noteLayersHolder(slotKey); } catch {}
     };
     __objDefineProperty(g, '__makeVec', {
         value: (tk, v) => (tk === __tk ? __makeVecImpl(v) : undefined),
@@ -1498,8 +1728,40 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             ...(typeof stubsFn === 'function' ? stubsFn() : {}),
         };
     };
-    const defineLayerEntry = (name, layer) =>
-        __objDefineProperty(g.__layers, name, { value: layer, writable: true, configurable: false, enumerable: true });
+    const defineLayerEntry = (name, layer) => {
+        try {
+            __objDefineProperty(getLayersObj(), name, { value: layer, writable: true, configurable: false, enumerable: true });
+            return;
+        } catch {}
+        // Wedged registry (a script froze `__layers`, or replaced it with
+        // a non-extensible/Proxy holder): replace it wholesale like the
+        // parents holder — a fresh object copying the old own data
+        // descriptors (re-created as locked entries; accessor entries are
+        // dropped, host entries are data by construction), the new entry
+        // defined on it, swapped into the closure holder. The tracked
+        // wedger (see `noteLayersHolder`) is queued in
+        // `pendingLayersWedgers` and drained into the next `__sync`/
+        // `collect` struck list so it is struck exactly once.
+        const old = getLayersObj();
+        const fresh = __objCreate(__objGetPrototypeOf(old) ?? null);
+        for (const k of [...__objGetOwnPropertyNames(old), ...__objGetOwnPropertySymbols(old)]) {
+            if (k === name) continue;
+            const d = __objGetOwnPropertyDescriptor(old, k);
+            if (!d || !('value' in d)) continue;
+            try {
+                __objDefineProperty(fresh, k, { value: d.value, writable: true, configurable: false, enumerable: d.enumerable });
+            } catch {}
+        }
+        __objDefineProperty(fresh, name, { value: layer, writable: true, configurable: false, enumerable: true });
+        const setLayers = own(g, '__setLayersHolder');
+        if (typeof setLayers === 'function') __callVia(setLayers, undefined, [__tk, fresh]);
+        layersCanonical = fresh;
+        layersHealthy = true;
+        if (layersWedger !== undefined) {
+            pendingLayersWedgers.push(layersWedger);
+            layersWedger = undefined;
+        }
+    };
     // Replace a missing/accessor host entry with a fresh layer object built
     // from the last exchanged state. Returns the fresh layer, or undefined
     // when the entry is wedged non-configurable (nothing can replace it).
@@ -1555,7 +1817,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             }
         }
         restoreLastSlot(prevLastCollect);
-        for (const k of __objKeys(g.__layers)) {
+        for (const k of __objKeys(getLayersObj())) {
             let attrOwner = undefined;
             let preOwner = undefined;
             try {
@@ -1563,7 +1825,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             // before owner resolution still has a strike candidate.
             preOwner = (keys || []).filter((sk) => __strStartsWith(sk, k + '/'))[0];
             // Descriptor-safe fetch: never invoke a getter installed on `__layers`.
-            let desc = __objGetOwnPropertyDescriptor(g.__layers, k);
+            let desc = __objGetOwnPropertyDescriptor(getLayersObj(), k);
             if (!desc || !('value' in desc)) {
                 // Accessor/missing HOST entry (a script replaced the entry
                 // object before entries were locked, or via a writable
@@ -1574,7 +1836,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
                 if (!__setHas(hostLayerNames, k)) continue;
                 const sn0 = __mapGet(snaps, k);
                 if (repairLayerEntry(k, sn0 ? sn0.a : new __Arr(16).fill(0), sn0 ? sn0.text : '') === undefined) continue;
-                desc = __objGetOwnPropertyDescriptor(g.__layers, k);
+                desc = __objGetOwnPropertyDescriptor(getLayersObj(), k);
                 if (!desc || !('value' in desc)) continue;
             }
             const l = desc.value;
@@ -1599,7 +1861,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
                 // Ghost layer: a script inserted this `__layers` entry itself (the
                 // host never registered or synced it and no registered slot owns
                 // it). Evict it without touching the object.
-                try { delete g.__layers[k]; } catch {}
+                try { delete getLayersObj()[k]; } catch {}
                 continue;
             }
             // Ownerless host layers are still touched below: attribute the reads to the
@@ -1630,6 +1892,12 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             } finally {
                 if (attrOwner !== undefined) g.__setCurSlot(__tk, undefined);
             }
+        }
+        // Drain wholesale-registry wedgers recorded by `defineLayerEntry`
+        // replacements during this collect (struck exactly once).
+        if (pendingLayersWedgers.length > 0) {
+            for (const w of pendingLayersWedgers) noteStruck(w);
+            pendingLayersWedgers.length = 0;
         }
     };
     g.__collectLayers = function (tk, keys) {
@@ -1753,7 +2021,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         for (let i = 0, n = strs.length / 2; i < n; i++) {
             const name = strs[2 * i];
             __setAdd(hostLayerNames, name);
-            let desc = __objGetOwnPropertyDescriptor(g.__layers, name);
+            let desc = __objGetOwnPropertyDescriptor(getLayersObj(), name);
             if (!desc) continue; // unknown name: sync stays a no-op for it
             if (!('value' in desc)) {
                 // Repair an ACCESSOR host entry by replacing the entry
@@ -1762,7 +2030,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
                 // as on the original registration object).
                 const fresh = repairLayerEntry(name, slice16(nums, i * 16), strs[2 * i + 1]);
                 if (fresh === undefined) continue;
-                desc = __objGetOwnPropertyDescriptor(g.__layers, name);
+                desc = __objGetOwnPropertyDescriptor(getLayersObj(), name);
                 if (!desc || !('value' in desc)) continue;
             }
             const l = desc.value;
@@ -1804,6 +2072,14 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             } finally {
                 if (attrOwner !== undefined) g.__setCurSlot(__tk, undefined);
             }
+        }
+        // Drain wholesale-registry wedgers recorded by `defineLayerEntry`
+        // replacements during this sync (struck exactly once, here).
+        if (pendingLayersWedgers.length > 0) {
+            for (const w of pendingLayersWedgers) {
+                if (!__arrIncludes(struck, w)) struck.push(w);
+            }
+            pendingLayersWedgers.length = 0;
         }
         return struck;
     };
@@ -1896,6 +2172,38 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             inp = setVecField(inp, 'cursorWorldPosition', () => new __Vec3(p[2], p[3], 0), [['x', p[2]], ['y', p[3]]]);
         });
         setupStep('audio buffers', () => {
+            // Detach detection BEFORE writing: a script can detach a
+            // buffer's ArrayBuffer (transfer), after which host writes
+            // silently no-op forever (length 0 / `buffer.detached`).
+            // Recreate the whole registry wholesale through the holder
+            // (fresh buffers for later `registerAudioBuffers` callers) and
+            // throw so setupStep strikes the attributed slot. References
+            // captured before the detach stay detached — the detaching
+            // script's own doing, struck here.
+            for (const res of RES) {
+                const buf = audioBuffersObj[res];
+                const wedged = !buf || !buf.left || !buf.right || !buf.average
+                    || buf.left.length !== res || buf.right.length !== res || buf.average.length !== res
+                    || isDetachedArray(buf.left)
+                    || isDetachedArray(buf.right)
+                    || isDetachedArray(buf.average);
+                if (wedged) {
+                    const fresh = {};
+                    for (const r2 of RES) {
+                        fresh[r2] = {
+                            left: new __Float32Array(r2),
+                            right: new __Float32Array(r2),
+                            average: new __Float32Array(r2),
+                        };
+                    }
+                    for (const r2 of RES) __objFreeze(fresh[r2]);
+                    __objFreeze(fresh);
+                    const setAudioHolder = own(g, '__setAudioBuffersHolder');
+                    if (typeof setAudioHolder === 'function') __callVia(setAudioHolder, undefined, [__tk, fresh]);
+                    audioBuffersObj = fresh;
+                    throw new __errorCtor('audio buffers detached; recreated');
+                }
+            }
             for (const res of RES) {
                 const stride = 64 / res, buf = audioBuffersObj[res];
                 if (!buf || !buf.left || !buf.right || !buf.average) continue;
@@ -2037,9 +2345,9 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             if (slow.length === 0) return r;
             const mergedSlow = [...slow];
             for (const k of r[0] || []) if (!mergedSlow.includes(k)) mergedSlow.push(k);
-            return [mergedSlow, r[1] || []];
+            return [mergedSlow, r[1] || [], r[2] || []];
         }
-        return [slow, []];
+        return [slow, [], []];
     };
     // ---- Token-guarded host helpers for Rust entry points ----
     // Every Rust-side operation that used to be an evaluated snippet resolving
@@ -2142,7 +2450,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
                     __objDefineProperty(parentsObj, k, { value: own(parents, k), writable: true, configurable: true, enumerable: true });
                 } catch { parentsWedged = true; }
             }
-            const layersObj = own(g, '__layers');
+            const layersObj = getLayersObj();
             if (isObjectLike(layersObj)) {
                 for (const pair of ids || []) {
                     try {
@@ -2205,7 +2513,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     };
     g.__registerOneLayer = function (tk, name, nums) {
         if (tk !== __tk) return false;
-        const layersObj = own(g, '__layers');
+        const layersObj = getLayersObj();
         if (!isObjectLike(layersObj)) return false;
         const stubsFn = own(g, '__layerStubs');
         const layer = {
@@ -2221,8 +2529,9 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             getEffect() { return { visible: true }; },
             ...(typeof stubsFn === 'function' ? stubsFn() : {}),
         };
-        // Locked entry (non-configurable), same as `__register` above.
-        __objDefineProperty(layersObj, name, { value: layer, writable: true, configurable: false, enumerable: true });
+        // Locked entry (non-configurable) via `defineLayerEntry`, so a
+        // frozen registry is replaced wholesale instead of failing here.
+        defineLayerEntry(name, layer);
         __setAdd(hostLayerNames, name);
         // No `remember()` snapshot here (unlike `__register`): a layer registered
         // through this path must be reported once by the next collect.
@@ -2230,7 +2539,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     };
     g.__layerStateOne = function (tk, name, keys) {
         if (tk !== __tk) return 'null';
-        const layersObj = own(g, '__layers');
+        const layersObj = getLayersObj();
         if (!isObjectLike(layersObj)) return 'null';
         const l = own(layersObj, name);
         if (!isObjectLike(l)) return 'null';
@@ -2248,7 +2557,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     };
     g.__layerStatesJson = function (tk, keys) {
         if (tk !== __tk) return '[]';
-        const layersObj = own(g, '__layers');
+        const layersObj = getLayersObj();
         if (!isObjectLike(layersObj)) return '[]';
         const out = [];
         for (const k of __objKeys(layersObj)) {
@@ -2298,10 +2607,11 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     // `globalThis.__cur`/`__ns` global a script could read, replace, or poison
     // between module load and slot registration).
     let pendingRegistration = undefined;
+    let pendingSlotKey = undefined;
     g.__beginRegistration = function (tk, slotKey, layerName, propsJson) {
         if (tk !== __tk) return false;
         const props = __JSONParse(propsJson);
-        const layersObj = own(g, '__layers');
+        const layersObj = getLayersObj();
         const layerVal = isObjectLike(layersObj) ? own(layersObj, layerName) : undefined;
         const spStore = {};
         const pick = (o, fallback) => {
@@ -2333,6 +2643,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             createScriptProperties() { return builder; },
             store: spStore,
         };
+        pendingSlotKey = slotKey;
         g.__setCurSlot(__tk, slotKey);
         return true;
     };
@@ -2341,8 +2652,19 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     };
     g.__clearPendingRegistration = function (tk) {
         if (tk !== __tk) return;
+        const ghost = pendingSlotKey;
         pendingRegistration = undefined;
-        g.__setCurSlot(__tk, undefined);
+        pendingSlotKey = undefined;
+        // Registration-failure path: also clear the lastSlot GHOST — the
+        // slot was never registered, so leaving it as `__lastSlot` would
+        // blame later unattributed host work on a slot that does not exist.
+        if (ghost !== undefined && g.__lastSlot === ghost) {
+            const clr = own(g, '__clearLastSlot');
+            if (typeof clr === 'function') __callVia(clr, undefined, [__tk]);
+            else g.__setCurSlot(__tk, undefined);
+        } else {
+            g.__setCurSlot(__tk, undefined);
+        }
     };
     g.__finishRegistration = function (tk, slotKey, ns, val) {
         if (tk !== __tk) return '';
@@ -2376,9 +2698,19 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             try { setField(slotObj, 'disabled', false); } catch {}
             g.__setCurSlot(__tk, undefined);
             pendingRegistration = undefined;
+            pendingSlotKey = undefined;
             return strVal;
         } catch (e) {
             pendingRegistration = undefined;
+            pendingSlotKey = undefined;
+            // Registration failed before the slot existed: clear its
+            // lastSlot ghost (the Rust-side clear also does this; doing it
+            // here covers a failure of that follow-up call itself).
+            if (g.__lastSlot === slotKey) {
+                const clr = own(g, '__clearLastSlot');
+                if (typeof clr === 'function') __callVia(clr, undefined, [__tk]);
+                else g.__setCurSlot(__tk, undefined);
+            }
             throw e;
         }
     };
@@ -2814,17 +3146,17 @@ impl Breaker {
         }
     }
 
-    /// A cursor event finished within its budget: clears only the CURSOR
-    /// strike kinds (overrun + handler-error). The shared
-    /// `handler_error_strikes` map (sync/layer/apply failures) is NOT
-    /// touched — those strikes persist until their own host paths report
-    /// success for that slot.
-    fn cursor_ok(&mut self) {
-        if !self.cursor_strikes.is_empty() {
-            self.cursor_strikes.clear();
-        }
-        if !self.cursor_error_strikes.is_empty() {
-            self.cursor_error_strikes.clear();
+    /// Cursor handlers for `slots` ran clean in one event: clears only
+    /// THESE slots' CURSOR strike kinds (overrun + handler-error). Other
+    /// slots' cursor strikes persist — a clean handler for slot A must not
+    /// forgive slot B, which may not even have a cursor handler. The
+    /// shared `handler_error_strikes` map (sync/layer/apply failures) is
+    /// NOT touched either — those strikes persist until their own host
+    /// paths report success for that slot.
+    fn cursor_ok(&mut self, slots: &[String]) {
+        for slot in slots {
+            self.cursor_strikes.remove(slot);
+            self.cursor_error_strikes.remove(slot);
         }
     }
 
@@ -4248,10 +4580,14 @@ impl SceneScriptEngine {
                 .map_err(|e| js_err(ctx, e))?;
             let slow: Vec<String> = arr.get(0).map_err(|e| js_err(ctx, e))?;
             let failed: Vec<String> = arr.get(1).map_err(|e| js_err(ctx, e))?;
-            Ok((slow, failed))
+            // Slots whose handler actually ran clean in this event (the
+            // third `__callAll` element): only those slots' cursor strikes
+            // clear below. Absent on the no-handler return shape.
+            let ran_clean: Vec<String> = arr.get(2).unwrap_or_default();
+            Ok((slow, failed, ran_clean))
         });
         match &res {
-            Ok((slow, failed)) => {
+            Ok((slow, failed, ran_clean)) => {
                 // Per-handler timing/outcome now reaches the breaker: slow handlers count
                 // cursor strikes, throwing ones count handler-error strikes.
                 for slot in slow {
@@ -4278,8 +4614,19 @@ impl SceneScriptEngine {
                     // Returned Ok only because the interrupt was caught inside JS;
                     // it still burned the whole budget.
                     self.record_cursor_overrun();
-                } else if call && slow.is_empty() && failed.is_empty() {
-                    self.breaker.borrow_mut().cursor_ok();
+                } else if call {
+                    // Per-slot clearing: only slots whose handler ran
+                    // clean in THIS event (and are not also slow/failed)
+                    // have their cursor strikes forgiven; every other
+                    // slot's strikes persist.
+                    let clean: Vec<String> = ran_clean
+                        .iter()
+                        .filter(|s| !slow.contains(s) && !failed.contains(s))
+                        .cloned()
+                        .collect();
+                    if !clean.is_empty() {
+                        self.breaker.borrow_mut().cursor_ok(&clean);
+                    }
                 }
             }
             Err(_) if started.elapsed() >= budget => {
@@ -6096,7 +6443,7 @@ export function update(v) { return v; }",
         for _ in 0..9 {
             assert!(!sync.handler_failed("sync-slot"));
         }
-        sync.cursor_ok();
+        sync.cursor_ok(&["sync-slot".to_string()]);
         assert!(
             sync.handler_failed("sync-slot"),
             "sync/layer handler strikes must persist across cursor_ok"
@@ -6104,11 +6451,198 @@ export function update(v) { return v; }",
         let mut cursor = Breaker::default();
         for _ in 0..9 {
             assert!(!cursor.cursor_handler_failed("cur-slot"));
+            assert!(!cursor.cursor_handler_failed("other-slot"));
         }
-        cursor.cursor_ok();
+        cursor.cursor_ok(&["cur-slot".to_string()]);
         assert!(
             !cursor.cursor_handler_failed("cur-slot"),
-            "cursor handler strikes are cleared by a clean cursor event"
+            "cursor handler strikes are cleared by a clean cursor event for that slot"
+        );
+        assert!(
+            cursor.cursor_handler_failed("other-slot"),
+            "another slot's cursor strikes must persist across a per-slot cursor_ok"
+        );
+    }
+
+    #[test]
+    fn bigint_caps_regexp_source_shadow_and_fr_wrapper() {
+        let e = engine();
+        let out = run(
+            &e,
+            "s",
+            "L",
+            r#"export function update(v) {
+                  const parts = [];
+                  try { BigInt("9".repeat(400000)); parts.push("ctor-ok"); }
+                  catch (err) { parts.push("ctor-" + err.constructor.name); }
+                  try { parts.push("digits:" + (2n ** 100000n).toString().length); }
+                  catch (err) { parts.push("pow-" + err.constructor.name); }
+                  try { (2n ** 2000000n).toString(); parts.push("big-ok"); }
+                  catch (err) { parts.push("big-" + err.constructor.name); }
+                  try { BigInt.asUintN(2000000, 5n); parts.push("mask-ok"); }
+                  catch (err) { parts.push("mask-" + err.constructor.name); }
+                  parts.push("mask-small:" + BigInt.asUintN(8, 300n).toString());
+                  try { new BigInt(1); parts.push("ctor-new-ok"); }
+                  catch (err) { parts.push("ctor-new-" + err.constructor.name); }
+                  const r = /a+/;
+                  Object.defineProperty(r, 'source', { value: 'x'.repeat(5000) });
+                  try { parts.push("re:" + r.exec('aaa')[0]); }
+                  catch (err) { parts.push("re-" + err.constructor.name); }
+                  const r2 = /b+/;
+                  Object.defineProperty(r2, 'source', { get() { throw new Error('shadow'); } });
+                  try { parts.push("re2:" + r2.exec('bbb')[0]); }
+                  catch (err) { parts.push("re2-" + err.constructor.name); }
+                  parts.push("fr:" + (FinalizationRegistry.prototype.constructor === FinalizationRegistry));
+                  parts.push("fr-inst:" + (new FinalizationRegistry(() => {}) instanceof FinalizationRegistry));
+                  return parts.join(',');
+                }"#,
+        );
+        assert_eq!(
+            out,
+            "ctor-RangeError,digits:30103,big-RangeError,mask-RangeError,mask-small:44,ctor-new-TypeError,re:aaa,re2:bbb,fr:true,fr-inst:true"
+        );
+    }
+
+    #[test]
+    fn frozen_layers_registry_heals_and_strikes_handler_wedger() {
+        let e = engine();
+        e.register_layer("base", [0.0; 3], [1.0; 3], [0.0; 3], 1.0, true)
+            .unwrap();
+        e.register_property_script(
+            "freezer",
+            "base",
+            "export function update(v) { return v; } \
+             export function cursorMove(ev) { Object.freeze(__layers); }",
+            "0",
+        )
+        .unwrap();
+        step(&e);
+        // The cursor handler freezes the registry; post-dispatch noting
+        // (handler path) records it as the wedger.
+        e.dispatch_cursor_event(CursorEventKind::Move, 1.0, 1.0)
+            .unwrap();
+        e.register_layer("newlayer", [1.0, 2.0, 0.0], [1.0; 3], [0.0; 3], 1.0, true)
+            .expect("register against a frozen registry heals wholesale");
+        let state = e
+            .layer_state("newlayer")
+            .unwrap()
+            .expect("new layer readable");
+        assert_eq!(state.name, "newlayer");
+        // The wedger is struck exactly once, via the collect drain.
+        step(&e);
+        assert_eq!(
+            e.breaker.borrow().slow_strikes.get("freezer"),
+            Some(&1),
+            "handler wedger must be struck once"
+        );
+    }
+
+    #[test]
+    fn detached_audio_buffers_are_recreated_and_struck() {
+        let e = engine();
+        e.register_property_script(
+            "aud",
+            "L",
+            r#"let done = false;
+               export function update(v) {
+                 const b = engine.registerAudioBuffers(64);
+                 if (!done) {
+                   done = true;
+                   try { b.left.buffer.transfer(); }
+                   catch (err) { return 'notransfer:' + err.constructor.name; }
+                   return 'diag:' + b.left.length + ':' + b.left.buffer.detached + ':' + b.left.buffer.byteLength;
+                 }
+                 return String(b.left.length);
+               }"#,
+            "0",
+        )
+        .unwrap();
+        let first = step(&e);
+        // QuickJS keeps the detached typed array's length; the buffer
+        // reports `detached: true` with byteLength 0.
+        assert!(
+            first["aud"].starts_with("diag:") && first["aud"].contains(":true:0"),
+            "transfer detached the buffer: {}",
+            first["aud"]
+        );
+        let second = step(&e);
+        assert_eq!(
+            second["aud"], "64",
+            "recreated registry serves live buffers"
+        );
+        assert_eq!(
+            e.breaker.borrow().slow_strikes.get("aud"),
+            Some(&1),
+            "detach setup failure strikes the attributed slot"
+        );
+    }
+
+    #[test]
+    fn failed_registration_clears_last_slot_ghost() {
+        let e = engine();
+        e.register_property_script("good", "L", "export function update(v) { return v; }", "0")
+            .unwrap();
+        step(&e);
+        let last_slot = |e: &SceneScriptEngine| -> Option<String> {
+            let token = e.host_token.clone();
+            e.context.with(|ctx| {
+                host_fn(&ctx, "__getLastSlot")
+                    .ok()
+                    .and_then(|f| f.call::<_, Option<String>>((token,)).ok())
+                    .flatten()
+            })
+        };
+        assert_eq!(last_slot(&e).as_deref(), Some("good"));
+        assert!(e
+            .register_property_script(
+                "ghost",
+                "L",
+                "export function update(v) { syntax error }",
+                "0",
+            )
+            .is_err());
+        assert_eq!(
+            last_slot(&e),
+            None,
+            "failed registration must clear its lastSlot ghost entirely"
+        );
+    }
+
+    #[test]
+    fn clean_cursor_handler_does_not_forgive_other_slots() {
+        let e = engine();
+        e.register_property_script(
+            "bad",
+            "L",
+            "export function update(v) { return v; } \
+             export function cursorMove(ev) { throw new Error('no'); }",
+            "0",
+        )
+        .unwrap();
+        e.register_property_script(
+            "good",
+            "L",
+            "export function update(v) { return v; } \
+             export function cursorClick(ev) {}",
+            "0",
+        )
+        .unwrap();
+        step(&e);
+        // One bad Move strike, then clean Click events for `good`: those
+        // must not reset `bad`'s count (per-slot cursor_ok).
+        e.dispatch_cursor_event(CursorEventKind::Move, 1.0, 1.0)
+            .unwrap();
+        for _ in 0..3 {
+            e.dispatch_cursor_event(CursorEventKind::Click, 1.0, 1.0)
+                .unwrap();
+        }
+        for _ in 0..9 {
+            e.dispatch_cursor_event(CursorEventKind::Move, 1.0, 1.0)
+                .unwrap();
+        }
+        assert!(
+            e.take_disabled_slots().iter().any(|s| s == "bad"),
+            "bad slot must disable after 10 cumulative Move strikes"
         );
     }
 

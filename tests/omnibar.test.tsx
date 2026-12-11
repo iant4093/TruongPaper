@@ -58,12 +58,29 @@ describe('parseImportLink classification', () => {
   );
 });
 
+/** A realistic DataTransfer shape, as a browser delivers one: getData
+ *  PLUS types/files and an items list exposing BOTH index access and the
+ *  DataTransferItemList.item() API (a handler using either must see the
+ *  same event). One helper so every stub in this file is shaped alike. */
+function realisticClipboardData(text: string) {
+  const item = { kind: 'string', type: 'text/plain', getAsString: (cb: (s: string) => void) => cb(text) };
+  const items = [item] as typeof item[] & { item: (index: number) => typeof item | null };
+  items.item = (index: number) => items[index] ?? null;
+  return {
+    getData: () => text,
+    setData: () => {},
+    types: ['text/plain'],
+    files: [],
+    items,
+  };
+}
+
 /** A real paste event, plus the insertion jsdom cannot perform itself:
  *  the browser sets the input value (native setter, so React's value
  *  tracking sees it) and fires `input`, which is what the controlled
  *  inputs' onChange listens to. Returns after the value lands. */
 async function pasteInto(input: HTMLInputElement, text: string) {
-  const notPrevented = fireEvent.paste(input, { clipboardData: { getData: () => text } });
+  const notPrevented = fireEvent.paste(input, { clipboardData: realisticClipboardData(text) });
   // A paste handler that prevented the default (or a disabled/readOnly
   // field, which a real user paste could not insert into) means no
   // insertion happens.
@@ -112,12 +129,7 @@ describe('<WorkshopImport />', () => {
     // A realistic DataTransfer shape: types/files/items alongside getData
     // (a handler reading .types/.items must see the same event a browser
     // would deliver, not a getData-only stub).
-    evt.clipboardData = {
-      getData: () => 'steam://url/CommunityFilePage/2841928371',
-      types: ['text/plain'],
-      files: [],
-      items: [{ kind: 'string', type: 'text/plain', getAsString: (cb: (s: string) => void) => cb('steam://url/CommunityFilePage/2841928371') }],
-    };
+    evt.clipboardData = realisticClipboardData('steam://url/CommunityFilePage/2841928371');
     await act(async () => { window.dispatchEvent(evt); });
     expect(evt.defaultPrevented).toBe(false);
     expect(invokeMock).not.toHaveBeenCalled();
@@ -136,12 +148,7 @@ describe('<WorkshopImport />', () => {
     document.addEventListener('paste', spy);
     try {
       const evt = new Event('paste', { bubbles: true, cancelable: true }) as Event & { clipboardData: unknown };
-      evt.clipboardData = {
-        getData: () => 'steam://url/CommunityFilePage/2841928371',
-        types: ['text/plain'],
-        files: [],
-        items: [{ kind: 'string', type: 'text/plain', getAsString: (cb: (s: string) => void) => cb('steam://url/CommunityFilePage/2841928371') }],
-      };
+      evt.clipboardData = realisticClipboardData('steam://url/CommunityFilePage/2841928371');
       await act(async () => { document.body.dispatchEvent(evt); });
       // Non-vacuous traversal: our own document listener DID see the event…
       expect(seen).toEqual(['document-saw-paste']);
@@ -170,12 +177,7 @@ describe('<WorkshopImport />', () => {
     // event (a getData-only stub could hide such a branch).
     const makePaste = () => {
       const evt = new Event('paste', { bubbles: true, cancelable: true }) as Event & { clipboardData: unknown };
-      evt.clipboardData = {
-        getData: () => 'steam://url/CommunityFilePage/2841928371',
-        types: ['text/plain'],
-        files: [],
-        items: [{ kind: 'string', type: 'text/plain', getAsString: (cb: (s: string) => void) => cb('steam://url/CommunityFilePage/2841928371') }],
-      };
+      evt.clipboardData = realisticClipboardData('steam://url/CommunityFilePage/2841928371');
       return evt;
     };
     const seen: string[] = [];
@@ -215,6 +217,25 @@ describe('<WorkshopImport />', () => {
       expect(invokeMock).not.toHaveBeenCalled();
       expect(useAppStore.getState().authModalOpen).toBe(false);
       expect(screen.getByRole('menu')).toBeTruthy();
+      // Paste with the menu OPEN on the FOCUSED popover/menuitem itself:
+      // the choosing effect auto-focuses the first menuitem, making it
+      // the focused target — a choosing-gated handler scoped to the
+      // popover would fire exactly here. Still no interception, and the
+      // open menu is undisturbed.
+      const popover = screen.getByRole('menu');
+      const firstItem = screen.getAllByRole('menuitem')[0];
+      firstItem.focus();
+      expect(document.activeElement).toBe(firstItem);
+      for (const target of [firstItem, popover]) {
+        const focusedEvt = makePaste();
+        await act(async () => { target.dispatchEvent(focusedEvt); });
+        expect(focusedEvt.defaultPrevented).toBe(false);
+        expect(invokeMock).not.toHaveBeenCalled();
+        expect(useAppStore.getState().authModalOpen).toBe(false);
+        expect(screen.getByRole('menu')).toBeTruthy();
+        expect(document.activeElement).toBe(firstItem);
+      }
+      expect(seen).toHaveLength(5);
     } finally {
       document.removeEventListener('paste', spy);
     }

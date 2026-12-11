@@ -868,6 +868,19 @@ struct ProcBsdInfo {
     pbi_start_tvusec: u64,
 }
 
+// Layout pins against `<sys/proc_info.h>` (MAXCOMLEN = 16): `pbi_pgid`
+// sits directly after `pbi_nfiles`, and the start-time fields follow
+// `pbi_nice` at offset 120 (8-byte aligned) in a 136-byte struct. A
+// field-order drift here would silently read the wrong words as the
+// process start stamp.
+#[cfg(target_os = "macos")]
+const _: () = {
+    assert!(std::mem::size_of::<ProcBsdInfo>() == 136);
+    assert!(std::mem::offset_of!(ProcBsdInfo, pbi_pgid) == 100);
+    assert!(std::mem::offset_of!(ProcBsdInfo, pbi_start_tvsec) == 120);
+    assert!(std::mem::offset_of!(ProcBsdInfo, pbi_start_tvusec) == 128);
+};
+
 #[cfg(target_os = "macos")]
 #[link(name = "proc")]
 extern "C" {

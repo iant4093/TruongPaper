@@ -59,8 +59,18 @@ fn refract_offset(n: vec2<f32>, amount: f32, strength: f32) -> vec2<f32> {
     // length cap) keeps every intermediate finite; the cap is far above
     // any amount that can reach the 0.15 saturation length on its own.
     let capped_amount = clamp(amount, -1.0e30, 1.0e30);
-    let o = n * capped_amount * strength * 0.1;
-    let len = length(o);
+    var o = n * capped_amount * strength * 0.1;
+    // Sanitise non-finite components (NaN -> 0, ±inf -> ±1e15 via the
+    // clamp), then clamp to ±1e15 before any length work: squaring a
+    // 1e29 component in `length(o)` overflowed f32 to inf, and the
+    // 0.15 rescale then computed `o * 0` (or NaN for infinite `o`).
+    o = select(vec2<f32>(0.0), o, o == o);
+    o = clamp(o, vec2<f32>(-1.0e15), vec2<f32>(1.0e15));
+    // Overflow-safe length via max-component normalisation: `o / m`
+    // has components in [-1, 1], so its length cannot overflow, and
+    // scaling back by `m` (≤ 1e15 after the clamp) stays finite.
+    let m = max(abs(o.x), abs(o.y));
+    let len = select(0.0, m * length(o / m), m > 0.0);
     return select(o, o * (0.15 / max(len, 1e-6)), len > 0.15);
 }
 

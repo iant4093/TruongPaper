@@ -55,6 +55,26 @@ impl Value {
         Ok(v)
     }
 
+    /// Lenient scene-document parse sharing `parse_scene_json`'s
+    /// preprocessing (in `truongpaper-we-formats`): a leading BOM is
+    /// stripped, and on failure numeric literals overflowing f64 are
+    /// clamped to a finite same-sign literal (`±1e308`) and the parse
+    /// retried — the same retry the typed scene parse performs, so the
+    /// raw tree (camera objects, `general`, animations) resolves from
+    /// exactly the documents the typed parse accepts instead of
+    /// silently falling back to defaults over one BOM or one huge
+    /// scalar.
+    pub fn parse_scene_lenient(src: &str) -> Result<Value, JsonError> {
+        let text = src.strip_prefix('\u{FEFF}').unwrap_or(src);
+        match Self::parse(text) {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                let clamped = clamp_out_of_range_numbers(text);
+                Self::parse(&clamped).map_err(|_| e)
+            }
+        }
+    }
+
     pub fn get(&self, key: &str) -> Option<&Value> {
         match self {
             Value::Object(entries) => entries.iter().rev().find(|(k, _)| k == key).map(|e| &e.1),
@@ -200,6 +220,81 @@ fn lexeme_to_i128(lexeme: &str) -> Option<i128> {
     }
     let magnitude: i128 = digits.parse().ok()?;
     Some(sign * magnitude)
+}
+
+/// Replaces f64-overflowing numeric literals outside strings with a
+/// clamped finite literal of the same sign (mirrors the clamp retry in
+/// `truongpaper-we-formats`' scene parsing).
+fn clamp_out_of_range_numbers(json: &str) -> String {
+    let bytes = json.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(json.len());
+    let mut i = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            out.push(b);
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            out.push(b'"');
+            i += 1;
+            continue;
+        }
+        let starts_number = b.is_ascii_digit()
+            || (b == b'-' && bytes.get(i + 1).is_some_and(|n| n.is_ascii_digit()));
+        if !starts_number {
+            out.push(b);
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        if bytes[j] == b'-' {
+            j += 1;
+        }
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j < bytes.len() && bytes[j] == b'.' {
+            j += 1;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+        }
+        if j < bytes.len() && (bytes[j] == b'e' || bytes[j] == b'E') {
+            let mut k = j + 1;
+            if k < bytes.len() && (bytes[k] == b'+' || bytes[k] == b'-') {
+                k += 1;
+            }
+            if k < bytes.len() && bytes[k].is_ascii_digit() {
+                j = k;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+            }
+        }
+        let token = &json[i..j];
+        match token.parse::<f64>() {
+            Ok(v) if v.is_finite() => out.extend_from_slice(token.as_bytes()),
+            _ => out.extend_from_slice(if token.starts_with('-') {
+                b"-1e308"
+            } else {
+                b"1e308"
+            }),
+        }
+        i = j;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| json.to_string())
 }
 
 fn write_value(out: &mut String, v: &Value) {

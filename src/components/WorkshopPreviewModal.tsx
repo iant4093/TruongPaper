@@ -10,6 +10,7 @@ import { Badge, Thumb } from './ui';
 import { useModalFocus } from '../lib/useModalFocus';
 import { toast } from '../store/feedback';
 import { ensureApplicationTrusted } from './applicationTrust';
+import { isDownloadRetrying, useRetryingDownloads } from './WallpaperCard';
 import { invoke } from '@tauri-apps/api/core';
 import type { GuestAvailability, WorkshopDownloadSource } from '../types/ipc';
 
@@ -408,8 +409,14 @@ export const WorkshopPreviewModal: React.FC = () => {
   // (survives close/reopen), or any active store download for it. Rendering
   // derives it fresh on every downloadsById change instead of trusting the
   // local reset on preview (re)open.
+  // A retry started from the Library card (shared retrying registry) whose
+  // progress has not landed yet also counts as starting here: without it
+  // the buttons re-enable mid-retry and a duplicate start can fire.
+  const retryingDownloads = useRetryingDownloads();
   const startingForPreview: WorkshopDownloadSource | null = preview
-    ? startingById.get(preview.workshopId) ?? (progressState === 'downloading' ? 'steam' : null)
+    ? startingById.get(preview.workshopId)
+      ?? (retryingDownloads.has(preview.workshopId) ? 'steam' : null)
+      ?? (progressState === 'downloading' ? 'steam' : null)
     : null;
   // A finished, failed or cancelled download ends the "Cancelling…" state:
   // the module store subscriber above derives that from downloadsById
@@ -439,16 +446,25 @@ export const WorkshopPreviewModal: React.FC = () => {
       .then((found) => {
         if (!found) setCancellingEntry(cancellingFor, false);
         if (!stillCurrent()) return;
-        if (!found) { toast.info('That download is not running yet. Try again in a moment.'); refocusAfterModalSettle(hadFocus); }
+        // Successor handoff consumes the cancel had-focus record: leaving
+        // it set would let the downloading→finished effect steal focus
+        // again long after the user (or this handoff) moved on.
+        cancelHadFocusRef.current = false;
+        if (!found) { toast.info('That download is not running yet. Try again in a moment.'); refocusAfterModalSettle(hadFocus, stillCurrent); }
         // Found: Cancelling… keeps the button disabled (dropping its focus
         // to <body>) until the download finishes — hand focus to the
         // successor control (primary/Close) now instead of stranding it.
-        else refocusAfterModalSettle(hadFocus);
+        else refocusAfterModalSettle(hadFocus, stillCurrent);
       })
-      .catch((e) => { setCancellingEntry(cancellingFor, false); if (!stillCurrent()) return; toast.error(e, 'Could not cancel the download'); refocusAfterModalSettle(hadFocus); });
+      .catch((e) => {
+        setCancellingEntry(cancellingFor, false);
+        if (!stillCurrent()) return;
+        cancelHadFocusRef.current = false;
+        toast.error(e, 'Could not cancel the download'); refocusAfterModalSettle(hadFocus, stillCurrent);
+      });
   };
   const startDownload = async (source: WorkshopDownloadSource, sourceEl?: HTMLElement) => {
-    if (!preview || startingSnapshot.has(preview.workshopId)) return;
+    if (!preview || startingSnapshot.has(preview.workshopId) || isDownloadRetrying(preview.workshopId)) return;
     const hadFocus = !!sourceEl && document.activeElement === sourceEl;
     const startedFor = preview.workshopId;
     const startToken = nextAttemptToken(startedFor, 'start');
@@ -485,7 +501,9 @@ export const WorkshopPreviewModal: React.FC = () => {
         setStartingEntry(startedFor, null);
         setCancellingEntry(startedFor, false);
       }
-      if (stillCurrent()) refocusAfterModalSettle(hadFocus);
+      if (stillCurrent()) {
+        refocusAfterModalSettle(hadFocus, () => isCurrentAttempt(startedFor, 'start', startToken) && stillCurrent());
+      }
     }
   };
 
@@ -496,19 +514,25 @@ export const WorkshopPreviewModal: React.FC = () => {
   // drops its focus to <body>. When the action settles without closing the
   // modal (decline/failure/not-found), hand focus to the modal's primary
   // control (or the preview close button) if it was actually lost.
-  function refocusAfterModalSettle(hadFocus: boolean): void {
+  function refocusAfterModalSettle(hadFocus: boolean, stillCurrent?: () => boolean): void {
     if (!hadFocus) return;
     const schedule = typeof requestAnimationFrame === 'function'
       ? (cb: () => void) => requestAnimationFrame(cb)
       : (cb: () => void) => window.setTimeout(cb, 0);
     schedule(() => {
+      // Attempt-token recheck at fire time: a superseded attempt's delayed
+      // refocus must not steal focus for the newer attempt/preview.
+      if (stillCurrent && !stillCurrent()) return;
       const dialog = dialogRef.current;
       if (!dialog?.isConnected || !useAppStore.getState().inspectedWorkshop) return;
       if (document.activeElement !== document.body) return;
-      const primary = dialog.querySelector<HTMLElement>('.button-primary:not(:disabled)')
-        ?? dialog.querySelector<HTMLElement>('.workshop-download-actions button:not(:disabled)')
-        ?? dialog.querySelector<HTMLElement>('[aria-label="Close preview"]');
-      primary?.focus();
+      // The stable successor is Close: it exists in every modal state,
+      // unlike the primary (Download/Apply swaps can unmount or retarget
+      // between schedule and fire).
+      const successor = dialog.querySelector<HTMLElement>('[aria-label="Close preview"]')
+        ?? dialog.querySelector<HTMLElement>('.button-primary:not(:disabled)')
+        ?? dialog.querySelector<HTMLElement>('.workshop-download-actions button:not(:disabled)');
+      successor?.focus();
     });
   }
   const progress = preview ? downloadsById[preview.workshopId] : undefined;
@@ -526,8 +550,14 @@ export const WorkshopPreviewModal: React.FC = () => {
   }, [progressState]);
   // A downloading/completed progress invalidates any stale download error;
   // a fresh progress error outranks the module downloadError.
-  const error = progress?.state === 'downloading' || progress?.state === 'completed' ? null
-    : (!startingForPreview && progress?.state === 'error' && progress.error ? progress.error : downloadError);
+  // While a start/retry is in flight the error slot is IDLE: neither the
+  // previous attempt's progress error nor a zombie module downloadError
+  // entry may outrank the fresh attempt (startDownload clears its own
+  // entries at start; a Library-started retry's zombie is suppressed here
+  // until its own settle writes a fresh error).
+  const error = startingForPreview ? null
+    : progress?.state === 'downloading' || progress?.state === 'completed' ? null
+      : (progress?.state === 'error' && progress.error ? progress.error : downloadError);
   const installed = preview ? wallpapers.find((w) => w.workshopId === preview.workshopId) : undefined;
   const monitorId = selectedMonitorId ?? monitors[0]?.monitorId;
 

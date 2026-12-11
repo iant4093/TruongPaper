@@ -160,9 +160,10 @@ fn path_with_new_prefix(value: &str, old: &str, new: &str) -> String {
 /// is by the `:marker:` suffix wherever it appears (the canonical
 /// `marker:<dir>` form included), not by a lexical key prefix: a key
 /// written under a non-canonical prefix (a legacy namespace, a prefix
-/// variant) still renames/coverage-checks by its embedded dir, and the
-/// head is preserved verbatim when the dir is rewritten. A canonical
-/// start-of-key match wins over an in-dir occurrence of the marker text.
+/// variant) still renames/coverage-checks by its embedded dir (the rename
+/// itself canonicalizes the head to `{marker}:`, the only spelling readers
+/// look up). A canonical start-of-key match wins over an in-dir occurrence
+/// of the marker text.
 fn marker_key_suffix<'a>(key: &'a str, marker: &str) -> Option<(&'a str, &'a str)> {
     let canonical = format!("{marker}:");
     if let Some(suffix) = key.strip_prefix(&canonical) {
@@ -171,6 +172,49 @@ fn marker_key_suffix<'a>(key: &'a str, marker: &str) -> Option<(&'a str, &'a str
     let needle = format!(":{marker}:");
     let at = key.find(&needle)?;
     Some(key.split_at(at + needle.len()))
+}
+
+/// Whether two embedded dir suffixes denote the same folder under any
+/// spelling (verbatim prefix, separator style, trailing separator, case).
+fn same_dir_suffix(a: &str, b: &str) -> bool {
+    let norm = |s: &str| {
+        strip_verbatim_prefix(s)
+            .trim_end_matches(['\\', '/'])
+            .to_string()
+    };
+    eq_ignore_case_unicode(&norm(a), &norm(b))
+}
+
+/// The final value when `candidate` (the value being renamed, or an
+/// already-merged accumulation) merges with an existing new-root value:
+/// truthiness for live-row markers, max for completed-delete generations,
+/// and a non-empty owner token wins for owner markers.
+fn merged_marker_value(marker: &str, candidate: &str, existing: &str) -> String {
+    if marker == "pending_delete_live_row" {
+        let candidate_true = serde_json::from_str::<serde_json::Value>(candidate)
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let existing_true = serde_json::from_str::<serde_json::Value>(existing)
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        serde_json::json!(candidate_true || existing_true).to_string()
+    } else if marker == "completed_delete_gen" {
+        let candidate_gen = serde_json::from_str::<u64>(candidate).unwrap_or(0);
+        let existing_gen = serde_json::from_str::<u64>(existing).unwrap_or(0);
+        serde_json::json!(candidate_gen.max(existing_gen)).to_string()
+    } else {
+        let existing_token = serde_json::from_str::<serde_json::Value>(existing)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_default();
+        if existing_token.is_empty() {
+            candidate.to_string()
+        } else {
+            existing.to_string()
+        }
+    }
 }
 
 /// Whether two regular files have identical bytes (bounded by the caller paths
@@ -691,6 +735,12 @@ fn move_contents(old_dir: &Path, new_dir: &Path, db_name: &str) -> std::io::Resu
                             ));
                         }
                     }
+                    // Record the identical-copy removal in `done` like a
+                    // move: a later failure rolls back by renaming `to`
+                    // back to `from`, and an unrecorded removal would
+                    // leave the old folder without its (only) database
+                    // copy while the caller keeps using the old folder.
+                    done.push((from, to));
                     continue;
                 }
                 rollback(&done);
@@ -876,78 +926,56 @@ pub fn rewrite_moved_paths(
                 rows
             };
             for (key, value_json) in keys {
-                let Some((head, suffix)) = marker_key_suffix(&key, marker) else {
+                let Some((_, suffix)) = marker_key_suffix(&key, marker) else {
                     continue;
                 };
                 let new_suffix = path_with_new_prefix(suffix, &old, &new);
                 if new_suffix == suffix {
                     continue;
                 }
-                let new_key = format!("{head}{new_suffix}");
-                let existing: Option<String> = tx
-                    .query_row(
-                        "SELECT value_json FROM settings WHERE key = ?1",
-                        params![new_key],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                match existing {
-                    None => {
-                        tx.execute(
-                            "INSERT INTO settings (key, value_json) VALUES (?1, ?2)",
-                            params![new_key, value_json],
-                        )?;
-                    }
-                    Some(existing_json) => {
-                        // Both spellings exist: merge truthiness instead of
-                        // dropping the old-spelling value outright. A `true`
-                        // live-row marker beats a false/empty existing value
-                        // (and vice versa the existing true stands); a
-                        // non-empty owner token beats an empty one.
-                        let merged: Option<String> = if marker == "pending_delete_live_row" {
-                            let old_true = serde_json::from_str::<serde_json::Value>(&value_json)
-                                .ok()
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(false);
-                            let new_true =
-                                serde_json::from_str::<serde_json::Value>(&existing_json)
-                                    .ok()
-                                    .and_then(|v| v.as_bool())
-                                    .unwrap_or(false);
-                            (old_true || new_true)
-                                .then(|| serde_json::json!(old_true || new_true).to_string())
-                                .filter(|merged| merged != &existing_json)
-                        } else if marker == "completed_delete_gen" {
-                            // Generations merge by max (the seeding rule):
-                            // a completed delete recorded under either
-                            // root must survive the rename.
-                            let old_gen = serde_json::from_str::<u64>(&value_json).unwrap_or(0);
-                            let new_gen = serde_json::from_str::<u64>(&existing_json).unwrap_or(0);
-                            let merged_gen = old_gen.max(new_gen);
-                            (merged_gen != new_gen)
-                                .then(|| serde_json::json!(merged_gen).to_string())
-                        } else {
-                            let old_token = serde_json::from_str::<serde_json::Value>(&value_json)
-                                .ok()
-                                .and_then(|v| v.as_str().map(str::to_string))
-                                .unwrap_or_default();
-                            let new_token =
-                                serde_json::from_str::<serde_json::Value>(&existing_json)
-                                    .ok()
-                                    .and_then(|v| v.as_str().map(str::to_string))
-                                    .unwrap_or_default();
-                            if new_token.is_empty() && !old_token.is_empty() {
-                                Some(value_json.clone())
-                            } else {
-                                None
-                            }
-                        };
-                        if let Some(merged) = merged {
-                            tx.execute(
-                                "UPDATE settings SET value_json = ?1 WHERE key = ?2",
-                                params![merged, new_key],
-                            )?;
+                // Canonical head: readers look up markers by the canonical
+                // `{marker}:` prefix (`completed_delete_generation_key`,
+                // `live_row_override_key`, `pending_delete_owner_key`), so
+                // preserving a non-canonical head verbatim would strand the
+                // renamed value where no reader finds it.
+                let new_key = format!("{marker}:{new_suffix}");
+                // Merge lookup by suffix-match (any existing key spelling:
+                // any head, any dir spelling), not an exact-key probe — an
+                // exact miss would insert a duplicate canonical key beside
+                // the existing spelling and drop the old value unmerged.
+                let mut existing_rows: Vec<(String, String)> = {
+                    let mut stmt = tx.prepare("SELECT key, value_json FROM settings")?;
+                    let mapped = stmt
+                        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+                    let mut rows = Vec::new();
+                    for row in mapped {
+                        let row = row?;
+                        if row.0 == key {
+                            continue;
                         }
+                        if let Some((_, existing_suffix)) = marker_key_suffix(&row.0, marker) {
+                            if same_dir_suffix(existing_suffix, &new_suffix) {
+                                rows.push(row);
+                            }
+                        }
+                    }
+                    rows
+                };
+                existing_rows.sort();
+                existing_rows.dedup();
+                // Both spellings exist: merge instead of dropping the
+                // old-spelling value outright (see `merged_marker_value`).
+                let mut final_value = value_json.clone();
+                for (_, existing_json) in &existing_rows {
+                    final_value = merged_marker_value(marker, &final_value, existing_json);
+                }
+                tx.execute(
+                    "INSERT OR REPLACE INTO settings (key, value_json) VALUES (?1, ?2)",
+                    params![new_key, final_value],
+                )?;
+                for (existing_key, _) in &existing_rows {
+                    if *existing_key != new_key {
+                        tx.execute("DELETE FROM settings WHERE key = ?1", params![existing_key])?;
                     }
                 }
                 tx.execute("DELETE FROM settings WHERE key = ?1", params![key])?;

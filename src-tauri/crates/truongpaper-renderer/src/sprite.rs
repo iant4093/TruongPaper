@@ -50,6 +50,14 @@ impl SpriteSheet {
                 let u_axis_raw = Vec2::new(finite(f.width), finite(f.width_y));
                 let u_end = (origin_raw + v_axis_raw + u_axis_raw).clamp(Vec2::ZERO, bounds);
                 let u_axis = u_end - v_end;
+                // The origin+u corner (`uv (1, 0)`) must lie inside the
+                // texture too: clamping origin and origin+v+u does not
+                // imply it for skewed frames (`origin + u_axis` can run
+                // past the edge when v_end was clamped the other way).
+                // Pulling u_axis back to the clamped corner keeps the
+                // (1, 1) corner inside as well (componentwise: the shift
+                // is toward the origin corner's clamped position).
+                let u_axis = (origin + u_axis).clamp(Vec2::ZERO, bounds) - origin;
                 SpriteFrame {
                     origin,
                     u_axis,
@@ -469,6 +477,28 @@ mod tests {
         let (rot, tr) = s.frame_uniforms(1);
         assert_eq!(tr, Vec2::ZERO);
         assert_eq!(rot.x, 4.0 / 16.0, "left part clipped to the texture");
+    }
+
+    #[test]
+    fn round15_skewed_frame_origin_plus_u_corner_clamps() {
+        // Skewed frame whose origin+u corner (250, 50) lies far outside
+        // the 100x100 texture while origin, origin+v and origin+v+u
+        // clamp inside: the (1, 0) UV corner must not sample outside.
+        let skewed = TexFrameInfo {
+            image_id: 0,
+            frametime: 1.0,
+            x: 100.0,
+            y: 50.0,
+            width: 150.0,
+            width_y: 0.0,
+            height_x: -150.0,
+            height: 0.0,
+        };
+        let s = SpriteSheet::new(&[skewed, frame(0.0, 0.0, 4.0, 4.0, 1.0)], 100, 100).unwrap();
+        let at_10 = s.map_uv(0, [1.0, 0.0]);
+        assert_eq!(at_10, [1.0, 0.5]);
+        let at_11 = s.map_uv(0, [1.0, 1.0]);
+        assert!(at_11[0] >= 0.0 && at_11[0] <= 1.0 && at_11[1] >= 0.0 && at_11[1] <= 1.0);
     }
 
     #[test]

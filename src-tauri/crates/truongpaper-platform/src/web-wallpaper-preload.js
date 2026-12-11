@@ -8,13 +8,22 @@
 
   // 1. Wallpaper Engine Audio Listener Registration (128-float array: 0..63 Left, 64..127 Right)
   // Returns an unsubscribe function (Wallpaper Engine ignores the return value).
+  // Registrations are objects, not bare callbacks: the registration object is
+  // the epoch token an unsubscribe closure acts on. A stale unsubscribe (from
+  // an earlier registration of the same callback, called again after the
+  // callback re-registered) must be a no-op rather than removing the newer
+  // registration the way an `indexOf(callback)` lookup would.
   window.wallpaperRegisterAudioListener = function (callback) {
     if (typeof callback !== 'function') return function () {};
-    if (!audioCallbacks.includes(callback)) {
-      audioCallbacks.push(callback);
+    let reg = audioCallbacks.find((r) => r.callback === callback);
+    if (!reg) {
+      reg = { callback, active: true };
+      audioCallbacks.push(reg);
     }
     return function () {
-      const at = audioCallbacks.indexOf(callback);
+      if (!reg.active) return;
+      reg.active = false;
+      const at = audioCallbacks.indexOf(reg);
       if (at >= 0) audioCallbacks.splice(at, 1);
       audioErrorCounts.delete(callback);
     };
@@ -24,8 +33,14 @@
   window.__truongpaper_dispatch_audio = function (stereo128Array) {
     // Iterate a snapshot copy: callbacks may register/unregister (or throw and be
     // pruned) during dispatch, which would corrupt live-array index iteration.
+    // Each snapshot entry's live registration is rechecked before it is
+    // called: an earlier callback in this same dispatch may have
+    // unsubscribed a later one (or pruned it after repeated errors), and a
+    // registration removed mid-dispatch must not still fire this frame.
     const snapshot = audioCallbacks.slice().reverse();
-    for (const cb of snapshot) {
+    for (const reg of snapshot) {
+      if (!reg.active || !audioCallbacks.includes(reg)) continue;
+      const cb = reg.callback;
       try {
         cb(stereo128Array);
         audioErrorCounts.delete(cb);
@@ -35,7 +50,8 @@
         // new registrations and get their own budget.
         const n = (audioErrorCounts.get(cb) || 0) + 1;
         if (n >= 3) {
-          const at = audioCallbacks.indexOf(cb);
+          reg.active = false;
+          const at = audioCallbacks.indexOf(reg);
           if (at >= 0) audioCallbacks.splice(at, 1);
           audioErrorCounts.delete(cb);
           console.error('[TruongPaper WebBridge] Audio callback removed after repeated errors:', err);
@@ -235,10 +251,16 @@
   // accumulated a fresh pair of watchers on every assignment).
   const instrumentedListeners = new WeakSet();
   // Active watcher count per listener (one watcher per method, so normally
-  // two). A stopping watcher must not delete the shared instrumented
-  // WeakSet entry/marker while its sibling watcher for the same listener
-  // is still active: the entry is cleared only when the last watcher for
-  // that listener stops (refcount reaches zero).
+  // two), plus a per-method liveness token (`live[name]`) held by the one
+  // active watcher for that method. A stopping watcher must not delete the
+  // shared instrumented WeakSet entry/marker while its sibling watcher for
+  // the same listener is still active: the entry is cleared only when the
+  // last watcher for that listener stops (refcount reaches zero). The
+  // per-method token is what makes the dead watcher's method rewatchable
+  // in that window: on stop only its own token is cleared, the entry and
+  // the sibling's token stay, and a later reassignment of the same
+  // listener re-instruments (restarting just the dead method's watcher)
+  // instead of seeing the retained entry and giving up on that method.
   const listenerWatcherCounts = new WeakMap();
   // Per-listener method boxes (`own` below), kept across a watcher
   // stop/reassignment cycle: reusing the same box preserves whether the
@@ -544,6 +566,24 @@
   // current buffered payload, replay that payload to it (once per
   // fn+payload, via `lastDelivered`). Stops when the listener is replaced.
   const watchListenerMethod = (listener, name, own) => {
+    // Join this listener's watcher refcount and claim this method's
+    // liveness slot (see `listenerWatcherCounts`) before anything else: a
+    // second watcher for a method that already has a live one is a
+    // duplicate and must not start (no second timer, no extra refcount).
+    let watcherToken = {};
+    try {
+      let rec = listenerWatcherCounts.get(listener);
+      if (!rec) {
+        rec = { count: 0, live: Object.create(null) };
+        listenerWatcherCounts.set(listener, rec);
+      }
+      if (!rec.live) rec.live = Object.create(null);
+      if (rec.live[name]) return;
+      rec.live[name] = watcherToken;
+      rec.count += 1;
+    } catch (err) {
+      watcherToken = null; /* best-effort refcounting/liveness */
+    }
     let lastSeen;
     try {
       lastSeen = resolveListenerMethod(listener, name, own);
@@ -551,19 +591,16 @@
       lastSeen = undefined;
     }
     let stopped = false;
-    // Join this listener's watcher refcount (see `listenerWatcherCounts`).
-    try {
-      let rec = listenerWatcherCounts.get(listener);
-      if (!rec) {
-        rec = { count: 0 };
-        listenerWatcherCounts.set(listener, rec);
-      }
-      rec.count += 1;
-    } catch (err) { /* best-effort refcounting */ }
     const releaseWatcher = (clearInstrumented) => {
       try {
         const rec = listenerWatcherCounts.get(listener);
         if (!rec) return;
+        // Release only this watcher's own liveness slot: with a sibling
+        // active the shared entry stays, and the released method is the
+        // one a reassignment of this listener may rewatch.
+        if (watcherToken && rec.live && rec.live[name] === watcherToken) {
+          delete rec.live[name];
+        }
         rec.count -= 1;
         if (rec.count > 0) return; // sibling watcher still active: keep entry
         listenerWatcherCounts.delete(listener);
@@ -646,10 +683,29 @@
     // accumulating a fresh pair of watchers on every assignment. The
     // watcher clears this entry when it stops (listener replaced), so a
     // later reassignment of the same listener re-instruments.
-    try {
-      if (instrumentedListeners.has(listener)) return;
-      instrumentedListeners.add(listener);
-    } catch (err) { /* WeakSet is best-effort for exotic objects; fall through */ }
+    // Already instrumented with *both* method watchers live: nothing to
+    // do. Instrumented with a watcher dead (it stopped while its sibling
+    // kept the shared entry — see `listenerWatcherCounts`): fall through
+    // so the loop below restarts just the dead method's watcher (and its
+    // accessor/wrapper) while skipping the live method, instead of the
+    // retained WeakSet entry making re-instrumentation a no-op and
+    // leaving that method unwatched for as long as this listener is
+    // active again.
+    let alreadyInstrumented = false;
+    try { alreadyInstrumented = instrumentedListeners.has(listener); } catch (err) { /* WeakSet is best-effort for exotic objects; fall through */ }
+    if (alreadyInstrumented) {
+      let allWatchersLive = false;
+      try {
+        const rec = listenerWatcherCounts.get(listener);
+        allWatchersLive = !!(
+          rec && rec.live
+          && rec.live.applyUserProperties && rec.live.applyGeneralProperties
+        );
+      } catch (err) { /* best-effort liveness check */ }
+      if (allWatchersLive) return;
+    } else {
+      try { instrumentedListeners.add(listener); } catch (err) { /* WeakSet is best-effort for exotic objects; fall through */ }
+    }
     try {
       Object.defineProperty(listener, '__truongpaperPropsInstrumented', {
         configurable: true,
@@ -663,6 +719,16 @@
       // in the setter of `wallpaperPropertyListener` still applies regardless.
     }
     for (const name of ['applyUserProperties', 'applyGeneralProperties']) {
+      // A sibling watcher for this method is still live (re-instrumentation
+      // after the other method's watcher stopped): leave its accessor/
+      // wrapper and watcher exactly as they are — reinstalling either
+      // could duplicate the watcher or strand the live one's box.
+      let watcherLive = false;
+      try {
+        const rec = listenerWatcherCounts.get(listener);
+        watcherLive = !!(rec && rec.live && rec.live[name]);
+      } catch (err) { /* best-effort liveness check */ }
+      if (watcherLive) continue;
       // Own value assigned through the accessor, if any. Kept in a box so the
       // assignment fallback's wrapper can share the same call-time resolution.
       // Reused across re-instrumentation of the same listener (see
@@ -920,7 +986,55 @@
         // "current" to the other's wrapper). Wrappers are tagged and
         // unwrapped both here and at call time below.
         const previous = unwrapFallbackWrapper(listener[name]);
+        // Dispatch-depth guard for this wrapper: a foreign setter that
+        // stored a bound/wrapped *copy* of this wrapper (e.g.
+        // `fn.bind(this)` or an arrow forwarding to it) defeats identity
+        // checks — the copy is neither `wrapper` nor tagged — and
+        // resolving `current` to that copy would call the wrapper from
+        // itself without bound. Depth in the reentrant branch below is
+        // capped by construction: level 1 may retry the active target
+        // once, deeper levels dispatch only the captured previous
+        // (unwrapped) fn, so a self-copy cycle terminates with the real
+        // fn called once instead of overflowing the stack.
+        let wrapperDispatchDepth = 0;
+        let activeWrapperTarget;
         const wrapper = function (...args) {
+          if (wrapperDispatchDepth > 0) {
+            // Re-entered while this wrapper is already dispatching: this
+            // call arrived through a copy of the wrapper (or a recursive
+            // call from the active target). Do not resolve again —
+            // resolution is what produced the copy. At depth 1 the
+            // active target gets one retry (it may be the real fn,
+            // recursively calling the method); past that, resolve
+            // through the wrapper's captured target chain (`previous`,
+            // already unwrapped at install) only.
+            const resolvedPrevious = unwrapFallbackWrapper(previous);
+            const fromPrevious =
+              typeof resolvedPrevious === 'function' && resolvedPrevious !== wrapper
+                ? resolvedPrevious : undefined;
+            const fromActive =
+              wrapperDispatchDepth === 1
+              && typeof activeWrapperTarget === 'function'
+              && activeWrapperTarget !== wrapper
+              && !isFallbackWrapper(activeWrapperTarget)
+                ? activeWrapperTarget : undefined;
+            const target = fromActive || fromPrevious;
+            if (typeof target !== 'function') return undefined;
+            const savedActiveTarget = activeWrapperTarget;
+            activeWrapperTarget = target;
+            wrapperDispatchDepth += 1;
+            try {
+              if (args.length) recordDelivery(listener, name, target, args[0]);
+              const result = target.apply(this, args);
+              return result;
+            } catch (err) {
+              if (args.length) recordDelivery(listener, name, target, args[0]);
+              throw err;
+            } finally {
+              wrapperDispatchDepth -= 1;
+              activeWrapperTarget = savedActiveTarget;
+            }
+          }
           // Resolve at call time: the prototype may have gained the real
           // method since wrapping; never call a wrapper (ourselves or an
           // earlier one), only the first non-wrapper up the chain.
@@ -936,6 +1050,9 @@
             // through this fallback (e.g. when the assignment installing
             // this wrapper itself triggered a replay through an outer
             // setter, the outer replay then skips the same payload).
+            const savedActiveTarget = activeWrapperTarget;
+            activeWrapperTarget = target;
+            wrapperDispatchDepth += 1;
             try {
               // Record before invoking (see `deliverProperties`) so a
               // reentrant reassignment during the target call cannot
@@ -946,6 +1063,9 @@
             } catch (err) {
               if (args.length) recordDelivery(listener, name, target, args[0]);
               throw err;
+            } finally {
+              wrapperDispatchDepth -= 1;
+              activeWrapperTarget = savedActiveTarget;
             }
           }
           return undefined;
@@ -995,11 +1115,30 @@
   // 3. Random file helper for directory properties. Always answers the callback (with
   // null on a miss) so pages awaiting it never hang.
   window.wallpaperRequestRandomFileForProperty = function (propertyName, callback) {
-    // Own-property lookup only: inherited members (`constructor`,
-    // `hasOwnProperty`, ...) are not file lists and must miss (null below).
+    // Own-property lookup only, through a Map: inherited members
+    // (`constructor`, `hasOwnProperty`, ...) are not file lists and must
+    // miss (null below), and a Map (like an `Object.create(null)` map)
+    // treats `__proto__` as an ordinary key instead of the prototype
+    // accessor a plain-object read would hit. The Rust snapshot is an
+    // object literal, where a `__proto__` entry instead *sets the
+    // prototype* to its array value and creates no own property — recover
+    // that entry from an array prototype when no own one exists.
     const filesByProp = window.__truongpaper_files_by_prop;
-    const list = filesByProp && Object.prototype.hasOwnProperty.call(filesByProp, propertyName)
-      ? filesByProp[propertyName] : undefined;
+    let list;
+    if (filesByProp && typeof filesByProp === 'object') {
+      try {
+        const byProp = new Map();
+        for (const key of Object.getOwnPropertyNames(filesByProp)) {
+          const desc = Object.getOwnPropertyDescriptor(filesByProp, key);
+          if (desc && 'value' in desc) byProp.set(key, desc.value);
+        }
+        if (!byProp.has('__proto__')) {
+          const proto = Object.getPrototypeOf(filesByProp);
+          if (Array.isArray(proto)) byProp.set('__proto__', proto);
+        }
+        list = byProp.get(propertyName);
+      } catch (err) { list = undefined; }
+    }
     if (list && list.length > 0 && typeof callback === 'function') {
       const pick = list[Math.floor(Math.random() * list.length)];
       callback(propertyName, pick);

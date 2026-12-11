@@ -330,6 +330,19 @@ describe('VirtualGrid windowing', () => {
       expect(rendered()[0].getAttribute('aria-label')).toBe('Item 0');
       const grid = screen.getByRole('group', { name: 'Test grid' });
       expect(parseFloat(grid.style.paddingBottom)).toBeGreaterThan(1000);
+      // Measure-source pin: the STUBBED 1000x600 sizes (grid clientWidth /
+      // scroller clientHeight) are what measure() consumed — not the jsdom
+      // window fallback (1024x768). At width 1000 the narrow-viewport
+      // minimum (190) gives floor(1016/206)=4 columns, colWidth 238,
+      // rowHeight 238*0.625+112+20 = 280.75; height 600 windows rows
+      // 0..4 (ceil(600/280.75)+2 = 5 rows, 20 tiles) with bottom padding
+      // (50-5)*280.75. The window fallback (1024 wide, 768 high) would
+      // give 5 columns / a different rowHeight and padding.
+      expect(window.innerWidth).not.toBe(1000);
+      expect(window.innerHeight).not.toBe(600);
+      expect(grid.style.gridTemplateColumns).toBe('repeat(4, minmax(0, 1fr))');
+      expect(rendered()).toHaveLength(20);
+      expect(parseFloat(grid.style.paddingBottom)).toBeCloseTo(45 * 280.75);
       // Per-element keying, pinned from the other side: a TILE (neither the
       // scroller nor the grid) still reads jsdom's real zero sizes — a
       // prototype-wide stub would report 1000/600/100000 here instead.
@@ -342,8 +355,23 @@ describe('VirtualGrid windowing', () => {
       const scroller = screen.getByTestId('scroller');
       scroller.scrollTop = 6000;
       fireEvent.scroll(scroller);
-      await waitFor(() => expect(rendered()[0].getAttribute('aria-label')).not.toBe('Item 0'));
-      expect(rendered().length).toBeLessThan(40);
+      // Exact first tile for scrollTop 6000 (not merely "not Item 0"):
+      // viewport.top steps to floor(6000/64)*64 = 5952; startRow =
+      // floor(5952/280.75)-2 = 19, so the first rendered item is index
+      // 19*4 = 76, and rows 19..25 render (28 tiles).
+      await waitFor(() => expect(rendered()[0].getAttribute('aria-label')).toBe('Item 76'));
+      expect(rendered()[0].getAttribute('aria-label')).toBe('Item 76');
+      expect(rendered().length).toBe(28);
+      // Height-source leg (600 stubbed vs 768 window): at scrollTop 128
+      // (viewport.top 128) the 600px height windows rows 0..4 (20 tiles,
+      // paddingBottom (50-5)*280.75) while a 768px window height would
+      // window one more row (paddingBottom (50-6)*280.75). Returning from
+      // the 6000px position makes the padding change observable.
+      scroller.scrollTop = 128;
+      fireEvent.scroll(scroller);
+      await waitFor(() => expect(parseFloat(grid.style.paddingBottom)).toBeCloseTo(45 * 280.75));
+      expect(rendered()[0].getAttribute('aria-label')).toBe('Item 0');
+      expect(rendered()).toHaveLength(20);
     } finally { restoreSize(); }
   });
 
@@ -672,7 +700,7 @@ describe('Photography page', () => {
   it('confirms before clearing the cache and renames the history reset', async () => {
     await openApp();
     await goto('Photography', /^Ian Truong Photography$/);
-    expect(screen.getByRole('button', { name: /Show all photos again/ })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Clear watch history/ })).toBeTruthy();
     expect(screen.queryByText(/API requests/)).toBeNull();
     const bytesBefore = useAppStore.getState().photoStatus!.cachedBytes;
     const queueLengthBefore = useAppStore.getState().photoStatus!.unusedQueue.length;
@@ -832,7 +860,7 @@ describe('Workshop page', () => {
     await act(async () => { useAppStore.setState({ downloadsById: { [RETRY_ID]: { workshopId: RETRY_ID, title: 'Broken', progressPercent: 10, state: 'error', error: 'Disk full' } } }); });
     expect(screen.getByText('Disk full')).toBeTruthy();
     try {
-      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Retry' })); });
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Retry download:/ })); });
       expect(attempts).toEqual([RETRY_ID]);
       // Retry keeps the failed card until the new attempt reports progress (the mock's
       // progress steps arrive later, on timers), so a retry that fails before its first
@@ -840,7 +868,7 @@ describe('Workshop page', () => {
       expect(useAppStore.getState().downloadsById[RETRY_ID]).toMatchObject({ state: 'error', error: 'Disk full' });
       // …and the rendered card (not just the store entry) is still there with Retry.
       const retryCard = screen.getByText('Broken').closest('.download-card')! as HTMLElement;
-      expect(within(retryCard).getByRole('button', { name: 'Retry' })).toBeTruthy();
+      expect(within(retryCard).getByRole('button', { name: /^Retry download:/ })).toBeTruthy();
       expect(within(retryCard).getByText('Disk full')).toBeTruthy();
       // The retry really runs: progress events move it out of the error state
       // (downloading — asserted as started-or-completed so a fast final step
@@ -882,7 +910,7 @@ describe('Workshop page', () => {
     }
     await act(async () => { useAppStore.setState({ downloadsById: { '78': { workshopId: '78', title: 'Broken Again', progressPercent: 10, state: 'error', error: 'Disk full' } } }); });
     const failed = (await screen.findByText('Broken Again')).closest('.download-card')! as HTMLElement;
-    await act(async () => { fireEvent.click(within(failed).getByRole('button', { name: 'Dismiss' })); });
+    await act(async () => { fireEvent.click(within(failed).getByRole('button', { name: /^Dismiss download:/ })); });
     // Mock downloads started by earlier tests can still report progress, so check only this one.
     expect(useAppStore.getState().downloadsById['78']).toBeUndefined();
   }, 15000);
@@ -916,15 +944,28 @@ describe('shell', () => {
     const slotIsAbsolute = /\.inspector-slot \{ position: absolute;/.test(themeCssForStub);
     const withInspectorChangesColumns = /\.with-inspector[^{]*\{[^}]*grid-template-columns/.test(themeCssForStub);
     expect(themeCssForStub).toMatch(/\.workspace-body \{ --drawer-width: 296px; position: relative; display: grid; grid-template-columns: minmax\(0, 1fr\);/);
+    // Workspace padding in the derivation: the grid lives inside
+    // main.content-viewport, whose stylesheet padding (28px each side)
+    // reduces its available width — parse it from theme.css rather than
+    // assuming the raw jsdom viewport width.
+    const viewportPadding = Number(/\.content-viewport \{[^}]*padding: ([\d.]+)px/.exec(themeCssForStub)?.[1]);
+    expect(viewportPadding, 'content-viewport padding parses from theme.css').toBeGreaterThan(0);
     const realRect = HTMLElement.prototype.getBoundingClientRect;
-    const baseWidth = window.innerWidth;
+    const baseWidth = window.innerWidth - 2 * viewportPadding;
     const baseHeight = window.innerHeight;
     const DRAWER_WIDTH = 296; // .workspace-body --drawer-width
     HTMLElement.prototype.getBoundingClientRect = function (this: HTMLElement) {
       if (!this.classList?.contains('wallpaper-grid')) return realRect.call(this);
       const slot = document.querySelector('.inspector-slot');
       const body = slot?.parentElement;
-      const slotInFlow = !!slot && body?.classList.contains('workspace-body')
+      // Keyed on the .inspector-slot ELEMENT's own position: it must be the
+      // direct workspace-body child sitting AFTER main.content-viewport in
+      // the same grid container (compareDocumentPosition following main)
+      // for drawer presence to be able to squeeze the grid at all.
+      const main = body?.querySelector('main.content-viewport') ?? null;
+      const slotAfterMain = !!slot && !!main
+        && !!(main.compareDocumentPosition(slot) & Node.DOCUMENT_POSITION_FOLLOWING);
+      const slotInFlow = !!slot && body?.classList.contains('workspace-body') && slotAfterMain
         && (!slotIsAbsolute || (withInspectorChangesColumns && body.classList.contains('with-inspector')));
       const width = slotInFlow ? Math.max(0, baseWidth - DRAWER_WIDTH) : baseWidth;
       return {
@@ -1054,6 +1095,12 @@ describe('Tray popover', () => {
     // slot at all. A stub that merely mirrors offline:true (above) cannot
     // prove this leg; the flip is what the landed check reads.
     const landedRefreshLive = vi.fn(async () => {
+      // Flip ASYNC (after a tick), not synchronously: a tray catch that
+      // fires refreshLive() WITHOUT awaiting it would read offline:true
+      // immediately after the call and surface the error — only an awaited
+      // re-read sees the flip and suppresses it. (A synchronous stub would
+      // pass even with the await deleted.)
+      await Promise.resolve();
       useAppStore.setState((s) => ({ photoStatus: s.photoStatus ? { ...s.photoStatus, offline: false } : s.photoStatus }));
     });
     const landedRetry = vi.fn(async () => { throw new Error('transient boom'); });

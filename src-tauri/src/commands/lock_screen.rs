@@ -313,16 +313,27 @@ fn opened_handle_path(file: &fs::File) -> anyhow::Result<PathBuf> {
 fn opened_handle_path(file: &fs::File) -> anyhow::Result<PathBuf> {
     use std::os::unix::ffi::OsStringExt as _;
     use std::os::unix::io::AsRawFd as _;
-    // `fcntl(F_GETPATH)` (declared directly: no direct `libc` dependency),
-    // the macOS way to ask a descriptor for the path it denotes.
+    // `fcntl(F_GETPATH_NOFIRMLINK)` (declared directly: no direct `libc`
+    // dependency), the macOS way to ask a descriptor for the path it
+    // denotes in the same realpath form `canonicalize` produces:
+    // `F_GETPATH` can return a firmlink spelling (`/var/…` instead of
+    // `/private/var/…`) that would never equal the canonical source path
+    // the confinement check compares against. `F_GETPATH_NOFIRMLINK` is
+    // 102 in the macOS SDK headers (`sys/fcntl.h`); on systems too old to
+    // know it the call fails and plain `F_GETPATH` (50) is the fallback.
     extern "C" {
         fn fcntl(fd: std::ffi::c_int, cmd: std::ffi::c_int, ...) -> std::ffi::c_int;
     }
     const F_GETPATH: std::ffi::c_int = 50;
+    const F_GETPATH_NOFIRMLINK: std::ffi::c_int = 102;
     let mut buf = vec![0u8; 1024];
     // SAFETY: `buf` is a valid writable PATH_MAX-sized (1024 on macOS)
     // NUL-terminated string buffer for the variadic pointer argument.
-    let rc = unsafe { fcntl(file.as_raw_fd(), F_GETPATH, buf.as_mut_ptr()) };
+    let mut rc = unsafe { fcntl(file.as_raw_fd(), F_GETPATH_NOFIRMLINK, buf.as_mut_ptr()) };
+    if rc != 0 {
+        buf.iter_mut().for_each(|byte| *byte = 0);
+        rc = unsafe { fcntl(file.as_raw_fd(), F_GETPATH, buf.as_mut_ptr()) };
+    }
     if rc != 0 {
         return Err(std::io::Error::last_os_error().into());
     }
@@ -359,18 +370,17 @@ fn prepare_still(source: &Path, root: &Path, output: &mut fs::File) -> anyhow::R
     // refused exactly as the streaming decoder would refuse them), and the
     // in-memory decoder still bounds the decoded size to STILL_MAX_EDGE.
     use std::io::Read as _;
-    // Confinement is rechecked here, not trusted from capture: the root is
-    // canonicalized with the same semantics capture used
-    // (`is_strictly_within` canonicalizes both sides), and the captured
-    // (non-canonical) source spelling must still sit under the root as
-    // spelled at capture — a root component swapped for a symlink between
-    // capture and now moves the canonical root and fails this pair closed.
-    let canon_root = root.canonicalize()?;
-    if source == root || !source.starts_with(root) {
-        return Err(anyhow::anyhow!("still source is outside its confined root"));
-    }
+    // Confinement is rechecked here against the root *as captured*:
+    // `root` threaded in from capture is already the canonical root taken
+    // at capture time (see `capture_source_locked`), and it is deliberately
+    // NOT re-canonicalized here — a root component swapped for a symlink
+    // between capture and now would move a freshly canonicalized root
+    // along with the source and pass the pair, whereas the frozen
+    // captured root fails closed when the source's canonical form (or the
+    // opened handle's final path, checked below) resolves outside it.
+    let canon_root = root;
     let canon = source.canonicalize()?;
-    if canon == canon_root || !canon.starts_with(&canon_root) {
+    if canon == *canon_root || !canon.starts_with(canon_root) {
         return Err(anyhow::anyhow!("still source is outside its confined root"));
     }
     let mut file = crate::photo_preview::open_no_follow_sync(&canon)?;
@@ -386,7 +396,7 @@ fn prepare_still(source: &Path, root: &Path, output: &mut fs::File) -> anyhow::R
     // (so a swap between canonicalize and open is caught) and strictly
     // within the canonical confined root.
     let final_path = opened_handle_path(&file)?;
-    if final_path != canon || final_path == canon_root || !final_path.starts_with(&canon_root) {
+    if final_path != canon || final_path == canon_root || !final_path.starts_with(canon_root) {
         return Err(anyhow::anyhow!(
             "opened still source is outside its confined root"
         ));
@@ -584,9 +594,10 @@ fn still_current_route(
 /// monitor, exactly like applies do; reading the target's own runtime would return the
 /// stale/empty secondary entry and a generation that never matches the shown wallpaper.
 /// A captured still source (see [`capture_source`]): the path plus the
-/// confinement root it was confined to at capture (the photos cache root for
-/// a photo still, the wallpaper's install dir for a preview), rechecked
-/// against the opened handle in [`prepare_still`].
+/// *canonical* confinement root taken at capture time (the photos cache
+/// root for a photo still, the wallpaper's install dir for a preview),
+/// rechecked against the opened handle in [`prepare_still`] without
+/// re-canonicalizing the root there.
 type CapturedStill = (
     String,
     u64,
@@ -630,7 +641,13 @@ fn capture_source_locked(
             if !is_strictly_within(&path, &root) {
                 return Ok(None);
             }
-            (path, root)
+            // Freeze the canonical root at capture: `prepare_still`
+            // compares the opened handle against this exact root instead
+            // of re-canonicalizing the (possibly since-swapped) root.
+            let Ok(canon_root) = root.canonicalize() else {
+                return Ok(None);
+            };
+            (path, canon_root)
         }
         ActiveRuntime::None | ActiveRuntime::Photo { path: None } => return Ok(None),
         _ => {
@@ -646,7 +663,12 @@ fn capture_source_locked(
             if !is_strictly_within(&path, Path::new(&row.install_dir)) {
                 return Ok(None);
             }
-            (path, PathBuf::from(&row.install_dir))
+            // Frozen canonical confinement root at capture (see the photo
+            // arm above): threaded to `prepare_still` as-is.
+            let Ok(canon_root) = Path::new(&row.install_dir).canonicalize() else {
+                return Ok(None);
+            };
+            (path, canon_root)
         }
     };
     Ok(Some((
@@ -661,6 +683,119 @@ fn capture_source_locked(
 
 static STILL_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Creates the `create_new` still placeholder inside the verified output
+/// directory and returns the actual (canonical-dir) output path with the
+/// claimed handle. The directory is pinned before anything is created:
+/// on Unix the folder is opened no-follow, its dev/ino identity is
+/// rechecked against the canonical folder immediately before an
+/// `openat(dirfd, name, O_CREAT|O_EXCL|O_NOFOLLOW)` relative to that
+/// held handle — a folder component swapped for a symlink after the
+/// canonicalization cannot redirect the placeholder outside the folder.
+/// Elsewhere (Windows has no std handle-relative create; a directory
+/// handle there cannot be held through the photo_preview helper) the
+/// canonical folder is re-verified immediately before a `create_new`
+/// at the verified canonical path — `CREATE_NEW` still refuses a
+/// pre-planted symlink/file at the final name; the residual is a
+/// parent swap in the recheck-to-create window on that platform.
+fn create_still_placeholder(
+    folder: &Path,
+    file_name: &str,
+) -> std::io::Result<(PathBuf, fs::File)> {
+    fs::create_dir_all(folder)?;
+    let canon_folder = folder.canonicalize()?;
+    if !canon_folder.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "still output folder is not a directory",
+        ));
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        use std::os::unix::io::{AsRawFd as _, FromRawFd as _};
+        extern "C" {
+            fn openat(
+                dirfd: std::ffi::c_int,
+                pathname: *const std::ffi::c_char,
+                flags: std::ffi::c_int,
+                ...
+            ) -> std::ffi::c_int;
+        }
+        const O_WRONLY: std::ffi::c_int = 0x1;
+        #[cfg(target_os = "macos")]
+        const O_CREAT: std::ffi::c_int = 0x0200;
+        #[cfg(target_os = "macos")]
+        const O_EXCL: std::ffi::c_int = 0x0800;
+        #[cfg(target_os = "macos")]
+        const O_NOFOLLOW: std::ffi::c_int = 0x0100;
+        #[cfg(target_os = "macos")]
+        const O_CLOEXEC: std::ffi::c_int = 0x0100_0000;
+        #[cfg(target_os = "linux")]
+        const O_CREAT: std::ffi::c_int = 0x40;
+        #[cfg(target_os = "linux")]
+        const O_EXCL: std::ffi::c_int = 0x80;
+        #[cfg(target_os = "linux")]
+        const O_NOFOLLOW: std::ffi::c_int = 0x2_0000;
+        #[cfg(target_os = "linux")]
+        const O_CLOEXEC: std::ffi::c_int = 0x8_0000;
+
+        let dir = crate::photo_preview::open_no_follow_sync(&canon_folder)?;
+        if !dir.metadata()?.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "still output folder is not a directory",
+            ));
+        }
+        // Recheck the held dir's identity (and that the canonical folder
+        // still resolves to itself) immediately before creating.
+        let expected = fs::metadata(&canon_folder)?;
+        let held = dir.metadata()?;
+        if held.dev() != expected.dev()
+            || held.ino() != expected.ino()
+            || canon_folder.canonicalize()? != canon_folder
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "still output folder changed while claiming the placeholder",
+            ));
+        }
+        let name = std::ffi::CString::new(file_name.as_bytes()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "still placeholder name contains NUL",
+            )
+        })?;
+        // SAFETY: plain openat on a NUL-terminated single component
+        // relative to the live held dir fd; the fd is wrapped immediately.
+        let fd = unsafe {
+            openat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                0o666,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let file = unsafe { fs::File::from_raw_fd(fd) };
+        Ok((canon_folder.join(file_name), file))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        // Rechecked immediately before the create at the verified path.
+        if folder.canonicalize()? != canon_folder {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "still output folder changed while claiming the placeholder",
+            ));
+        }
+        let output = canon_folder.join(file_name);
+        let file = fs::File::create_new(&output)?;
+        Ok((output, file))
+    }
+}
+
 async fn prepare_output(
     source: PathBuf,
     root: PathBuf,
@@ -674,21 +809,18 @@ async fn prepare_output(
     // reopened by name, so a symlink swapped onto the path cannot redirect the write.
     for _attempt in 0..16 {
         let n = STILL_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let output = folder.join(format!(
+        let file_name = format!(
             "wallpaper-{}-{}-{n}.jpg",
             std::process::id(),
             truongpaper_core::now_ms()
-        ));
+        );
         let claimed = {
-            let (folder2, output2) = (folder.clone(), output.clone());
-            tokio::task::spawn_blocking(move || -> std::io::Result<fs::File> {
-                fs::create_dir_all(&folder2)?;
-                fs::File::create_new(&output2)
-            })
-            .await
+            let folder2 = folder.clone();
+            tokio::task::spawn_blocking(move || create_still_placeholder(&folder2, &file_name))
+                .await
         };
         match claimed {
-            Ok(Ok(mut output_file)) => {
+            Ok(Ok((output, mut output_file))) => {
                 let (src, root2) = (source.clone(), root.clone());
                 let join = tokio::task::spawn_blocking(move || {
                     prepare_still(&src, &root2, &mut output_file)

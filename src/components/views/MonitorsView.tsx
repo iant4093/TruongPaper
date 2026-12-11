@@ -415,10 +415,31 @@ export const MonitorsView: React.FC = () => {
       let parked = 0;
       const parkedIds = new Set<string>();
       let firstError: unknown = null;
+      const exactParkedIds = new Set<string>();
       const isParkedFor = (monitorId: string): boolean => {
         const slot = useAppStore.getState().pendingUntrustedApplication;
-        return !!slot && slot.monitorId === monitorId
-          && (activeSource.kind !== 'workshop' || slot.wallpaperId === activeSource.wallpaperId);
+        if (!slot || typeof slot !== 'object') return false;
+        // The parked prompt must be for THIS clone's source: for a workshop
+        // clone that is the wallpaper match (via the slot's source key);
+        // for a non-workshop clone a parked slot (only workshop application
+        // applies park) can never match, so an unrelated prompt for the
+        // same monitor no longer masquerades as this clone's park.
+        let sourceMatches = false;
+        try {
+          sourceMatches = !!slot.source && sourceKey(slot.source) === sourceKey(activeSource);
+        } catch { sourceMatches = false; }
+        if (!sourceMatches) {
+          sourceMatches = activeSource.kind === 'workshop' && slot.wallpaperId === activeSource.wallpaperId;
+        }
+        if (!sourceMatches) return false;
+        if (slot.monitorId === monitorId) return true;
+        // Queued behind the occupant: the store's queued list is not
+        // exposed in state, but a clone applies the SAME source to every
+        // display, so a prompt parked for this source on an earlier clone
+        // target (itself parked in this loop) means this monitor's apply
+        // queued behind it rather than failing. An occupant from outside
+        // this clone does not qualify.
+        return parkedIds.has(slot.monitorId);
       };
       // The real per-display backend errors, kept for the final tally: a
       // display still failing at re-verification must report its original
@@ -441,7 +462,10 @@ export const MonitorsView: React.FC = () => {
             } else cloned += 1;
           }
           catch (err) {
-            if (err instanceof CancelledError && isParkedFor(monitorId)) parkedIds.add(monitorId);
+            if (err instanceof CancelledError && isParkedFor(monitorId)) {
+              parkedIds.add(monitorId);
+              if (useAppStore.getState().pendingUntrustedApplication?.monitorId === monitorId) exactParkedIds.add(monitorId);
+            }
             else {
               failed += 1;
               if (!(err instanceof CancelledError)) { errorByMonitor.set(monitorId, err); firstError ??= err; }
@@ -451,11 +475,14 @@ export const MonitorsView: React.FC = () => {
       };
       await applyTo(targets);
       if (seq !== showsSeq.current) return;
-      // Hot-plugged displays during the apply loop: a second pass applies to
-      // them too, so the success criteria run over the attempted set (honest
-      // denominator) instead of counting an unattempted display as failed.
-      const lateIds = useAppStore.getState().monitors.map((m) => m.monitorId).filter((id) => !targets.includes(id));
-      if (lateIds.length > 0) {
+      // Hot-plugged displays during the apply loop: keep making passes
+      // (bounded) until a pass sees no new arrivals, so displays plugged in
+      // DURING a late pass are applied too and the all-success toast only
+      // fires once the attempted set is stable (honest denominator instead
+      // of counting an unattempted display as failed).
+      for (let pass = 0; pass < 5; pass += 1) {
+        const lateIds = useAppStore.getState().monitors.map((m) => m.monitorId).filter((id) => !targets.includes(id));
+        if (lateIds.length === 0) break;
         targets.push(...lateIds);
         await applyTo(lateIds);
         if (seq !== showsSeq.current) return;
@@ -466,8 +493,8 @@ export const MonitorsView: React.FC = () => {
       // final tally must reflect where every display ended up. Parked
       // (trust-awaiting) displays stay parked unless they have since landed.
       // Success criteria run over the ATTEMPTED set only (original targets
-      // plus any late hot-plugged displays the second pass applied to): a
-      // display that arrives after the second pass is honestly excluded
+      // plus any late hot-plugged displays the bounded passes applied to): a
+      // display that arrives after the final pass is honestly excluded
       // rather than counted failed, while one that vanished mid-clone is
       // still in the attempted set and counts as failed.
       const verifyTargets = targets;
@@ -484,8 +511,15 @@ export const MonitorsView: React.FC = () => {
           if (matchesExpected(monitorId, activeSource)) {
             finalCloned += 1;
             parkedIds.delete(monitorId);
-          } else if (parkedIds.has(monitorId) && isParkedFor(monitorId)) {
-            // Still parked: its trust prompt is actually showing for it.
+            exactParkedIds.delete(monitorId);
+          } else if (parkedIds.has(monitorId) && (isParkedFor(monitorId)
+            // Just-confirmed replay in flight: confirming clears the slot
+            // (applySeq consumed) while the replay is still unsettled, so
+            // an exact-parked display with no slot occupant and no landing
+            // yet is mid-replay, not failed — it stays parked until the
+            // replay lands (or a successor prompt takes the slot).
+            || (exactParkedIds.has(monitorId) && !useAppStore.getState().pendingUntrustedApplication))) {
+            // Still parked: its trust prompt is showing (or replaying) for it.
           } else {
             // Prompt settled/dismissed during the loop (or never parked):
             // clear the park so it counts (and reports) as failed now.

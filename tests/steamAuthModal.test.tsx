@@ -918,7 +918,23 @@ describe('<SteamAuthModal />', () => {
       render(<SteamAuthModal />);
     });
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Show QR code' })); });
+    // Seed the mid-attempt residue (QR matrix, pending 2FA prompt, stale
+    // error — proven non-null here) so QR-success must CLEAR all three,
+    // exactly like the credentials leg; asserting only the end state from
+    // an initially-null seed would pass if success never touched them.
+    await act(async () => {
+      useAppStore.setState({
+        qrMatrix: [[true, false], [false, true]],
+        need2Fa: { kind: 'totp', prompt: 'Enter the code' },
+        steamAuthError: 'stale QR-attempt error',
+      });
+    });
+    expect(useAppStore.getState()).toMatchObject({
+      qrMatrix: [[true, false], [false, true]],
+      need2Fa: { kind: 'totp', prompt: 'Enter the code' },
+      steamAuthError: 'stale QR-attempt error',
+    });
     await act(async () => { approve('ian'); });
-    expect(useAppStore.getState()).toMatchObject({ authModalOpen: false, steamAccount: 'ian', steamSigningIn: false });
+    expect(useAppStore.getState()).toMatchObject({ authModalOpen: false, steamAccount: 'ian', steamSigningIn: false, qrMatrix: null, need2Fa: null, steamAuthError: null });
   });
 });

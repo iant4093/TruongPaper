@@ -117,7 +117,12 @@ pub fn fixup_hlsl_source(body: &str) -> String {
             let Some((ty, declarators)) = rest.split_once(char::is_whitespace) else {
                 continue;
             };
-            if ty != "bool" {
+            if ty != "bool"
+                && !matches!(
+                    ty,
+                    "bvec2" | "bvec3" | "bvec4" | "bool2" | "bool3" | "bool4"
+                )
+            {
                 continue;
             }
             for declarator in split_top_level(declarators.trim()) {
@@ -678,7 +683,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
         // pushes on entry; the stack pops when the brace depth falls back to
         // the entry depth at the end of the iteration.
         {
-            let header = re!(r"^\s*(bool|float|int|uint|vec[234]|ivec[234]|uvec[234]|bvec[234]|float[234]|int[234]|uint[234]|mat[234]|void)\s+\w+\s*\(")
+            let header = re!(r"^\s*(?:(?:static|const|highp|mediump|lowp|flat|smooth)\s+)*(bool|float|int|uint|vec[234]|ivec[234]|uvec[234]|bvec[234]|float[234]|int[234]|uint[234]|mat[234]|void)\s+\w+\s*\(")
                 .captures(line);
             if let Some(h) = header {
                 let ty = h.get(1).map(|m| m.as_str()).unwrap_or("");
@@ -807,7 +812,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
         while seg_idx < const_segments.len() {
             let segment_text = const_segments[seg_idx].clone();
             let const_parts: Option<(String, String, String, String, String)> = re!(
-            r"^(\s*)const\s+(\w+)\s+([^;]+?)\s*;([^\n]*)$"
+            r"^(\s*)(?:(?:highp|mediump|lowp)\s+)?const\s+(?:(?:highp|mediump|lowp)\s+)?(\w+)\s+([^;]+?)\s*;([^\n]*)$"
         )
         .captures(&segment_text.clone())
         .map(|c| {
@@ -825,7 +830,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
             // const …`, `for (…) const …`, `while (…) const …`): the
             // header's closing `)` or the `else`/`do` keyword ends it,
             // not a `;`/`{`/`}`.
-            re!(r"^((?:.*?[;{})]|\s*.*?\b(?:else|do)\b)(\s*))const\s+(\w+)\s+([^;]+?)\s*;([^\n]*)$")
+            re!(r"^((?:.*?[;{})]|\s*.*?\b(?:else|do)\b)(\s*))(?:(?:highp|mediump|lowp)\s+)?const\s+(?:(?:highp|mediump|lowp)\s+)?(\w+)\s+([^;]+?)\s*;([^\n]*)$")
                 .captures(&segment_text.clone())
                 .map(|c| {
                     (
@@ -2326,27 +2331,41 @@ fn for_loop_int_bounds(line: &str) -> String {
     // `)`, `else`, …) verbatim, so a mid-line loop converts too; the old
     // `^\s*for` anchoring missed every loop not at line start.
     let Some(c) =
-        re!(r"^((?:.*?\belse\s+|.*?[;{}:]\s*|.*?\)\s*|\s*)for\s*\(\s*int\s+(\w+)\s*=\s*)([^;]+);\s*(.*?)\s*;(.*)$").captures(line)
+        re!(r"^((?:.*?\belse\s+|.*?[;{}:]\s*|.*?\)\s*|\s*)for\s*\(\s*(int|uint)\s+(\w+)\s*=\s*)([^;]+);\s*(.*?)\s*;(.*)$").captures(line)
     else {
         return line.to_string();
     };
-    let literal = re!(r"^[-+]?\d+$");
+    // `uint` loops convert bounds through `uint(...)` exactly like
+    // `int` loops through `int(...)` (a float bound compared against a
+    // uint loop variable is just as invalid GLSL).
+    let conv: &str = if &c[2] == "uint" { "uint" } else { "int" };
+    let conv_prefix = format!("{conv}(");
+    // (`re!` caches per call site, so a variable pattern must not be
+    // routed through it — check integer literals directly instead.)
+    let is_int_literal = |e: &str| {
+        let bare = if conv == "uint" {
+            e.strip_suffix('u').unwrap_or(e)
+        } else {
+            e.strip_prefix(['-', '+']).unwrap_or(e)
+        };
+        !bare.is_empty() && bare.bytes().all(|b| b.is_ascii_digit())
+    };
     let wrap = |e: &str| {
         let e = e.trim();
-        if literal.is_match(e) || e.starts_with("int(") && call_spans_whole_expression(e) {
+        if is_int_literal(e) || e.starts_with(&conv_prefix) && call_spans_whole_expression(e) {
             e.to_string()
         } else {
-            format!("int({e})")
+            format!("{conv}({e})")
         }
     };
-    let var = c[2].to_string();
-    let condition = wrap_var_comparisons_preserving_parens(&c[4], &var);
+    let var = c[3].to_string();
+    let condition = wrap_var_comparisons_preserving_parens(&c[5], &var, conv);
     // Grouped init (`int i = lo, j = hi`): wrap EVERY declarator's
     // initializer (wrapping the whole clause produced `int(lo, j = hi)`,
     // wrapping only the first left later float-bound declarators
     // unconverted). Later declarator names also join the condition
     // comparison wrapping below.
-    let init_parts = split_top_level(&c[3]);
+    let init_parts = split_top_level(&c[4]);
     let mut extra_vars: Vec<String> = Vec::new();
     let init_wrapped = match init_parts.split_first() {
         Some((first, rest)) if !rest.is_empty() => {
@@ -2372,10 +2391,10 @@ fn for_loop_int_bounds(line: &str) -> String {
                 .collect();
             format!("{}, {}", wrap(first), wrapped_rest.join(", "))
         }
-        _ => wrap(&c[3]),
+        _ => wrap(&c[4]),
     };
     let condition = extra_vars.iter().fold(condition, |cond, extra| {
-        wrap_var_comparisons_preserving_parens(&cond, extra)
+        wrap_var_comparisons_preserving_parens(&cond, extra, conv)
     });
     // Recurse into the rest of the line: a second `for` later on the same
     // line (`…) { … } for (int j = …; …)`) otherwise escapes conversion.
@@ -2384,7 +2403,7 @@ fn for_loop_int_bounds(line: &str) -> String {
         &c[1],
         init_wrapped,
         condition,
-        for_loop_int_bounds(&c[5])
+        for_loop_int_bounds(&c[6])
     )
 }
 
@@ -2393,22 +2412,29 @@ fn for_loop_int_bounds(line: &str) -> String {
 /// `(i >= min || flag)` → `(i >= int(min) || flag)`. Non-comparison segments
 /// and already-`int(...)` bounds pass through untouched (modulo the spacing
 /// around top-level `&&`/`||` inside the preserved parens).
-fn wrap_var_comparisons_preserving_parens(s: &str, var: &str) -> String {
+fn wrap_var_comparisons_preserving_parens(s: &str, var: &str, conv: &str) -> String {
     let s = s.trim();
     if s.starts_with('(') && matching_close_paren(s, 0).is_some_and(|c| c == s.len() - 1) {
         return format!(
             "({})",
-            wrap_var_comparisons_preserving_parens(&s[1..s.len() - 1], var)
+            wrap_var_comparisons_preserving_parens(&s[1..s.len() - 1], var, conv)
         );
     }
+    let conv_prefix = format!("{conv}(");
     let wrap_bound = |e: &str| -> String {
         let e = e.trim();
-        if re!(r"^[-+]?\d+$").is_match(e)
-            || (e.starts_with("int(") && call_spans_whole_expression(e))
-        {
+        // Not `re!`: that macro caches one pattern per call site, and
+        // this site serves both `int` and `uint` literal shapes.
+        let bare = if conv == "uint" {
+            e.strip_suffix('u').unwrap_or(e)
+        } else {
+            e.strip_prefix(['-', '+']).unwrap_or(e)
+        };
+        let is_literal = !bare.is_empty() && bare.bytes().all(|b| b.is_ascii_digit());
+        if is_literal || (e.starts_with(&conv_prefix) && call_spans_whole_expression(e)) {
             e.to_string()
         } else {
-            format!("int({e})")
+            format!("{conv}({e})")
         }
     };
     let seg_re = re!(r"^(\w+)\s*(<=|>=|==|<|>|!=)\s*(.+)$");
@@ -2435,7 +2461,7 @@ fn wrap_var_comparisons_preserving_parens(s: &str, var: &str) -> String {
         } else if piece.starts_with('(')
             && matching_close_paren(piece, 0).is_some_and(|c| c == piece.len() - 1)
         {
-            out.push_str(&wrap_var_comparisons_preserving_parens(piece, var));
+            out.push_str(&wrap_var_comparisons_preserving_parens(piece, var, conv));
         } else {
             out.push_str(piece);
         }
@@ -2734,8 +2760,16 @@ fn negate_non_bool(
                                 .then(|| b[i - 1])
                                 .and_then(|p| (p as char).is_ascii_graphic().then_some(p as char));
                             let next = b.get(i + 1).copied();
+                            // Compound assigns (`+=`, `*=`, `<<=`, …) are
+                            // assignments too: their target types the
+                            // negation (`int x; x += !h` → `int(!bool(h))`).
+                            // The op suffix is stripped from the LHS below.
+                            let compound = prev.is_some_and(|p| "+-*/%&|^".contains(p))
+                                || ((prev == Some('<') || prev == Some('>'))
+                                    && i >= 2
+                                    && b[i - 2] == b[i - 1]);
                             if next != Some(b'=')
-                                && !prev.is_some_and(|p| "=<>!+-*/%&|".contains(p))
+                                && (!prev.is_some_and(|p| "=<>!".contains(p)) || compound)
                             {
                                 eq_at = Some(i);
                             }
@@ -2752,7 +2786,21 @@ fn negate_non_bool(
             // declaration-target check above.
             let trimmed = strip_braceless_prefix(stmt_prefix.trim());
             if let Some(eq) = eq_at.filter(|&eq| direct(eq + 1)) {
-                let lhs = stmt_prefix[..eq].trim();
+                // Strip a compound-assign op suffix (`x += …` LHS is `x`,
+                // `x <<= …` LHS is `x`) so target typing reads the target.
+                let lhs_end = if eq >= 2 && matches!(&stmt_prefix[eq - 2..eq], "<<" | ">>") {
+                    eq - 2
+                } else if eq > 0
+                    && stmt_prefix[..eq]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| "+-*/%&|^".contains(c))
+                {
+                    eq - 1
+                } else {
+                    eq
+                };
+                let lhs = stmt_prefix[..lhs_end].trim();
                 // Brace-less headers (`if (c) int x = !h`, `else uint y =
                 // !h`) and precision/`const` qualifiers are not the type:
                 // skip them all so an int/uint declaration target-types
@@ -2886,7 +2934,19 @@ fn negate_non_bool(
         // `[` is an index context: GLSL indices are int, so a negation here
         // converts through `int(!bool(h))` (below) — neither the bool form
         // nor `float(!bool(h))` is a valid index.
-        let index_context = pre_chain.ends_with('[');
+        // Anywhere inside an index bracket, not only directly after `[`:
+        // `arr[i + !h]`, `arr[(i + !h)]` are index contexts too.
+        let index_context = {
+            let mut bracket_depth = 0i32;
+            for c in before.chars() {
+                match c {
+                    '[' => bracket_depth += 1,
+                    ']' => bracket_depth -= 1,
+                    _ => {}
+                }
+            }
+            bracket_depth > 0
+        };
         let paren_header = saw_paren_chain
             && ["if", "while"].iter().any(|kw| {
                 pre_chain.strip_suffix(kw).is_some_and(|head| {
@@ -3735,17 +3795,22 @@ fn wrap_compound_rhs(rhs: &str, bools: &HashSet<String>, conv: &str) -> String {
         }
         return format!("{conv}({rhs})");
     }
-    // A whole-RHS `float(…)` whose inner ternary branches mismatch
-    // (`float(c ? a < b : 0.0)`): the outer conversion does not rescue the
-    // branch-type unification naga performs inside it. Unwrap, convert the
-    // bool branch individually (recursion), and let the result stand.
-    if rhs.starts_with("float(") && call_spans_whole_expression(rhs) {
-        let inner = rhs[6..rhs.len() - 1].trim();
-        let processed = wrap_compound_rhs(inner, bools, conv);
-        if processed != inner {
-            return processed;
+    // A whole-RHS cast (`float(…)`, and for int/uint targets `int(…)` /
+    // `uint(…)`) whose inner ternary branches mismatch
+    // (`float(c ? a < b : 0.0)`, `int(c ? a < b : 0)`): the outer
+    // conversion does not rescue the branch-type unification naga
+    // performs inside it. Unwrap, convert the bool branch individually
+    // (recursion, target-typed), and let the result stand.
+    for cast in [conv, "float", "int", "uint"] {
+        let prefix = format!("{cast}(");
+        if rhs.starts_with(&prefix) && call_spans_whole_expression(rhs) {
+            let inner = rhs[prefix.len()..rhs.len() - 1].trim();
+            let processed = wrap_compound_rhs(inner, bools, conv);
+            if processed != inner {
+                return processed;
+            }
+            return rhs.to_string();
         }
-        return rhs.to_string();
     }
     // Comparisons only inside grouping parens: wrap those groups (not call arguments).
     let bytes = rhs.as_bytes();
@@ -3900,18 +3965,27 @@ fn comparison_arithmetic(line: &str) -> String {
     // Token-aware: `<<`/`>>` (and `<<=`/`>>=`) are shifts, not comparisons —
     // the old `<|>` regex wrapped `(a << b) * 2.0` as `float(a << b)`.
     let has_comparison = |s: &str| {
+        // Depth-0 only: a comparison nested in a call/group inside this
+        // group (`(f(a < b)) * x`, `(a + g(b < c)) * x`) does not type the
+        // group bool — wrapping the whole group in `float(...)` would
+        // corrupt a vector/scalar call result. A genuinely parenthesised
+        // comparison (`((a < b)) * x`) is still caught when the scan
+        // reaches the inner group itself.
         let b = s.as_bytes();
+        let mut depth = 0i32;
         let mut i = 0;
         while i < b.len() {
             match b[i] {
-                b'<' | b'>' => {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth -= 1,
+                b'<' | b'>' if depth <= 0 => {
                     if i + 1 < b.len() && b[i + 1] == b[i] {
                         i += 2;
                         continue;
                     }
                     return true;
                 }
-                b'=' | b'!' if i + 1 < b.len() && b[i + 1] == b'=' => return true,
+                b'=' | b'!' if depth <= 0 && i + 1 < b.len() && b[i + 1] == b'=' => return true,
                 _ => {}
             }
             i += 1;

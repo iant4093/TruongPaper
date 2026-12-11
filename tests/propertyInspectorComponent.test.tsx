@@ -197,6 +197,28 @@ describe('<PropertyInspector />', () => {
     expect(toggleButton.getAttribute('aria-pressed')).toBe('false');
     onPropertyChange.mockClear();
     invokeMock.mockClear();
+    await act(async () => {});
+    // Alt/Meta COMPOSITIONS (the alone-modifier pins above only prove the
+    // bare presses don't assign): each modifier joins the combo in
+    // ctrl/alt/shift/meta order, and Space names 'space' under Alt too.
+    for (const [event, expected] of [
+      [{ key: 'k', altKey: true }, 'alt+k'],
+      [{ key: 'k', metaKey: true }, 'meta+k'],
+      [{ key: 'K', ctrlKey: true, altKey: true, shiftKey: true, metaKey: true }, 'ctrl+alt+shift+meta+k'],
+      [{ key: ' ', altKey: true }, 'alt+space'],
+    ] as const) {
+      fireEvent.click(toggleButton);
+      expect(toggleButton.getAttribute('aria-pressed')).toBe('true');
+      fireEvent.keyDown(document, event);
+      expect(onPropertyChange, expected).toHaveBeenCalledWith('toggle', expected);
+      expect(invokeMock, expected).toHaveBeenCalledWith('monitor_update_property', {
+        wallpaperId: 'workshop:1', propKey: 'toggle', propValue: expected,
+      });
+      expect(toggleButton.getAttribute('aria-pressed')).toBe('false');
+      onPropertyChange.mockClear();
+      invokeMock.mockClear();
+      await act(async () => {});
+    }
     // Escape cancels an armed capture without assigning.
     fireEvent.click(toggleButton);
     expect(toggleButton.getAttribute('aria-pressed')).toBe('true');
@@ -711,6 +733,33 @@ describe('<PropertyInspector />', () => {
     expect(screen.getByText('Caption')).toBeTruthy();
   });
 
+  it('hides a control whose nested ||/&& condition values FALSE (grouping/precedence, not just a bare bool)', () => {
+    // Condition: (enable_rain || mode==2) && mode==2. With rain ON but
+    // mode 0 the group is (true || false) && false = false — the control
+    // must HIDE even though its leading operand is true (a left-value or
+    // fail-open evaluation would show it). The mode-2 leg shows it again
+    // with rain OFF, proving visibility follows the nested value.
+    const nestedProject: ProjectJsonSchema = {
+      ...project,
+      general: {
+        ...project.general,
+        properties: {
+          ...project.general!.properties,
+          nested_echo: { type: 'textinput', text: 'Nested Echo', order: 7, value: 'nested', condition: '(enable_rain.value || mode.value == 2) && mode.value == 2' },
+        },
+      },
+    };
+    const first = renderInspector({ enable_rain: true, mode: 0 }, nestedProject);
+    expect(screen.queryByText('Nested Echo')).toBeNull();
+    first.unmount();
+    cleanup();
+    renderInspector({ enable_rain: false, mode: 2 }, nestedProject);
+    expect(screen.getByText('Nested Echo')).toBeTruthy();
+    cleanup();
+    renderInspector({ enable_rain: false, mode: 0 }, nestedProject);
+    expect(screen.queryByText('Nested Echo')).toBeNull();
+  });
+
   it('applies a color from the in-app picker as one WE-encoded update', () => {
     const { onPropertyChange } = renderInspector({ enable_rain: true, mode: 0 });
     fireEvent.click(screen.getByRole('button', { name: /^Scheme Color:/ }));
@@ -906,6 +955,21 @@ describe('evaluatePropertyCondition edge cases', () => {
       ["b.value.split('a').startsWith('zz')", true],
       ["b.value.split('a').trim() == 'zz'", true],
       ["b.value.split('a').toLowerCase() == 'zz'", true],
+      // …while the ARRAY members legitimately evaluate as values on the
+      // split result (['xr','y']): includes/indexOf/join are real array
+      // operations here, with false twins proving evaluation (not fail-open).
+      ["b.value.split('a').includes('xr')", true],
+      ["b.value.split('a').includes('zz')", false],
+      ["b.value.split('a').includes('xr', 1)", false],
+      ["b.value.split('a').includes('y', 1)", true],
+      ["b.value.split('a').indexOf('y') == 1", true],
+      ["b.value.split('a').indexOf('xr') == 1", false],
+      ["b.value.split('a').indexOf('zz') == -1", true],
+      ["b.value.split('a').indexOf('zz') == 1", false],
+      ["b.value.split('a').join('-') == 'xr-y'", true],
+      ["b.value.split('a').join('-') == 'xr,y'", false],
+      ["b.value.split('a').join() == 'xr,y'", true],
+      ["b.value.split('a').join('') == 'xry'", true],
     ];
     for (const [cond, expected] of cases) {
       expect(evaluatePropertyCondition(cond, vals), cond).toBe(expected);
@@ -1162,6 +1226,20 @@ describe('evaluatePropertyCondition edge cases', () => {
     expect(evaluatePropertyCondition("h.value == 'x\\ny'", vals)).toBe(false);
     expect(evaluatePropertyCondition("h.value == 'x\\ry'", { h: 'x\ry' })).toBe(true);
     expect(evaluatePropertyCondition("h.value == 'x\\ry'", vals)).toBe(false);
+    // ESCAPED LS/PS (backslash + the raw U+2028/U+2029 char) are line
+    // continuations: dropped like \<LF>, so 'x\<LS>y' compares as 'xy'.
+    // The matching AND non-matching values pin both directions (a
+    // retained-char decode would match 'x<LS>y' instead of 'xy').
+    for (const rawSep of ['\u2028', '\u2029']) {
+      const continuation = `h.value == 'x\\${rawSep}y'`;
+      expect(evaluatePropertyCondition(continuation, { h: 'xy' }), JSON.stringify(rawSep)).toBe(true);
+      expect(evaluatePropertyCondition(continuation, vals), JSON.stringify(rawSep)).toBe(false);
+      expect(evaluatePropertyCondition(continuation, { h: `x${rawSep}y` }), JSON.stringify(rawSep)).toBe(false);
+    }
+    // …contrast the \u2028 ESCAPE SEQUENCE (six chars): it DECODES to the
+    // LS character itself (retained), matching only 'x<LS>y'.
+    expect(evaluatePropertyCondition("h.value == 'x\\u2028y'", { h: 'x\u2028y' })).toBe(true);
+    expect(evaluatePropertyCondition("h.value == 'x\\u2028y'", { h: 'xy' })).toBe(false);
   });
 
   it('numeric literals: legacy octal (010 === 8), 8/9-containing are decimal', () => {
@@ -1173,6 +1251,14 @@ describe('evaluatePropertyCondition edge cases', () => {
     expect(evaluatePropertyCondition('dec19.value == 019', oct)).toBe(true); // contains 9 → decimal 19
     expect(evaluatePropertyCondition('dec8.value == 010', oct)).toBe(true);
     expect(evaluatePropertyCondition('dec8.value == 08', oct)).toBe(true); // contains 8 → decimal 8
+    // A separator in a leading-zero integer (`0_7`) is a JS SyntaxError:
+    // the whole condition FAILS OPEN (true) even when the value could
+    // never equal any reading of the literal (5 and 8 both "match").
+    const sepVals = { five: 5, eight: 8, seven: 7 };
+    expect(evaluatePropertyCondition('five.value == 0_7', sepVals)).toBe(true); // fail-open, not octal-7 false
+    expect(evaluatePropertyCondition('eight.value == 0_7', sepVals)).toBe(true);
+    expect(evaluatePropertyCondition('seven.value == 0_7', sepVals)).toBe(true);
+    expect(evaluatePropertyCondition('five.value == 01_0', sepVals)).toBe(true);
   });
 
   it("'+' concatenates missing/null as 'undefined'/'null' (JS String coercion), adds numerically otherwise", () => {

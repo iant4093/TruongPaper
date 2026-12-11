@@ -10,6 +10,7 @@
 // independently observed digest of the already-bundled sidecar in src-tauri/bin/.
 // Both digests are verified, fail-closed, before the binary is ever executed or
 // copied into the bundle.
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 
@@ -77,13 +78,41 @@ export const ASSETS_BY_TARGET = {
   },
 };
 
+/** Cached `rustc -vV` host triple (probed at most once per process).
+ *  @type {string | null | undefined} */
+let rustcHostCache;
+/** @returns {string | null} the `host:` triple from `rustc -vV`, or null when rustc is unavailable/unparseable */
+function rustcHostTriple() {
+  if (rustcHostCache !== undefined) return rustcHostCache;
+  rustcHostCache = null;
+  try {
+    const rustc = process.env.RUSTC?.trim() || 'rustc';
+    const out = execFileSync(rustc, ['-vV'], { encoding: 'utf8', timeout: 10000 });
+    const host = /^host:\s*(\S+)\s*$/m.exec(out)?.[1];
+    if (host) rustcHostCache = host;
+  } catch {
+    rustcHostCache = null; // rustc unavailable: caller falls back to process.arch
+  }
+  return rustcHostCache;
+}
+
 /**
  * Target triple for the host platform/arch, or null when unsupported.
+ * With no explicit args the host triple comes from `rustc -vV` (the same
+ * triple Cargo would default to) — the process.arch mapping below is
+ * ONLY the fallback when rustc is unavailable. Explicit (platform,
+ * arch) args keep the pure mapping.
  * @param {string} [platform]
  * @param {string} [arch]
  * @returns {string | null}
  */
-export function hostTargetTriple(platform = process.platform, arch = process.arch) {
+export function hostTargetTriple(platform, arch) {
+  if (platform === undefined && arch === undefined) {
+    const fromRustc = rustcHostTriple();
+    if (fromRustc) return fromRustc;
+    platform = process.platform;
+    arch = process.arch;
+  }
   if (platform === 'darwin' && arch === 'arm64') return 'aarch64-apple-darwin';
   if (platform === 'darwin' && arch === 'x64') return 'x86_64-apple-darwin';
   if (platform === 'win32' && arch === 'x64') return 'x86_64-pc-windows-msvc';

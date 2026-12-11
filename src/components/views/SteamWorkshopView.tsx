@@ -168,7 +168,7 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
             <>
               <div className="download-error">{d.error}</div>
               <div className="download-actions">
-                <button type="button" className="button" disabled={retrying.has(d.workshopId)} aria-busy={retrying.has(d.workshopId)} onClick={() => {
+                <button type="button" className="button" disabled={retrying.has(d.workshopId)} aria-label={`Retry download: ${d.title}`} aria-busy={retrying.has(d.workshopId)} onClick={() => {
                   if (isDownloadRetrying(d.workshopId)) return;
                   markDownloadRetrying(d.workshopId);
                   // Keep the failed card until the retry makes progress (or fails again):
@@ -180,7 +180,7 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
                       recoverFocus();
                     });
                 }}>{retrying.has(d.workshopId) ? 'Retrying…' : 'Retry'}</button>
-                <button type="button" className="button" disabled={retrying.has(d.workshopId)} onClick={() => dismiss(d.workshopId)}>Dismiss</button>
+                <button type="button" className="button" disabled={retrying.has(d.workshopId)} aria-label={`Dismiss download: ${d.title}`} onClick={() => dismiss(d.workshopId)}>Dismiss</button>
               </div>
             </>
           ) : (

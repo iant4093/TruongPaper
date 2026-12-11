@@ -422,46 +422,83 @@ fn remove_dir_all_retry(path: &Path) -> bool {
 /// startup sweep retries the folder removal and clears the tombstone once it
 /// is gone (or a verified live row licenses keeping the folder).
 fn tombstone_dir_best_effort(db: &std::sync::Arc<Mutex<rusqlite::Connection>>, dir: &Path) {
-    let conn = db.lock();
-    if let Err(err) = db::add_pending_delete_dir(&conn, &dir.to_string_lossy()) {
-        tracing::warn!(
-            "could not tombstone {} after a failed import rollback: {err}",
-            dir.display()
-        );
+    // Retried like the folder removals it complements (3 attempts): a single
+    // transient failure (locked DB) would otherwise lose the tombstone and
+    // let sync resurrect the stranded folder.
+    let mut last_err = None;
+    for attempt in 0..3 {
+        let result = {
+            let conn = db.lock();
+            db::add_pending_delete_dir(&conn, &dir.to_string_lossy()).map_err(|e| e.to_string())
+        };
+        match result {
+            Ok(()) => return,
+            Err(err) => {
+                last_err = Some(err);
+                if attempt < 2 {
+                    std::thread::sleep(std::time::Duration::from_millis(25 * (attempt + 1)));
+                }
+            }
+        }
     }
+    tracing::warn!(
+        "could not tombstone {} after a failed import rollback: {}",
+        dir.display(),
+        last_err.unwrap_or_default()
+    );
 }
 
-/// Returns whether the previous copy is fully restored at `dest` (both
-/// removals succeeded and the aside rename landed). On `false` the caller
-/// tombstones the stranded folder(s) so sync cannot resurrect the refused
-/// copy while the aside/lock situation is retried by the startup sweep.
-fn restore_import_backup(new_dir: &Path, dest: &Path, backup: &Path) -> bool {
+/// Per-destination outcome of [`restore_import_backup`]: callers tombstone
+/// only the folders whose restore actually failed (the planned `dest` is
+/// not tombstoned when the previous copy verifiably landed there even
+/// though the swapped-in `new_dir` could not be removed, and vice versa).
+struct ImportRestoreOutcome {
+    /// The previous copy is verifiably in place at `dest`: either the
+    /// aside rename landed there, or the aside was already gone with
+    /// nothing left at `dest` to resurrect.
+    dest_restored: bool,
+    /// The swapped-in copy at `new_dir` is gone.
+    new_dir_cleared: bool,
+}
+
+/// Restores the aside copy at `dest`, removing the swapped-in folder at
+/// `new_dir` first. On a partial failure the caller tombstones the
+/// stranded folder(s) (per [`ImportRestoreOutcome`]) so sync cannot
+/// resurrect the refused copy while the aside/lock situation is retried
+/// by the startup sweep.
+fn restore_import_backup(new_dir: &Path, dest: &Path, backup: &Path) -> ImportRestoreOutcome {
     let _dest_cover = register_wallpaper_importing(dest);
     let _new_dir_cover = (new_dir != dest).then(|| register_wallpaper_importing(new_dir));
-    let mut restored = true;
-    if new_dir != dest && !remove_dir_all_retry(new_dir) {
-        restored = false;
-        tracing::warn!(
-            "could not remove the swapped-in import {} while restoring {}",
-            new_dir.display(),
-            dest.display()
-        );
+    let mut new_dir_cleared = new_dir == dest;
+    if new_dir != dest {
+        if remove_dir_all_retry(new_dir) {
+            new_dir_cleared = true;
+        } else {
+            tracing::warn!(
+                "could not remove the swapped-in import {} while restoring {}",
+                new_dir.display(),
+                dest.display()
+            );
+        }
     }
     if !remove_dir_all_retry(dest) {
-        restored = false;
         tracing::warn!(
             "could not remove {} while restoring the previous import {}",
             dest.display(),
             backup.display()
         );
     }
+    // When `new_dir == dest` the removal above cleared both names at once.
+    if new_dir == dest && std::fs::symlink_metadata(dest).is_err() {
+        new_dir_cleared = true;
+    }
+    let mut rename_landed = false;
     if backup.exists() {
         // Never rename over a folder the removal could not take: the rename
         // would fail anyway (Windows) or nest/replace (Unix), leaving the
         // aside the only copy of the previous import. Leaving it in place
         // lets the startup sweep restore it once `dest` is gone.
         if std::fs::symlink_metadata(dest).is_ok() {
-            restored = false;
             tracing::warn!(
                 "leaving the previous import {} aside: {} could not be removed",
                 backup.display(),
@@ -470,10 +507,10 @@ fn restore_import_backup(new_dir: &Path, dest: &Path, backup: &Path) -> bool {
         } else {
             match std::fs::rename(backup, dest) {
                 Ok(()) => {
+                    rename_landed = true;
                     let _ = std::fs::remove_file(import_backup_marker_path(backup));
                 }
                 Err(err) => {
-                    restored = false;
                     tracing::warn!(
                         "could not restore the previous import {} to {}: {err}",
                         backup.display(),
@@ -483,7 +520,12 @@ fn restore_import_backup(new_dir: &Path, dest: &Path, backup: &Path) -> bool {
             }
         }
     }
-    restored
+    let dest_restored =
+        rename_landed || (!backup.exists() && std::fs::symlink_metadata(dest).is_err());
+    ImportRestoreOutcome {
+        dest_restored,
+        new_dir_cleared,
+    }
 }
 
 fn register_wallpaper_importing(dir: &Path) -> WallpaperImportGuard {
@@ -1167,6 +1209,39 @@ pub async fn library_list_wallpapers(
     Ok(items)
 }
 
+/// Identity snapshot of one local-root child taken before an import copy:
+/// directory mtime/creation time everywhere plus dev/inode on Unix. Used on
+/// the import error path to tell "this folder is still the pre-import copy"
+/// apart from "a copy was swapped in during the failed import" (identity
+/// changed), which a name-only snapshot cannot distinguish.
+#[derive(Debug, Clone, PartialEq)]
+struct DirSnapshotIdentity {
+    modified: Option<SystemTime>,
+    created: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+fn dir_snapshot_identity(path: &Path) -> Option<DirSnapshotIdentity> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    Some(DirSnapshotIdentity {
+        modified: meta.modified().ok(),
+        created: meta.created().ok(),
+        #[cfg(unix)]
+        dev: {
+            use std::os::unix::fs::MetadataExt as _;
+            meta.dev()
+        },
+        #[cfg(unix)]
+        ino: {
+            use std::os::unix::fs::MetadataExt as _;
+            meta.ino()
+        },
+    })
+}
+
 /// Copies a Wallpaper Engine item folder (with `project.json`) or a video file
 /// (.mp4/.webm/.mov/.mkv) into the app's local library and returns the new item (`local:<slug>`).
 #[tauri::command]
@@ -1269,125 +1344,196 @@ pub async fn library_import_local(
         .map(|dest| dest.to_string_lossy().into_owned());
     let backup_folder = planned_folder.clone();
     let backup_root = root.clone();
-    // Snapshot of the local root's child names before the copy, plus clones
-    // of source/root for the error path: if `import_local` fails after its
-    // swap (the staged copy installed, then unreadable), the *actual*
-    // destination — which differs from the planned one when the source
-    // changed mid-copy — is the replanned folder that did not exist before
-    // this import. Only that folder is removed on the error path (a folder
-    // that pre-existed may be a live row's copy `import_local` never touched
-    // on a pre-swap failure, or a concurrent import's destination).
-    let preexisting_local_children: HashSet<String> = std::fs::read_dir(&root)
-        .map(|entries| {
-            entries
-                .flatten()
-                .map(|entry| entry.file_name().to_string_lossy().into_owned())
-                .collect()
-        })
-        .unwrap_or_default();
-    let source_for_cleanup = source.clone();
-    let root_for_cleanup = root.clone();
-    let (import_backup, found) = tokio::task::spawn_blocking(move || {
-        let mut backup: Option<(PathBuf, PathBuf)> = None;
-        if let (Some(folder), Some(dest)) = (&backup_folder, &planned_dest) {
-            let prefix = import_backup_prefix(folder);
-            if let Ok(entries) = std::fs::read_dir(&backup_root) {
-                for entry in entries.flatten() {
-                    let name = entry.file_name().to_string_lossy().into_owned();
-                    // Exact folder match: parse the folder between the known
-                    // prefix and the `-restore-` suffix instead of a prefix
-                    // match, which would also clean up (delete!) asides of a
-                    // longer folder name — importing `a` matching aside names
-                    // for `a-b` and removing its live aside.
-                    if import_backup_folder(&name).as_deref() != Some(folder.as_str()) {
-                        continue;
-                    }
-                    // Staleness is judged by the aside's *creation marker*,
-                    // never the folder mtime (a just-renamed old folder
-                    // looks ancient by mtime — see
-                    // `import_backup_marker_path`). Only stale asides go:
-                    // a fresh one may belong to a concurrent import of the
-                    // same folder still in flight. A markerless (legacy)
-                    // aside is left for the startup sweep, which runs in a
-                    // fresh process where no import can be live.
-                    let stale = import_backup_created_at(&entry.path()).is_some_and(|created| {
-                        SystemTime::now()
-                            .duration_since(created)
-                            .is_ok_and(|age| age > Duration::from_secs(3600))
-                    });
-                    if stale {
-                        let _ = std::fs::remove_dir_all(entry.path());
-                        let _ = std::fs::remove_file(import_backup_marker_path(&entry.path()));
-                        let _ =
-                            std::fs::remove_file(import_backup_discard_marker_path(&entry.path()));
+    // Snapshot of the local root's children *and their identities* before
+    // the copy, plus clones of source/root for the error path: if
+    // `import_local` fails after its swap (the staged copy installed, then
+    // unreadable), the *actual* destination is captured inside the
+    // blocking closure from the source state `import_local` itself starts
+    // from (never replanned from the source after the failure, when it may
+    // have changed again), and this snapshot proves whether a copy was
+    // actually swapped in there: a folder that did not exist before, or
+    // whose identity changed since the snapshot, holds this call's
+    // installed copy and is removed on the error path; a pre-existing
+    // folder with an unchanged identity was never touched (pre-swap
+    // failure) and stays (it may be a live row's copy, or a concurrent
+    // import's destination).
+    let preexisting_local_children: HashMap<String, Option<DirSnapshotIdentity>> =
+        std::fs::read_dir(&root)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|entry| {
+                        (
+                            entry.file_name().to_string_lossy().into_owned(),
+                            dir_snapshot_identity(&entry.path()),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+    let preexisting_for_cleanup = preexisting_local_children.clone();
+    let (import_backup, captured_actual_cleanup_dest, found) =
+        tokio::task::spawn_blocking(move || {
+            let mut backup: Option<(PathBuf, PathBuf)> = None;
+            if let (Some(folder), Some(dest)) = (&backup_folder, &planned_dest) {
+                let prefix = import_backup_prefix(folder);
+                if let Ok(entries) = std::fs::read_dir(&backup_root) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        // Exact folder match: parse the folder between the known
+                        // prefix and the `-restore-` suffix instead of a prefix
+                        // match, which would also clean up (delete!) asides of a
+                        // longer folder name — importing `a` matching aside names
+                        // for `a-b` and removing its live aside.
+                        if import_backup_folder(&name).as_deref() != Some(folder.as_str()) {
+                            continue;
+                        }
+                        // Staleness is judged by the aside's *creation marker*,
+                        // never the folder mtime (a just-renamed old folder
+                        // looks ancient by mtime — see
+                        // `import_backup_marker_path`). Only stale asides go:
+                        // a fresh one may belong to a concurrent import of the
+                        // same folder still in flight. A markerless (legacy)
+                        // aside is left for the startup sweep, which runs in a
+                        // fresh process where no import can be live.
+                        let stale =
+                            import_backup_created_at(&entry.path()).is_some_and(|created| {
+                                SystemTime::now()
+                                    .duration_since(created)
+                                    .is_ok_and(|age| age > Duration::from_secs(3600))
+                            });
+                        if stale {
+                            let _ = std::fs::remove_dir_all(entry.path());
+                            let _ = std::fs::remove_file(import_backup_marker_path(&entry.path()));
+                            let _ = std::fs::remove_file(import_backup_discard_marker_path(
+                                &entry.path(),
+                            ));
+                        }
                     }
                 }
-            }
-            if std::fs::symlink_metadata(dest).is_ok() {
-                let aside = backup_root.join(format!("{}{}", prefix, db::new_id("restore")));
-                // Creation marker first, then the move: the destination is
-                // already covered by this import's importing registration
-                // (taken before the copy/aside span), so no delete removal
-                // can interpose in the aside-move window.
-                write_import_backup_marker(&aside);
-                match std::fs::rename(dest, &aside) {
-                    Ok(()) => backup = Some((dest.clone(), aside)),
-                    Err(err) => {
-                        let _ = std::fs::remove_file(import_backup_marker_path(&aside));
-                        tracing::warn!(
+                if std::fs::symlink_metadata(dest).is_ok() {
+                    let aside = backup_root.join(format!("{}{}", prefix, db::new_id("restore")));
+                    // Creation marker first, then the move: the destination is
+                    // already covered by this import's importing registration
+                    // (taken before the copy/aside span), so no delete removal
+                    // can interpose in the aside-move window.
+                    write_import_backup_marker(&aside);
+                    match std::fs::rename(dest, &aside) {
+                        Ok(()) => backup = Some((dest.clone(), aside)),
+                        Err(err) => {
+                            let _ = std::fs::remove_file(import_backup_marker_path(&aside));
+                            tracing::warn!(
                             "could not move the previous import {} aside before re-import: {err}",
                             dest.display()
                         );
+                        }
                     }
                 }
             }
-        }
-        let result = truongpaper_steam::local_import::import_local(&source, &root);
-        (backup, result)
-    })
-    .await
-    .map_err(|e| e.to_string())
-    .map(|(backup, result)| (backup, result.map_err(|e| e.to_string())))
-    .unwrap_or_else(|err| (None, Err(err)));
+            // Capture the folder `import_local` will install into from the
+            // source state at copy start (the same state it derives its own
+            // destination folder from, immediately below) — never replanned
+            // from the source after a failure, when the source may have
+            // changed again and yield a different folder than the one swapped.
+            let captured_folder =
+                truongpaper_steam::local_import::planned_local_import_id_in(&source, Some(&root))
+                    .and_then(|id| id.strip_prefix("local:").map(str::to_string));
+            let result = truongpaper_steam::local_import::import_local(&source, &root);
+            // On failure, the actual cleanup destination is that captured
+            // folder — but only when a copy was actually swapped in there:
+            // it did not exist before this import, or its identity differs
+            // from the pre-import snapshot. An unchanged pre-existing folder
+            // was never touched (pre-swap failure: a live row's copy or a
+            // concurrent import's destination) and is left alone.
+            let actual_cleanup_dest = if result.is_err() {
+                let swapped_in = |folder: &str| -> bool {
+                    match preexisting_for_cleanup.get(folder) {
+                        None => true,
+                        Some(Some(before)) => dir_snapshot_identity(&root.join(folder))
+                            .is_some_and(|now| &now != before),
+                        Some(None) => false,
+                    }
+                };
+                match &captured_folder {
+                    Some(folder) => swapped_in(folder).then(|| root.join(folder)),
+                    None => {
+                        // The source was unplannable at capture time, so there
+                        // is no captured folder: fall back to a sole
+                        // new/changed child (excluding this import's own
+                        // aside/staging names). Several changed children
+                        // cannot be attributed to this call — clean none.
+                        let mut changed: Vec<String> = Vec::new();
+                        if let Ok(entries) = std::fs::read_dir(&root) {
+                            for entry in entries.flatten() {
+                                let name = entry.file_name().to_string_lossy().into_owned();
+                                if name.starts_with(".truongpaper-backup-")
+                                    || name.starts_with(".import-")
+                                    || !entry.file_type().is_ok_and(|kind| kind.is_dir())
+                                {
+                                    continue;
+                                }
+                                if swapped_in(&name) {
+                                    changed.push(name);
+                                }
+                            }
+                        }
+                        if changed.len() == 1 {
+                            Some(root.join(changed.pop().expect("one changed child")))
+                        } else {
+                            None
+                        }
+                    }
+                }
+            } else {
+                None
+            };
+            (backup, actual_cleanup_dest, result)
+        })
+        .await
+        .map_err(|e| e.to_string())
+        .map(|(backup, actual_cleanup_dest, result)| {
+            (
+                backup,
+                actual_cleanup_dest,
+                result.map_err(|e| e.to_string()),
+            )
+        })
+        .unwrap_or_else(|err| (None, None, Err(err)));
     let found = match found {
         Ok(found) => found,
         Err(err) => {
             // Put the previous copy back (and drop any partial swap) before
             // re-showing: `import_local` never got to commit, so the folder on
             // disk must again be the one the existing row denotes. The actual
-            // destination is removed too: replanning the source now yields
-            // the folder `import_local` installed into when the source changed
-            // mid-copy, and when that folder did not exist before this import
-            // anything there can only be this call's installed copy (a
-            // pre-swap failure creates no destination folder). Removals that
-            // ultimately fail leave a tombstone so the stranded copy cannot
-            // be rediscovered by a sync.
-            let actual_cleanup_dest = truongpaper_steam::local_import::planned_local_import_id_in(
-                &source_for_cleanup,
-                Some(&root_for_cleanup),
-            )
-            .and_then(|id| id.strip_prefix("local:").map(str::to_string))
-            .map(|folder| (folder.clone(), root_for_cleanup.join(&folder)))
-            .filter(|(folder, _)| !preexisting_local_children.contains(folder))
-            .map(|(_, dest)| dest);
+            // destination captured at copy start (see the blocking closure)
+            // is removed too, but only when a copy was actually swapped in
+            // there (new folder, or identity changed from the pre-import
+            // snapshot) — an untouched pre-existing folder stays. Removals
+            // that ultimately fail leave a tombstone so the stranded copy
+            // cannot be rediscovered by a sync.
+            let actual_cleanup_dest = captured_actual_cleanup_dest.clone();
             let planned_dest_for_cleanup = planned_dest_string.clone().map(PathBuf::from);
             let backup_for_cleanup = import_backup.clone();
             let failed_dirs = tokio::task::spawn_blocking(move || {
                 let mut failed: Vec<PathBuf> = Vec::new();
-                let restored = match &backup_for_cleanup {
-                    Some((dest, backup)) => restore_import_backup(dest, dest, backup),
+                let dest_restored = match &backup_for_cleanup {
+                    Some((dest, backup)) => {
+                        let outcome = restore_import_backup(dest, dest, backup);
+                        if !outcome.dest_restored {
+                            failed.push(dest.clone());
+                        }
+                        outcome.dest_restored
+                    }
                     None => true,
                 };
-                if !restored {
-                    if let Some((dest, _)) = &backup_for_cleanup {
-                        failed.push(dest.clone());
-                    }
-                }
                 if let Some(actual) = actual_cleanup_dest {
                     // Never remove the just-restored planned destination
-                    // (only when a previous copy was actually restored there).
-                    let is_restored_planned = backup_for_cleanup.is_some()
-                        && planned_dest_for_cleanup.as_ref() == Some(&actual);
+                    // (only when the previous copy was verifiably restored
+                    // there); when the restore failed, `dest` is already in
+                    // `failed` for tombstoning and the actual copy goes too
+                    // only if it is a different folder.
+                    let is_restored_planned =
+                        dest_restored && planned_dest_for_cleanup.as_ref() == Some(&actual);
                     if !is_restored_planned && !remove_dir_all_retry(&actual) {
                         failed.push(actual);
                     }
@@ -1414,6 +1560,12 @@ pub async fn library_import_local(
     let fit = default_fit(&state);
     let mut refused_deleting = false;
     let mut refused_delete_completed = false;
+    // Set only once the upsert itself has landed: a commit error before
+    // that point (the upsert failing) leaves no live row denoting the
+    // swapped-in copy, so it rolls back like a refusal below; errors
+    // after it (live-row marker / tombstone clear / re-read) keep the
+    // swapped folder under its live row.
+    let mut commit_upserted = false;
     let outcome = {
         let conn = state.db.lock();
         (|| {
@@ -1483,6 +1635,7 @@ pub async fn library_import_local(
                 );
             }
             upsert_local(&conn, &found)?;
+            commit_upserted = true;
             // The upserted row is live now, so mark it *before* attempting the tombstone
             // clear: if the clear fails, the marker keeps the row visible in listings and
             // its folder out of the startup sweep instead of leaving a live row
@@ -1499,13 +1652,15 @@ pub async fn library_import_local(
     let row = match outcome {
         Ok(row) => row,
         Err(err) => {
-            if refused_deleting {
-                // The swap already landed before this refusal: remove the
+            if refused_deleting || !commit_upserted {
+                // The swap already landed before this refusal (or before
+                // the upsert failed — a non-refusal commit error with no
+                // live row denoting the new copy): remove the
                 // just-imported copy and restore the previous folder moved
                 // aside above, instead of leaving the new copy orphaned on
-                // disk (no row was upserted). Other commit errors keep the
-                // swapped folder: an error after the upsert (e.g. the
-                // tombstone clear) leaves a live row denoting the new copy.
+                // disk (no row was upserted). Errors after the upsert
+                // (e.g. the tombstone clear) keep the swapped folder: a
+                // live row denotes the new copy.
                 // Exception: a delete that *completed* during the copy owns
                 // the outcome outright — restoring the previous copy would
                 // resurrect the very folder the user deleted (with no
@@ -1554,22 +1709,26 @@ pub async fn library_import_local(
                     );
                     let (new_dir_for_tombstone, dest_for_tombstone) =
                         (new_dir.clone(), dest.clone());
-                    let restored = tokio::task::spawn_blocking(move || {
+                    let outcome = tokio::task::spawn_blocking(move || {
                         restore_import_backup(&new_dir, &dest, &backup)
                     })
                     .await
-                    .unwrap_or(false);
-                    if !restored {
-                        // The refused copy (or the planned destination it
-                        // could not be restored over) lingers: tombstone both
-                        // so sync/listings cannot resurrect the refused copy.
-                        // A verified live row for the planned folder makes
-                        // the startup sweep clear the tombstone again (and
-                        // restore the aside) instead of deleting the folder.
+                    .unwrap_or(ImportRestoreOutcome {
+                        dest_restored: false,
+                        new_dir_cleared: false,
+                    });
+                    // Per-destination tombstoning: only a folder whose
+                    // restore actually failed is tombstoned (the refused
+                    // copy still lingering at `new_dir`, or the planned
+                    // destination the previous copy could not be restored
+                    // over). A verified live row for the planned folder
+                    // makes the startup sweep clear the tombstone again
+                    // (and restore the aside) instead of deleting it.
+                    if !outcome.new_dir_cleared {
                         tombstone_dir_best_effort(&state.db, &new_dir_for_tombstone);
-                        if dest_for_tombstone != new_dir_for_tombstone {
-                            tombstone_dir_best_effort(&state.db, &dest_for_tombstone);
-                        }
+                    }
+                    if !outcome.dest_restored && dest_for_tombstone != new_dir_for_tombstone {
+                        tombstone_dir_best_effort(&state.db, &dest_for_tombstone);
                     }
                 } else {
                     // No previous copy was set aside (first import, or the
@@ -2004,7 +2163,62 @@ fn sweep_import_asides(conn: &rusqlite::Connection, local_root: &Path) {
             continue;
         }
         if std::fs::symlink_metadata(&dest).is_ok() {
-            if std::fs::remove_dir_all(&path).is_ok() {
+            // Distinguish a tombstoned stranded destination from a
+            // legitimately swapped-in copy: when a tombstone covers
+            // `dest` *and* a live row still denotes it, the folder at
+            // `dest` is the refused copy a failed rollback could not
+            // restore over (the live row is the previous copy's), so the
+            // aside is restored OVER it (dest removed first) instead of
+            // being discarded as superseded. Any read failure leaves the
+            // aside for a later sweep rather than guessing.
+            let dest_string = dest.to_string_lossy().into_owned();
+            let stranded = match (
+                db::pending_delete_dirs(conn),
+                live_row_dirs_covering(conn, &dest_string),
+            ) {
+                (Ok(pending), Ok(live_rows)) => {
+                    tombstone_covers(&pending, &dest_string) && !live_rows.is_empty()
+                }
+                (Err(err), _) => {
+                    tracing::warn!(
+                        "startup sweep could not read pending deletes for aside {} ({err}); \
+                         leaving it for a later sweep",
+                        path.display()
+                    );
+                    continue;
+                }
+                (_, Err(err)) => {
+                    tracing::warn!(
+                        "startup sweep could not verify live rows for aside {} ({err}); \
+                         leaving it for a later sweep",
+                        path.display()
+                    );
+                    continue;
+                }
+            };
+            if stranded {
+                if remove_dir_all_retry(&dest) {
+                    match std::fs::rename(&path, &dest) {
+                        Ok(()) => {
+                            let _ = std::fs::remove_file(import_backup_marker_path(&path));
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                "startup sweep could not restore the stranded import aside {} over {}: {err}",
+                                path.display(),
+                                dest.display()
+                            );
+                        }
+                    }
+                } else {
+                    tracing::warn!(
+                        "startup sweep could not remove the stranded destination {} to restore aside {}; \
+                         leaving the aside for a later sweep",
+                        dest.display(),
+                        path.display()
+                    );
+                }
+            } else if std::fs::remove_dir_all(&path).is_ok() {
                 let _ = std::fs::remove_file(import_backup_marker_path(&path));
             }
         } else {
@@ -2508,7 +2722,7 @@ pub async fn wallpaper_apply_preset(
             .unwrap_or_default();
         let old_user = before.map(|b| b.user_properties()).unwrap_or_default();
         let changed = preset_property_changes(&project, &old_user, &row.user_properties());
-        crate::commands::monitor::forward_properties(&state, &wallpaper_id, &changed);
+        crate::commands::monitor::forward_properties(&state, &wallpaper_id, &changed).await;
     }
     Ok(())
 }

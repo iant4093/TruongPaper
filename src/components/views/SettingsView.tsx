@@ -67,20 +67,23 @@ export const rustTrim = (s: string): string =>
 function useBusyAwayCancels(
   busyRef: { current: boolean },
   isInside: (target: EventTarget | null) => boolean,
-  onAway: () => void,
+  onAway: (event: Event) => void,
 ): void {
   useEffect(() => {
     const outside = (event: Event) => !(event.target instanceof Node && isInside(event.target));
-    const onPointer = (event: Event) => { if (busyRef.current && outside(event)) onAway(); };
-    const onWheelAway = () => { if (busyRef.current) onAway(); };
+    const onPointer = (event: Event) => { if (busyRef.current && outside(event)) onAway(event); };
+    // Wheel/touch/scroll pass their event through: callers that park focus
+    // programmatically distinguish the park's own induced scroll (and a
+    // modal's internal scroll) from a genuine user wheel/scroll away.
+    const onWheelAway = (event: Event) => { if (busyRef.current) onAway(event); };
     const onKeyDown = (event: Event) => {
       if (!busyRef.current) return;
       const key = (event as KeyboardEvent).key;
       if (key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== 'ArrowUp' && key !== 'ArrowDown'
         && key !== 'PageDown' && key !== 'PageUp' && key !== 'Home' && key !== 'End' && key !== ' ' && key !== 'Spacebar') return;
-      if (outside(event)) onAway();
+      if (outside(event)) onAway(event);
     };
-    const onFocusIn = (event: Event) => { if (busyRef.current && outside(event)) onAway(); };
+    const onFocusIn = (event: Event) => { if (busyRef.current && outside(event)) onAway(event); };
     document.addEventListener('pointerdown', onPointer, true);
     document.addEventListener('wheel', onWheelAway, true);
     document.addEventListener('touchmove', onWheelAway, true);
@@ -143,16 +146,22 @@ const GlobalShortcuts: React.FC<{ nextHotkey: string; pauseHotkey: string; disab
     shortcutBusyRenderRef,
     (target) => target instanceof Node && [nextInputRef.current, pauseInputRef.current, saveShortcutsBtnRef.current]
       .some((el) => !!el && el.contains(target)),
-    () => {
+    (event) => {
       // The heading park is OUR programmatic focus landing while the
-      // parent keeps everything disabled: its own focusin (and the scroll
-      // it induces) must not self-cancel the deferred record, or the
-      // re-enable below finds no deferred kind and strands focus on the
-      // heading. The deferred record survives while the heading still
-      // holds focus; a real move elsewhere (activeElement changes first)
-      // still cancels through here.
+      // parent keeps everything disabled: the park's OWN focusin (target
+      // is the heading) and the scroll IT induces (a scroll event while
+      // the heading holds focus) must not self-cancel the deferred
+      // record, or the re-enable below finds no deferred kind and strands
+      // focus on the heading. Genuine user away moves DO cancel even
+      // while the heading holds focus at event time: a pointerdown
+      // outside fires BEFORE any focus change (activeElement is still
+      // the heading), and a wheel/touch/keyboard-scroll is the user
+      // deliberately scrolling away — those clear the record here.
       const deferred = shortcutDeferredRef.current;
-      if (deferred && deferred.heading && document.activeElement === deferred.heading) return;
+      if (deferred && deferred.heading) {
+        if (event.type === 'focusin' && event.target === deferred.heading) return;
+        if (event.type === 'scroll' && document.activeElement === deferred.heading) return;
+      }
       shortcutFocusKindRef.current = null; shortcutDeferredRef.current = null;
     },
   );
@@ -431,8 +440,39 @@ export const GpuPicker: React.FC<{ value: string; onChange: (next: string) => vo
     options.push([selected, selected.replace(/^adapter:/, '') + suffix]);
   }
   const inUse = list.find((a) => a.inUse);
+  // Settle refocus (trigger/heading pattern): a save disables the picker
+  // trigger, dropping its focus to <body>. Record trigger focus (blur
+  // while disabling must not clear it) and hand focus back on re-enable —
+  // to the trigger, or the view heading when the trigger stays unusable
+  // (no adapters). An away move during the disabled window cancels.
+  const gpuWrapRef = useRef<HTMLDivElement>(null);
+  const gpuHadFocusRef = useRef(false);
+  const gpuBusyRenderRef = useRef(disabled);
+  gpuBusyRenderRef.current = disabled;
+  useBusyAwayCancels(
+    gpuBusyRenderRef,
+    (target) => target instanceof Node && !!gpuWrapRef.current?.contains(target),
+    () => { gpuHadFocusRef.current = false; },
+  );
+  const prevGpuDisabledRef = useRef(disabled);
+  useEffect(() => {
+    const wasDisabled = prevGpuDisabledRef.current;
+    prevGpuDisabledRef.current = disabled;
+    if (!wasDisabled || disabled || !gpuHadFocusRef.current) return;
+    gpuHadFocusRef.current = false;
+    if (document.activeElement !== document.body) return;
+    const trigger = gpuWrapRef.current?.querySelector<HTMLElement>('button[role="combobox"]:not(:disabled)');
+    if (trigger) trigger.focus();
+    else document.querySelector<HTMLElement>('.view-content h2[tabindex="-1"]')?.focus();
+  }, [disabled]);
   return (
-    <>
+    <div ref={gpuWrapRef}
+      onFocusCapture={() => { gpuHadFocusRef.current = true; }}
+      onBlurCapture={(event) => {
+        if (gpuBusyRenderRef.current) return;
+        const next = event.relatedTarget as Node | null;
+        if (!(next instanceof Node && gpuWrapRef.current?.contains(next))) gpuHadFocusRef.current = false;
+      }}>
       <div style={{ fontSize: 13, margin: '14px 0 2px' }}>Graphics card</div>
       <div className="view-subtitle" style={{ marginTop: 0, marginBottom: 8 }}>
         The recommended GPU drives your displays.
@@ -440,7 +480,7 @@ export const GpuPicker: React.FC<{ value: string; onChange: (next: string) => vo
       </div>
       <Dropdown<string> label="Graphics card" value={selected} options={options} disabled={disabled} onChange={(next) => { if (next !== selected) onChange(next); }} />
       {inUse && <div className="view-subtitle" role="status" style={{ marginTop: 6 }}>In use: {inUse.name}</div>}
-    </>
+    </div>
   );
 };
 
@@ -488,7 +528,19 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
     (target) => target instanceof Node && ([exportBtnRef.current, importBtnRef.current, downloadMissingBtnRef.current]
       .some((el) => !!el && el.contains(target))
       || !!(target instanceof Element && target.closest?.('[aria-modal="true"], .modal-backdrop, .confirm-dialog'))),
-    () => { backupFocusKindRef.current = null; },
+    (event) => {
+      // The modal exemption must cover the UNCONDITIONAL wheel/scroll
+      // away paths too, not only pointerdown/focusin (which already route
+      // through isInside above): a wheel or scroll inside the restore
+      // confirm modal — or any scroll landing while focus sits inside
+      // it — is part of the import flow, not an away move. Clearing the
+      // kind there left the settle with nothing to refocus.
+      const target = event.target;
+      if (target instanceof Element && target.closest?.('[aria-modal="true"], .modal-backdrop, .confirm-dialog')) return;
+      const active = document.activeElement;
+      if (active instanceof Element && active !== document.body && active.closest?.('[aria-modal="true"], .modal-backdrop, .confirm-dialog')) return;
+      backupFocusKindRef.current = null;
+    },
   );
   const prevBusyActionRef = useRef(busyAction);
   useEffect(() => {

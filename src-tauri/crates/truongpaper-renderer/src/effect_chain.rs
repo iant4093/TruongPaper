@@ -633,6 +633,10 @@ impl EffectChainPlan {
                 .iter()
                 .flat_map(|p| p.combos.iter().map(|(k, v)| (k.clone(), *v)))
                 .collect();
+            // Command passes without a scene override evaluate their
+            // conditions against the empty combo map in execution
+            // (`command_combos` below) — never material combos.
+            let empty_combos: HashMap<String, i32> = HashMap::new();
             // Per-effect caches for the FBO-activity scan below: with up
             // to 32 FBOs × 64 passes, re-reading and re-parsing each
             // pass's material and both its shader stages per (FBO × pass)
@@ -744,22 +748,40 @@ impl EffectChainPlan {
                     // conditions deny in the active pass's context,
                     // silently replacing the rollback with a stale read.
                     let pass_ctx: &HashMap<String, i32> = if is_command {
-                        match over {
-                            Some(o) => &o.combos,
-                            None => &merged,
-                        }
+                        // Execution gates copy/swap on override combos
+                        // only (empty without an override): evaluating
+                        // the FBO's conditions against material-merged
+                        // combos judged gated copies inactive and
+                        // rolled back the whole effect.
+                        over.map(|o| &o.combos).unwrap_or(&empty_combos)
                     } else {
                         &merged
                     };
                     let pass_active = conditions_met(&pass.conditions, pass_ctx, user_props);
-                    if pass_active {
+                    let command_kind = pass.command.as_deref().map(|c| c.trim());
+                    let is_copy = command_kind.is_some_and(|c| c.eq_ignore_ascii_case("copy"));
+                    let is_swap = command_kind.is_some_and(|c| c.eq_ignore_ascii_case("swap"));
+                    // Raw-mention suppression of the union fallback is
+                    // NOT gated on this pass being active: a discarded
+                    // mention (material slot 0, override slot >= 8, an
+                    // overwritten slot, an occupied default) in an
+                    // inactive pass must still keep the fallback from
+                    // allocating the FBO in the union context. For
+                    // command passes only the fields execution reads
+                    // (copy target/source) count as mentions — their
+                    // binds/material/defaults/override textures are
+                    // discarded wholesale.
+                    let mention = if is_command {
+                        (!is_swap && pass.target.as_deref().is_some_and(|s| references(s)))
+                            || (is_copy && pass.source.as_deref().is_some_and(|s| references(s)))
+                    } else {
                         let defaults_mention = material_first.as_ref().is_some_and(|first| {
                             let defaults = shader_defaults_cache
                                 .entry(first.shader.clone())
                                 .or_insert_with(|| shader_default_textures(vfs, &first.shader));
                             defaults.iter().any(|(_, s)| references(s))
                         });
-                        if pass.target.as_deref().is_some_and(|s| references(s))
+                        pass.target.as_deref().is_some_and(|s| references(s))
                             || pass.source.as_deref().is_some_and(|s| references(s))
                             || pass.bind.iter().any(|b| references(&b.name))
                             || over
@@ -768,9 +790,9 @@ impl EffectChainPlan {
                                 first.textures.iter().flatten().any(|s| references(s))
                             })
                             || defaults_mention
-                        {
-                            any_mention = true;
-                        }
+                    };
+                    if mention {
+                        any_mention = true;
                     }
                     // Only *effective* slot assignments count, mirroring
                     // the execution resolver's final per-slot state
@@ -827,9 +849,6 @@ impl EffectChainPlan {
                     // pass's source field is discarded, as is a swap's
                     // target/source); `target` is the write target for
                     // material/copy passes.
-                    let command_kind = pass.command.as_deref().map(|c| c.trim());
-                    let is_copy = command_kind.is_some_and(|c| c.eq_ignore_ascii_case("copy"));
-                    let is_swap = command_kind.is_some_and(|c| c.eq_ignore_ascii_case("swap"));
                     let target_ref =
                         !is_swap && pass.target.as_deref().is_some_and(|s| references(s));
                     let source_ref =

@@ -819,11 +819,44 @@ impl MacVideoDecoder {
                             if finished == 0 {
                                 return;
                             }
-                            let rate = f32::from_bits(
+                            // Seek completions are delivered on a background
+                            // queue, but AVPlayer is main-actor isolated:
+                            // messaging it directly here raced the main-queue
+                            // pause/setRate loop (crash risk, and a rate
+                            // re-asserted over a pause landing in the seam).
+                            // Dispatch to the main queue instead — the same
+                            // pattern as `kick_transform_load`'s completion
+                            // and this observer's `queue: mainQueue` delivery
+                            // above. Capture the rate at completion, then
+                            // re-read the shared cell inside the main-queue
+                            // block before applying: `pause` zeroes it
+                            // synchronously before dispatching its pause and
+                            // `play`/`set_rate` store before dispatching, so
+                            // a block queued behind a pause sees 0 (and does
+                            // not re-assert over it), while a block queued
+                            // ahead of the pause runs before the pause lands.
+                            // (Those store-before-dispatch comments already
+                            // assumed this cell was read on the main queue.)
+                            let captured = f32::from_bits(
                                 done_rate.load(std::sync::atomic::Ordering::Relaxed),
                             );
-                            if rate > 0.0 {
-                                let _: () = msg_send![&*done_player, setRate: rate];
+                            if captured > 0.0 {
+                                let done_player = SendRetained(done_player.clone());
+                                let done_rate = std::sync::Arc::clone(&done_rate);
+                                dispatch2::DispatchQueue::main().exec_async(move || {
+                                    // SAFETY: inside the main-queue block;
+                                    // `player` is a live AVPlayer and
+                                    // `setRate:` takes a `float`.
+                                    unsafe {
+                                        let rate = f32::from_bits(
+                                            done_rate.load(std::sync::atomic::Ordering::Relaxed),
+                                        );
+                                        if rate > 0.0 {
+                                            let player = done_player.into_inner();
+                                            let _: () = msg_send![&*player, setRate: rate];
+                                        }
+                                    }
+                                });
                             }
                         });
                         let _: () = msg_send![

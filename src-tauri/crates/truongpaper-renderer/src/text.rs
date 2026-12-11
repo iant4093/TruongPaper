@@ -998,7 +998,7 @@ fn gvar_glyph_range(gvar: &[u8], info: &GvarInfo, gid: u32) -> Option<(usize, us
 /// `PackedPointsIter::new`): `(has_points, bytes_consumed)`. `has` is
 /// false only for a zero count ("no points"); malformed runs
 /// (overrun/undersized buffer) fail like the parser.
-fn gvar_packed_points(data: &[u8], at: usize) -> Option<(bool, usize)> {
+fn gvar_packed_points(data: &[u8], at: usize) -> Option<(bool, usize, usize)> {
     let b1 = *data.get(at)?;
     let (count, mut p) = if b1 & 0x80 != 0 {
         let b2 = *data.get(at.checked_add(1)?)?;
@@ -1010,8 +1010,12 @@ fn gvar_packed_points(data: &[u8], at: usize) -> Option<(bool, usize)> {
         (b1 as usize, at.checked_add(1)?)
     };
     if count == 0 {
-        return Some((false, p - at));
+        return Some((false, p - at, 0));
     }
+    // Points-data start (past the 1-2 byte count header): the parser
+    // bounds the packed data length from here (`s.offset() - start`),
+    // so a 65535-byte data block behind a 2-byte header is valid.
+    let data_start = p;
     let mut i = 0usize;
     while i < count {
         let control = *data.get(p)?;
@@ -1026,10 +1030,10 @@ fn gvar_packed_points(data: &[u8], at: usize) -> Option<(bool, usize)> {
         p = p.checked_add(adv)?;
         i = i.checked_add(run)?;
     }
-    if i > count || p - at > u16::MAX as usize {
+    if i > count || p - data_start > u16::MAX as usize {
         return None;
     }
-    Some((true, p - at))
+    Some((true, p - at, i))
 }
 
 /// Tuple scalar at the all-zero instance coordinates (ttf-parser
@@ -1100,10 +1104,12 @@ fn gvar_work_for_glyph(
     }
     let mut ser = data_offset as usize;
     let mut shared_has_points = false;
+    let mut shared_point_count = 0usize;
     if count_raw & 0x8000 != 0 {
         match gvar_packed_points(d, ser) {
-            Some((has, consumed)) => {
+            Some((has, consumed, points)) => {
                 shared_has_points = has;
+                shared_point_count = points;
                 ser += consumed;
             }
             None => return 0,
@@ -1120,6 +1126,9 @@ fn gvar_work_for_glyph(
     let mut pos = 4usize;
     let mut work = 0u64;
     for _ in 0..tuple_count {
+        // The parser walks every tuple header (`parse_variation_tuples`)
+        // whether or not its scalar ends up positive.
+        work = work.saturating_add(1);
         let (Some(slen), Some(tidx)) = (sfnt_be_u16(d, pos), sfnt_be_u16(d, pos + 2)) else {
             return work;
         };
@@ -1161,20 +1170,26 @@ fn gvar_work_for_glyph(
         };
         let scalar = gvar_scalar_zero(&peak, start_t.as_deref(), end_t.as_deref());
         if scalar > 0.0 {
-            let has_points = if private_points {
+            let (has_points, referenced) = if private_points {
                 match gvar_packed_points(d, ser) {
-                    Some((has, _)) => has,
+                    Some((has, _, count)) => (has, count as u64),
                     None => return work,
                 }
             } else {
-                shared_has_points
+                (shared_has_points, shared_point_count as u64)
             };
             let per = if has_points {
                 points.saturating_mul(points)
             } else {
                 points
             };
-            work = work.saturating_add(per);
+            // The parser's `point_numbers.clone().count()` scan walks
+            // every referenced point per active tuple evaluation
+            // (4095 peak-0 tuples × 32767 shared points ≈ 134M
+            // iterations the point-count charge alone missed), on top
+            // of the per-point `infer_deltas` contour rescans `per`
+            // approximates.
+            work = work.saturating_add(per).saturating_add(referenced);
             if work > MAX_GVAR_WORK {
                 return work;
             }
@@ -2299,10 +2314,16 @@ enum CffCharset {
 
 impl CffCharset {
     fn seac_gid(&self, code: f64) -> Option<u32> {
-        if code < 0.0 || code > 255.0 || code.fract() != 0.0 {
+        // Mirror the parser's `u8::try_num_from`: truncate toward zero
+        // through `i32` (exclusive range `(MIN-1, MAX+1)`), then require
+        // the `u8` range. A fractional code (65.9) therefore executes
+        // base/accent glyph 65 in the parser and must be counted here;
+        // negative/huge truncations are real `InvalidSeacCode`
+        // failures (the caller aborts `exceeded`, fail-closed).
+        if !(code >= i32::MIN as f64 && code < 2_147_483_648.0) {
             return None;
         }
-        let code = code as usize;
+        let code = u8::try_from(code.trunc() as i32).ok()? as usize;
         let sid = CFF_STANDARD_ENCODING[code] as usize;
         match self {
             CffCharset::IsoAdobe => (code <= 228).then_some(sid as u32),
@@ -2433,6 +2454,18 @@ struct CffExec<'a> {
     varstore: Option<(usize, usize, usize)>,
 }
 
+/// The parser's `u16::try_num_from(f32)` (vsindex/blend operands):
+/// truncate toward zero through `i32` (exclusive `(MIN-1, MAX+1)`
+/// range), then require the `u16` range. Fractional operands execute
+/// at their truncated value in the parser; negative/huge truncations
+/// are real failures.
+fn cff_trunc_to_u16(raw: f64) -> Option<u16> {
+    if !(raw >= i32::MIN as f64 && raw < 2_147_483_648.0) {
+        return None;
+    }
+    u16::try_from(raw.trunc() as i32).ok()
+}
+
 fn cff_exec_call(exec: &mut CffExec, is_local: bool, depth: u8, st: &mut CffExecState) {
     exec.visits = exec.visits.saturating_add(1);
     if exec.visits > MAX_CFF_EXPANDED_VISITS {
@@ -2457,13 +2490,36 @@ fn cff_exec_call(exec: &mut CffExec, is_local: bool, depth: u8, st: &mut CffExec
     } else {
         Some(exec.global)
     };
+    // Mirror `conv_subroutine_index`: truncate the operand toward
+    // zero through `i32`, add the bias in `i32`, then require the
+    // unsigned range. A fractional operand therefore executes its
+    // truncated subroutine in the parser (and must be counted here);
+    // only a truncated index outside the subroutine range is a real
+    // failure, which aborts `exceeded` (fail-closed) instead of
+    // merely `failed` (which would let the outline run unchecked).
+    let mut index_invalid = false;
     let range = index.and_then(|idx| {
-        let biased = raw + cff_subr_bias(idx.count);
-        if biased < 0.0 || biased.fract() != 0.0 {
-            return None;
+        let biased = (|| -> Option<i32> {
+            if !(raw >= i32::MIN as f64 && raw < 2_147_483_648.0) {
+                return None;
+            }
+            let bias = cff_subr_bias(idx.count);
+            (raw.trunc() as i32).checked_add(bias as i32)
+        })();
+        match biased {
+            Some(b) if b >= 0 => idx.item(exec.cff, b as usize),
+            _ => {
+                index_invalid = true;
+                None
+            }
         }
-        idx.item(exec.cff, biased as usize)
     });
+    // A truncated index inside the `i32` range but past the
+    // subroutine count is equally out of range (parser
+    // `InvalidSubroutineIndex`): fail closed.
+    if range.is_none() && index.is_some() {
+        index_invalid = true;
+    }
     match range {
         Some((s, e)) => {
             let sub = &exec.cff[s..e];
@@ -2472,7 +2528,11 @@ fn cff_exec_call(exec: &mut CffExec, is_local: bool, depth: u8, st: &mut CffExec
         // CID fonts' per-FD local subroutines are not resolved here
         // (documented residual): their calls stay leaf visits. A
         // missing local index in a SID font errors in the parser.
-        None if is_local && exec.local.is_none() && exec.cid => {}
+        None if is_local && exec.local.is_none() && exec.cid && !index_invalid => {}
+        None if index_invalid => {
+            exec.exceeded = true;
+            st.failed = true;
+        }
         None => st.failed = true,
     }
 }
@@ -2566,6 +2626,11 @@ fn cff_exec_charstring(exec: &mut CffExec, cs: &[u8], depth: u8, st: &mut CffExe
                     st.has_seac = true;
                     let gids = (exec.charset.seac_gid(base), exec.charset.seac_gid(accent));
                     let (Some(base_gid), Some(accent_gid)) = gids else {
+                        // Real seac failures (truncated code outside the
+                        // `u8` range, Expert charset, unmapped SID):
+                        // the parser errors here, so abort fail-closed
+                        // (`exceeded`) rather than merely `failed`.
+                        exec.exceeded = true;
                         st.failed = true;
                         return;
                     };
@@ -2585,6 +2650,9 @@ fn cff_exec_charstring(exec: &mut CffExec, cs: &[u8], depth: u8, st: &mut CffExe
                                 }
                             }
                             None => {
+                                // Missing seac charstring: parser
+                                // `InvalidSeacCode` — fail closed.
+                                exec.exceeded = true;
                                 st.failed = true;
                                 return;
                             }
@@ -2631,7 +2699,11 @@ fn cff_exec_charstring(exec: &mut CffExec, cs: &[u8], depth: u8, st: &mut CffExe
                 st.stack.clear();
                 i += 1 + ((st.stems as usize + 7) / 8);
                 if i > cs.len() {
-                    st.failed = true;
+                    // Mask overrun: the parser's unchecked stream
+                    // advance lands past the end and the charstring
+                    // loop simply ends — in a subroutine the caller
+                    // then continues (and its later calls still count).
+                    // End this charstring successfully, not failed.
                     return;
                 }
             }
@@ -2656,12 +2728,17 @@ fn cff_exec_charstring(exec: &mut CffExec, cs: &[u8], depth: u8, st: &mut CffExe
                     return;
                 }
                 let raw = st.stack.pop().unwrap_or(f64::NAN);
-                if raw < 0.0 || raw.fract() != 0.0 || raw > u16::MAX as f64 {
+                // Fractional operands truncate toward zero in the
+                // parser (`u16::try_num_from`); only a truncated value
+                // outside the `u16` range is a real failure, and it
+                // aborts fail-closed.
+                let Some(vsindex) = cff_trunc_to_u16(raw) else {
+                    exec.exceeded = true;
                     st.failed = true;
                     return;
-                }
+                };
                 exec.had_vsindex = true;
-                match cff2_varstore_scalars_len(exec.cff, exec.varstore, raw as usize) {
+                match cff2_varstore_scalars_len(exec.cff, exec.varstore, vsindex as usize) {
                     Some(k) => exec.blend_scalars = Some(k),
                     None => {
                         exec.exceeded = true;
@@ -2692,11 +2769,12 @@ fn cff_exec_charstring(exec: &mut CffExec, cs: &[u8], depth: u8, st: &mut CffExe
                     st.failed = true;
                     return;
                 };
-                if raw < 0.0 || raw.fract() != 0.0 || raw > u16::MAX as f64 {
+                let Some(blend_n) = cff_trunc_to_u16(raw) else {
+                    exec.exceeded = true;
                     st.failed = true;
                     return;
-                }
-                let n = raw as usize;
+                };
+                let n = blend_n as usize;
                 let Some(blend_len) = n.checked_mul(k + 1) else {
                     exec.exceeded = true;
                     return;
@@ -4350,6 +4428,70 @@ mod tests {
             Some(&[subr_seac]),
         );
         assert!(cff_expansion_exceeds_cap(&cff, 0));
+    }
+
+    #[test]
+    fn round23_cff_fractional_operands_truncate_like_parser() {
+        let enc_fixed = |v: f64| -> Vec<u8> {
+            let mut out = vec![255u8];
+            out.extend(((v * 65536.0) as i32).to_be_bytes());
+            out
+        };
+        // Subroutine index -106.5 truncates to -106 (+107 bias = 1):
+        // the parser executes bomb subr 1, so the estimator must too.
+        let mut glyph = enc_fixed(-106.5);
+        glyph.extend([10, 14]);
+        let cff = cff_build(&[glyph], &[], None, Some(&[vec![11], cff_bomb_ops(70_000)]));
+        assert!(cff_expansion_exceeds_cap(&cff, 0));
+        // Truncated index out of range (-500 + 107 < 0): fail-closed.
+        let mut glyph = enc_fixed(-500.0);
+        glyph.extend([10, 14]);
+        let cff = cff_build(&[glyph], &[], None, Some(&[vec![11]]));
+        assert!(cff_expansion_exceeds_cap(&cff, 0));
+        // Seac base code 33.9 truncates to 33 (gid 2 bomb): counted.
+        let mut root = vec![139, 139];
+        root.extend(enc_fixed(33.9));
+        root.extend([173, 14]); // accent code 34, endchar
+        let cff = cff_build(
+            &[root, vec![14], cff_bomb_ops(40_000), cff_bomb_ops(40_000)],
+            &[],
+            None,
+            None,
+        );
+        assert!(cff_expansion_exceeds_cap(&cff, 0));
+        assert!(!cff_expansion_exceeds_cap(&cff, 1));
+        // Hintmask overrun inside a subroutine ends it successfully:
+        // the caller's bomb after the call still counts.
+        let mut glyph = vec![32, 10];
+        glyph.extend(cff_bomb_ops(70_000));
+        let subr = vec![139, 139, 1, 19]; // 1 stem, hintmask with no mask byte
+        let cff = cff_build(&[glyph], &[], None, Some(&[subr]));
+        assert!(cff_expansion_exceeds_cap(&cff, 0));
+        // vsindex/blend operand conversion mirrors `u16::try_num_from`.
+        assert_eq!(cff_trunc_to_u16(1.9), Some(1));
+        assert_eq!(cff_trunc_to_u16(-0.5), Some(0));
+        assert_eq!(cff_trunc_to_u16(65_535.9), Some(65_535));
+        assert_eq!(cff_trunc_to_u16(-1.2), None);
+        assert_eq!(cff_trunc_to_u16(65_536.0), None);
+        // Seac codes: fractional truncates; negative/huge fail.
+        let iso = CffCharset::IsoAdobe;
+        assert_eq!(iso.seac_gid(65.9), iso.seac_gid(65.0));
+        assert_eq!(iso.seac_gid(-1.0), None);
+        assert_eq!(iso.seac_gid(300.2), None);
+    }
+
+    #[test]
+    fn round23_gvar_packed_points_data_len_excludes_header() {
+        // 2-byte count header (32640 points) + 65535 bytes of packed
+        // data (255 word runs of 128 points): the parser bounds the
+        // data length from after the header, so this is valid.
+        let mut data = vec![0xffu8, 0x80];
+        for _ in 0..255 {
+            data.push(0xff); // word run, 128 points
+            data.extend(vec![0u8; 256]);
+        }
+        assert_eq!(data.len(), 65_537);
+        assert_eq!(gvar_packed_points(&data, 0), Some((true, 65_537, 32_640)));
     }
 
     #[test]

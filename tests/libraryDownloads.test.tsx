@@ -4,6 +4,7 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { installBrowserPreviewMocksIfNeeded } from '../src/dev/mockTauri';
+import { invoke } from '@tauri-apps/api/core';
 import { App } from '../src/App';
 import { DownloadCard } from '../src/components/WallpaperCard';
 import { useAppStore } from '../src/store/useAppStore';
@@ -11,11 +12,16 @@ import { useFeedback } from '../src/store/feedback';
 
 const initial = useAppStore.getState();
 
-beforeAll(() => {
+beforeAll(async () => {
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(
     () => new Proxy({}, { get: (_t, prop) => (prop === 'createRadialGradient' ? () => ({ addColorStop() {} }) : () => {}) }) as never
   );
   installBrowserPreviewMocksIfNeeded();
+  // Sign the singleton preview backend in (credentials + immediate 2FA):
+  // steam-source downloads now correctly refuse signed-out (Rust parity).
+  const login = invoke('steam_login_credentials', { username: 'ian', password: 'secret' });
+  await invoke('steam_submit_2fa_code', { code: '12345' });
+  await login;
 });
 
 afterEach(() => {
@@ -776,6 +782,80 @@ describe('Library downloads', () => {
     await vi.waitFor(() => expect(document.activeElement).toBe(searchBox));
   });
 
+  it('away-reset AT INITIATION, mechanism-isolating (retry): flight 2 dispatched by click WITHOUT focusing card A — only beginDownloadFlight can clear A stale away', async () => {
+    // The focused-flight leg above cannot isolate the initiation reset
+    // (beginDownloadFlight's `delete`): focusing Retry A fires focusin,
+    // and BOTH focus handlers delete A's away record themselves (root
+    // onFocusCapture + document focusin), masking a deleted initiation
+    // reset. Here flight 2 is initiated by a click dispatched on card
+    // A's Retry WITHOUT focusing A (activeElement stays on card B's
+    // Retry, focused first — that focusin deletes only B away and sets
+    // the had-focus identity the initiation captures). A's stale away
+    // from flight 1 therefore survives every focus handler; only
+    // beginDownloadFlight at initiation can clear it. Deleting that
+    // reset strands flight 2's settle on <body>.
+    await openApp();
+    const searchBox = screen.getByRole('textbox', { name: 'Search library' });
+    const seedBoth = () => useAppStore.setState({
+      downloadsById: {
+        '123': { workshopId: '123', title: 'Aurora Peaks', progressPercent: 30, state: 'error', error: 'No space left' },
+        '456': { workshopId: '456', title: 'Broken Peaks', progressPercent: 30, state: 'error', error: 'No space left' },
+      },
+    });
+    const getCard = async (title: string) => (await screen.findByText(title)).closest('article')!;
+    // Flight 1 (card A): focused initiation, wheel-away, settle blocked.
+    let release1!: () => void;
+    const gate1 = new Promise<void>((resolve) => { release1 = resolve; });
+    useAppStore.setState({ downloadWorkshopItem: async () => { await gate1; } });
+    seedBoth();
+    const cardA1 = await getCard('Aurora Peaks');
+    const retryA1 = within(cardA1).getByRole('button', { name: /^Retry download:/ }) as HTMLButtonElement;
+    retryA1.focus();
+    expect(document.activeElement).toBe(retryA1);
+    await act(async () => { fireEvent.click(retryA1); });
+    await vi.waitFor(() => expect(within(cardA1).getByRole('button', { name: /^Retry download:/ }).textContent).toBe('Retrying…'));
+    searchBox.focus();
+    searchBox.blur();
+    expect(document.activeElement).toBe(document.body);
+    const outside = document.createElement('div');
+    outside.textContent = 'elsewhere';
+    document.body.appendChild(outside);
+    try {
+      await act(async () => { fireEvent.wheel(outside); });
+      await act(async () => { release1(); });
+      await vi.waitFor(() => expect(within(cardA1).getByRole('button', { name: /^Retry download:/ }).textContent).toBe('Retry'));
+      await act(async () => { await new Promise<void>((resolve) => { requestAnimationFrame(() => resolve()); }); });
+      // Flight 1 away cancelled its recovery: A away record is now stale-set.
+      expect(document.activeElement).toBe(document.body);
+    } finally {
+      outside.remove();
+    }
+    // Flight 2 (card A again): focus card B (had-focus identity for the
+    // initiation capture; deletes only B away), then DISPATCH the click
+    // on A's Retry without ever focusing A (no A focusin).
+    let release2!: () => void;
+    const gate2 = new Promise<void>((resolve) => { release2 = resolve; });
+    useAppStore.setState({ downloadWorkshopItem: async () => { await gate2; } });
+    seedBoth();
+    const cardA2 = await getCard('Aurora Peaks');
+    const cardB2 = await getCard('Broken Peaks');
+    const retryA2 = within(cardA2).getByRole('button', { name: /^Retry download:/ }) as HTMLButtonElement;
+    const retryB2 = within(cardB2).getByRole('button', { name: /^Retry download:/ }) as HTMLButtonElement;
+    retryB2.focus();
+    expect(document.activeElement).toBe(retryB2);
+    await act(async () => { fireEvent.click(retryA2); });
+    // Initiation ran with focus on B, never on A.
+    expect(document.activeElement).toBe(retryB2);
+    await vi.waitFor(() => expect(within(cardA2).getByRole('button', { name: /^Retry download:/ }).textContent).toBe('Retrying…'));
+    // Stranded-focus replay (blur only — no focusin anywhere): settle
+    // recovery may reclaim only if A's stale away was reset at initiation.
+    await act(async () => { retryB2.blur(); });
+    expect(document.activeElement).toBe(document.body);
+    await act(async () => { release2(); });
+    await vi.waitFor(() => expect(within(cardA2).getByRole('button', { name: /^Retry download:/ }).textContent).toBe('Retry'));
+    await vi.waitFor(() => expect(document.activeElement).toBe(searchBox));
+  });
+
   it('CANCEL twin: away-flag reset AT INITIATION — a stale away from a prior cancel flight does not block a later focused flight reclaiming focus', async () => {
     // Twin of the retry two-flight pin above for the CANCEL initiation path
     // (AllWallpapersView cancelDownload resets downloadAwayRef at line 342,
@@ -838,6 +918,77 @@ describe('Library downloads', () => {
     expect(document.activeElement).toBe(document.body);
     await act(async () => { release2(); });
     await settledCancel(card2);
+    await vi.waitFor(() => expect(document.activeElement).toBe(searchBox));
+  });
+
+  it('away-reset AT INITIATION, mechanism-isolating (cancel): flight 2 dispatched by click WITHOUT focusing card A — only beginDownloadFlight can clear A stale away', async () => {
+    // Cancel twin of the retry isolation leg above: flight 2's cancel
+    // is dispatched by click on card A's Cancel while focus sits on
+    // card B's Cancel (whose focusin deletes only B away and supplies
+    // the had-focus identity captured at initiation). No A focusin
+    // ever fires, so A's stale away from flight 1 can be cleared only
+    // by beginDownloadFlight's initiation reset.
+    await openApp();
+    const searchBox = screen.getByRole('textbox', { name: 'Search library' });
+    const seedBoth = () => useAppStore.setState({
+      downloadsById: {
+        '123': { workshopId: '123', title: 'Aurora Peaks', progressPercent: 5, state: 'downloading' },
+        '456': { workshopId: '456', title: 'Broken Peaks', progressPercent: 5, state: 'downloading' },
+      },
+    });
+    const getCard = async (title: string) => (await screen.findByText(title)).closest('article')!;
+    const settledCancel = async (card: HTMLElement) => {
+      await vi.waitFor(() => {
+        const btn = within(card).getByRole('button', { name: 'Cancel download: Aurora Peaks' }) as HTMLButtonElement;
+        expect(btn.textContent).toBe('Cancel download');
+        expect(btn.disabled).toBe(false);
+      });
+    };
+    // Flight 1 (card A): focused initiation, pointer-away, settle blocked.
+    let release1!: () => void;
+    const gate1 = new Promise<void>((resolve) => { release1 = resolve; });
+    useAppStore.setState({ cancelWorkshopDownload: async () => { await gate1; return false; } });
+    seedBoth();
+    const cardA1 = await getCard('Aurora Peaks');
+    const cancelA1 = within(cardA1).getByRole('button', { name: 'Cancel download: Aurora Peaks' }) as HTMLButtonElement;
+    cancelA1.focus();
+    expect(document.activeElement).toBe(cancelA1);
+    await act(async () => { fireEvent.click(cancelA1); });
+    await vi.waitFor(() => expect(within(cardA1).getByRole('button', { name: 'Cancel download: Aurora Peaks' }).textContent).toBe('Cancelling…'));
+    searchBox.focus();
+    searchBox.blur();
+    expect(document.activeElement).toBe(document.body);
+    const outside = document.createElement('div');
+    outside.textContent = 'elsewhere';
+    document.body.appendChild(outside);
+    try {
+      await act(async () => { fireEvent.pointerDown(outside); });
+      await act(async () => { release1(); });
+      await settledCancel(cardA1);
+      await act(async () => { await new Promise<void>((resolve) => { requestAnimationFrame(() => resolve()); }); });
+      expect(document.activeElement).toBe(document.body);
+    } finally {
+      outside.remove();
+    }
+    // Flight 2 (card A again): focus card B, dispatch A cancel click
+    // without focusing A.
+    let release2!: () => void;
+    const gate2 = new Promise<void>((resolve) => { release2 = resolve; });
+    useAppStore.setState({ cancelWorkshopDownload: async () => { await gate2; return false; } });
+    seedBoth();
+    const cardA2 = await getCard('Aurora Peaks');
+    const cardB2 = await getCard('Broken Peaks');
+    const cancelA2 = within(cardA2).getByRole('button', { name: 'Cancel download: Aurora Peaks' }) as HTMLButtonElement;
+    const cancelB2 = within(cardB2).getByRole('button', { name: 'Cancel download: Broken Peaks' }) as HTMLButtonElement;
+    cancelB2.focus();
+    expect(document.activeElement).toBe(cancelB2);
+    await act(async () => { fireEvent.click(cancelA2); });
+    expect(document.activeElement).toBe(cancelB2);
+    await vi.waitFor(() => expect(within(cardA2).getByRole('button', { name: 'Cancel download: Aurora Peaks' }).textContent).toBe('Cancelling…'));
+    await act(async () => { cancelB2.blur(); });
+    expect(document.activeElement).toBe(document.body);
+    await act(async () => { release2(); });
+    await settledCancel(cardA2);
     await vi.waitFor(() => expect(document.activeElement).toBe(searchBox));
   });
 

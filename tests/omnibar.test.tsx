@@ -301,31 +301,42 @@ describe('<WorkshopImport />', () => {
     }
   });
 
+  // Round-23 #98: try/finally cleanup — a failed assertion must not
+  // leak the stray input into later tests' document queries.
   it('pasteInto does not insert into a disabled input', async () => {
     const input = document.createElement('input');
     input.disabled = true;
     document.body.appendChild(input);
-    await pasteInto(input, 'hello');
-    expect(input.value).toBe('');
-    input.remove();
+    try {
+      await pasteInto(input, 'hello');
+      expect(input.value).toBe('');
+    } finally {
+      input.remove();
+    }
   });
 
   it('pasteInto does not insert into a readOnly input', async () => {
     const input = document.createElement('input');
     input.readOnly = true;
     document.body.appendChild(input);
-    await pasteInto(input, 'hello');
-    expect(input.value).toBe('');
-    input.remove();
+    try {
+      await pasteInto(input, 'hello');
+      expect(input.value).toBe('');
+    } finally {
+      input.remove();
+    }
   });
 
   it('pasteInto does not insert when a paste handler prevents the default', async () => {
     const input = document.createElement('input');
     document.body.appendChild(input);
-    input.addEventListener('paste', (event) => event.preventDefault());
-    await pasteInto(input, 'hello');
-    expect(input.value).toBe('');
-    input.remove();
+    try {
+      input.addEventListener('paste', (event) => event.preventDefault());
+      await pasteInto(input, 'hello');
+      expect(input.value).toBe('');
+    } finally {
+      input.remove();
+    }
   });
 
   it('pasteInto caret-append: pasting into a NON-EMPTY field inserts at the caret (append at end, mid-string splice, selection replace)', async () => {

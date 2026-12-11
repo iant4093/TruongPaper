@@ -2081,9 +2081,41 @@ fn embedded_progressive_coeff_bytes(w: u32, h: u32, sampling: &[(u32, u32)]) -> 
 /// arm (RST markers carry a length there — they are not standalone). Only
 /// SOF0/SOF1/SOF2 record a frame (zune rejects other SOF markers), so a
 /// fake SOF3.. segment cannot shadow the real SOF2 dims/coeffs. The
-/// segment walk is bounded (256 segments, junk/fill scan budget 1 MiB);
-/// not reaching SOS/EOI fails closed at the cap (uncounted APP segments
-/// might still be copied).
+/// segment walk is bounded (256 segments per scan run, junk/fill scan
+/// budget 1 MiB, entropy budget the cap) and continues between scans
+/// (inter-scan APP copies are retained like header ones); not reaching
+/// EOI fails closed at the cap (uncounted APP segments might still be
+/// copied).
+/// Entropy-coded scan-data skip after an SOS payload (mirrors
+/// photo-api's `jpeg_entropy_next_marker`): FF00-stuffed bytes and RSTn
+/// markers are scan data, FF fill is skipped, any other FF-prefixed
+/// byte is the next marker. `None` on EOF or budget exhaustion.
+fn embedded_jpeg_entropy_next_marker(raw: &[u8], pos: &mut usize, budget: &mut u64) -> Option<u8> {
+    let mut in_ff = false;
+    loop {
+        if *budget == 0 {
+            return None;
+        }
+        *budget -= 1;
+        let b = *raw.get(*pos)?;
+        *pos += 1;
+        if !in_ff {
+            if b == 0xFF {
+                in_ff = true;
+            }
+            continue;
+        }
+        if b == 0xFF {
+            continue;
+        }
+        in_ff = false;
+        match b {
+            0x00 | 0xD0..=0xD7 => continue,
+            marker => return Some(marker),
+        }
+    }
+}
+
 fn embedded_jpeg_retained_bound(raw: &[u8]) -> u64 {
     const CAP: u64 = 512 * 1024 * 1024;
     const XMP_PREFIX: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
@@ -2140,9 +2172,23 @@ fn embedded_jpeg_retained_bound(raw: &[u8]) -> u64 {
             }
         }
     }
-    for _ in 0..256 {
-        let Some(marker) = next_marker(raw, &mut pos, &mut scan_budget) else {
-            break;
+    // Inter-scan walk (mirrors photo-api): zune keeps parsing markers
+    // between scans and push-accumulates APP copies into never-cleared
+    // info Vecs, so APP segments after the first SOS count too. The
+    // 256-segment budget applies per scan run and resets after each
+    // SOS payload; entropy data is skipped under its own byte budget.
+    let mut entropy_budget: u64 = CAP;
+    let mut pending_marker: Option<u8> = None;
+    let mut saw_sos = false;
+    let mut segments_in_run = 0usize;
+    while segments_in_run < 256 {
+        segments_in_run += 1;
+        let marker = match pending_marker.take() {
+            Some(m) => m,
+            None => match next_marker(raw, &mut pos, &mut scan_budget) {
+                Some(m) => m,
+                None => break,
+            },
         };
         match marker {
             0xD9 => {
@@ -2150,11 +2196,12 @@ fn embedded_jpeg_retained_bound(raw: &[u8]) -> u64 {
                 break;
             }
             0xDA => {
-                finished = true;
                 // SOS Ns (first payload byte): a baseline/extended frame
                 // whose first scan has fewer components than the frame
                 // retains full-frame coefficient blocks, like SOF2.
-                if sof_marker.is_some_and(|m| m != 0xC2) {
+                // (First scan only; later scans fall through to the
+                // generic length-skip below.)
+                if !saw_sos && sof_marker.is_some_and(|m| m != 0xC2) {
                     if let Some(len_bytes) = raw.get(pos..pos + 2) {
                         let seg_len = u16::from_be_bytes([len_bytes[0], len_bytes[1]]);
                         if seg_len >= 3 {
@@ -2170,7 +2217,7 @@ fn embedded_jpeg_retained_bound(raw: &[u8]) -> u64 {
                         }
                     }
                 }
-                break;
+                saw_sos = true;
             }
             _ => {}
         }
@@ -2261,6 +2308,18 @@ fn embedded_jpeg_retained_bound(raw: &[u8]) -> u64 {
             return CAP;
         }
         pos = payload_end;
+        if marker == 0xDA {
+            // Walk entropy data to the next marker and keep counting
+            // segments; EOF/budget exhaustion before EOI fails closed.
+            match embedded_jpeg_entropy_next_marker(raw, &mut pos, &mut entropy_budget) {
+                Some(next) => {
+                    pending_marker = Some(next);
+                    segments_in_run = 0;
+                    continue;
+                }
+                None => return CAP,
+            }
+        }
     }
     if !finished {
         return CAP;
@@ -3590,13 +3649,14 @@ mod tests {
             out.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
             out.extend_from_slice(payload);
         }
-        // JPEG: whole-input copy (SOS-terminated 4096-byte input).
+        // JPEG: whole-input copy only (an unknown APP0 segment, one
+        // SOS, entropy, EOI).
         let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0];
         jpeg.extend_from_slice(&4090u16.to_be_bytes());
         jpeg.resize(jpeg.len() + 4088, 0);
-        jpeg.extend_from_slice(&[0xFF, 0xDA]);
-        assert_eq!(jpeg.len(), 4096);
-        assert_eq!(embedded_retained_bound(&jpeg), 4096);
+        seg(&mut jpeg, 0xDA, &[1u8, 0, 0, 0, 0, 0]);
+        jpeg.extend_from_slice(&[0x11, 0xFF, 0x00, 0xFF, 0xD9]);
+        assert_eq!(embedded_retained_bound(&jpeg), jpeg.len() as u64);
         // Progressive JPEG: input copy + APP13 IPTC copy + SOF2
         // coefficient blocks (800x800 4:2:0 -> 15000 blocks * 128 B).
         let mut prog = vec![0xFF, 0xD8];
@@ -3610,10 +3670,33 @@ mod tests {
                 8u8, 0x03, 0x20, 0x03, 0x20, 3, 1, 0x22, 0, 2, 0x11, 0, 3, 0x11, 0,
             ],
         );
-        prog.extend_from_slice(&[0xFF, 0xDA]);
+        seg(&mut prog, 0xDA, &[1u8, 0, 0, 0, 0, 0]);
+        prog.extend_from_slice(&[0x11, 0xFF, 0x00, 0xFF, 0xD9]);
         assert_eq!(
             embedded_retained_bound(&prog),
             prog.len() as u64 + 500 + 15_000 * 128
+        );
+        // Inter-scan APP2 ICC after the first SOS (entropy incl. an
+        // RSTn between): retained like a header copy.
+        let mut prog2 = vec![0xFF, 0xD8];
+        seg(
+            &mut prog2,
+            0xC2,
+            &[
+                8u8, 0x03, 0x20, 0x03, 0x20, 3, 1, 0x22, 0, 2, 0x11, 0, 3, 0x11, 0,
+            ],
+        );
+        seg(&mut prog2, 0xDA, &[1u8, 0, 0, 0, 0, 0]);
+        prog2.extend_from_slice(&[0x11, 0xFF, 0x00, 0xFF, 0xD3]);
+        let mut icc = b"ICC_PROFILE\0".to_vec();
+        icc.extend_from_slice(&[1, 1]);
+        icc.extend_from_slice(&vec![b'y'; 640]);
+        seg(&mut prog2, 0xE2, &icc);
+        seg(&mut prog2, 0xDA, &[1u8, 0, 0, 0, 0, 0]);
+        prog2.extend_from_slice(&[0x22, 0xFF, 0xD9]);
+        assert_eq!(
+            embedded_retained_bound(&prog2),
+            prog2.len() as u64 + 640 + 15_000 * 128
         );
         // GIF: direct non-interlaced frame charges whole-frame indexed
         // staging (1 B/px) plus XMP (11+21) and ICC (30) extension bytes.
@@ -3685,7 +3768,8 @@ mod tests {
                 8u8, 0x03, 0x20, 0x03, 0x20, 3, 1, 0x22, 0, 2, 0x11, 0, 3, 0x11, 0,
             ],
         );
-        junky.extend_from_slice(&[0xFF, 0xDA]);
+        seg(&mut junky, 0xDA, &[1u8, 0, 0, 0, 0, 0]);
+        junky.extend_from_slice(&[0x11, 0xFF, 0xD9]);
         assert_eq!(
             embedded_retained_bound(&junky),
             junky.len() as u64 + 2000 + 15_000 * 128
@@ -3695,7 +3779,8 @@ mod tests {
         let mut rst = vec![0xFF, 0xD8];
         seg(&mut rst, 0xD5, &[0xFF, 0xDA, 0x00, 0x06, 1, 2]);
         seg(&mut rst, 0xE2, &app2);
-        rst.extend_from_slice(&[0xFF, 0xDA]);
+        seg(&mut rst, 0xDA, &[1u8, 0, 0, 0, 0, 0]);
+        rst.extend_from_slice(&[0x11, 0xFF, 0xD9]);
         assert_eq!(embedded_retained_bound(&rst), rst.len() as u64 + 2000);
         // Fake SOF3 before the real SOF2 does not shadow dims/coeffs.
         let mut fake = vec![0xFF, 0xD8];
@@ -3711,7 +3796,8 @@ mod tests {
                 8u8, 0x03, 0x20, 0x03, 0x20, 3, 1, 0x22, 0, 2, 0x11, 0, 3, 0x11, 0,
             ],
         );
-        fake.extend_from_slice(&[0xFF, 0xDA]);
+        seg(&mut fake, 0xDA, &[1u8, 0, 0, 0, 0, 0]);
+        fake.extend_from_slice(&[0x11, 0xFF, 0xD9]);
         assert_eq!(
             embedded_retained_bound(&fake),
             fake.len() as u64 + 15_000 * 128
@@ -3727,6 +3813,7 @@ mod tests {
             ],
         );
         seg(&mut base, 0xDA, &[3u8, 0, 0, 0, 0, 0, 0]);
+        base.extend_from_slice(&[0x11, 0xFF, 0x00, 0xFF, 0xD9]);
         assert_eq!(embedded_retained_bound(&base), base.len() as u64);
         let mut partial = base.clone();
         let sos_pos = partial.windows(2).position(|w| w == [0xFF, 0xDA]).unwrap();

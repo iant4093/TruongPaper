@@ -27,11 +27,14 @@ const tileEls = () => Array.from(document.querySelectorAll<HTMLElement>('[data-g
 
 const initial = useAppStore.getState();
 
-beforeAll(() => {
+beforeAll(async () => {
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(
     () => new Proxy({}, { get: (_t, prop) => (prop === 'createRadialGradient' ? () => ({ addColorStop() {} }) : () => {}) }) as never
   );
   installBrowserPreviewMocksIfNeeded();
+  const login = invoke('steam_login_credentials', { username: 'ian', password: 'secret' });
+  await invoke('steam_submit_2fa_code', { code: '12345' });
+  await login;
 });
 
 afterEach(() => {
@@ -1131,6 +1134,13 @@ describe('Workshop page', () => {
   });
 
   it('retries or dismisses a failed download', async () => {
+    // The mock backend may have been signed out by an earlier test in this
+    // file; steam-source downloads now correctly refuse signed-out.
+    if (!(await invoke('steam_account'))) {
+      const login = invoke('steam_login_credentials', { username: 'ian', password: 'secret' });
+      await invoke('steam_submit_2fa_code', { code: '12345' });
+      await login;
+    }
     await openApp();
     await goto('Workshop', /^Workshop$/);
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Installed' })); });

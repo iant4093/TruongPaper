@@ -683,6 +683,11 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
   const monitorId = selectedMonitorId ?? monitors[0]?.monitorId;
 
   const downloadedBytes = preview && progress ? (preview.fileSizeBytes * progress.progressPercent) / 100 : 0;
+  // BBCode-stripped description: a BBCode-only description strips to
+  // empty — rendered focusable with an empty title it was a meaningless
+  // tab stop, so the empty case renders neither tabIndex nor title.
+  const strippedDescription = preview?.description?.replace(/\[[^\]]+\]/g, '') ?? '';
+  const descriptionEmpty = strippedDescription.trim() === '';
 
   return (
     <AnimatePresence onExitComplete={onExitComplete}>
@@ -730,9 +735,9 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
               {preview.timeUpdated ? ` • Updated ${new Date(preview.timeUpdated * 1000).toLocaleDateString()}` : ''}
             </div>
             {preview.description && (
-              <p tabIndex={0} title={preview.description.replace(/\[[^\]]+\]/g, '')}
+              <p tabIndex={descriptionEmpty ? undefined : 0} title={descriptionEmpty ? undefined : strippedDescription}
                 style={{ fontSize: 12, color: 'var(--text-muted)', maxHeight: 64, overflowY: 'auto', overflowX: 'hidden', margin: '8px 0 0' }}>
-                {preview.description.replace(/\[[^\]]+\]/g, '')}
+                {strippedDescription}
               </p>
             )}
 

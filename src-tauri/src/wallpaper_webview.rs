@@ -1489,6 +1489,14 @@ pub async fn show(
                 // `awaiting_home` in the Finished handler below.
                 page_started.fetch_add(1, Ordering::AcqRel);
                 page_loaded.store(false, Ordering::Release);
+                // Invalidate every suspend request queued against the dying
+                // page, exactly like the load-finish reset below: without the
+                // sequence bump a queued suspend closure passes its
+                // execution-time `is_latest_suspend` recheck, hides and
+                // TrySuspends this still-loading page, and the finish then
+                // clears `os_suspended` over a controller that is actually
+                // suspended (black until the reassert safety net replans).
+                clear_suspend_backoff(&load_label);
                 if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == load_label) {
                     w.load_generation = w.load_generation.wrapping_add(1);
                     w.loaded = false;

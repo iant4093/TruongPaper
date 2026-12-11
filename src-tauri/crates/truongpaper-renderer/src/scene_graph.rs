@@ -34,10 +34,10 @@ use truongpaper_we_formats::{
 use crate::diagnostics::DiagnosticsLog;
 use crate::json::Value;
 use crate::particles::{ParticleFile, ParticleOverrides, ParticleSystemInstance};
-use crate::scene_assets::{material_texture_path, MaterialFile, ModelJsonFile};
+use crate::scene_assets::{material_texture_path, EffectFile, MaterialFile, ModelJsonFile};
 use crate::scene_camera::{
     active_camera_with_attachments_and_current, collect_camera_objects, resolve_bound_number,
-    resolve_bound_string, CameraObjectRef,
+    resolve_bound_string, resolve_bound_with, CameraObjectRef,
 };
 use crate::scene_math::{
     alignment_offset, build_pass_matrices, layer_model_matrix, layer_pivot_matrix, mat4_mul_sane,
@@ -1050,10 +1050,11 @@ pub struct SceneGraph {
     animated_objects: HashSet<usize>,
     /// Raw bound forms of `parallaxDepth` / `colorBlendMode` per object
     /// index (the schema strips bindings to their `value` defaults):
-    /// resolved live against user properties in
-    /// `resolve_layer_values`, like every other bound layer field.
-    raw_object_bounds:
-        HashMap<usize, (Option<UserBoundValue<String>>, Option<UserBoundValue<i32>>)>,
+    /// stored *unresolved* and rebuilt through `raw_bound` at every
+    /// resolve (load and every `apply_user_properties`), so a nested
+    /// inner binding's later live value applies instead of the
+    /// load-time resolution baked in here.
+    raw_object_bounds: HashMap<usize, (Option<Value>, Option<Value>)>,
     /// Whether any scene object carries a script (precomputed once at
     /// load): `layer_tint_may_change` reads this instead of rescanning
     /// every object (including every effect/pass) on each call.
@@ -1125,6 +1126,12 @@ fn value_to_bool(v: &Value) -> Option<bool> {
     match v {
         Value::Bool(b) => Some(*b),
         Value::Number(n) | Value::BigNumber(n, _) => Some(*n != 0.0),
+        // Mirror `coerce_bool` for bound/live values (`"true"`/`"1"`).
+        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" => Some(true),
+            "false" | "0" => Some(false),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -1146,7 +1153,12 @@ fn value_to_string(v: &Value) -> Option<String> {
 
 fn value_to_i32(v: &Value) -> Option<i32> {
     match v {
-        Value::Number(n) | Value::BigNumber(n, _) => n.is_finite().then_some(*n as i32),
+        // Fractional numbers are rejected (the schema default applies),
+        // not truncated: `1.9` must not silently become blend mode 1.
+        Value::Number(n) | Value::BigNumber(n, _) => {
+            (n.is_finite() && n.fract() == 0.0 && *n >= i32::MIN as f64 && *n <= i32::MAX as f64)
+                .then_some(*n as i32)
+        }
         Value::String(s) => s.trim().parse::<i32>().ok(),
         _ => None,
     }
@@ -1179,6 +1191,22 @@ fn resolve_color_blend_mode(
     match bound {
         Some(bound) => resolve_bound_value(bound, props),
         None => obj.color_blend_mode.unwrap_or(0),
+    }
+}
+
+/// Rebuilds one object's raw parallax/blend bounds against the
+/// *current* user properties (see `raw_object_bounds`).
+fn build_object_bounds(
+    raw: &HashMap<usize, (Option<Value>, Option<Value>)>,
+    i: usize,
+    props: &UserPropertyMap,
+) -> (Option<UserBoundValue<String>>, Option<UserBoundValue<i32>>) {
+    match raw.get(&i) {
+        Some((p, c)) => (
+            raw_bound::<String>(p.as_ref(), value_to_string, props),
+            raw_bound::<i32>(c.as_ref(), value_to_i32, props),
+        ),
+        None => (None, None),
     }
 }
 
@@ -1241,28 +1269,28 @@ where
         // resolve time, instead of collapsing to the plain default and
         // losing the inner user property entirely. A wrong-typed live
         // inner value falls back to the inner default.
-        let value = match inner_bound {
-            Some(UserBoundValue::Plain(x)) => x,
-            Some(UserBoundValue::Bound {
-                user: inner_user,
-                value: inner_default,
-                ..
-            }) => {
-                let inner_key = match &inner_user {
-                    Some(UserConditionSpec::PropertyName(k)) => Some(k.as_str()),
-                    Some(UserConditionSpec::Conditional {
-                        name,
-                        condition: None,
-                    }) => Some(name.as_str()),
-                    _ => None,
-                };
-                inner_key
-                    .and_then(|k| props.get(k))
-                    .and_then(|raw| Value::parse(&raw.to_string()).ok().and_then(|v| conv(&v)))
-                    .unwrap_or(inner_default)
-            }
+        // Inner live resolution goes through the same typed resolver
+        // as every other nested binding (`resolve_bound_with` over
+        // `resolve_json_binding`): full project-object values unwrap
+        // (`user_prop_value`), conditional inner bindings evaluate
+        // their condition, and bool targets coerce `"true"`/numbers —
+        // the old raw `props.get` + plain converter ignored all three
+        // and collapsed to the inner default. Any non-convertible
+        // resolution carries the inner authored default.
+        let inner_default = match &inner_bound {
+            Some(b) => b.default_value().clone(),
             None => return None,
         };
+        let inner_serde: Option<serde_json::Value> =
+            serde_json::from_str(&inner.to_json_string()).ok();
+        let value = inner_serde
+            .and_then(|raw| {
+                resolve_bound_with(&raw, props, |sv| {
+                    let local = Value::parse(&sv.to_string()).ok()?;
+                    conv(&local)
+                })
+            })
+            .unwrap_or(inner_default);
         Some(UserBoundValue::Bound {
             user,
             script: None,
@@ -1628,12 +1656,10 @@ impl SceneGraph {
             })
             .unwrap_or_default();
         // Raw bound `parallaxDepth`/`colorBlendMode` forms per object
-        // (schema values strip the binding to its default): kept so both
-        // fields resolve live against user properties.
-        let raw_object_bounds: HashMap<
-            usize,
-            (Option<UserBoundValue<String>>, Option<UserBoundValue<i32>>),
-        > = raw
+        // (schema values strip the binding to its default): stored
+        // unresolved so both fields re-resolve live (including nested
+        // inner bindings) against current user properties.
+        let raw_object_bounds: HashMap<usize, (Option<Value>, Option<Value>)> = raw
             .as_ref()
             .and_then(|r| r.get("objects"))
             .and_then(Value::as_array)
@@ -1642,13 +1668,8 @@ impl SceneGraph {
                     .iter()
                     .enumerate()
                     .filter_map(|(i, o)| {
-                        let parallax = raw_bound::<String>(
-                            o.get("parallaxDepth"),
-                            value_to_string,
-                            &user_props,
-                        );
-                        let blend =
-                            raw_bound::<i32>(o.get("colorBlendMode"), value_to_i32, &user_props);
+                        let parallax = o.get("parallaxDepth").cloned();
+                        let blend = o.get("colorBlendMode").cloned();
                         (parallax.is_some() || blend.is_some()).then_some((i, (parallax, blend)))
                     })
                     .collect()
@@ -1698,7 +1719,7 @@ impl SceneGraph {
         if gif_scene && !perspective && graph.scene.general.orthogonalprojection.auto {
             graph.fit_gif_scene();
         }
-        graph.render_bound_keys = collect_render_bound_keys(&graph.scene);
+        graph.render_bound_keys = collect_render_bound_keys(&graph.scene, vfs);
         graph.resolve_particle_overrides();
         if let Some(raw) = &raw {
             graph.collect_animations(raw);
@@ -1756,28 +1777,34 @@ impl SceneGraph {
             // Per-node puppet attachment offsets (`T(attachment) * pivot`
             // in the graph's world matrices), parent alignment included —
             // the same effective translations `recompute_world` applies.
-            let cam_attachments: Vec<Vec3> = self
-                .nodes
-                .iter()
-                .map(|node| {
-                    if !node.has_attachment {
-                        return Vec3::ZERO;
-                    }
-                    let parent_align = node
-                        .parent
-                        .and_then(|p| self.nodes.get(p))
-                        .map(|pn| alignment_offset(&pn.transform.alignment, pn.transform.size))
-                        .unwrap_or(Vec2::ZERO);
-                    node.attachment + parent_align.extend(0.0)
-                })
-                .collect();
-            let asset = active_camera_with_attachments_and_current(
-                &self.camera_objects,
-                &self.scene.objects,
-                props,
-                &cam_attachments,
-                &self.camera_node_states(),
-            );
+            // No camera objects: skip the per-node attachment/state
+            // vectors entirely (they were built on every refresh).
+            let asset = if self.camera_objects.is_empty() {
+                None
+            } else {
+                let cam_attachments: Vec<Vec3> = self
+                    .nodes
+                    .iter()
+                    .map(|node| {
+                        if !node.has_attachment {
+                            return Vec3::ZERO;
+                        }
+                        let parent_align = node
+                            .parent
+                            .and_then(|p| self.nodes.get(p))
+                            .map(|pn| alignment_offset(&pn.transform.alignment, pn.transform.size))
+                            .unwrap_or(Vec2::ZERO);
+                        node.attachment + parent_align.extend(0.0)
+                    })
+                    .collect();
+                active_camera_with_attachments_and_current(
+                    &self.camera_objects,
+                    &self.scene.objects,
+                    props,
+                    &cam_attachments,
+                    &self.camera_node_states(),
+                )
+            };
             let nearz = raw_number(raw, "nearz", props)
                 .filter(|v| *v > 0.0)
                 .unwrap_or(DEFAULT_PERSPECTIVE_NEARZ);
@@ -2048,12 +2075,14 @@ impl SceneGraph {
                     world_matrix: Mat4::IDENTITY,
                     parent_object: parents[i],
                     parallax_depth: {
-                        let bound = self.raw_object_bounds.get(&i).and_then(|(p, _)| p.as_ref());
-                        resolve_parallax_depth(obj, bound, &self.user_props)
+                        let (pb, _) =
+                            build_object_bounds(&self.raw_object_bounds, i, &self.user_props);
+                        resolve_parallax_depth(obj, pb.as_ref(), &self.user_props)
                     },
                     color_blend_mode: {
-                        let bound = self.raw_object_bounds.get(&i).and_then(|(_, c)| c.as_ref());
-                        resolve_color_blend_mode(obj, bound, &self.user_props)
+                        let (_, cb) =
+                            build_object_bounds(&self.raw_object_bounds, i, &self.user_props);
+                        resolve_color_blend_mode(obj, cb.as_ref(), &self.user_props)
                     },
                     effects: obj.effects.clone(),
                     fallback_size,
@@ -2376,13 +2405,10 @@ impl SceneGraph {
         let object_index = self.layers[li].object_index;
         let (parallax_depth, color_blend_mode) = {
             let obj = &self.scene.objects[object_index];
-            let (pb, cb) = match self.raw_object_bounds.get(&object_index) {
-                Some((p, c)) => (p.as_ref(), c.as_ref()),
-                None => (None, None),
-            };
+            let (pb, cb) = build_object_bounds(&self.raw_object_bounds, object_index, props);
             (
-                resolve_parallax_depth(obj, pb, props),
-                resolve_color_blend_mode(obj, cb, props),
+                resolve_parallax_depth(obj, pb.as_ref(), props),
+                resolve_color_blend_mode(obj, cb.as_ref(), props),
             )
         };
         let layer = &mut self.layers[li];
@@ -3512,19 +3538,53 @@ pub fn effect_constant_property(effect: usize, pass: usize, constant: &str) -> S
 }
 
 /// User property names used by bindings the renderer bakes into its GPU plans.
-fn collect_render_bound_keys(scene: &SceneFile) -> HashSet<String> {
+fn collect_render_bound_keys(scene: &SceneFile, vfs: &WeVirtualFileSystem) -> HashSet<String> {
     let mut keys = HashSet::new();
     let mut add = |name: Option<&str>| {
         if let Some(n) = name {
             keys.insert(n.to_string());
         }
     };
+    // Effect files already read for condition names (many layers can
+    // share one effect).
+    let mut seen_effect_files: HashSet<String> = HashSet::new();
     for obj in &scene.objects {
         for effect in &obj.effects {
             add(effect.visible.user_property_name());
             for pass in &effect.passes {
                 for bound in pass.constantshadervalues.values() {
                     add(bound.user_property_name());
+                }
+            }
+            // Condition names from the effect.json itself (pass/FBO/
+            // bind conditions): a property used only there gates a
+            // pass/FBO the plan bakes in, so changing it must bump
+            // `render_epoch` (replan) instead of staying stale until
+            // reload. Condition names resolve against combos first,
+            // then user properties — collecting the name either way
+            // is the safe over-approximation.
+            let file = effect.file.trim();
+            if !file.is_empty() && seen_effect_files.insert(file.to_string()) {
+                if let Some(parsed) = vfs
+                    .read_string(file)
+                    .ok()
+                    .and_then(|s| EffectFile::from_json_str(&s).ok())
+                {
+                    for fbo in &parsed.fbos {
+                        for c in &fbo.conditions {
+                            add(Some(c.name.as_str()));
+                        }
+                    }
+                    for pass in &parsed.passes {
+                        for c in &pass.conditions {
+                            add(Some(c.name.as_str()));
+                        }
+                        for bind in &pass.bind {
+                            for c in &bind.conditions {
+                                add(Some(c.name.as_str()));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -3620,6 +3680,39 @@ mod round2_tests {
         let v = Value::parse("7.0").unwrap();
         let bound = raw_bound(Some(&v), value_to_f32, &UserPropertyMap::new());
         assert_eq!(opt_f32(&bound, &UserPropertyMap::new(), 1.0), 7.0);
+    }
+
+    #[test]
+    fn round23_raw_bound_nested_live_and_fractional_i32() {
+        // (44/48) Inner live value is a full project object: unwrapped
+        // through `user_prop_value` semantics, not read raw.
+        let v = Value::parse(r#"{"user":"outer","value":{"user":"inner","value":2.5}}"#).unwrap();
+        let mut props = UserPropertyMap::new();
+        props.insert(
+            "inner".into(),
+            serde_json::json!({"value": 8.0, "type": "slider"}),
+        );
+        let bound = raw_bound(Some(&v), value_to_f32, &props);
+        assert_eq!(opt_f32(&bound, &props, 1.0), 8.0);
+        // Nested bool with a live `"true"` string coerces (typed resolver).
+        let v = Value::parse(r#"{"user":"sprop","value":{"user":"inner","value":false}}"#).unwrap();
+        let mut props = UserPropertyMap::new();
+        props.insert("inner".into(), serde_json::json!("true"));
+        let bound = raw_bound(Some(&v), value_to_bool, &props);
+        assert!(opt_bool(&bound, &props, false));
+        // Conditional inner binding evaluates its condition.
+        let v = Value::parse(
+            r#"{"user":"sprop","value":{"user":{"name":"mode","condition":"2"},"value":false}}"#,
+        )
+        .unwrap();
+        let mut props = UserPropertyMap::new();
+        props.insert("mode".into(), serde_json::json!(2));
+        let bound = raw_bound(Some(&v), value_to_bool, &props);
+        assert!(opt_bool(&bound, &props, false));
+        // (46) Fractional i32 rejects instead of truncating.
+        assert_eq!(value_to_i32(&Value::parse("1.9").unwrap()), None);
+        assert_eq!(value_to_i32(&Value::parse("2").unwrap()), Some(2));
+        assert_eq!(value_to_i32(&Value::parse("2.0").unwrap()), Some(2));
     }
 
     #[test]

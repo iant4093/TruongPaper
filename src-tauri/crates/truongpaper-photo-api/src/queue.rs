@@ -893,6 +893,35 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
             // photo absent from the caller's displayed snapshot), which
             // also requeues nothing. Report the exhausted small pool.
             if requeued == 0 {
+                // The requeue count is ON-DISK unused photos only: the
+                // history clear also makes evicted/no-row DECK entries
+                // newly eligible, and those cost a fresh download the
+                // scan below can still make. Peek the next candidate
+                // window — if anything is now eligible, keep scanning
+                // (deferred outcomes still outrank the final verdict
+                // when the scan exhausts) instead of conflating
+                // zero-on-disk-requeue with exhaustion.
+                let peek_excluded: Vec<String> = currently_displayed_ids
+                    .iter()
+                    .cloned()
+                    .chain(skipped_ids.iter().cloned())
+                    .collect();
+                let has_candidates = {
+                    let conn = db.lock();
+                    !next_deck_candidates(
+                        &conn,
+                        app_data_dir,
+                        filter,
+                        &peek_excluded,
+                        QUEUE_TARGET_UNUSED,
+                    )?
+                    .is_empty()
+                };
+                if has_candidates {
+                    skipped_ids.extend(held_rejections(app_data_dir));
+                    did_reset = true;
+                    continue;
+                }
                 // A deferred throttled/offline/over-budget outcome outranks
                 // the small-pool verdict (same priority as the checks above
                 // the reset path): reporting SmallPool here would put the
@@ -1771,6 +1800,11 @@ async fn refill_queue_limited<T: PhotoTransport>(
     sweep_kept_files(&photos_dir, db, filter, currently_displayed_ids).await;
 
     let mut attempts = 0_usize;
+    // One fetch-retry after a zero-requeue history reset (see Case B
+    // below): the reset clears history even when no on-disk file is
+    // requeued (evicted/no-row photos), making API photos newly
+    // eligible — that outcome is not pool exhaustion.
+    let mut did_zero_reset_retry = false;
     let mut consecutive_queue_dups = 0_usize;
     let mut queue_dups_total = 0_usize;
     let mut history_dups = 0_usize;
@@ -1799,11 +1833,25 @@ async fn refill_queue_limited<T: PhotoTransport>(
             if history_dups > 0 && unused == 0 {
                 if filter.auto_reset_history_on_exhaustion {
                     let after = reset_history(db, filter, currently_displayed_ids)?;
-                    // A reset that requeued nothing is an exhausted pool,
-                    // not a reset outcome (see the deck path): keep the
-                    // caller's quiet period instead of re-sweeping every
-                    // rotation.
+                    // `after` counts ON-DISK unused photos only. A reset
+                    // that requeued nothing may still have cleared the
+                    // history of evicted/no-row photos, making them
+                    // newly eligible API photos: fetch again (once, with
+                    // a fresh attempt budget) instead of conflating
+                    // zero-on-disk-requeue with an exhausted pool. Only
+                    // a second zero-requeue reset in the same refill is
+                    // the exhausted small pool (see the deck path): keep
+                    // the caller's quiet period instead of re-sweeping
+                    // every rotation.
                     if after == 0 {
+                        if !did_zero_reset_retry {
+                            did_zero_reset_retry = true;
+                            attempts = 0;
+                            history_dups = 0;
+                            consecutive_queue_dups = 0;
+                            queue_dups_total = 0;
+                            continue;
+                        }
                         return Ok(RefillOutcome::SmallPoolFullyQueued { unused_count: 0 });
                     }
                     return Ok(RefillOutcome::FilterExhaustedAndReset {
@@ -3067,6 +3115,46 @@ mod tests {
             .unwrap();
         let out = deck_refill(&t, &db, &dir.0, &f, &[]).await;
         assert_eq!(out, RefillOutcome::SmallPoolFullyQueued { unused_count: 0 });
+    }
+
+    #[tokio::test]
+    async fn random_refill_zero_requeue_reset_retries_fetching_api_photos() {
+        // History holds only an EVICTED photo (cache row gone): every
+        // random fetch classifies AlreadyInHistory until attempts run
+        // out, the reset clears that history but requeues zero ON-DISK
+        // photos. That zero-requeue reset must not be conflated with an
+        // exhausted pool: the same photo is now newly eligible from the
+        // API and the retry fetches/downloads it.
+        let dir = TempDir::new();
+        let db = new_db();
+        seed_shown(&db, &dir.0, &["old1"], "a", 100);
+        {
+            let conn = db.lock();
+            conn.execute("DELETE FROM photos_cache WHERE id = 'old1'", [])
+                .unwrap();
+        }
+        let _ = std::fs::remove_file(dir.0.join("wallpapers/photos/old1.jpg"));
+        let img = make_jpeg(64, 48);
+        let (t, _counters) = fake(
+            |_| HttpResponse::json(200, &meta_json("old1", "a", 64, 48, 100)),
+            img,
+        );
+        let out = refill_queue(
+            &t,
+            &SlidingRateLimiter::new(),
+            &db,
+            &dir.0,
+            &filter(&[]),
+            1 << 30,
+            &[],
+        )
+        .await
+        .unwrap();
+        // The retry downloaded old1 (now the single unused photo; every
+        // further fetch is a queue dup of it) instead of reporting the
+        // exhausted small pool at zero.
+        assert_eq!(out, RefillOutcome::SmallPoolFullyQueued { unused_count: 1 });
+        assert_eq!(unused_count(&db, &filter(&[])).unwrap(), 1);
     }
 
     #[tokio::test]

@@ -760,6 +760,11 @@ impl ParticleSystemInstance {
                 control_points[cp.id] = cp.offset_vec3();
             }
         }
+        // Root instances draw a distinct per-instance seed too (as
+        // children do in `make_child`): a shared constant `rng_state`
+        // made every root instance of a file spawn identically.
+        let instance_seed = crate::particle_tree::next_instance_seed();
+        let rng_state = crate::particle_tree::seeded_rng_state(instance_seed);
         let inst = Self {
             worldspace: spec.flags & 1 != 0,
             anchor: Vec3::ZERO,
@@ -767,7 +772,7 @@ impl ParticleSystemInstance {
             emitting: true,
             emit_until: None,
             next_id: 0,
-            instance_seed: 0,
+            instance_seed,
             spawn_events: Vec::new(),
             death_events: Vec::new(),
             groups: Vec::new(),
@@ -788,7 +793,7 @@ impl ParticleSystemInstance {
             // particles actually spawn.
             particles: Vec::with_capacity(max_count.min(64)),
             control_points,
-            rng_state: 0x853C_49E6_748F_EA9B,
+            rng_state,
             elapsed_time: 0.0,
             elapsed_time_f64: 0.0,
             spawned_instantaneous: false,
@@ -2738,5 +2743,13 @@ mod round13_tests {
             file.emitter[0].distancemax_vec3(),
             Vec3::new(50.0, 60.0, 70.0)
         );
+        // (6) Root instances draw distinct seeds/RNG states (no shared
+        // constant `rng_state` across roots of the same file).
+        let shared =
+            std::sync::Arc::new(ParticleFile::from_json_str(r#"{"maxcount":10}"#).unwrap());
+        let a = ParticleSystemInstance::new_unwarmed(shared.clone());
+        let b = ParticleSystemInstance::new_unwarmed(shared);
+        assert_ne!(a.instance_seed, b.instance_seed);
+        assert_ne!(a.rng_state, b.rng_state);
     }
 }

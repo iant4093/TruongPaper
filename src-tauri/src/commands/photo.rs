@@ -1209,6 +1209,33 @@ pub async fn photo_rotate_next(
     rotate_photo_next(&app, &state, monitor_id.clone(), true).await
 }
 
+/// Whether the entry a rotation target actually draws holds a photo
+/// runtime. The drawn entry is normally the routed (span-source) entry:
+/// a `Photo` runtime there counts. When the routed entry is *entryless*
+/// or present-but-`None`-active, the span source has nothing
+/// span-eligible of its own installed, so the display draws its own
+/// entry instead — an own `Photo` runtime then counts exactly like a
+/// routed one (treating a present-but-`None` routed entry as not drawn-own
+/// refused an explicit playlist rotation on a secondary drawing its own
+/// photo under a `None`-active span source).
+fn photo_runtime_on_drawn_entry(
+    routed_entry: Option<&crate::host::MonitorRuntime>,
+    own_entry: Option<&crate::host::MonitorRuntime>,
+    routed_is_other: bool,
+) -> bool {
+    if routed_entry.is_some_and(|rt| matches!(rt.active, crate::host::ActiveRuntime::Photo { .. }))
+    {
+        return true;
+    }
+    let routed_missing_or_none = match routed_entry {
+        None => true,
+        Some(rt) => matches!(rt.active, crate::host::ActiveRuntime::None),
+    };
+    routed_is_other
+        && routed_missing_or_none
+        && own_entry.is_some_and(|rt| matches!(rt.active, crate::host::ActiveRuntime::Photo { .. }))
+}
+
 /// Body of [`photo_rotate_next`], shared with the rotation scheduler (which must not reset its
 /// own timers through [`crate::scheduler::note_manual_rotation`]).
 pub(crate) async fn rotate_photo_next(
@@ -1277,21 +1304,19 @@ pub(crate) async fn rotate_photo_next(
             // is already serving photos for, and vice versa).
             let photo_runtime = host.as_ref().is_some_and(|h| {
                 let routed = h.route_apply(id, true);
-                if h.monitor(&routed)
-                    .is_some_and(|rt| matches!(rt.active, crate::host::ActiveRuntime::Photo { .. }))
-                {
-                    return true;
-                }
-                // Entryless span source: the routed entry may have no monitor
-                // entry at all while this secondary display still draws its
-                // own photo runtime (the span source was never created). The
-                // secondary's own Photo runtime then proves photos are showing
-                // here, exactly like a routed Photo entry would.
-                routed != *id
-                    && h.monitor(&routed).is_none()
-                    && h.monitor(id).is_some_and(|rt| {
-                        matches!(rt.active, crate::host::ActiveRuntime::Photo { .. })
-                    })
+                let routed_entry = h.monitor(&routed);
+                let own_entry = h.monitor(id);
+                // Entryless (or present-but-`None`-active) span source: the
+                // routed entry has nothing span-eligible installed while
+                // this secondary display still draws its own photo runtime.
+                // The secondary's own Photo runtime then proves photos are
+                // showing here, exactly like a routed Photo entry would
+                // (see `photo_runtime_on_drawn_entry`).
+                photo_runtime_on_drawn_entry(
+                    routed_entry.as_ref(),
+                    own_entry.as_ref(),
+                    routed != *id,
+                )
             });
             // Post-lock liveness recheck: a target that was live at entry
             // but disconnected while waiting for the apply locks must not
@@ -2195,16 +2220,21 @@ fn empty_photo_displays(app: &AppHandle) -> Vec<String> {
                 return false;
             }
             // Exclude stranded entries: a `Photo { None }` entry whose own
-            // display no longer draws it. When this entry routes to a
-            // *different, existing* span-source entry, its display draws
-            // that entry's runtime (another photo, or the source's own
-            // empty runtime — which is listed under the source's id), so
-            // this entry is stale leftovers that must not keep the empty
-            // retry loop alive or attract a recovery note. An entryless
-            // span source still draws this entry on its own display, so
-            // it stays listed.
-            let routed = state.host.route_apply(id, true);
-            routed == *id || state.host.monitor(&routed).is_none()
+            // display no longer draws it, decided by *drawn* attribution
+            // (`routed_entry_id`, from the installed runtimes) — not the
+            // apply-time `route_apply`, which treats a missing/`None`
+            // span source as eligible for an incoming runtime. When this
+            // entry's display draws a different span-source entry, it
+            // draws that runtime (another photo, or the source's own
+            // empty runtime — listed under the source's id), so this
+            // entry is stale leftovers that must not keep the empty retry
+            // loop alive or attract a recovery note. A missing or
+            // `None`-active span source has nothing span-eligible to
+            // draw, so the display draws this entry on its own and it
+            // stays listed (a `None`-active source previously excluded
+            // it here: the retry loop stopped and no recovery note ever
+            // named the blank display until the next rotation).
+            state.host.routed_entry_id(id) == *id
         })
         .map(|(id, _)| id)
         .collect()
@@ -2255,20 +2285,18 @@ fn show_photos_on_empty_displays(app: &AppHandle) {
     };
     let mut noted_entries: Vec<String> = Vec::new();
     for logical_id in candidates {
-        let routed = state.host.route_apply(&logical_id, true);
-        // Match the empty entry this logical monitor draws: normally the
-        // routed entry itself. Under an *entryless* span source (no host
-        // entry for the routed id) the stranded `Photo { None }` entry is
-        // listed under the logical monitor's own id (see
-        // `empty_photo_displays`), so matching only the routed id would
-        // never note it.
+        // Match by drawn attribution (`routed_entry_id` from the installed
+        // runtimes), the same attribution `empty_photo_displays` lists by:
+        // the empty entry this logical monitor draws is the drawn entry
+        // itself. Under a missing or `None`-active span source the drawn
+        // entry is the logical monitor's own (its stranded `Photo { None }`
+        // entry is listed under its own id), and under a span-eligible
+        // source it is the source's entry — no entryless special case is
+        // needed, and a `None`-active source no longer strands the blank
+        // display without a recovery note.
+        let routed = state.host.routed_entry_id(&logical_id);
         let entry_id = if empty_entries.contains(&routed) {
             routed.clone()
-        } else if routed != logical_id
-            && state.host.monitor(&routed).is_none()
-            && empty_entries.contains(&logical_id)
-        {
-            logical_id.clone()
         } else {
             continue;
         };
@@ -2363,6 +2391,22 @@ pub(crate) fn retry_empty_displays_later(app: &AppHandle) {
             }
         }
     });
+}
+
+/// The saved-album row a re-add preserves authoritative fields from (and the
+/// post-upsert re-read returns): the exact canonical row when one exists —
+/// it is the merge survivor the upsert keeps (legacy spellings are renamed
+/// onto it only when no canonical row exists, and deleted otherwise) — else
+/// the first (oldest) canonical-equivalent legacy row, which is the one the
+/// merge renames onto the canonical slug. Picking the first equivalent row
+/// unconditionally let an older legacy duplicate's fields overwrite the
+/// canonical row's on a catalog miss, even though the merge then deleted
+/// the legacy row and kept the canonical one.
+fn preservation_album_row<'a>(rows: &'a [SavedAlbumRow], slug: &str) -> Option<&'a SavedAlbumRow> {
+    rows.iter().find(|row| row.album_slug == slug).or_else(|| {
+        rows.iter()
+            .find(|row| parse_album_slug(&row.album_slug).as_deref() == Some(slug))
+    })
 }
 
 /// 5. `photo_add_album`
@@ -2469,14 +2513,13 @@ pub async fn photo_add_album(
         // album is absent from it) must not overwrite the stored metadata
         // with slug/sample/`NULL` fallbacks: the `.ok()` above discards the
         // failure, so preserve the stored fields on a catalog miss (an
-        // explicit `display_name` still wins for the title). Resolution by
-        // canonical equivalence also finds legacy non-canonical rows.
-        let existing = list_saved_albums(&conn).ok().and_then(|rows| {
-            rows.into_iter().find(|row| {
-                row.album_slug == slug
-                    || parse_album_slug(&row.album_slug).as_deref() == Some(slug.as_str())
-            })
-        });
+        // explicit `display_name` still wins for the title). The preservation
+        // source is the exact canonical row (the merge survivor) when one
+        // exists, else the oldest equivalent legacy row — see
+        // `preservation_album_row`. The rows vec is kept alive for the
+        // borrow; its fields are cloned/copied into the locals below.
+        let existing_rows = list_saved_albums(&conn).unwrap_or_default();
+        let existing = preservation_album_row(&existing_rows, &slug);
         if let Some(existing) = &existing {
             if catalog_entry.is_none() {
                 if explicit_title.is_none() && !existing.title.trim().is_empty() {
@@ -2527,14 +2570,21 @@ pub async fn photo_add_album(
         .map_err(e)?;
         // Return the authoritative stored values (also covers a legacy row
         // merged onto the canonical slug by the upsert): fresh catalog
-        // counts were just stored, preserved ones stayed stored.
+        // counts were just stored, preserved ones stayed stored. The cover
+        // is authoritative too: when both the catalog and sample covers
+        // were disallowed, the upsert's COALESCE retained the stored cover
+        // in the DB while the local `cover_thumb` stayed `None` — returning
+        // the local value reported no cover for an album that has one
+        // stored. A stored cover is returned only when it passes the same
+        // allowlist `photo_list_albums` applies.
         if let Ok(rows) = list_saved_albums(&conn) {
-            if let Some(stored) = rows.into_iter().find(|row| {
-                row.album_slug == slug
-                    || parse_album_slug(&row.album_slug).as_deref() == Some(slug.as_str())
-            }) {
+            if let Some(stored) = preservation_album_row(&rows, &slug) {
                 added_at = stored.added_at;
                 image_count = stored.image_count;
+                cover_thumb = stored
+                    .cover_thumbnail_url
+                    .clone()
+                    .filter(|s| truongpaper_photo_api::is_allowed_image_url(s));
             }
         }
     }
@@ -2799,36 +2849,26 @@ pub async fn photo_apply_favorite(
         .flatten()
         .flatten()
     };
-    let rollback_db_source = |state: &PhotoServiceState| {
-        // A previous source whose backing row (playlist/wallpaper) was
-        // deleted while this favorite was being shown must not be
-        // re-persisted dangling: fall back to PhotoApi, the source this
-        // apply committed (single choke point in monitor.rs, fail-closed
-        // on a read error).
-        let rollback_source =
-            if crate::commands::monitor::source_still_exists(&runtime, &previous_db_source)
-                .unwrap_or(false)
-            {
-                previous_db_source.clone()
-            } else {
-                WallpaperSource::PhotoApi
-            };
-        let conn = state.db.lock();
-        if let Err(err) = crate::db::set_monitor_source(&conn, &monitor_id, &rollback_source) {
+    let rollback_db_source = |_state: &PhotoServiceState| {
+        // One DB lock + one transaction (single choke point in monitor.rs):
+        // the backing-row existence check for the previous source, the
+        // source write (falling back to PhotoApi when the row was deleted
+        // while this favorite was being shown), and the previous
+        // `current_photo_id` restore all land together or not at all. The
+        // previous split scopes let a delete between the check and the
+        // persist leave a dangling source persisted, and a delete between
+        // the source write and the `current_photo_id` update leave the
+        // restored assignment pointing at a source that was already gone.
+        if let Err(err) = crate::commands::monitor::persist_monitor_source_checked_with_photo(
+            &runtime,
+            &monitor_id,
+            &previous_db_source,
+            previous_current_photo_id.as_deref(),
+        ) {
             tracing::warn!(
-                "favorite apply on {monitor_id}: could not roll its source back to {rollback_source:?}: {err}"
+                "favorite apply on {monitor_id}: could not roll its source back to \
+                 {previous_db_source:?}: {err}"
             );
-            return;
-        }
-        if let Some(previous_id) = &previous_current_photo_id {
-            if let Err(err) = conn.execute(
-                "UPDATE monitor_assignments SET current_photo_id = ?1 WHERE monitor_id = ?2",
-                rusqlite::params![previous_id, monitor_id],
-            ) {
-                tracing::warn!(
-                    "favorite apply on {monitor_id}: could not restore its previous photo assignment: {err}"
-                );
-            }
         }
     };
     // Pinned-target check before the source commit (mirroring the rotation
@@ -3440,6 +3480,93 @@ mod tests {
             err.retry_after().is_some(),
             "cooldown refusal must carry the remaining cooldown"
         );
+    }
+
+    #[test]
+    fn preservation_row_prefers_the_exact_canonical_row_over_an_older_legacy_row() {
+        fn row(slug: &str, title: &str, added_at: i64) -> SavedAlbumRow {
+            SavedAlbumRow {
+                album_slug: slug.to_string(),
+                title: title.to_string(),
+                description: None,
+                category: None,
+                album_url: String::new(),
+                cover_thumbnail_url: None,
+                cover_blurhash: None,
+                image_count: None,
+                is_enabled: true,
+                added_at,
+            }
+        }
+        // Legacy duplicate listed first (oldest): preservation must still
+        // take the exact canonical row — the merge survivor.
+        let rows = vec![
+            row("Cape-Horn", "legacy title", 1),
+            row("cape-horn", "canonical title", 2),
+            row("other", "other", 0),
+        ];
+        let picked = preservation_album_row(&rows, "cape-horn").unwrap();
+        assert_eq!(picked.album_slug, "cape-horn");
+        assert_eq!(picked.title, "canonical title");
+        // No canonical row: the first (oldest) equivalent legacy row wins —
+        // it is the one the merge renames onto the canonical slug.
+        let rows = vec![
+            row("Cape-Horn", "older legacy", 1),
+            row("CAPE-HORN", "newer legacy", 2),
+        ];
+        let picked = preservation_album_row(&rows, "cape-horn").unwrap();
+        assert_eq!(picked.title, "older legacy");
+        assert!(preservation_album_row(&rows, "nope").is_none());
+    }
+
+    #[test]
+    fn drawn_own_photo_counts_under_a_missing_or_none_active_span_source() {
+        fn entry(active: crate::host::ActiveRuntime) -> crate::host::MonitorRuntime {
+            crate::host::MonitorRuntime {
+                active,
+                ..Default::default()
+            }
+        }
+        let own_photo = entry(crate::host::ActiveRuntime::Photo {
+            path: Some(PathBuf::from("p.jpg")),
+        });
+        let none_active = entry(crate::host::ActiveRuntime::None);
+        // Present-but-None-active routed entry: drawn-own.
+        assert!(photo_runtime_on_drawn_entry(
+            Some(&none_active),
+            Some(&own_photo),
+            true
+        ));
+        // Entryless routed entry: drawn-own (pre-existing case).
+        assert!(photo_runtime_on_drawn_entry(None, Some(&own_photo), true));
+        // Routed Photo entry: drawn via the span source.
+        assert!(photo_runtime_on_drawn_entry(
+            Some(&own_photo),
+            Some(&none_active),
+            true
+        ));
+        // Routed Scene entry: the display draws the scene, not its own
+        // stale photo entry.
+        let scene = entry(crate::host::ActiveRuntime::Scene(
+            crate::host::SceneDescriptor {
+                install_dir: PathBuf::new(),
+                core_assets_dir: PathBuf::new(),
+                scene_file: String::new(),
+                content_revision: 0,
+                user_properties_json: String::new(),
+            },
+        ));
+        assert!(!photo_runtime_on_drawn_entry(
+            Some(&scene),
+            Some(&own_photo),
+            true
+        ));
+        // No routed-other entry and no own photo: nothing drawn.
+        assert!(!photo_runtime_on_drawn_entry(
+            Some(&none_active),
+            Some(&none_active),
+            false
+        ));
     }
 
     #[test]

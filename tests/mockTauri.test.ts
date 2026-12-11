@@ -20,7 +20,7 @@ const SAMPLE_ARGS: Record<string, Record<string, unknown>> = {
   steam_guest_availability: { workshopIds: ['3800000001', '3800000002'] },
   library_import_local: { path: '/Users/me/Videos/clip.mp4' },
   steam_inspect_url: { urlOrId: 'https://steamcommunity.com/sharedfiles/filedetails/?id=2841928371' },
-  steam_download_workshop_item: { urlOrId: '3000000001' },
+  steam_download_workshop_item: { urlOrId: '3000000001', source: 'ggnetwork' },
   steam_login_credentials: { username: 'ian', password: 'secret' },
   steam_submit_2fa_code: { code: 'AB12C' },
   library_delete_wallpaper: { wallpaperId: 'workshop:1100550912' },
@@ -169,22 +169,14 @@ describe('createMockBackend (browser preview)', () => {
     // volume: f32)`): Tauri deserializes args BEFORE the body runs, so a
     // NON-NUMBER volume fails serde deserialization ahead of
     // `validate_monitor_id` — blank id + volume:'loud' surfaces the serde
-    // volume TYPE error in Rust, never "Invalid monitor id". The mock
-    // validates the id shape first (its error text differs for this one
-    // combo), so for the wrong-typed combo only the shared observable is
-    // pinned: BOTH implementations reject (error identity not pinned here;
-    // the serde-text pin lives on the valid-id case below, where both
-    // agree). A NUMBER volume passes serde, so blank/>256-byte id + an
-    // out-of-bounds number DOES surface Invalid monitor id (body validates
-    // the id before the bounds check) in both.
+    // volume TYPE error, never "Invalid monitor id". The mock is pinned to
+    // the same serde-first ordering (R23, store/mock agent). A NUMBER
+    // volume passes serde, so blank/>256-byte id + an out-of-bounds number
+    // DOES surface Invalid monitor id (the body validates the id before
+    // the bounds check).
     for (const blank of [...blankIds, 'x'.repeat(257), 'é'.repeat(129)]) {
-      // Pin the MOCK's current error identity explicitly: the mock validates
-      // the id before the volume TYPE, so blank+non-number surfaces
-      // 'Invalid monitor id' here — DIVERGING from Rust (serde-first: the
-      // volume type error would surface). This pins current mock behavior;
-      // fixing the divergence belongs to the mock/store owner, not here.
       expect(() => backend.handle('monitor_set_volume', { monitorId: blank, volume: 'loud' }), JSON.stringify(blank).slice(0, 24))
-        .toThrow(/^Invalid monitor id$/);
+        .toThrow(/volume must be a number/);
       expect(() => backend.handle('monitor_set_volume', { monitorId: blank, volume: 99 }), JSON.stringify(blank).slice(0, 24))
         .toThrow(/^Invalid monitor id$/);
     }
@@ -233,21 +225,21 @@ describe('createMockBackend (browser preview)', () => {
     // The command returns the imported WallpaperItem itself (not null/unit):
     // a null return would pass the generic handles-without-throwing loop.
     expect(video).toMatchObject({
-      wallpaperId: 'local:clip-00000000',
+      wallpaperId: 'local:clip-590681c7a5cc2e4d3da9faa01a29c17f',
       title: 'clip',
       type: 'video',
-      installDir: '/mock/TruongPaper/local/clip-00000000',
+      installDir: '/mock/TruongPaper/local/clip-590681c7a5cc2e4d3da9faa01a29c17f',
     });
     expect((video.projectJson as { file?: unknown }).file).toBe('clip.mp4');
     // And it is actually STORED: visible in the library list and backend state.
     const listed = backend.handle('library_list_wallpapers') as Array<{ wallpaperId: string }>;
-    expect(listed.find((w) => w.wallpaperId === 'local:clip-00000000')).toBeTruthy();
-    expect(backend.state().wallpapers.some((w) => w.wallpaperId === 'local:clip-00000000')).toBe(true);
+    expect(listed.find((w) => w.wallpaperId === 'local:clip-590681c7a5cc2e4d3da9faa01a29c17f')).toBeTruthy();
+    expect(backend.state().wallpapers.some((w) => w.wallpaperId === 'local:clip-590681c7a5cc2e4d3da9faa01a29c17f')).toBe(true);
     // A non-video path imports as a scene item.
     const scene = backend.handle('library_import_local', { path: '/media/My Scene' }) as Record<string, unknown>;
-    expect(scene).toMatchObject({ wallpaperId: 'local:my-scene-00000000', title: 'My Scene', type: 'scene' });
+    expect(scene).toMatchObject({ wallpaperId: 'local:my-scene-3c753348e314675d9129ed0e42bab79e', title: 'My Scene', type: 'scene' });
     expect((scene.projectJson as { file?: unknown }).file).toBe('scene.json');
-    expect(backend.state().wallpapers.some((w) => w.wallpaperId === 'local:my-scene-00000000')).toBe(true);
+    expect(backend.state().wallpapers.some((w) => w.wallpaperId === 'local:my-scene-3c753348e314675d9129ed0e42bab79e')).toBe(true);
     // Blank path rejects (the dialog-cancelled case) — with the backend's
     // own message, distinct from the non-string type rejection.
     expect(() => backend.handle('library_import_local', { path: '' })).toThrow(/Choose a folder or a video file/);
@@ -1809,7 +1801,7 @@ describe('createMockBackend (browser preview)', () => {
     expect(backend.handle('steam_cancel_download', { urlOrId: '2841928371' })).toBe(false);
     // A download that has started (its progress steps are still pending on timers)
     // is found: Rust returns true.
-    backend.handle('steam_download_workshop_item', { urlOrId: '3000000002' });
+    backend.handle('steam_download_workshop_item', { urlOrId: '3000000002', source: 'ggnetwork' });
     expect(backend.handle('steam_cancel_download', { urlOrId: '3000000002' })).toBe(true);
     for (const bad of ['', 'not-an-id', '1234567890123', 'https://example.com/sharedfiles/filedetails/?id=2841928371']) {
       expect(() => backend.handle('steam_cancel_download', { urlOrId: bad })).toThrow(/Invalid Steam Workshop|Not a Steam Workshop/);
@@ -1974,7 +1966,7 @@ describe('createMockBackend (browser preview)', () => {
       (e, p) => { if (e === 'steam-download://progress') progress.push(p as never); },
       (fn) => { queued.push(fn); }
     );
-    backend.handle('steam_download_workshop_item', { urlOrId: '3000000003' });
+    backend.handle('steam_download_workshop_item', { urlOrId: '3000000003', source: 'ggnetwork' });
     expect(queued.length).toBeGreaterThan(0);
     expect(backend.state().wallpapers.some((w) => w.workshopId === '3000000003')).toBe(false);
     // Padded forms normalize to the canonical id the download is registered
@@ -3117,7 +3109,7 @@ describe('createMockBackend (browser preview)', () => {
       (e, p) => e === 'steam-download://progress' && progress.push(p as never),
       (fn) => fn()
     );
-    const id = await backend.handle('steam_download_workshop_item', { urlOrId: '3000000001' });
+    const id = await backend.handle('steam_download_workshop_item', { urlOrId: '3000000001', source: 'ggnetwork' });
     expect(id).toBe('workshop:3000000001');
     expect(progress.at(-1)).toMatchObject({ progressPercent: 100, state: 'completed' });
     expect(backend.state().wallpapers.some((w) => w.workshopId === '3000000001')).toBe(true);

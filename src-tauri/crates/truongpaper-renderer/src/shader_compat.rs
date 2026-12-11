@@ -784,7 +784,78 @@ pub fn fixup_hlsl_source(body: &str) -> String {
             .cloned()
             .collect()
     };
-    let main_variable = re!(r"\b(?:vec[234]|float[234]?|int)\s+main\b").is_match(body);
+    // A `main` local in any declarator position of a declaration
+    // statement (`vec2 a, main;` — `main` is a grouped continuator the
+    // type-token regex missed, and `uint`/`ivec`/`bool` locals were
+    // never in its type set): scan statement segments' declarator
+    // lists for a declarator named exactly `main`.
+    let main_variable = {
+        let is_decl_ty = |t: &str| {
+            let base = t.trim_end_matches(|c: char| c.is_ascii_digit());
+            matches!(
+                base,
+                "vec" | "ivec" | "uvec" | "bvec" | "float" | "int" | "uint" | "bool" | "mat"
+            ) && (base.len() == t.len() || t[base.len()..].chars().all(|c| c.is_ascii_digit()))
+        };
+        let joined: String = body
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or(line))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut found = false;
+        for segment in joined.split([';', '{', '}']) {
+            let mut rest = strip_braceless_prefix(segment).trim();
+            loop {
+                let first = rest.split_whitespace().next().unwrap_or("");
+                if matches!(
+                    first,
+                    "const"
+                        | "varying"
+                        | "uniform"
+                        | "in"
+                        | "out"
+                        | "attribute"
+                        | "highp"
+                        | "mediump"
+                        | "lowp"
+                        | "flat"
+                        | "smooth"
+                        | "centroid"
+                        | "noperspective"
+                        | "sample"
+                ) && rest.len() > first.len()
+                {
+                    rest = rest[first.len()..].trim_start();
+                } else {
+                    break;
+                }
+            }
+            let mut parts = rest.splitn(2, char::is_whitespace);
+            let (Some(ty), Some(declarators)) = (parts.next(), parts.next()) else {
+                continue;
+            };
+            if !is_decl_ty(ty) {
+                continue;
+            }
+            for declarator in split_top_level(declarators) {
+                let declarator = declarator.trim();
+                // A function declarator (`main(…)`) is not a variable.
+                let cut = declarator.find(['=', '[', '(']).unwrap_or(declarator.len());
+                if declarator[cut..].starts_with('(') {
+                    continue;
+                }
+                let name = declarator[..cut].trim();
+                if name == "main" {
+                    found = true;
+                    break;
+                }
+            }
+            if found {
+                break;
+            }
+        }
+        found
+    };
 
     let mut out_lines: Vec<String> = Vec::new();
     for name in PREAMBLE_NAMES {
@@ -838,16 +909,34 @@ pub fn fixup_hlsl_source(body: &str) -> String {
         // pushes on entry; the stack pops when the brace depth falls back to
         // the entry depth at the end of the iteration.
         {
-            let header = re!(r"^\s*(?:(?:static|const|highp|mediump|lowp|flat|smooth|inline|extern)\s+)*(bool|float|int|uint|vec[234]|ivec[234]|uvec[234]|bvec[234]|float[234]|int[234]|uint[234]|mat[234]|void)\s+\w+\s*\(")
-                .captures(line);
+            // Last header occurrence anywhere after a `;`/`{`/`}` (or
+            // line start) on this line: a second compact function
+            // (`… } float g() {`) was previously typed by the first
+            // function's return because only line-start headers
+            // matched. The brace depth at that header (line-start
+            // depth plus braces before it on the line) is its stack
+            // entry, so the end-of-line pop stays correct.
+            let header = re!(r"(?:^|[;{}])\s*(?:(?:static|const|highp|mediump|lowp|flat|smooth|inline|extern)\s+)*(bool|float|int|uint|vec[234]|ivec[234]|uvec[234]|bvec[234]|float[234]|int[234]|uint[234]|mat[234]|void)\s+\w+\s*\(")
+                .captures_iter(line)
+                .last();
             if let Some(h) = header {
                 let ty = h.get(1).map(|m| m.as_str()).unwrap_or("");
                 let is_bool_ret = ty == "bool";
                 let ret_conv = conv_of_type(ty);
-                if line.contains('{') {
-                    fn_stack.push((depth, is_bool_ret, ret_conv));
+                let after = &line[h.get(0).map(|m| m.end()).unwrap_or(0)..];
+                let brace_at = after.find('{');
+                let semi_at = after.find(';');
+                let opens_body = brace_at.is_some_and(|b| semi_at.is_none_or(|s| b < s));
+                if opens_body {
+                    let before = line[..h.get(0).map(|m| m.start()).unwrap_or(0)]
+                        .split("//")
+                        .next()
+                        .unwrap_or("");
+                    let entry = depth + before.matches('{').count() as i32
+                        - before.matches('}').count() as i32;
+                    fn_stack.push((entry, is_bool_ret, ret_conv));
                     pending_fn_is_bool = None;
-                } else if line.contains(';') {
+                } else if semi_at.is_some() {
                     pending_fn_is_bool = None; // prototype or constructor decl
                 } else {
                     pending_fn_is_bool = Some((is_bool_ret, ret_conv));
@@ -1494,6 +1583,11 @@ fn vector_widths(body: &str) -> HashMap<String, usize> {
             // same-line label (`case 1: vec2 d = w;`) records its width.
             let mut rest = strip_braceless_prefix(segment).trim();
             loop {
+                // Re-strip at each round: a `case …:`/`default:` label
+                // (or brace-less header) revealed after a qualifier was
+                // stripped (`const`/`else` before it) must not hide the
+                // declaration after it either.
+                rest = strip_braceless_prefix(rest).trim();
                 // Brace-less substatement prefixes: `else vec3 b;`,
                 // `if (c) vec2 a = …;`, `else if (c) …`, `for (…) vec4 d;`.
                 // Strip the keyword (and its parenthesised header) so the
@@ -2218,6 +2312,12 @@ fn bool_rvalue_conversion(
     let bytes = code.as_bytes();
     let mut assigns: Vec<Assign> = Vec::new();
     let (mut paren, mut bracket) = (0i32, 0i32);
+    // Unmatched ternary `?` at statement level: an `=` inside a
+    // ternary branch (`c ? x = flag * 2.0 : a`) is not the statement's
+    // assignment — its "target" read back to the statement start and
+    // the RHS scan ran past the `:` (`bool(flag * 2.0 : a)` corrupt).
+    // Skip `=` while a ternary is open at this level.
+    let mut ternary_depth = 0i32;
     let mut i = 0usize;
     while i < bytes.len() {
         match bytes[i] {
@@ -2225,7 +2325,14 @@ fn bool_rvalue_conversion(
             b')' => paren = (paren - 1).max(0),
             b'[' => bracket += 1,
             b']' => bracket = (bracket - 1).max(0),
+            b'?' if paren <= 0 && bracket <= 0 => ternary_depth += 1,
+            b':' if paren <= 0 && bracket <= 0 => ternary_depth = (ternary_depth - 1).max(0),
+            b';' | b'{' | b'}' if paren <= 0 && bracket <= 0 => ternary_depth = 0,
             b'=' if paren <= 0 && bracket <= 0 => {
+                if ternary_depth > 0 {
+                    i += 1;
+                    continue;
+                }
                 let prev_byte = if i > 0 { Some(bytes[i - 1]) } else { None };
                 // Shift compounds (`<<=`/`>>=`) carry two op bytes;
                 // a lone `<`/`>` before `=` is a comparison (`<=`).
@@ -4557,6 +4664,47 @@ fn truncate_texture_calls(expr: &str, width: usize) -> String {
     out
 }
 
+/// Whether `core` (whole-parens-stripped) is a scalar conversion wrap
+/// (`float(flag)`, `float(true)`, `int(s)`) of a scalar source: the
+/// bare-bool pass rewrites `vec2 d = flag` to `vec2 d = float(flag)`,
+/// which is still a scalar splat source for a vecN target — the bare
+/// chain/literal checks alone miss the wrapped form and leave an
+/// invalid scalar→vecN store.
+fn is_scalar_wrapped_source(core: &str, widths: &HashMap<String, usize>) -> bool {
+    let core = core.trim();
+    for conv in ["float", "int", "uint", "bool"] {
+        let Some(rest) = core.strip_prefix(conv) else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        if !rest.starts_with('(') || !call_spans_whole_expression(core) {
+            continue;
+        }
+        let inner = strip_whole_parens(rest[1..rest.len() - 1].trim());
+        if inner == "true" || inner == "false" {
+            return true;
+        }
+        if re!(
+            r"^[-+]?(?:0[xX][0-9a-fA-F]+|(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][-+]?[0-9]+)?)[fFuU]?$"
+        )
+        .is_match(inner)
+        {
+            return true;
+        }
+        let scalar_core = inner
+            .strip_prefix('-')
+            .or_else(|| inner.strip_prefix('+'))
+            .unwrap_or(inner)
+            .trim();
+        if bare_chain_base(scalar_core).is_some_and(|base| {
+            widths.get(base) == Some(&1) || re!(r"\.[xyzwrgba]$").is_match(scalar_core)
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Statement-level HLSL conversions around vector widths:
 ///
 /// - `vec2 a = 0.0, b = x;` -> a scalar literal initialising a vector gets its constructor;
@@ -4681,7 +4829,30 @@ fn convert_vector_statement(
             None => rest,
         };
         let declarators = split_top_level(decl_src.trim());
-        if declarators
+        // Function-header guard: `int f() { int a = step(…); }` reads
+        // as an `int` declaration whose first declarator's first `=`
+        // is the body's — converting flipped the *return type* to
+        // float and left the inner store `int`. A function declarator
+        // (name followed by `(`) or a `{` before the terminating `;`
+        // means this `int`/`uint` is a return type, not a variable:
+        // keep the header verbatim and convert only the body after
+        // the opening brace.
+        let is_fn_header = declarators
+            .first()
+            .is_some_and(|d| re!(r"^\w+\s*\(").is_match(d.trim()))
+            || decl_src.contains('{');
+        if is_fn_header {
+            let ty_end = c.get(2).map(|m| m.end()).unwrap_or(0);
+            if let Some(rel) = line[ty_end..].find('{') {
+                let brace = ty_end + rel;
+                return format!(
+                    "{}{}",
+                    &line[..=brace],
+                    convert_vector_statement(&line[brace + 1..], widths, decl_types)
+                );
+            }
+            // Prototype-shaped: never convert the type token.
+        } else if declarators
             .first()
             .is_some_and(|d| first_init_is_float_builtin(d.trim()))
         {
@@ -4817,7 +4988,11 @@ fn convert_vector_statement(
                         widths.get(base) == Some(&1)
                             || re!(r"\.[xyzwrgba]$").is_match(scalar_core)
                     });
-                    if n > 1 && (is_numeric_literal || is_scalar_chain) {
+                    if n > 1
+                        && (is_numeric_literal
+                            || is_scalar_chain
+                            || is_scalar_wrapped_source(core, widths))
+                    {
                         format!("{} = {vec_ty}({init})", name.trim())
                     } else {
                         // Texture-sample results truncate to the declared
@@ -4882,7 +5057,7 @@ fn convert_vector_statement(
             let is_scalar_var = bare_chain_base(scalar_core).is_some_and(|base| {
                 widths.get(base) == Some(&1) || re!(r"\.[xyzwrgba]$").is_match(scalar_core)
             });
-            is_literal || is_scalar_var
+            is_literal || is_scalar_var || is_scalar_wrapped_source(core, widths)
         } else {
             false
         };
@@ -5089,13 +5264,13 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
     // as well as follow it (`varying highp …`); either placement must
     // match or the declaration is invisible to the split below.
     let decl = re!(
-        r"(?m)^(\s*(?:(?:highp|mediump|lowp)\s+)?(?:varying|in)(?:\s+(?:highp|mediump|lowp))?\s+)(\w+)\s+([^;\n]+);"
+        r"(?m)((?:^|[;{}])\s*(?:(?:highp|mediump|lowp)\s+)?(?:varying|in)(?:\s+(?:highp|mediump|lowp))?\s+)(\w+)\s+([^;\n]+);"
     );
     // HLSL vector spellings (`float4`, `int3`, …) localize like their
     // GLSL counterparts: a `float4` vertex varying against a
     // `float2` fragment declaration is the wider-match case too.
     let vert_decl = re!(
-        r"(?m)^\s*(?:(?:highp|mediump|lowp)\s+)?(?:varying|out)\s+(?:(?:highp|mediump|lowp)\s+)?((?:vec|ivec|uvec|bvec|float|int|uint|bool)[234])\s+([^;\n]+);"
+        r"(?m)(?:^|[;{}])\s*(?:(?:highp|mediump|lowp)\s+)?(?:varying|out)\s+(?:(?:highp|mediump|lowp)\s+)?((?:vec|ivec|uvec|bvec|float|int|uint|bool)[234])\s+([^;\n]+);"
     );
     // Wrapped grouped declarations (`varying vec2 v_A,\n v_B;`) are
     // joined onto one line first, so the per-line split below sees the
@@ -5103,11 +5278,39 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
     // the declaration invisible and its writes unlocalized).
     let join_wrapped = |text: &str, storage: &str| -> String {
         let pat = Regex::new(&format!(
-            r"(?m)^[ \t]*(?:(?:highp|mediump|lowp)\s+)?(?:{storage})(?:\s+(?:highp|mediump|lowp))?\s+\w+\s+[^;]+;"
+            r"(?m)(?:^|[;{{}}])[ \t]*(?:(?:highp|mediump|lowp)\s+)?(?:{storage})(?:\s+(?:highp|mediump|lowp))?\s+\w+\s+[^;]+;"
         ))
         .expect("valid regex");
-        pat.replace_all(text, |caps: &regex::Captures| caps[0].replace('\n', " "))
-            .into_owned()
+        pat.replace_all(text, |caps: &regex::Captures| {
+            // Strip `//` line comments before joining: replacing the
+            // newline at a comment's end with a space moved the next
+            // wrapped declarator (`v_A, //note\n v_B;`) into the
+            // comment, dropping `v_B` from the declaration entirely.
+            // `/* … */` block comments are preserved verbatim.
+            let matched = &caps[0];
+            let mut cleaned = String::with_capacity(matched.len());
+            let mut i = 0usize;
+            while i < matched.len() {
+                if matched[i..].starts_with("//") {
+                    while i < matched.len() && !matched[i..].starts_with('\n') {
+                        i += matched[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+                    }
+                } else if matched[i..].starts_with("/*") {
+                    let end = matched[i + 2..]
+                        .find("*/")
+                        .map(|e| i + 2 + e + 2)
+                        .unwrap_or(matched.len());
+                    cleaned.push_str(&matched[i..end]);
+                    i = end;
+                } else {
+                    let len = matched[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+                    cleaned.push_str(&matched[i..i + len]);
+                    i += len;
+                }
+            }
+            cleaned.replace('\n', " ")
+        })
+        .into_owned()
     };
     let frag_joined = join_wrapped(frag, "varying|in");
     let vert_joined = join_wrapped(vert, "varying|out");
@@ -5170,7 +5373,7 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
             // an optional index chain sits between the name and any
             // swizzle/assignment operator.
             let written = Regex::new(&format!(
-            r"\b{name}\b(?:\s*\[[^\]]*\])*(?:\s*\.\s*\w+)?\s*(?:=[^=]|\+=|-=|\*=|/=|\+\+|--)|(?:\+\+|--)\s*{name}\b"
+            r"\b{name}\b(?:\s*\[[^\]]*\])*(?:\s*\.\s*\w+)?\s*(?:<<=|>>=|%=|&=|\|=|\^=|=[^=]|\+=|-=|\*=|/=|\+\+|--)|(?:\+\+|--)\s*{name}\b"
         ))
         .map(|r| r.is_match(&frag_joined))
         .unwrap_or(false);
@@ -5270,7 +5473,12 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
                 if !group.is_empty() {
                     emitted.push(format!("{prefix}{line_ty} {};", group.join(", ")));
                 }
-                return format!("{}{trailing}", emitted.join("\n"));
+                // Keep any same-line text before a mid-line declaration
+                // (`uniform float g_A; varying …`): the match starts at
+                // its statement boundary, which the first emitted piece
+                // carries in its prefix.
+                let before_match = &l[..caps.get(0).expect("match").start()];
+                return format!("{before_match}{}{trailing}", emitted.join("\n"));
             }
             // Every other line: uses of localized names move to their
             // writable copies (declaration lines handled above).
@@ -7766,5 +7974,100 @@ mod tests {
         );
         assert!(out.contains("tp_local_v_P[0] = x;"), "{out}");
         assert!(out.contains("tp_local_v_P[0].x += y;"), "{out}");
+    }
+
+    #[test]
+    fn round23_int_float_guard_main_splat_and_headers() {
+        // (14) Function-header guard: the return type must not flip;
+        // the inner local converts instead.
+        let out = fixup_hlsl_source(
+            "uniform float g_X;\nbool flag;\nint f(float t) { int a = step(0.5, t); return a; }\nfloat g(float t) { return !flag; }\n",
+        );
+        assert!(out.contains("int f(float t)"), "{out}");
+        assert!(out.contains("float a = step(0.5, t);"), "{out}");
+        // (19) Second function after `}` on the same line is bool-typed
+        // by its own header when it follows on a later line-start too.
+        let out = fixup_hlsl_source(
+            "bool flag;\nfloat getf() { return 1.0; } bool getb() { return flag; }\n",
+        );
+        assert!(out.contains("bool getb()"), "{out}");
+        // (18) Grouped `main` continuator and uint/ivec/bool locals rename.
+        let out = fixup_hlsl_source(
+            "vec2 a, main;\nuint main2;\nvoid main() { vec2 p, main; uint q; bool mainb = false; main = p; }\n",
+        );
+        assert!(out.contains("tp_main_var"), "{out}");
+        // (17) float(flag)/float(true) scalar-wrapped splat sources.
+        let out = fixup_hlsl_source(
+            "bool flag;\nvoid main() { vec2 d = float(flag); vec3 e; e = float(true); }\n",
+        );
+        assert!(
+            out.contains("vec2(float(flag))") || out.contains("vec2 d = vec2(float(flag));"),
+            "{out}"
+        );
+        assert!(out.contains("vec3(float(true))"), "{out}");
+        // (24) Exponent/scalar-var splat forms (verify).
+        let out =
+            fixup_hlsl_source("uniform float g_S;\nvoid main() { vec2 d = 1e-3; vec2 e = g_S; }\n");
+        assert!(out.contains("vec2(1e-3)"), "{out}");
+        assert!(out.contains("vec2(g_S)"), "{out}");
+        // (25) Grouped int siblings: only the float-builtin declarator flips.
+        let out = fixup_hlsl_source("void main() { int a = step(0.5, 1.0), b = 2; b = b + 1; }\n");
+        assert!(out.contains("float a = step(0.5, 1.0);"), "{out}");
+        assert!(out.contains("int b = 2;"), "{out}");
+        // (26) `#undef` for a qualified preamble-name definition (verify).
+        let out = fixup_hlsl_source("static float log10(float x) { return x; }\n");
+        assert!(out.contains("#undef log10"), "{out}");
+        // (16) Assignment inside a ternary branch is not the statement
+        // assignment: its RHS must not be wrapped across the colon
+        // (`x = bool(float(flag) * 2.0 : a)` was the corruption).
+        let out = fixup_hlsl_source(
+            "bool flag;\nbool c;\nfloat x;\nfloat a;\nvoid main() { c ? x = flag * 2.0 : a; }\n",
+        );
+        assert!(!out.contains("bool(float(flag) * 2.0 : a)"), "{out}");
+        assert!(!out.contains("(float(flag) * 2.0 :"), "{out}");
+        // (23) `^` integral neighbours and `^=` convert (verify).
+        let out = fixup_hlsl_source(
+            "bool flag;\nint mask;\nvoid main() { mask = flag ^ 1; mask ^= flag; }\n",
+        );
+        assert!(out.contains("int(flag)"), "{out}");
+        // (22) Declaration after a case label records its width (verify):
+        // a vec4 store into the case-local truncates to its vec2 width.
+        let out = fixup_hlsl_source(
+            "uniform vec4 g_C;\nuniform int g_I;\nvoid m() { switch (g_I) { case 1: vec2 d = g_C; } }\n",
+        );
+        assert!(
+            out.contains("vec2 d = g_C.xy;") || out.contains("g_C.xy"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn round23_varying_join_comment_midline_and_compound_writes() {
+        // (15) Line comment inside a wrapped grouped varying must not
+        // swallow the next declarator when lines are joined.
+        let out = localize_fragment_varyings(
+            "varying vec4 v_A;\nvarying vec4 v_B;\n",
+            "varying vec2 v_A, //note\n v_B;\nvoid main() { v_A = x; v_B = y; }\n",
+        );
+        assert!(out.contains("tp_local_v_A"), "{out}");
+        assert!(out.contains("tp_local_v_B"), "{out}");
+        assert!(out.contains("varying vec4 v_B;"), "{out}");
+        // (20) Compound-op writes localize (`%=`, `&=`, `<<=` …).
+        for op in ["%", "&", "|", "^"] {
+            let frag = format!("varying vec4 v_P;\nvoid main() {{ v_P {op}= x; }}\n");
+            let out = localize_fragment_varyings("varying vec4 v_P;\n", &frag);
+            assert!(out.contains("tp_local_v_P"), "{op}: {out}");
+        }
+        let out = localize_fragment_varyings(
+            "varying vec4 v_P;\n",
+            "varying vec4 v_P;\nvoid main() { v_P <<= 1; }\n",
+        );
+        assert!(out.contains("tp_local_v_P"), "{out}");
+        // (21) Mid-line varying after `;` is seen (and writes localize).
+        let out = localize_fragment_varyings(
+            "varying vec4 v_M;\n",
+            "uniform float g_U; varying vec2 v_M;\nvoid main() { v_M = x; }\n",
+        );
+        assert!(out.contains("tp_local_v_M"), "{out}");
     }
 }

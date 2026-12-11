@@ -127,8 +127,12 @@ const VolumeSlider: React.FC<{ monitor: MonitorInfo; onError: (message: string) 
   const value = monitor.volume ?? 1;
   const change = (volume: number) => {
     const seq = ++changeSeq.current;
+    // Spanned displays share one routed runtime (and its volume): update
+    // the partner entries in the optimistic cache too, or switching to the
+    // partner display shows its stale pre-span volume until a reload lands.
+    const spanned = useAppStore.getState().settings?.multiMonitorMode === 'span';
     useAppStore.setState((state) => ({
-      monitors: state.monitors.map((m) => (m.monitorId === monitorId ? { ...m, volume } : m)),
+      monitors: state.monitors.map((m) => (spanned || m.monitorId === monitorId ? { ...m, volume } : m)),
     }));
     wallpaperWrites
       .schedule(key, () => invoke('monitor_set_volume', { monitorId, volume }))
@@ -263,6 +267,7 @@ export const MonitorsView: React.FC = () => {
   // and it changes only `monitors` — with the timed recheck above aborted
   // by a superseding run, this landing is the remaining retrigger that
   // clears the stale "(Application — not trusted)" label.
+  const trustRecheckSeqRef = useRef(0);
   useEffect(() => {
     const id = trustRecheckRef.current;
     if (!id) return;
@@ -270,9 +275,19 @@ export const MonitorsView: React.FC = () => {
       trustRecheckRef.current = null;
       return;
     }
+    // Seq/token guard: capture BOTH the main-check sequence and this
+    // recheck's token. A wallpaper-list swap bumps the main sequence (and
+    // its fresh commit judges the NEW list); a newer landing bumps the
+    // recheck token. A pre-swap `true` resolving after either must not
+    // commit — forgetUntrusted would suppress the fresh untrusted label
+    // for the swapped-in executable.
+    const token = ++trustRecheckSeqRef.current;
+    const mainSeq = trustCheckSeq.current;
     let alive = true;
     void isApplicationTrusted(id).then((ok) => {
       if (!alive || !ok) return;
+      if (token !== trustRecheckSeqRef.current || mainSeq !== trustCheckSeq.current) return;
+      if (!useAppStore.getState().wallpapers.some((w) => w.wallpaperId === id)) return;
       if (trustRecheckRef.current === id) trustRecheckRef.current = null;
       forgetUntrusted(id);
     }).catch(() => { /* keep watching until a landing reads trusted */ });
@@ -408,6 +423,7 @@ export const MonitorsView: React.FC = () => {
     // seq-guarded off), and wait out one already in flight so the clone does
     // not race it on the same displays from a stale snapshot.
     const seq = ++showsSeq.current;
+    let stopSlotTracker: (() => void) | null = null;
     try {
       // Wait ALL picker flights (not only the latest ref): loop until the
       // flight set quiesces, so flights started while waiting are waited too.
@@ -600,7 +616,43 @@ export const MonitorsView: React.FC = () => {
       // counted failed though it landed after the toast, and a
       // dismissed/failed exact park with an empty or unrelated slot
       // counted parked though no prompt remained for it.
+      // In-flight confirm-replay tracking (subscription below): an exact
+      // occupant whose slot cleared to empty/a jump-ahead occupant while
+      // its confirm replay is still running (occupant settled, replay seq
+      // pending — during the store's hash/set_trusted flight the slot is
+      // already cleared and trust may not be recorded yet). Closed when
+      // the NEXT queued display is promoted into the slot (the occupant
+      // settled: dismissed, or its replay finished) — proof is the
+      // occupant/queue identity for THAT display, never trust recorded
+      // (a dismissed park whose wallpaper got trusted later would
+      // otherwise masquerade as still-parked forever).
+      const confirmReplayWindows = new Set<string>();
+      const dismissedExactIds = new Set<string>();
+      let prevSlotForTracker = useAppStore.getState().pendingUntrustedApplication;
+      stopSlotTracker = useAppStore.subscribe((state) => {
+        const slot = state.pendingUntrustedApplication;
+        const prevSlot = prevSlotForTracker;
+        prevSlotForTracker = slot;
+        if (!prevSlot || !sourceMatchesSlot(prevSlot)) return;
+        const clearedId = prevSlot.monitorId;
+        if (slot && slot.monitorId === clearedId && sourceMatchesSlot(slot)) {
+          confirmReplayWindows.delete(clearedId);
+          return;
+        }
+        const clearedPos = parkedOrder.indexOf(clearedId);
+        if (clearedPos === -1 && !exactParkedIds.has(clearedId)) return;
+        if (slot && slot.monitorId !== clearedId && parkedOrder.indexOf(slot.monitorId) > clearedPos) {
+          dismissedExactIds.add(clearedId);
+          confirmReplayWindows.delete(clearedId);
+          parkedIds.delete(clearedId);
+          exactParkedIds.delete(clearedId);
+          return;
+        }
+        if (!slot || sourceMatchesSlot(slot)) confirmReplayWindows.add(clearedId);
+      });
       const exactReplayStillPending = (monitorId: string): boolean => {
+        if (dismissedExactIds.has(monitorId)) return false;
+        if (confirmReplayWindows.has(monitorId)) return true;
         if (!exactParkedIds.has(monitorId)) return false;
         const slot = useAppStore.getState().pendingUntrustedApplication;
         if (slot && sourceMatchesSlot(slot) && slot.monitorId === monitorId) return true;
@@ -705,6 +757,8 @@ export const MonitorsView: React.FC = () => {
             finalCloned += 1;
             parkedIds.delete(monitorId);
             exactParkedIds.delete(monitorId);
+            confirmReplayWindows.delete(monitorId);
+            dismissedExactIds.delete(monitorId);
           } else if (parkedIds.has(monitorId) && stillPendingFor(monitorId)) {
             // Still pending by actual queue order / park-time position:
             // the occupant itself, an actually-queued entry (behind a live
@@ -715,19 +769,19 @@ export const MonitorsView: React.FC = () => {
             // parked until the replay lands (or a successor prompt takes
             // the slot past it in the actual queue).
             // Still parked: its trust prompt is showing (or replaying) for it.
-          } else if (exactParkedIds.has(monitorId) && activeSource.kind === 'workshop'
-            && (await isApplicationTrusted(activeSource.wallpaperId).catch(() => false)) === true) {
-            // Confirmed-replay fallback: the exact occupant was confirmed
-            // (trust recorded BEFORE its replay apply), so its replay is
-            // in flight occupant-less while a successor prompt may hold
-            // or queue behind the slot — queue membership alone cannot
-            // see it. Trust recorded proves the confirm happened (a
-            // dismissed park leaves it untrusted), so this display stays
-            // parked until the replay lands instead of counting failed.
           } else {
             // Prompt settled/dismissed during the loop (or never parked):
             // clear the park so it counts (and reports) as failed now.
+            // Parked proof is queue membership / occupant identity for
+            // THIS display (stillPendingFor + the confirm-replay window
+            // above) — never trust recorded: a dismissed exact park whose
+            // wallpaper was trusted later (same-wallpaper grant) is a
+            // failure for this display, not a parked replay, and leaving
+            // it in parkedIds would poison stillPendingFor for displays
+            // queued behind it.
             parkedIds.delete(monitorId);
+            exactParkedIds.delete(monitorId);
+            confirmReplayWindows.delete(monitorId);
             finalFailed += 1;
             firstError ??= errorByMonitor.get(monitorId) ?? new Error(`${labelFor(monitorId)} did not change`);
           }
@@ -754,6 +808,7 @@ export const MonitorsView: React.FC = () => {
     } catch (err) {
       if (!(err instanceof CancelledError)) toast.error(err, 'Could not show it on every display');
     } finally {
+      try { stopSlotTracker?.(); } catch { /* already gone */ }
       setCloning(false);
     }
   };

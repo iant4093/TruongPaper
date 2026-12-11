@@ -103,6 +103,56 @@ it('restores focus to the preview tile after the preview MODAL closes', async ()
   await vi.waitFor(() => expect(document.activeElement).toBe(tileAfter), { timeout: 5000 });
 });
 
+it('modal-close NOT-STEAL twin: focusing a real control during the dialog exit means the tile restore must not steal it back', async () => {
+  // Twin of the positive modal-close leg above (round-23 #93): same
+  // previous=<body> setup (so the modal cleanup cannot restore the tile
+  // by itself), but DURING the AnimatePresence exit — while the dialog
+  // still exists in the DOM — the user deliberately focuses the search
+  // box. The deferred tile-restore retry (ae===body && !dialog guard)
+  // must then leave that real control focused: deleting the guard makes
+  // the retry fire once the dialog unmounts and steal focus to the tile.
+  let releaseInspect!: (v: typeof item) => void;
+  const inspectGate = new Promise<typeof item>((resolve) => { releaseInspect = resolve; });
+  invokeMock.mockImplementation(async (cmd: string, args?: { query?: { page: number }; urlOrId?: string }) => {
+    if (cmd === 'steam_browse_workshop') return { ...page, page: args?.query?.page ?? 1 };
+    if (cmd === 'steam_inspect_url') return inspectGate;
+    return { residentBytes: 32 * 1024 * 1024 };
+  });
+  render(<><WorkshopBrowser /><WorkshopPreviewModal /></>);
+  const tile = await screen.findByRole('button', { name: 'Preview Test mountain' });
+  const searchInput = screen.getByLabelText('Search Steam Workshop');
+  await act(async () => { tile.focus(); });
+  expect(document.activeElement).toBe(tile);
+  await act(async () => { fireEvent.click(tile); });
+  document.body.tabIndex = -1;
+  try {
+    await act(async () => { document.body.focus(); });
+    expect(document.activeElement).toBe(document.body);
+  } finally {
+    document.body.removeAttribute('tabindex');
+  }
+  await act(async () => { releaseInspect(item); });
+  expect(await screen.findByRole('dialog', { name: 'Workshop Preview' })).toBeTruthy();
+  await act(async () => { useAppStore.getState().closeWorkshopPreview(); });
+  // Intermediate: the dialog is still exiting (present in the DOM) when
+  // the user moves focus to a real control. The tile must NOT be focused
+  // at this point — an unguarded/immediate restore would put it there
+  // while the dialog still exists.
+  expect(screen.queryByRole('dialog', { name: 'Workshop Preview' })).not.toBeNull();
+  const tileDuringExit = screen.getByRole('button', { name: 'Preview Test mountain' });
+  await act(async () => { searchInput.focus(); });
+  expect(document.activeElement).toBe(searchInput);
+  expect(document.activeElement).not.toBe(tileDuringExit);
+  // After the exit completes (dialog gone), the tile restore retry must
+  // still NOT fire: focus sits on a real control, not <body>.
+  await vi.waitFor(() => expect(screen.queryByRole('dialog', { name: 'Workshop Preview' })).toBeNull(), { timeout: 5000 });
+  const tileAfter = screen.getByRole('button', { name: 'Preview Test mountain' });
+  // Give the deferred retry its chance to (not) fire.
+  await act(async () => { await new Promise((r) => setTimeout(r, 50)); });
+  expect(document.activeElement).toBe(searchInput);
+  expect(document.activeElement).not.toBe(tileAfter);
+});
+
 it('installed Apply Now closes the preview and the dialog DOM unmounts (real-timer dialog-null pin)', async () => {
   // Consolidated here (round-22 #94): the positive Apply-Now leg in
   // workshopBrowser.test.tsx pins only inspectedWorkshop → null, because
@@ -225,13 +275,17 @@ it('restores focus to the SEARCH box when a grid-triggered load settles after fo
 });
 
 it('guest probe SETTLED-FAILED then real unmount/remount: the known unavailable is preserved into the store (GG button never re-enables)', async () => {
-  // The unmount-cleanup preservation branch (WorkshopPreviewModal: a
-  // settled failed probe restores only the retained stale into the module
-  // snapshot, so unmount must publish it into the store before clearing
-  // the snapshot — otherwise a remount recaptures NOTHING and, when its
-  // recheck fails again, the GG button wrongly re-enables). This is the
-  // settled-failed twin of the in-flight unmount/remount pin in
-  // workshopBrowser.test.tsx (probe still pending at unmount there).
+  // Lifecycle pin (round-23 #93): the settle-fail publish is PRIMARY —
+  // a failed probe restores the retained stale into the store at settle
+  // (keyed by the workshop id captured at probe start), so the
+  // unmount-cleanup publish below is only a BACKUP for a probe still in
+  // flight at unmount (pinned by the next leg). This settled leg cannot
+  // catch a previewIdRef/unmount-publish revert on its own (the settle
+  // already published), and does not claim to: it pins the end-to-end
+  // settled lifecycle (settle publish → unmount → remount recapture →
+  // recheck-fail still disabled). This is the settled-failed twin of the
+  // in-flight unmount/remount pin in workshopBrowser.test.tsx (probe
+  // still pending at unmount there, resolved late after remount).
   useAppStore.setState({ inspectedWorkshop: item, guestAvailability: { '1234567890': 'unavailable' } });
   const probeRejecters: Array<(e: Error) => void> = [];
   invokeMock.mockImplementation(async (cmd: string) => {
@@ -248,8 +302,9 @@ it('guest probe SETTLED-FAILED then real unmount/remount: the known unavailable 
   await act(async () => {});
   expect((screen.getByRole('button', { name: 'Not on GGNetwork' }) as HTMLButtonElement).disabled).toBe(true);
   expect(useAppStore.getState().guestAvailability['1234567890']).toBe('unavailable');
-  // REAL unmount: the cleanup must publish the settled stale into the
-  // store (and clear the snapshot copy) before the remount recaptures it.
+  // REAL unmount: the settled result is already in the store (settle
+  // publish above), so the unmount backup publish is a no-op here — the
+  // store entry holding the result wins and the snapshot copy clears.
   first.unmount();
   expect(useAppStore.getState().guestAvailability['1234567890']).toBe('unavailable');
   await act(async () => { useAppStore.getState().closeWorkshopPreview(); });
@@ -267,4 +322,56 @@ it('guest probe SETTLED-FAILED then real unmount/remount: the known unavailable 
   expect((screen.getByRole('button', { name: 'Not on GGNetwork' }) as HTMLButtonElement).disabled).toBe(true);
   expect(screen.queryByRole('button', { name: 'Download via GGNetwork' })).toBeNull();
   expect(screen.queryByRole('button', { name: 'Checking GGNetwork…' })).toBeNull();
+});
+
+it('guest probe IN FLIGHT at close+unmount, then fails AFTER unmount: settle-after-unmount publishes the retained unavailable (captured-id publish)', async () => {
+  // Round-23 #93 backup-path leg: the settled leg above cannot catch a
+  // previewIdRef/unmount-publish revert because its settle already
+  // published. Here the probe is STILL IN FLIGHT when the preview closes
+  // (preview becomes undefined — the previewIdRef-cleared path, where
+  // the ref must retain the last open id until exit-complete unmount)
+  // and the component really unmounts. No settle publish has happened
+  // yet, so the ONLY way the known unavailable reaches the store is the
+  // settle-after-unmount publish keyed by the workshop id captured at
+  // probe start when the probe now fails. Deleting that publish (or
+  // keying it off a cleared ref) strands the store at undefined and the
+  // remount below recaptures nothing → GG wrongly re-enables.
+  useAppStore.setState({ inspectedWorkshop: item, guestAvailability: { '1234567890': 'unavailable' } });
+  const probeRejecters: Array<(e: Error) => void> = [];
+  invokeMock.mockImplementation(async (cmd: string) => {
+    if (cmd === 'steam_guest_availability') return new Promise<Record<string, string>>((_resolve, reject) => { probeRejecters.push(reject); });
+    return {};
+  });
+  const first = render(<WorkshopPreviewModal />);
+  const firstButton = await screen.findByRole('button', { name: 'Not on GGNetwork' });
+  expect((firstButton as HTMLButtonElement).disabled).toBe(true);
+  await vi.waitFor(() => expect(probeRejecters).toHaveLength(1));
+  // Probe start dropped the store entry for the recheck; the stale lives
+  // only in the retained snapshot while in flight.
+  expect(useAppStore.getState().guestAvailability['1234567890']).toBeUndefined();
+  // Close (preview → undefined, previewIdRef path) then REAL unmount,
+  // all while the probe is still pending.
+  await act(async () => { useAppStore.getState().closeWorkshopPreview(); });
+  first.unmount();
+  // Unmount with the probe in flight neither publishes nor clears the
+  // retained stale: the store is still empty at this point.
+  expect(useAppStore.getState().guestAvailability['1234567890']).toBeUndefined();
+  // NOW the probe fails, after unmount: the settle-after-unmount publish
+  // (latest probe for the item, keyed by the captured id) must restore
+  // the retained unavailable into the store.
+  await act(async () => { probeRejecters[0](new Error('probe down after unmount')); });
+  await act(async () => {});
+  expect(useAppStore.getState().guestAvailability['1234567890']).toBe('unavailable');
+  // Remount recaptures it: probe 2 starts (store entry dropped for the
+  // recheck) but GG stays disabled, and probe 2 failing keeps it out.
+  await act(async () => { useAppStore.setState({ inspectedWorkshop: item }); });
+  render(<WorkshopPreviewModal />);
+  await vi.waitFor(() => expect(probeRejecters).toHaveLength(2));
+  expect(useAppStore.getState().guestAvailability['1234567890']).toBeUndefined();
+  expect((screen.getByRole('button', { name: 'Not on GGNetwork' }) as HTMLButtonElement).disabled).toBe(true);
+  await act(async () => { probeRejecters[1](new Error('probe down again')); });
+  await act(async () => {});
+  expect((screen.getByRole('button', { name: 'Not on GGNetwork' }) as HTMLButtonElement).disabled).toBe(true);
+  expect(screen.queryByRole('button', { name: 'Download via GGNetwork' })).toBeNull();
+  expect(useAppStore.getState().guestAvailability['1234567890']).toBe('unavailable');
 });

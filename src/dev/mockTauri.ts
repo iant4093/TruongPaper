@@ -51,6 +51,58 @@ function isRustWhitespace(char: string): boolean {
   return new RegExp(`^${RUST_WHITESPACE}$`).test(char);
 }
 
+const SHA256_K = [
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+/** Rust `import_hash128` (local_import.rs): the first 16 bytes of SHA-256
+ *  over the canonical source path, hex-encoded (32 lowercase hex chars).
+ *  The mock has no real filesystem to canonicalize, so the given path
+ *  string stands in for the canonical one — the identity is distinct per
+ *  source path and stable for the same path, exactly like the backend. */
+function importHash128(text: string): string {
+  const msg = new TextEncoder().encode(text);
+  const bitLen = msg.length * 8;
+  const paddedLen = Math.ceil((msg.length + 9) / 64) * 64;
+  const buf = new Uint8Array(paddedLen);
+  buf.set(msg);
+  buf[msg.length] = 0x80;
+  const dv = new DataView(buf.buffer);
+  dv.setUint32(paddedLen - 4, bitLen >>> 0);
+  dv.setUint32(paddedLen - 8, Math.floor(bitLen / 2 ** 32));
+  const H = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+  const w = new Uint32Array(64);
+  const rotr = (x: number, n: number): number => (x >>> n) | (x << (32 - n));
+  for (let off = 0; off < paddedLen; off += 64) {
+    for (let i = 0; i < 16; i += 1) w[i] = dv.getUint32(off + i * 4);
+    for (let i = 16; i < 64; i += 1) {
+      const s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3);
+      const s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+    let [a, b, c, d, e, f, g, h] = H;
+    for (let i = 0; i < 64; i += 1) {
+      const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+      const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) >>> 0;
+      h = g; g = f; f = e; e = (d + t1) >>> 0; d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+    }
+    H[0] = (H[0] + a) >>> 0; H[1] = (H[1] + b) >>> 0; H[2] = (H[2] + c) >>> 0; H[3] = (H[3] + d) >>> 0;
+    H[4] = (H[4] + e) >>> 0; H[5] = (H[5] + f) >>> 0; H[6] = (H[6] + g) >>> 0; H[7] = (H[7] + h) >>> 0;
+  }
+  return H.map((x) => x.toString(16).padStart(8, '0')).join('').slice(0, 32);
+}
+
 /** JSON wire semantics for a plain-object command argument: only OWN
  *  enumerable properties ever reach the backend, and function/symbol (and
  *  undefined) values are dropped by serialization instead of failing type
@@ -610,6 +662,11 @@ export function createMockBackend(
   ];
   const playlistsForRead = (): Playlist[] => [...playlists].sort(comparePlaylistsForRead);
   const presets: WallpaperPreset[] = [];
+  /** Save time per preset id (the wire type carries no `createdAt`): the
+   *  backend lists presets `ORDER BY created_at, preset_id`, so same-ms
+   *  saves order by the id's BINARY (code-unit) order — where `…-10` sorts
+   *  BEFORE `…-9` — not by insertion order. */
+  const presetCreatedAtById = new Map<string, number>();
   /** Current item index per monitor showing a playlist (for `playback_next`). */
   const playlistIndexByMonitor = new Map<string, { playlistId: string; index: number }>();
 
@@ -654,15 +711,20 @@ export function createMockBackend(
     if (!source || source.monitorId === monitorId) return monitorId;
     return isNativePinnedMonitor(source) ? monitorId : source.monitorId;
   };
-  /** `monitors_list` read: a spanned secondary derives its source,
-   *  wallpaper and volume from the span-source entry (its own entry's
-   *  volume/source are shadowed while spanned, like the backend). */
+  /** `monitors_list` read (Rust `monitors_list`, commands/monitor.rs):
+   *  `activeSource`/`activeWallpaperId` come from the monitor's OWN entry
+   *  (its runtime source, else its persisted source) — never the span
+   *  source's. ONLY the volume is routed: a spanned secondary sounds via
+   *  the span-source entry, so it reports that entry's volume. (Routed
+   *  applies still land on the source entry and also record the applied
+   *  source on the requested entry, so the secondary's own reported
+   *  source is the persisted one Rust would report.) */
   const monitorsForRead = (): MonitorInfo[] => monitors.map((m) => {
     const routedId = routedDrawId(m.monitorId);
     if (routedId === m.monitorId) return m;
     const source = monitors.find((x) => x.monitorId === routedId);
     if (!source) return m;
-    return { ...m, activeSource: source.activeSource, activeWallpaperId: source.activeWallpaperId, volume: source.volume };
+    return { ...m, volume: source.volume };
   });
 
   /** Whether a photo matches the active featured/albums filter (backend
@@ -765,6 +827,36 @@ export function createMockBackend(
     for (const p of shownPool.values()) cachedById.set(p.id, p);
     const cached = [...cachedById.values()].filter(matches).length;
     return Math.max(perDay - downloadsToday, 3 - cached, 0);
+  };
+
+  /** Backend `plan_cache_eviction` (incoming = 0): the budget counts only
+   *  NON-favorite cached bytes (distinct queued + shown + on-screen), and
+   *  the only candidates are non-favorite, already-shown, non-displayed
+   *  photos, oldest `lastShownAt` first. Queued-but-unshown photos are
+   *  NEVER evicted. Runs after every download commit in `refillQueue`
+   *  (Rust evicts inside the download, after the row commits) and on a
+   *  cache-limit change. */
+  const evictOverCacheLimit = () => {
+    const displayedIds = new Set(
+      Object.values(currentByMonitor).filter((p): p is PhotoItem => !!p).map((p) => p.id),
+    );
+    const evictableById = new Map<string, PhotoItem>();
+    for (const p of queue) if (!favorites.has(p.id) && !blacklistedIds.has(p.id)) evictableById.set(p.id, p);
+    for (const p of shownPool.values()) if (!favorites.has(p.id) && !blacklistedIds.has(p.id)) evictableById.set(p.id, p);
+    for (const p of Object.values(currentByMonitor)) {
+      if (p && !favorites.has(p.id) && !blacklistedIds.has(p.id)) evictableById.set(p.id, p);
+    }
+    let bytesToFree = [...evictableById.values()].reduce((sum, p) => sum + p.bytes, 0) - settings.maxPhotoCacheBytes;
+    if (bytesToFree <= 0) return;
+    const poolCandidates = [...shownPool.values()]
+      .filter((p) => !favorites.has(p.id) && !displayedIds.has(p.id) && !blacklistedIds.has(p.id))
+      .sort((a, b) => (a.lastShownAt ?? 0) - (b.lastShownAt ?? 0));
+    for (const photo of poolCandidates) {
+      if (bytesToFree <= 0) break;
+      shownPool.delete(photo.id);
+      bytesToFree -= photo.bytes;
+      cachedBytes = Math.max(0, cachedBytes - photo.bytes);
+    }
   };
 
   /** Refill to the backend target of 5 unused photos *per filter*: with a `matches`
@@ -874,6 +966,11 @@ export function createMockBackend(
       cachedBytes += p.bytes;
       downloadsToday += 1;
       rateLimitRemaining = Math.max(0, rateLimitRemaining - 1);
+      // Backend download commit evicts over-budget oldest-shown photos
+      // (`evict_old_cached_files_preserving_history` after the insert):
+      // the just-downloaded row counts toward the total but is itself
+      // never a candidate (unshown), exactly like the Rust commit point.
+      evictOverCacheLimit();
     }
   };
 
@@ -981,12 +1078,28 @@ export function createMockBackend(
     if (monitor?.activeSource.kind === 'workshop' || monitor?.activeSource.kind === 'none') {
       throw new Error('No monitor is showing the Photos API source');
     }
+    // Span routing (`route_apply(target, true)`): the drawn photo runtime
+    // INSTALLS on the routed span-source entry, not the requested
+    // monitor's shadow entry (Rust `rotate_photo_targets` groups by routed
+    // entry and the host install routes there). Eligibility above still
+    // keys on the REQUESTED monitor's own persisted source; only the
+    // landing (previous/current photo) moves to `landedId`. Events below
+    // keep the requested `monitorId` (Rust `show_prepared` emits the
+    // logical/carrier id, never the routed source).
+    const landedId = routedApplyId(monitorId, true);
     if (monitor && monitor.activeSource.kind === 'playlist' && !fromPlaylistAdvance) {
       // Backend `photo_rotation_allowed`: explicit + Photo runtime (path Some
       // OR None) allows. An empty Photo{None} runtime (e.g. after a blacklist
       // with no replacement) has activeWallpaperId null and no current photo,
       // and an explicit rotation must be allowed to draw a replacement.
-      const photoRuntime = monitor.activeWallpaperId === null;
+      // In span mode the Photo runtime Rust checks lives on the ROUTED
+      // entry, so a spanned secondary passes only when the source entry
+      // itself holds a photo runtime.
+      const landedMonitor = monitors.find((m) => m.monitorId === landedId);
+      const photoRuntime = landedId === monitorId
+        ? monitor.activeWallpaperId === null
+        : !!landedMonitor && landedMonitor.activeWallpaperId === null
+          && (landedMonitor.activeSource.kind === 'photo_api' || landedMonitor.activeSource.kind === 'playlist');
       if (!photoRuntime) throw new Error('No monitor is showing the Photos API source');
     }
     // The picked photo must match the active filter like the backend: featured-only
@@ -1043,9 +1156,9 @@ export function createMockBackend(
       // the current photo, or a filter mismatch. Nothing reusable left is an
       // error, not a silent re-show.
       const reusable = [...shownPool.values()].find(
-        (p) => matchesPhotoFilter(p) && !displayedIds.has(p.id) && p.id !== currentByMonitor[monitorId]?.id,
+        (p) => matchesPhotoFilter(p) && !displayedIds.has(p.id) && p.id !== currentByMonitor[landedId]?.id,
       ) ?? [...favorites.values()].find(
-        (p) => matchesPhotoFilter(p) && !displayedIds.has(p.id) && p.id !== currentByMonitor[monitorId]?.id,
+        (p) => matchesPhotoFilter(p) && !displayedIds.has(p.id) && p.id !== currentByMonitor[landedId]?.id,
       );
       // This display IS a Photos-API (or photo-runtime playlist) target — the
       // no-monitor error is reserved for the source checks above; with no
@@ -1053,9 +1166,10 @@ export function createMockBackend(
       if (!reusable) throw new Error('No photo for this display yet. Try another photo source.');
       next = reusable;
     }
-    // The photo this display was showing is rotated away into the previously-shown
-    // pool (still cached/favoritable); the new one leaves the pool by showing.
-    const previousCurrent = currentByMonitor[monitorId] ?? null;
+    // The photo the LANDED entry was showing is rotated away into the
+    // previously-shown pool (still cached/favoritable); the new one leaves
+    // the pool by showing — on the routed entry, not the requested shadow.
+    const previousCurrent = currentByMonitor[landedId] ?? null;
     if (previousCurrent && previousCurrent.id !== next.id) rememberShownPhoto(previousCurrent);
     shownPool.delete(next.id);
     const shown = { ...next, lastShownAt: Date.now() };
@@ -1063,7 +1177,7 @@ export function createMockBackend(
     // favorites copy too (single photo record): the backend writes it back
     // to the cache row, and `list_favorite_photos` order derives from it.
     if (favorites.has(shown.id)) favorites.set(shown.id, shown);
-    currentByMonitor = { ...currentByMonitor, [monitorId]: shown };
+    currentByMonitor = { ...currentByMonitor, [landedId]: shown };
     recordShownInHistory(shown);
     const source = monitors.find((m) => m.monitorId === monitorId)?.activeSource ?? { kind: 'photo_api' };
     emitEvent('wallpaper://changed', { monitorId, source, currentItem: shown, transitionUsed: settings.transitionType });
@@ -1232,7 +1346,11 @@ export function createMockBackend(
    *  emits `wallpaper://changed` + `wallpaper://loaded` like the apply paths do. */
   const drawPhotoForMonitor = (monitorId: string): PhotoItem | null => {
     const source = monitors.find((m) => m.monitorId === monitorId)?.activeSource ?? ({ kind: 'photo_api' } as WallpaperSource);
-    const current = currentByMonitor[monitorId] ?? null;
+    // The on-screen photo lives on the routed entry in span mode (Rust
+    // `show_photo` checks "already on screen" there); the requested
+    // monitor's shadow entry is not what is drawn.
+    const landedId = routedApplyId(monitorId, true);
+    const current = currentByMonitor[landedId] ?? null;
     if (photoMatchesMonitorOrientation(current, monitorId)) {
       emitEvent('wallpaper://changed', { monitorId, source, currentItem: current, transitionUsed: settings.transitionType });
       emitEvent('wallpaper://loaded', { monitorId, wallpaperId: null });
@@ -1249,27 +1367,52 @@ export function createMockBackend(
     }
   };
 
-  /** Show playlist item `index` on a monitor. A photo item draws a fresh photo only when advancing. */
+  /** Show playlist item `index` on a monitor. A photo item draws a fresh photo only when advancing.
+   *  `monitorId` is the LOGICAL (requested) monitor, like every Rust
+   *  `show_playlist_item` caller: the playlist position and the
+   *  `wallpaper://changed` payload key on it, while a GPU (photo/Scene)
+   *  item's runtime lands on the routed span-source entry — and the
+   *  applied playlist source is recorded on BOTH the requested entry
+   *  (Rust persisted source) and the landed entry. */
   const showPlaylistItem = (monitorId: string, playlist: Playlist, index: number, drawPhoto: boolean) => {
     const item = playlist.items[index];
     playlistIndexByMonitor.set(monitorId, { playlistId: playlist.playlistId, index });
     const source: WallpaperSource = { kind: 'playlist', playlistId: playlist.playlistId };
+    const incomingGpu = item.kind === 'photo_api_draw'
+      || (item.kind === 'workshop' && wallpapers.find((w) => w.wallpaperId === item.wallpaperId)?.type === 'scene');
+    const landedId = routedApplyId(monitorId, incomingGpu);
     if (item.kind === 'workshop') {
       const wallpaper = findWallpaper(item.wallpaperId);
       // A Workshop item replaces the photo runtime: no photo is on screen any more.
-      retireDisplayPhoto(monitorId);
-      currentByMonitor = { ...currentByMonitor, [monitorId]: null };
-      monitors = monitors.map((m) => (m.monitorId === monitorId
+      retireDisplayPhoto(landedId);
+      currentByMonitor = { ...currentByMonitor, [landedId]: null };
+      monitors = monitors.map((m) => (m.monitorId === monitorId || m.monitorId === landedId
         ? { ...m, activeSource: source, activeWallpaperId: item.wallpaperId } : m));
       // Rust `show_library_wallpaper` uses `transition_for`, which prefers the
       // playlist's OWN transition when it has one over the global setting.
+      // The changed payload carries the LOGICAL monitor id (the apply
+      // target), never the routed source entry it installed on.
       emitEvent('wallpaper://changed', { monitorId, source, currentItem: resolveWallpaperForRead(wallpaper), transitionUsed: playlist.transition?.type ?? settings.transitionType });
-      emitEvent('wallpaper://loaded', { monitorId, wallpaperId: item.wallpaperId });
+      emitEvent('wallpaper://loaded', { monitorId: landedId, wallpaperId: item.wallpaperId });
       return wallpaper;
     }
-    monitors = monitors.map((m) => (m.monitorId === monitorId
+    monitors = monitors.map((m) => (m.monitorId === monitorId || m.monitorId === landedId
       ? { ...m, activeSource: source, activeWallpaperId: null } : m));
-    if (drawPhoto) return rotate(monitorId, true);
+    if (drawPhoto) {
+      try {
+        return rotate(monitorId, true);
+      } catch {
+        // No drawable photo: Rust's forced-Next simulation queues the
+        // advance and returns Ok — the scheduler's show then falls back
+        // to the previous photo (or an empty Photo{None} change) instead
+        // of throwing. Mirror that here: never throw out of a photo-draw
+        // advance, emit the prev/empty fallback change.
+        const prev = currentByMonitor[landedId] ?? null;
+        emitEvent('wallpaper://changed', { monitorId, source, currentItem: prev, transitionUsed: settings.transitionType });
+        emitEvent('wallpaper://loaded', { monitorId, wallpaperId: null });
+        return prev;
+      }
+    }
     // Re-applying a photo item reuses the current photo only when it matches the
     // display orientation; otherwise `show_photo` draws a new one (see helper).
     return drawPhotoForMonitor(monitorId);
@@ -1569,7 +1712,14 @@ export function createMockBackend(
         let shown: PhotoItem | undefined;
         let firstError: unknown;
         let hasError = false;
+        // Rust groups targets by routed entry and draws ONCE per group:
+        // span siblings sharing the source runtime must not each draw
+        // (the last sibling would silently overwrite the earlier draws).
+        const drawnRoutedIds = new Set<string>();
         for (const target of targets) {
+          const routedId = routedApplyId(target.monitorId, true);
+          if (drawnRoutedIds.has(routedId)) continue;
+          drawnRoutedIds.add(routedId);
           try {
             shown = rotate(target.monitorId);
           } catch (error) {
@@ -1729,19 +1879,28 @@ export function createMockBackend(
       if (pinnedType === 'web' || pinnedType === 'video' || pinnedType === 'application') {
         throw new Error(`Display ${monitorId} is showing a Web, video or application wallpaper; switch it to Photos before applying a favorite`);
       }
+      // Span routing (`route_apply(target, true)`): the favorite INSTALLS
+      // on the routed span-source entry (Rust locks and draws there), not
+      // the requested monitor's shadow entry. The persisted PhotoApi
+      // source is recorded on the requested entry too (Rust
+      // `set_monitor_source(requested)`), so both entries carry it; the
+      // changed payload below emits the requested id, like Rust.
+      const effectiveMonitorId = routedApplyId(monitorId, true);
       // A photo another display is already showing must not be silently stolen by
       // this apply (backend re-checks the assignment inside its transaction).
+      // The requested and routed entries are the same drawn runtime, so
+      // showing there is not "elsewhere" for this apply.
       const showingElsewhere = Object.entries(currentByMonitor)
-        .find(([otherId, p]) => otherId !== monitorId && p?.id === photo.id);
+        .find(([otherId, p]) => otherId !== monitorId && otherId !== effectiveMonitorId && p?.id === photo.id);
       if (showingElsewhere) {
         throw new Error(`This favorite is already showing on another display (${showingElsewhere[0]})`);
       }
       const shown = { ...photo, lastShownAt: Date.now() };
       const source: WallpaperSource = { kind: 'photo_api' };
-      retireDisplayPhoto(monitorId);
+      retireDisplayPhoto(effectiveMonitorId);
       shownPool.delete(photo.id);
-      currentByMonitor = { ...currentByMonitor, [monitorId]: shown };
-      monitors = monitors.map((m) => m.monitorId === monitorId
+      currentByMonitor = { ...currentByMonitor, [effectiveMonitorId]: shown };
+      monitors = monitors.map((m) => m.monitorId === monitorId || m.monitorId === effectiveMonitorId
         ? { ...m, activeSource: source, activeWallpaperId: null }
         : m);
       queue = queue.filter((p) => p.id !== photo.id);
@@ -1816,33 +1975,10 @@ export function createMockBackend(
       }
       const clamped = Math.min(10 * 1024 * MB, Math.max(100 * MB, bytes));
       settings = { ...settings, maxPhotoCacheBytes: clamped };
-      // Backend `plan_cache_eviction` (incoming = 0 for a limit change): the
-      // budget counts only NON-favorite cached bytes (favorite bytes never
-      // count, so they can never force an eviction), and the only candidates
-      // are non-favorite, already-shown (in history), non-displayed photos,
-      // oldest `lastShownAt` first. Queued-but-unshown photos are NEVER
-      // evicted, however far over budget the limit drops.
-      const displayedIds = new Set(
-        Object.values(currentByMonitor).filter((p): p is PhotoItem => !!p).map((p) => p.id),
-      );
-      const evictableById = new Map<string, PhotoItem>();
-      for (const p of queue) if (!favorites.has(p.id) && !blacklistedIds.has(p.id)) evictableById.set(p.id, p);
-      for (const p of shownPool.values()) if (!favorites.has(p.id) && !blacklistedIds.has(p.id)) evictableById.set(p.id, p);
-      for (const p of Object.values(currentByMonitor)) {
-        if (p && !favorites.has(p.id) && !blacklistedIds.has(p.id)) evictableById.set(p.id, p);
-      }
-      let bytesToFree = [...evictableById.values()].reduce((sum, p) => sum + p.bytes, 0) - clamped;
-      if (bytesToFree > 0) {
-        const poolCandidates = [...shownPool.values()]
-          .filter((p) => !favorites.has(p.id) && !displayedIds.has(p.id) && !blacklistedIds.has(p.id))
-          .sort((a, b) => (a.lastShownAt ?? 0) - (b.lastShownAt ?? 0));
-        for (const photo of poolCandidates) {
-          if (bytesToFree <= 0) break;
-          shownPool.delete(photo.id);
-          bytesToFree -= photo.bytes;
-          cachedBytes = Math.max(0, cachedBytes - photo.bytes);
-        }
-      }
+      // Backend `plan_cache_eviction` (incoming = 0 for a limit change) —
+      // the same post-commit eviction `refillQueue` runs after each
+      // download (see `evictOverCacheLimit`).
+      evictOverCacheLimit();
       emitEvent('photo-queue://updated', photoStatus());
       return null;
     },
@@ -2024,6 +2160,15 @@ export function createMockBackend(
       // Backend `track_download`: a second download of the same id is rejected and the
       // first download's record/steps stay exactly as they were.
       if (activeDownloads.has(workshopId)) throw new Error('This wallpaper is already downloading.');
+      // Backend sign-in gate (`saved_username` for the Steam source, after
+      // `track_download`): the default/steam source with nobody signed in
+      // rejects BEFORE anything registers (the Rust guard drops, so no
+      // download record survives). The guest/GGNetwork source is exempt.
+      const resolvedSource = downloadSource === undefined || downloadSource === null
+        ? 'steam' : unitEnumVariant(downloadSource, ['steam', 'ggnetwork']);
+      if (resolvedSource === 'steam' && !steamAccount) {
+        throw new Error('Sign in to Steam first (QR code or username/password)');
+      }
       const preview = previewFor(workshopId);
       const wallpaperId = `workshop:${workshopId}`;
       const record = { cancelled: false };
@@ -2240,13 +2385,17 @@ export function createMockBackend(
         mapped = mapped.slice(0, 40).replace(/^-+|-+$/g, '');
         return mapped || 'item';
       })();
-      const wallpaperId = `local:${slug}-00000000`;
+      // Backend identity (`folder_name_for`): `<slug>-<hash128 of canonical
+      // source path>` — a FIXED suffix would collapse same-stem imports from
+      // distinct sources onto one id (presets/monitors cross-attaching).
+      const hash = importHash128(path);
+      const wallpaperId = `local:${slug}-${hash}`;
       const item: WallpaperItem = {
         wallpaperId,
         title: stem,
         type: isVideo ? 'video' : 'scene',
         previewPath: svgThumb('#0ea5e9', '#0f172a', stem.slice(0, 12)),
-        installDir: `/mock/TruongPaper/local/${slug}-00000000`,
+        installDir: `/mock/TruongPaper/local/${slug}-${hash}`,
         bytes: 24 * MB,
         audioReactive: false,
         windowsOnly: false,
@@ -2398,17 +2547,22 @@ export function createMockBackend(
             throw new Error('Application wallpaper executable changed since it was trusted');
           }
         }
-        // Span routing: a Scene (GPU) apply for a secondary lands on the
-        // span-source entry; the secondary derives it at read. Web/Video/
-        // Application applies stay per-display.
+        // Span routing: a Scene (GPU) apply for a secondary INSTALLS on the
+        // span-source entry, and the applied source is recorded on the
+        // requested entry too (Rust persisted/host source for the logical
+        // monitor) — `monitors_list` reports each entry's OWN source, so
+        // the secondary must carry it there. Web/Video/Application applies
+        // stay per-display. The changed payload emits the REQUESTED id
+        // (Rust emits the apply target, never the routed source).
         const effectiveMonitorId = routedApplyId(monitorId, target.type === 'scene');
         // A direct Workshop apply replaces the photo runtime on this display.
         retireDisplayPhoto(effectiveMonitorId);
         currentByMonitor = { ...currentByMonitor, [effectiveMonitorId]: null };
-        monitors = monitors.map((m) => m.monitorId === effectiveMonitorId
+        monitors = monitors.map((m) => m.monitorId === monitorId || m.monitorId === effectiveMonitorId
           ? { ...m, activeSource: source, activeWallpaperId: source.wallpaperId } : m);
         playlistIndexByMonitor.delete(effectiveMonitorId);
-        emitEvent('wallpaper://changed', { monitorId: effectiveMonitorId, source, currentItem: resolveWallpaperForRead(target), transitionUsed: settings.transitionType });
+        playlistIndexByMonitor.delete(monitorId);
+        emitEvent('wallpaper://changed', { monitorId, source, currentItem: resolveWallpaperForRead(target), transitionUsed: settings.transitionType });
         emitEvent('wallpaper://loaded', { monitorId: effectiveMonitorId, wallpaperId: source.wallpaperId });
         return null;
       }
@@ -2423,13 +2577,11 @@ export function createMockBackend(
             ? `Playlist '${playlist.name}' has no playable items`
             : `Playlist '${playlist.name}' has no items allowed by its mode`);
         }
-        // Span routing keys on the first playable item's kind: a photo draw
-        // or a Scene item lands on the span source; a pinned item stays.
-        const firstItem = playlist.items[index];
-        const playlistIncomingGpu = firstItem.kind === 'photo_api_draw'
-          || (firstItem.kind === 'workshop'
-            && wallpapers.find((w) => w.wallpaperId === firstItem.wallpaperId)?.type === 'scene');
-        showPlaylistItem(routedApplyId(monitorId, playlistIncomingGpu), playlist, index, false);
+        // Span routing keys on the first playable item's kind inside
+        // `showPlaylistItem` (photo draw/Scene land on the span source, a
+        // pinned item stays); pass the LOGICAL target like Rust — the
+        // position, both source records, and the changed payload key on it.
+        showPlaylistItem(monitorId, playlist, index, false);
         return null;
       }
       // photo_api shows the current photo; none shows no wallpaper (currentItem null,
@@ -2442,24 +2594,29 @@ export function createMockBackend(
         retireDisplayPhoto(effectiveMonitorId);
         currentByMonitor = { ...currentByMonitor, [effectiveMonitorId]: null };
       }
-      monitors = monitors.map((m) => m.monitorId === effectiveMonitorId
+      // Record the source on the requested entry (Rust persisted source)
+      // and on the landed entry when routed (its runtime is what draws).
+      monitors = monitors.map((m) => m.monitorId === monitorId || m.monitorId === effectiveMonitorId
         ? { ...m, activeSource: source, activeWallpaperId: null } : m);
       playlistIndexByMonitor.delete(effectiveMonitorId);
+      playlistIndexByMonitor.delete(monitorId);
       // Backend `show_photo`: with no photo currently assigned (e.g. restored after a
       // Workshop/none apply cleared it), or with a current photo in the wrong
       // orientation (skipping on), a photo_api apply draws a matching one instead
-      // of leaving the display empty / mismatched.
-      if (source.kind === 'photo_api' && !photoMatchesMonitorOrientation(currentByMonitor[effectiveMonitorId] ?? null, effectiveMonitorId)) {
+      // of leaving the display empty / mismatched. The photo on screen lives
+      // on the routed entry; orientation keys on the logical display.
+      if (source.kind === 'photo_api' && !photoMatchesMonitorOrientation(currentByMonitor[effectiveMonitorId] ?? null, monitorId)) {
         try {
-          rotate(effectiveMonitorId, true); // emits changed + loaded itself
+          rotate(monitorId, true); // lands routed; emits changed + loaded itself (requested id)
           return null;
         } catch { /* no photo available yet: fall through to the empty change */ }
       }
       const item = source.kind === 'photo_api' ? currentByMonitor[effectiveMonitorId] ?? null : null;
       // Rust `show_no_wallpaper` always reports `crossfade` as the transition
       // used (it hands the display back to the system wallpaper); only the
-      // photo_api fall-through uses the global setting.
-      emitEvent('wallpaper://changed', { monitorId: effectiveMonitorId, source, currentItem: item, transitionUsed: source.kind === 'none' ? 'crossfade' : settings.transitionType });
+      // photo_api fall-through uses the global setting. The changed payload
+      // carries the apply TARGET id, never the routed source entry.
+      emitEvent('wallpaper://changed', { monitorId, source, currentItem: item, transitionUsed: source.kind === 'none' ? 'crossfade' : settings.transitionType });
       emitEvent('wallpaper://loaded', { monitorId: effectiveMonitorId, wallpaperId: null });
       return null;
     },
@@ -2540,11 +2697,18 @@ export function createMockBackend(
         adjustments: { ...resolveWallpaperForRead(w).adjustments },
       };
       presets.push(preset);
+      presetCreatedAtById.set(preset.presetId, Date.now());
       return preset;
     },
     wallpaper_list_presets: () => {
+      // Backend `list_presets`: `ORDER BY created_at, preset_id` (BINARY id
+      // order) per wallpaper — insertion order would place `…-9` before
+      // `…-10` for same-millisecond saves, the reverse of the backend.
       const byWallpaper: Record<string, WallpaperPreset[]> = {};
-      for (const preset of presets) (byWallpaper[preset.wallpaperId] ??= []).push(preset);
+      const ordered = [...presets].sort((a, b) =>
+        ((presetCreatedAtById.get(a.presetId) ?? 0) - (presetCreatedAtById.get(b.presetId) ?? 0))
+        || (a.presetId < b.presetId ? -1 : a.presetId > b.presetId ? 1 : 0));
+      for (const preset of ordered) (byWallpaper[preset.wallpaperId] ??= []).push(preset);
       return byWallpaper;
     },
     wallpaper_apply_preset: (args) => {
@@ -2586,6 +2750,10 @@ export function createMockBackend(
       if (typeof args.monitorId !== 'string') throw new Error('playback_next: monitorId must be a string');
       const monitor = monitors.find((m) => m.monitorId === args.monitorId);
       if (!monitor) throw new Error(`Monitor '${args.monitorId}' is not connected`);
+      // Rust `next_on_monitor` reads the REQUESTED monitor's own persisted
+      // source (never the span source's): a spanned secondary advances by
+      // its own source kind, and the resulting draw installs on the routed
+      // entry inside `rotate`/`showPlaylistItem`.
       if (monitor.activeSource.kind === 'workshop') throw new Error('This display shows a single wallpaper: nothing to advance');
       if (monitor.activeSource.kind === 'none') throw new Error('This display has no wallpaper: nothing to advance');
       // Backend `playback_next` returns `()` — advance, then return unit, not the item.
@@ -2640,15 +2808,18 @@ export function createMockBackend(
     monitor_set_volume: (args) => {
       if (typeof args.monitorId !== 'string') throw new Error('monitor_set_volume: monitorId must be a string');
       const monitorId = args.monitorId;
-      // Rust `monitor_set_volume` runs `validate_monitor_id` FIRST in the body
-      // (blank/>256 bytes → `Invalid monitor id`), before the volume bounds
-      // check and before the liveness lookup.
+      // Serde parity FIRST: Tauri deserializes `volume: f32` BEFORE the body
+      // runs, so a non-number volume fails deserialization ahead of the
+      // body's `validate_monitor_id` — blank id + volume:'loud' surfaces the
+      // serde volume TYPE error, never "Invalid monitor id". (The bounds
+      // check stays in the body, after the id validation, like Rust.)
+      if (typeof args.volume !== 'number') throw new Error('monitor_set_volume: volume must be a number');
+      // Rust `monitor_set_volume` body order: `validate_monitor_id` (blank/
+      // >256 bytes → `Invalid monitor id`) before the volume bounds check
+      // and before the liveness lookup.
       if (!rustTrim(monitorId) || new TextEncoder().encode(monitorId).length > 256) {
         throw new Error('Invalid monitor id');
       }
-      // Serde parity: `volume: f32` — a string/null/bool/missing value fails
-      // deserialization outright; no Number() coercion rescue.
-      if (typeof args.volume !== 'number') throw new Error('monitor_set_volume: volume must be a number');
       // Backend `volume: f32`: bounds-check (and store) the f32-rounded value, so a
       // double just outside 0..1 that rounds to exactly 1.0/0.0 in f32 is accepted.
       const volume = Math.fround(args.volume);

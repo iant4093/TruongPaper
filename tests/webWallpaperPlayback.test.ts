@@ -113,26 +113,60 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
       if (key === 'src') this.srcLevel = '';
       return attr;
     }
-    // NS-form attribute resets (round-22): setAttributeNS/removeAttributeNS
-    // with a null/default namespace reflect like setAttribute; the node
-    // NS forms delegate to the node forms above (identity rules apply).
-    setAttributeNS(_namespace: string | null, name: string, value: string) {
+    // NS-form attribute resets (round-22; namespace fidelity round-23
+    // #98): a null/empty namespace is the default namespace and reflects
+    // like setAttribute; a FOREIGN namespace stores under its own
+    // (ns, local) key and must NOT reflect into src/srcObject (the IDL
+    // reflects only the no-namespace attribute). Node NS forms track
+    // attachment by identity per (ns, local), like the node forms.
+    private nsAttrs = new Map<string, string>();
+    private nsAttrNodes = new Map<string, unknown>();
+    setAttributeNS(namespace: string | null, name: string, value: string) {
       const key = String(name).toLowerCase().split(':').pop()!;
+      const ns = namespace ? String(namespace) : null;
+      if (ns !== null) { this.nsAttrs.set(`${ns}|${key}`, String(value)); return; }
+      const prevNode = this.attrNodes.get(key);
+      if (prevNode) { try { (prevNode as { ownerElement?: unknown }).ownerElement = null; } catch {} this.attrNodes.delete(key); }
       this.attrs.set(key, String(value));
       if (key === 'src') this.srcLevel = String(value);
     }
-    removeAttributeNS(_namespace: string | null, name: string) {
+    removeAttributeNS(namespace: string | null, name: string) {
       const key = String(name).toLowerCase().split(':').pop()!;
+      const ns = namespace ? String(namespace) : null;
+      if (ns !== null) { this.nsAttrs.delete(`${ns}|${key}`); return; }
       const prevNode = this.attrNodes.get(key);
       if (prevNode) { try { (prevNode as { ownerElement?: unknown }).ownerElement = null; } catch {} this.attrNodes.delete(key); }
       this.attrs.delete(key);
       if (key === 'src') this.srcLevel = '';
     }
-    setAttributeNodeNS(_namespace: string | null, attr: { name: string; value: string; ownerElement?: unknown }) {
+    setAttributeNodeNS(namespace: string | null, attr: { name: string; value: string; ownerElement?: unknown; namespace?: string | null }) {
+      const ns = namespace ? String(namespace) : null;
+      const attrNs = attr.namespace ? String(attr.namespace) : null;
+      if (attrNs !== ns) throw new Error(`Failed to execute 'setAttributeNodeNS' on 'Element': attribute namespace mismatch`);
+      if (ns !== null) {
+        const key = String(attr.name).toLowerCase().split(':').pop()!;
+        const nsKey = `${ns}|${key}`;
+        const prevNode = this.nsAttrNodes.get(nsKey);
+        if (prevNode && prevNode !== attr) { try { (prevNode as { ownerElement?: unknown }).ownerElement = null; } catch {} }
+        this.nsAttrNodes.set(nsKey, attr);
+        try { attr.ownerElement = this; } catch {}
+        this.nsAttrs.set(nsKey, String(attr.value));
+        return prevNode ?? null;
+      }
       return this.setAttributeNode(attr);
     }
-    removeAttributeNodeNS(_namespace: string | null, localName: string) {
+    removeAttributeNodeNS(namespace: string | null, localName: string) {
       const key = String(localName).toLowerCase().split(':').pop()!;
+      const ns = namespace ? String(namespace) : null;
+      if (ns !== null) {
+        const nsKey = `${ns}|${key}`;
+        const node = this.nsAttrNodes.get(nsKey);
+        if (!node) throw new Error(`Failed to execute 'removeAttributeNodeNS' on 'Element': attribute '${key}' is not associated with this element`);
+        this.nsAttrNodes.delete(nsKey);
+        try { (node as { ownerElement?: unknown }).ownerElement = null; } catch {}
+        this.nsAttrs.delete(nsKey);
+        return node;
+      }
       const node = this.attrNodes.get(key);
       if (!node) throw new Error(`Failed to execute 'removeAttributeNodeNS' on 'Element': attribute '${key}' is not associated with this element`);
       return this.removeAttributeNode(node as { name: string; value?: string; ownerElement?: unknown });
@@ -464,22 +498,57 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
       if (key === 'src') this.srcLevel = '';
       return attr;
     }
-    // NS-form attribute resets on <source> (round-22), mirroring Media.
-    setAttributeNS(_namespace: string | null, name: string, value: string) {
+    // NS-form attribute resets on <source> (round-22; namespace
+    // fidelity round-23 #98), mirroring Media: foreign namespaces never
+    // reflect into src; node attachment is tracked per (ns, local).
+    private nsAttrs = new Map<string, string>();
+    private nsAttrNodes = new Map<string, unknown>();
+    setAttributeNS(namespace: string | null, name: string, value: string) {
       const key = String(name).toLowerCase().split(':').pop()!;
+      const ns = namespace ? String(namespace) : null;
+      if (ns !== null) { this.nsAttrs.set(`${ns}|${key}`, String(value)); return; }
+      const prevNode = this.attrNodes.get(key);
+      if (prevNode) { try { (prevNode as { ownerElement?: unknown }).ownerElement = null; } catch {} this.attrNodes.delete(key); }
       this.attrs.set(key, String(value));
       if (key === 'src') this.srcLevel = String(value);
     }
-    removeAttributeNS(_namespace: string | null, name: string) {
+    removeAttributeNS(namespace: string | null, name: string) {
       const key = String(name).toLowerCase().split(':').pop()!;
+      const ns = namespace ? String(namespace) : null;
+      if (ns !== null) { this.nsAttrs.delete(`${ns}|${key}`); return; }
+      const prevNode = this.attrNodes.get(key);
+      if (prevNode) { try { (prevNode as { ownerElement?: unknown }).ownerElement = null; } catch {} this.attrNodes.delete(key); }
       this.attrs.delete(key);
       if (key === 'src') this.srcLevel = '';
     }
-    setAttributeNodeNS(_namespace: string | null, attr: { name: string; value: string; ownerElement?: unknown }) {
+    setAttributeNodeNS(namespace: string | null, attr: { name: string; value: string; ownerElement?: unknown; namespace?: string | null }) {
+      const ns = namespace ? String(namespace) : null;
+      const attrNs = attr.namespace ? String(attr.namespace) : null;
+      if (attrNs !== ns) throw new Error(`Failed to execute 'setAttributeNodeNS' on 'Element': attribute namespace mismatch`);
+      if (ns !== null) {
+        const key = String(attr.name).toLowerCase().split(':').pop()!;
+        const nsKey = `${ns}|${key}`;
+        const prevNode = this.nsAttrNodes.get(nsKey);
+        if (prevNode && prevNode !== attr) { try { (prevNode as { ownerElement?: unknown }).ownerElement = null; } catch {} }
+        this.nsAttrNodes.set(nsKey, attr);
+        try { attr.ownerElement = this; } catch {}
+        this.nsAttrs.set(nsKey, String(attr.value));
+        return prevNode ?? null;
+      }
       return this.setAttributeNode(attr);
     }
-    removeAttributeNodeNS(_namespace: string | null, localName: string) {
+    removeAttributeNodeNS(namespace: string | null, localName: string) {
       const key = String(localName).toLowerCase().split(':').pop()!;
+      const ns = namespace ? String(namespace) : null;
+      if (ns !== null) {
+        const nsKey = `${ns}|${key}`;
+        const node = this.nsAttrNodes.get(nsKey);
+        if (!node) throw new Error(`Failed to execute 'removeAttributeNodeNS' on 'Element': attribute '${key}' is not associated with this element`);
+        this.nsAttrNodes.delete(nsKey);
+        try { (node as { ownerElement?: unknown }).ownerElement = null; } catch {}
+        this.nsAttrs.delete(nsKey);
+        return node;
+      }
       const node = this.attrNodes.get(key);
       if (!node) throw new Error(`Failed to execute 'removeAttributeNodeNS' on 'Element': attribute '${key}' is not associated with this element`);
       return this.removeAttributeNode(node as { name: string; value?: string; ownerElement?: unknown });
@@ -1548,6 +1617,23 @@ it('Attr value writes and <source> src swaps while paused discard the deferred p
   win.__truongpaper_set_paused(false);
   expect(idle.paused).toBe(true); // NOT replayed
   expect(playing.paused).toBe(false); // control replayed
+  // Leg 1b (round-23 #98) — owner reflection via REAL attach: a FakeAttr
+  // attached through setAttributeNode gets ownerElement=<idle> from the
+  // attach itself (legs above assign it by hand, which no browser
+  // sequence produces); its later value write discards like Leg 1.
+  const attachedAttr = new p.FakeAttr('src', 'attached.mp4');
+  expect(attachedAttr.ownerElement).toBeNull();
+  idle.setAttributeNode(attachedAttr);
+  expect(attachedAttr.ownerElement).toBe(idle);
+  expect(idle.src).toBe('attached.mp4');
+  win.__truongpaper_set_paused(true);
+  await idle.play();
+  await playing.play();
+  attachedAttr.value = 'attached-replacement.mp4';
+  expect(attachedAttr.value).toBe('attached-replacement.mp4');
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(true); // NOT replayed
+  expect(playing.paused).toBe(false); // control replayed
   // Leg 2 — an attached poster Attr value write does NOT discard.
   win.__truongpaper_set_paused(true);
   await idle.play();
@@ -1589,6 +1675,28 @@ it('Attr value writes and <source> src swaps while paused discard the deferred p
   win.__truongpaper_set_paused(false);
   expect(idle.paused).toBe(true); // NOT replayed
   expect(playing.paused).toBe(false); // control replayed
+  // Leg 2e (round-23 #98) — <source> owner reflection via attach, and
+  // DETACH clears it: attached via setAttributeNode the value write
+  // discards the parent's deferred play; after removeAttributeNode
+  // (ownerElement back to null) a value write discards nothing.
+  const attachedSourceAttr = new p.FakeAttr('src', 'source-attached.mp4');
+  expect(attachedSourceAttr.ownerElement).toBeNull();
+  sourceForAttr.setAttributeNode(attachedSourceAttr);
+  expect(attachedSourceAttr.ownerElement).toBe(sourceForAttr);
+  win.__truongpaper_set_paused(true);
+  await idle.play();
+  await playing.play();
+  attachedSourceAttr.value = 'source-attached-new.mp4';
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(true); // NOT replayed
+  expect(playing.paused).toBe(false); // control replayed
+  sourceForAttr.removeAttributeNode(attachedSourceAttr);
+  expect(attachedSourceAttr.ownerElement).toBeNull();
+  win.__truongpaper_set_paused(true);
+  await idle.play();
+  attachedSourceAttr.value = 'source-detached-new.mp4';
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(false); // replayed: detached write routes nowhere
   // Leg 3 — a <source> child's src IDL swap resets its parent media.
   win.__truongpaper_set_paused(true);
   await idle.play();
@@ -3337,7 +3445,7 @@ it('fires a timer created while paused after resume with its remaining delay', (
 
 it('timers created while paused and cleared before resume are not resurrected by thaw (clearTimer null-handle path)', () => {
   const p = page();
-  const { win, timeout, clearTimeoutNative } = p;
+  const { win, timeout, clearTimeoutNative, clearIntervalNative } = p;
   win.__truongpaper_set_paused(true);
   const tick = vi.fn();
   const tickInterval = vi.fn();
@@ -3346,11 +3454,19 @@ it('timers created while paused and cleared before resume are not resurrected by
   // Created while paused: entries exist with null handles, nothing armed.
   expect(p.timerHandles.size).toBe(0);
   const nativeCallsBefore = timeout.mock.calls.length;
+  const timeoutClearsBefore = clearTimeoutNative.mock.calls.length;
+  const intervalClearsBefore = clearIntervalNative.mock.calls.length;
   // Clearing a null-handle entry must simply delete it (no native clear
   // call is possible — there is no handle), for both timeout and interval.
+  // Round-23 #98 filter fix: assert NO native clear call AT ALL arose
+  // from those clears (any handle, including a null one) — filtering
+  // only on the page-facing ids would miss clearTimeout(null).
   win.clearTimeout(id);
   win.clearInterval(iid);
-  expect(clearTimeoutNative.mock.calls.filter(([h]) => h === id || h === iid)).toEqual([]);
+  expect(clearTimeoutNative.mock.calls.slice(timeoutClearsBefore)).toEqual([]);
+  expect(clearIntervalNative.mock.calls.slice(intervalClearsBefore)).toEqual([]);
+  expect(clearTimeoutNative.mock.calls.filter(([h]) => h == null)).toEqual([]);
+  expect(clearIntervalNative.mock.calls.filter(([h]) => h == null)).toEqual([]);
   win.__truongpaper_set_paused(false);
   // Thaw iterates the pending map: cleared entries are gone, so nothing is
   // re-armed (no new native timer) and the handlers can never fire.
@@ -4771,6 +4887,58 @@ it('round-22: a resource reset while DETACHED (host unpaused) withdraws detached
   expect(playing.paused).toBe(true); // NOT replayed after the reset
 });
 
+it('round-23: detached-resume park withdrawal at the OTHER reset sites (srcObject / attribute / <source> / emptied) while detached+unpaused', async () => {
+  // Twins of the src/load legs above for every remaining reset site:
+  // each clears unconditionally (clearDeferredPlay also unparks), so a
+  // reset while detached+unpaused (post-thaw park) must withdraw the
+  // park — reinsertion must NOT play the new resource. A paused-only
+  // or src-only clear at any site would resurrect it on reinsertion.
+  const p = page();
+  const { win, playing } = p;
+  const observer = p.mutationObservers[0];
+  const fireRecords = (records: unknown[]) => observer.cb(records as never);
+  const parkDetachedResume = async () => {
+    await playing.play();
+    expect(playing.paused).toBe(false);
+    win.__truongpaper_set_paused(true);
+    expect(playing.paused).toBe(true);
+    playing.isConnected = false;
+    fireRecords([{ target: p.root, removedNodes: [playing], addedNodes: [] }]);
+    win.__truongpaper_set_paused(false);
+    expect(playing.paused).toBe(true); // park kept through thaw (ghost not played)
+  };
+  const reinsert = () => {
+    playing.isConnected = true;
+    fireRecords([{ target: p.root, addedNodes: [playing], removedNodes: [] }]);
+  };
+  // Leg A — srcObject assignment while detached+unpaused.
+  await parkDetachedResume();
+  const stream = { fakeStream: true };
+  playing.srcObject = stream;
+  expect(playing.srcObject).toBe(stream);
+  reinsert();
+  expect(playing.paused).toBe(true); // NOT played: park withdrawn by srcObject reset
+  // Leg B — setAttribute('src') while detached+unpaused.
+  await parkDetachedResume();
+  playing.setAttribute('src', 'attr-detached.mp4');
+  expect(playing.src).toBe('attr-detached.mp4');
+  reinsert();
+  expect(playing.paused).toBe(true); // NOT played
+  // Leg C — <source> child src swap while detached+unpaused.
+  await parkDetachedResume();
+  const source = new p.FakeSourceElement();
+  source.parentNode = playing;
+  source.src = 'source-detached.mp4';
+  expect(source.src).toBe('source-detached.mp4');
+  reinsert();
+  expect(playing.paused).toBe(true); // NOT played
+  // Leg D — emptied event while detached+unpaused.
+  await parkDetachedResume();
+  playing.dispatchEvent(new Event('emptied'));
+  reinsert();
+  expect(playing.paused).toBe(true); // NOT played
+});
+
 it('round-22: pause/volume/rate sweeps reach detached was-playing parks (park kept for resume)', async () => {
   const p = page();
   const { win } = p;
@@ -4881,4 +5049,76 @@ it('round-22: setAttributeNS/removeAttributeNS src resets (media and <source>) d
   win.__truongpaper_set_paused(false);
   expect(idle.paused).toBe(true); // NOT replayed
   expect(playing.paused).toBe(false); // control replayed
+  // Leg 7 (round-23 #98) — media removeAttributeNodeNS(localName)
+  // discards: attach a real FakeAttr first (owner reflects on attach),
+  // arm the deferred play AFTER the attach, then remove by local name.
+  const removableNode = new p.FakeAttr('src', 'node-remove-ns.mp4');
+  idle.setAttributeNode(removableNode);
+  expect(removableNode.ownerElement).toBe(idle);
+  win.__truongpaper_set_paused(true);
+  await idle.play();
+  await playing.play();
+  idle.removeAttributeNodeNS(null, 'src');
+  expect(removableNode.ownerElement).toBeNull(); // detach tracked by the fake
+  expect(idle.src).toBe('');
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(true); // NOT replayed
+  expect(playing.paused).toBe(false); // control replayed
+  // Leg 8 (round-23 #98) — <source> NodeNS forms reset the parent media:
+  // setAttributeNodeNS(src node) discards, and a later
+  // removeAttributeNodeNS('src') discards a re-armed deferred play.
+  win.__truongpaper_set_paused(true);
+  await idle.play();
+  await playing.play();
+  source.setAttributeNodeNS(null, { name: 'src', value: 'source-node-ns.mp4' });
+  expect(source.src).toBe('source-node-ns.mp4');
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(true); // NOT replayed
+  expect(playing.paused).toBe(false); // control replayed
+  win.__truongpaper_set_paused(true);
+  await idle.play();
+  source.removeAttributeNodeNS(null, 'src');
+  expect(source.src).toBe('');
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(true); // NOT replayed
+  // Leg 9 (round-23 #98) — PREFIXED foreign-ns src: the preload resets
+  // on the LOCAL name ('xlink:src' → 'src') regardless of namespace,
+  // while the fake (namespace fidelity) must NOT reflect the foreign
+  // attribute into idle.src.
+  win.__truongpaper_set_paused(true);
+  await idle.play();
+  await playing.play();
+  idle.setAttributeNS('http://www.w3.org/1999/xlink', 'xlink:src', 'prefixed.mp4');
+  expect(idle.src).toBe(''); // foreign ns: no reflection into the IDL
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(true); // NOT replayed: local-name reset still discards
+  expect(playing.paused).toBe(false); // control replayed
+  // Leg 10 (round-23 #98) — NS srcObject forms discard like NS src:
+  // setAttributeNS('srcObject') and removeAttributeNS('srcObject')
+  // (case-folded local name) both reset; neither reflects (srcObject
+  // is IDL-only, no content-attribute reflection in the fake).
+  win.__truongpaper_set_paused(true);
+  await idle.play();
+  await playing.play();
+  idle.setAttributeNS(null, 'srcObject', 'ns-stream');
+  expect(idle.srcObject).toBeNull();
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(true); // NOT replayed
+  expect(playing.paused).toBe(false); // control replayed
+  win.__truongpaper_set_paused(true);
+  await idle.play();
+  idle.removeAttributeNS(null, 'srcObject');
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(true); // NOT replayed
+  // Leg 11 (round-23 #98) — foreign-ns NODE attachment is tracked by
+  // the fake without reflecting: ownerElement attaches/detaches, src
+  // untouched; a namespace-mismatched nodeNS attach throws.
+  const foreignNode = { name: 'src', value: 'foreign.mp4', namespace: 'http://example.com/ns' };
+  idle.setAttributeNodeNS('http://example.com/ns', foreignNode);
+  expect((foreignNode as { ownerElement?: unknown }).ownerElement).toBe(idle);
+  expect(idle.src).toBe(''); // foreign ns node does not reflect
+  idle.removeAttributeNodeNS('http://example.com/ns', 'src');
+  expect((foreignNode as { ownerElement?: unknown }).ownerElement).toBeNull();
+  expect(() => idle.setAttributeNodeNS('http://example.com/ns', { name: 'src', value: 'mismatch.mp4', namespace: 'http://other.example/ns' }))
+    .toThrow(/namespace mismatch/);
 });

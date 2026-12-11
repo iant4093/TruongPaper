@@ -768,6 +768,11 @@ fn declared_vector_widths(src: &str) -> HashMap<String, usize> {
                 "highp",
                 "mediump",
                 "lowp",
+                "flat",
+                "smooth",
+                "centroid",
+                "noperspective",
+                "sample",
             ],
         );
         let mut parts = rest.splitn(2, char::is_whitespace);
@@ -834,7 +839,20 @@ fn declared_vector_widths(src: &str) -> HashMap<String, usize> {
                     }
                     let rest = strip_qualifier_words(
                         clause.trim(),
-                        &["const", "in", "out", "inout", "highp", "mediump", "lowp"],
+                        &[
+                            "const",
+                            "in",
+                            "out",
+                            "inout",
+                            "highp",
+                            "mediump",
+                            "lowp",
+                            "flat",
+                            "smooth",
+                            "centroid",
+                            "noperspective",
+                            "sample",
+                        ],
                     );
                     let mut parts = rest.split_whitespace();
                     let (Some(first), second) = (parts.next(), parts.next()) else {
@@ -950,6 +968,11 @@ fn declared_array_names(src: &str) -> HashMap<String, usize> {
                 "highp",
                 "mediump",
                 "lowp",
+                "flat",
+                "smooth",
+                "centroid",
+                "noperspective",
+                "sample",
             ],
         );
         let mut parts = rest.splitn(2, char::is_whitespace);
@@ -1002,7 +1025,20 @@ fn declared_array_names(src: &str) -> HashMap<String, usize> {
                     }
                     let rest = strip_qualifier_words(
                         clause.trim(),
-                        &["const", "in", "out", "inout", "highp", "mediump", "lowp"],
+                        &[
+                            "const",
+                            "in",
+                            "out",
+                            "inout",
+                            "highp",
+                            "mediump",
+                            "lowp",
+                            "flat",
+                            "smooth",
+                            "centroid",
+                            "noperspective",
+                            "sample",
+                        ],
                     );
                     let mut parts = rest.split_whitespace();
                     let (Some(first), second) = (parts.next(), parts.next()) else {
@@ -1198,6 +1234,11 @@ fn declared_integer_names(src: &str) -> HashSet<String> {
                 "highp",
                 "mediump",
                 "lowp",
+                "flat",
+                "smooth",
+                "centroid",
+                "noperspective",
+                "sample",
             ],
         )
     }
@@ -2136,6 +2177,31 @@ fn widen_narrow_binary_operand_depth(
                     .chars()
                     .next_back()
                     .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+            // Constructor interiors are not widened: `vec4(v_X + uv, 1, 1)`
+            // widening `uv` to `vec4(uv, 0, 0)` inside the constructor
+            // would build a 6-component vec4 (parse failure). Only
+            // helper-function call interiors recurse.
+            let is_constructor = if is_call {
+                let before = expr[..open].trim_end();
+                let word_start = before
+                    .char_indices()
+                    .rev()
+                    .find(|(_, c)| !(c.is_ascii_alphanumeric() || *c == '_'))
+                    .map(|(i, c)| i + c.len_utf8())
+                    .unwrap_or(0);
+                let callee = &before[word_start..];
+                let base = callee.trim_end_matches(|c: char| c.is_ascii_digit() || c == 'x');
+                matches!(
+                    base,
+                    "vec" | "ivec" | "uvec" | "bvec" | "float" | "int" | "uint" | "bool" | "mat"
+                )
+            } else {
+                false
+            };
+            if is_constructor {
+                search = close + 1;
+                continue;
+            }
             if is_call {
                 let args = split_top_level_commas(inner);
                 let mut changed_args: Vec<String> = Vec::with_capacity(args.len());
@@ -2400,14 +2466,29 @@ pub fn apply_fragment_texcoord_compatibility(frag_src: &str) -> String {
         let mut out = String::with_capacity(frag_src.len() + 16);
         let mut pos = 0usize;
         loop {
-            let next = PRESEEDED
-                .iter()
-                .filter_map(|(from, to)| {
-                    frag_src[pos..]
-                        .find(from)
-                        .map(|rel| (pos + rel, *from, *to))
-                })
-                .min_by_key(|(at, _, _)| *at);
+            // Identifier-boundary-aware: `my_v_TexCoord + CAST2(` must
+            // not splice `.xy` into the longer identifier.
+            let mut search_from = pos;
+            let next = loop {
+                let found = PRESEEDED
+                    .iter()
+                    .filter_map(|(from, to)| {
+                        frag_src[search_from..]
+                            .find(from)
+                            .map(|rel| (search_from + rel, *from, *to))
+                    })
+                    .min_by_key(|(at, _, _)| *at);
+                let Some((at, from, to)) = found else {
+                    break None;
+                };
+                let boundary_ok = at == 0
+                    || !frag_src.as_bytes()[at - 1].is_ascii_alphanumeric()
+                        && frag_src.as_bytes()[at - 1] != b'_';
+                if boundary_ok {
+                    break Some((at, from, to));
+                }
+                search_from = at + 1;
+            };
             let Some((at, from, to)) = next else {
                 out.push_str(&frag_src[pos..]);
                 break;
@@ -6980,7 +7061,10 @@ fn eval_int_expr(expr: &str, defines: &HashMap<String, usize>) -> Option<i64> {
                         if rhs == 0 {
                             return None;
                         }
-                        lhs /= rhs;
+                        // Checked: `i64::MIN / -1` overflows (and a
+                        // crafted define evaluating `MIN / -1` used
+                        // to panic instead of failing closed).
+                        lhs = lhs.checked_div(rhs)?;
                     }
                     Some(b'%') => {
                         self.pos += 1;
@@ -6988,7 +7072,7 @@ fn eval_int_expr(expr: &str, defines: &HashMap<String, usize>) -> Option<i64> {
                         if rhs == 0 {
                             return None;
                         }
-                        lhs %= rhs;
+                        lhs = lhs.checked_rem(rhs)?;
                     }
                     _ => return Some(lhs),
                 }
@@ -7380,25 +7464,38 @@ fn upgrade_to_naga_glsl450(
     let mut current_offset = 0usize;
     let mut varying_locations: HashMap<String, u32> = HashMap::new();
     let mut next_varying_loc = 0u32;
-    let defines_only = collect_int_defines(&[vert_src, frag_src]);
+    // Int defines are per-stage (like the global `const int` maps
+    // below): merging both stages first-wins let the vertex `#define
+    // N 2` size a fragment `g_A[N]` (or re-emit the wrong folded
+    // value ahead of the fragment block) when stages disagree.
+    let vert_defines_only = collect_int_defines(&[vert_src]);
+    let frag_defines_only = collect_int_defines(&[frag_src]);
     // Global `const int` lengths are collected per stage and merged
-    // into the define environment *before* uniform sizing and
-    // attribute/varying location allocation below: a
+    // into that stage's define environment *before* uniform sizing
+    // and attribute/varying location allocation below: a
     // `const int N = 4; uniform float g_A[N];` sized through defines
     // alone reflected 16 B while the emitted block declared
-    // `vec4 g_A[N]` (64 B) with every following offset wrong. The
-    // merged map is first-wins (vertex stage first) for sizing; the
-    // per-stage maps drive each stage's re-emitted const below, and
-    // branch-varying names (differing values under `#if` branches in
-    // one stage) are excluded from both — their original declarations
-    // stay in place instead of a first-branch value being re-emitted
-    // for every branch.
-    let (vert_consts, vert_varying) = collect_global_const_ints(&[vert_src], &defines_only);
-    let (frag_consts, frag_varying) = collect_global_const_ints(&[frag_src], &defines_only);
-    let mut int_defines = defines_only.clone();
-    for (name, value) in vert_consts.iter().chain(frag_consts.iter()) {
+    // `vec4 g_A[N]` (64 B) with every following offset wrong.
+    // Branch-varying names (differing values under `#if` branches in
+    // one stage) are excluded from both maps — their original
+    // declarations stay in place instead of a first-branch value
+    // being re-emitted for every branch.
+    let (vert_consts, vert_varying) = collect_global_const_ints(&[vert_src], &vert_defines_only);
+    let (frag_consts, frag_varying) = collect_global_const_ints(&[frag_src], &frag_defines_only);
+    let mut vert_int_defines = vert_defines_only.clone();
+    for (name, value) in &vert_consts {
         if *value >= 0 {
-            int_defines.entry(name.clone()).or_insert(*value as usize);
+            vert_int_defines
+                .entry(name.clone())
+                .or_insert(*value as usize);
+        }
+    }
+    let mut frag_int_defines = frag_defines_only.clone();
+    for (name, value) in &frag_consts {
+        if *value >= 0 {
+            frag_int_defines
+                .entry(name.clone())
+                .or_insert(*value as usize);
         }
     }
     // Set when any sizing/location arithmetic overflows: the emitted
@@ -7407,7 +7504,7 @@ fn upgrade_to_naga_glsl450(
     // wrapped offsets/locations (release).
     let mut sizing_overflow = false;
 
-    for src in [vert_src, frag_src] {
+    for (src, stage_int_defines) in [(vert_src, &vert_int_defines), (frag_src, &frag_int_defines)] {
         for line in joined_uniform_lines(src) {
             // Split the line at statement boundaries first: several
             // statements can share one line (`uniform float g_A;
@@ -7451,7 +7548,8 @@ fn upgrade_to_naga_glsl450(
                             if clean_name.is_empty() {
                                 continue;
                             }
-                            let (align, size) = std140_align_and_size(ty, &raw_name, &int_defines);
+                            let (align, size) =
+                                std140_align_and_size(ty, &raw_name, stage_int_defines);
                             if size == usize::MAX {
                                 sizing_overflow = true;
                             }
@@ -7525,36 +7623,45 @@ fn upgrade_to_naga_glsl450(
     // Macro array lengths used by the block/global declarations above: the block is
     // emitted before the body (where the `#define` lives), so re-emit those defines
     // first, in sorted order. Unresolvable lengths keep the legacy behaviour.
-    let mut needed_defines: Vec<(&String, &usize)> = Vec::new();
-    for f in &uniform_fields {
-        // Every bracket dimension names lengths (`a[ROWS][COLS]`): a
-        // define referenced only by a trailing dimension must still
-        // be re-emitted ahead of the block.
-        for len in bracket_inners(&f.name) {
-            if len.parse::<usize>().is_err() {
-                // The bracket text is an expression (`COUNT + 2`, `(COUNT)`): fold it
-                // through the collected defines, and re-emit every define it names so
-                // the folded length (and the original expression text) resolves in the
-                // block emitted ahead of the defining `#define` in the body.
-                if eval_int_expr(len, &int_defines)
-                    .and_then(|v| usize::try_from(v).ok())
-                    .is_some()
-                {
-                    for token in len.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
-                        if token.is_empty() {
-                            continue;
-                        }
-                        if let Some((name, v)) = defines_only.get_key_value(token) {
-                            if !needed_defines.iter().any(|(n, _)| *n == name) {
-                                needed_defines.push((name, v));
+    // Per-stage needed defines: folded/evaluated and re-emitted
+    // through the owning stage's own define map (see above).
+    let stage_needed_defines = |defines_only_stage: &HashMap<String, usize>,
+                                int_defines_stage: &HashMap<String, usize>|
+     -> Vec<(String, usize)> {
+        let mut needed: Vec<(String, usize)> = Vec::new();
+        for f in &uniform_fields {
+            // Every bracket dimension names lengths (`a[ROWS][COLS]`): a
+            // define referenced only by a trailing dimension must still
+            // be re-emitted ahead of the block.
+            for len in bracket_inners(&f.name) {
+                if len.parse::<usize>().is_err() {
+                    // The bracket text is an expression (`COUNT + 2`, `(COUNT)`): fold it
+                    // through the collected defines, and re-emit every define it names so
+                    // the folded length (and the original expression text) resolves in the
+                    // block emitted ahead of the defining `#define` in the body.
+                    if eval_int_expr(len, int_defines_stage)
+                        .and_then(|v| usize::try_from(v).ok())
+                        .is_some()
+                    {
+                        for token in len.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+                            if token.is_empty() {
+                                continue;
+                            }
+                            if let Some(&v) = defines_only_stage.get(token) {
+                                if !needed.iter().any(|(n, _)| n == token) {
+                                    needed.push((token.to_string(), v));
+                                }
                             }
                         }
                     }
                 }
             }
         }
-    }
-    needed_defines.sort();
+        needed.sort();
+        needed
+    };
+    let vert_needed_defines = stage_needed_defines(&vert_defines_only, &vert_int_defines);
+    let frag_needed_defines = stage_needed_defines(&frag_defines_only, &frag_int_defines);
     // Global `const int` array lengths (not `#define`): the block and
     // the packed scalar-array globals are emitted ahead of the body,
     // so a length referencing a `const int N = …;` declared later in
@@ -7565,12 +7672,14 @@ fn upgrade_to_naga_glsl450(
     // per stage: a stage whose `N` differs (or is branch-varying, in
     // which case it is in neither map and its original declarations
     // stay in place unstripped) re-emits only its own clean value.
-    let stage_needed_consts = |consts: &HashMap<String, i64>| -> Vec<(String, i64)> {
+    let stage_needed_consts = |consts: &HashMap<String, i64>,
+                               defines_only_stage: &HashMap<String, usize>|
+     -> Vec<(String, i64)> {
         let mut needed: Vec<(String, i64)> = Vec::new();
         for f in &uniform_fields {
             for inner in bracket_inners(&f.name) {
                 for token in inner.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
-                    if token.is_empty() || defines_only.contains_key(token) {
+                    if token.is_empty() || defines_only_stage.contains_key(token) {
                         continue;
                     }
                     if let Some(&value) = consts.get(token) {
@@ -7584,8 +7693,8 @@ fn upgrade_to_naga_glsl450(
         needed.sort();
         needed
     };
-    let vert_needed_consts = stage_needed_consts(&vert_consts);
-    let frag_needed_consts = stage_needed_consts(&frag_consts);
+    let vert_needed_consts = stage_needed_consts(&vert_consts, &vert_defines_only);
+    let frag_needed_consts = stage_needed_consts(&frag_consts, &frag_defines_only);
     let vert_needed_names: std::collections::HashSet<String> =
         vert_needed_consts.iter().map(|(n, _)| n.clone()).collect();
     let frag_needed_names: std::collections::HashSet<String> =
@@ -7598,8 +7707,10 @@ fn upgrade_to_naga_glsl450(
     // naga's preprocessor rejects a second, different definition of the same
     // macro. Strip those original lines from each stage (by exact name) so the
     // folded definition is the only one.
-    let needed_define_names: std::collections::HashSet<&str> =
-        needed_defines.iter().map(|(n, _)| n.as_str()).collect();
+    let vert_needed_define_names: std::collections::HashSet<String> =
+        vert_needed_defines.iter().map(|(n, _)| n.clone()).collect();
+    let frag_needed_define_names: std::collections::HashSet<String> =
+        frag_needed_defines.iter().map(|(n, _)| n.clone()).collect();
 
     // Nonstandard sampler names get deterministic slots past the standard 0..15 range
     // (shared by both stages); defaulting them to slot 0 collided with `g_Texture0`.
@@ -7610,10 +7721,13 @@ fn upgrade_to_naga_glsl450(
                          varying_locs: &mut HashMap<String, u32>,
                          next_loc: &mut u32,
                          stage_needed_consts: &[(String, i64)],
-                         stage_needed_names: &std::collections::HashSet<String>|
+                         stage_needed_names: &std::collections::HashSet<String>,
+                         stage_needed_defines: &[(String, usize)],
+                         stage_needed_define_names: &std::collections::HashSet<String>,
+                         stage_int_defines: &HashMap<String, usize>|
      -> String {
         let mut out = String::from("#version 450\n");
-        for (name, value) in &needed_defines {
+        for (name, value) in stage_needed_defines {
             out.push_str(&format!("#define {name} {value}\n"));
         }
         for (name, value) in stage_needed_consts {
@@ -7951,7 +8065,7 @@ fn upgrade_to_naga_glsl450(
             {
                 continue;
             }
-            if !needed_define_names.is_empty() {
+            if !stage_needed_define_names.is_empty() {
                 if let Some(rest) = t.strip_prefix("#define") {
                     if rest.starts_with(char::is_whitespace) {
                         let name = rest
@@ -7964,7 +8078,7 @@ fn upgrade_to_naga_glsl450(
                             });
                         // Function-like spellings carry the name before any `(`.
                         let name = name.split('(').next().unwrap_or(name);
-                        if needed_define_names.contains(name) {
+                        if stage_needed_define_names.contains(name) {
                             continue;
                         }
                     }
@@ -8047,7 +8161,18 @@ fn upgrade_to_naga_glsl450(
                 }
                 r
             };
-            if let Some(rest) = decl_keyword_rest(attr_input, "attribute") {
+            // Modern vertex `in` declarations are attributes: treat
+            // them like the `attribute` keyword (layout location in)
+            // instead of leaking verbatim with no location (the
+            // fragment `in` case is the varying branch below).
+            let attr_rest = decl_keyword_rest(attr_input, "attribute").or_else(|| {
+                if is_vert {
+                    decl_keyword_rest(attr_input, "in")
+                } else {
+                    None
+                }
+            });
+            if let Some(rest) = attr_rest {
                 // Split at the declaration's `;`: anything after it on
                 // the line re-enters the loop as its own logical line
                 // (the old verbatim leak kept a following `attribute`/
@@ -8081,7 +8206,7 @@ fn upgrade_to_naga_glsl450(
                 for segment in split_top_level_commas(declarators) {
                     // Full multi-dimensional element count: an
                     // `a[2][3]` attribute occupies 6 locations.
-                    let len = bracket_total_count_u32(segment, &int_defines).max(1);
+                    let len = bracket_total_count_u32(segment, stage_int_defines).max(1);
                     slots = slots.saturating_add(len.saturating_mul(cols));
                 }
                 match attr_loc.checked_add(slots.max(1)) {
@@ -8275,7 +8400,7 @@ fn upgrade_to_naga_glsl450(
                         // multi-dimensional product), times one per
                         // matrix column: a `mat4` varying occupies
                         // four locations.
-                        let slots = bracket_total_count_u32(segment, &int_defines)
+                        let slots = bracket_total_count_u32(segment, stage_int_defines)
                             .max(1)
                             .saturating_mul(matrix_columns(ty));
                         let loc = *varying_locs.entry(base.to_string()).or_insert_with(|| {
@@ -8305,17 +8430,59 @@ fn upgrade_to_naga_glsl450(
                 }
                 continue;
             }
-            if uniform_decl_rest(t).is_some() {
+            // Mid-line uniforms count too (`float g_X; uniform …` after
+            // a same-line global): detection is per statement segment,
+            // not only at line start.
+            let uniform_somewhere = t
+                .split([';', '{', '}'])
+                .any(|seg| uniform_decl_rest(seg.trim()).is_some());
+            if uniform_somewhere {
                 // Split at statement boundaries: several statements can
                 // share the line (`uniform float g_A; void main() {}`),
                 // and dropping the whole line for its uniform statement
                 // discarded the following code. Uniform chunks are
-                // dropped/split as before; every other chunk is emitted
-                // verbatim, in order.
+                // dropped/split as before; every other chunk is
+                // requeued as its own logical line (like the
+                // attribute/varying remainders) so a same-line
+                // `varying`/`attribute` converts instead of leaking
+                // verbatim into the 450 output.
                 for chunk in line.split_inclusive(';') {
                     let ct = chunk.trim();
                     if uniform_decl_rest(ct).is_none() {
-                        out.push_str(chunk);
+                        // Requeue only declaration-start chunks the
+                        // attribute/varying branches convert (so a
+                        // same-line `varying` doesn't leak verbatim);
+                        // other chunks (`void main() {}`, plain
+                        // globals) emit verbatim in place — requeueing
+                        // them could re-enter this branch with no
+                        // progress on a chunk like
+                        // `void main() { uniform …;`.
+                        let mut decl_start = ct;
+                        loop {
+                            let first = decl_start.split_whitespace().next().unwrap_or("");
+                            if matches!(
+                                first,
+                                "highp"
+                                    | "mediump"
+                                    | "lowp"
+                                    | "flat"
+                                    | "smooth"
+                                    | "centroid"
+                                    | "noperspective"
+                                    | "sample"
+                            ) && decl_start.len() > first.len()
+                            {
+                                decl_start = decl_start[first.len()..].trim_start();
+                            } else {
+                                break;
+                            }
+                        }
+                        let first = decl_start.split_whitespace().next().unwrap_or("");
+                        if matches!(first, "varying" | "in" | "out" | "attribute") {
+                            pending_lines.push_back((chunk.to_string(), logical_start));
+                        } else {
+                            out.push_str(chunk);
+                        }
                         continue;
                     }
                     if let Some((sampler_ty, declared)) = uniform_sampler_declarators(ct) {
@@ -8394,6 +8561,9 @@ fn upgrade_to_naga_glsl450(
         &mut next_varying_loc,
         &vert_needed_consts,
         &vert_needed_names,
+        &vert_needed_defines,
+        &vert_needed_define_names,
+        &vert_int_defines,
     );
     let f450 = rewrite_stage(
         frag_src,
@@ -8402,6 +8572,9 @@ fn upgrade_to_naga_glsl450(
         &mut next_varying_loc,
         &frag_needed_consts,
         &frag_needed_names,
+        &frag_needed_defines,
+        &frag_needed_define_names,
+        &frag_int_defines,
     );
     (v450, f450, uniform_fields, total_ubo_size)
 }
@@ -9991,5 +10164,102 @@ mod compat_tests {
         let result = expand_includes(&vfs, "#include \"h.h\"\n");
         let _ = std::fs::remove_dir_all(&dir);
         assert!(result.is_err(), "oversized EOF include must fail closed");
+    }
+
+    #[test]
+    fn round23_declared_widths_qualifiers_eval_and_texcoord() {
+        // (27) Interpolation qualifiers stripped in declared-* scans.
+        for q in ["flat", "smooth", "centroid", "noperspective", "sample"] {
+            let src = format!("{q} varying vec4 v_Color;\n");
+            assert_eq!(declared_vector_widths(&src).get("v_Color"), Some(&4), "{q}");
+        }
+        assert!(declared_integer_names("flat in int g_I;\n").contains("g_I"));
+        assert_eq!(
+            declared_array_names("flat varying vec4 v_A[2][3];\n").get("v_A"),
+            Some(&2)
+        );
+        // (28) Overflow div/rem fail closed instead of panicking.
+        let empty = HashMap::new();
+        assert_eq!(
+            eval_int_expr("(-9223372036854775807 - 1) / -1", &empty),
+            None
+        );
+        assert_eq!(
+            eval_int_expr("(-9223372036854775807 - 1) % -1", &empty),
+            None
+        );
+        assert_eq!(eval_int_expr("8 / 2", &empty), Some(4));
+        // (31) Constructor interiors are not widened; helper calls are.
+        let widths: HashMap<String, usize> =
+            HashMap::from([("v_X".to_string(), 4), ("uv".to_string(), 2)]);
+        let no_dims: HashMap<String, usize> = HashMap::new();
+        assert_eq!(
+            widen_narrow_binary_operand_depth(
+                "vec4(v_X + uv, 1.0, 1.0)",
+                "v_X",
+                &widths,
+                &no_dims,
+                &no_dims,
+                0,
+            ),
+            None
+        );
+        assert!(widen_narrow_binary_operand_depth(
+            "f(v_X + uv)",
+            "v_X",
+            &widths,
+            &no_dims,
+            &no_dims,
+            0,
+        )
+        .is_some());
+        // (32) Preseeded texcoord rewrite is identifier-boundary aware.
+        let out = apply_fragment_texcoord_compatibility(
+            "varying vec4 v_TexCoord;\nvoid main() { x = my_v_TexCoord + CAST2(y); z = v_TexCoord + CAST2(y); }\n",
+        );
+        assert!(out.contains("my_v_TexCoord + CAST2(y)"), "{out}");
+        assert!(!out.contains("my_v_TexCoord.xy"), "{out}");
+        assert!(out.contains("v_TexCoord.xy + CAST2(y)"), "{out}");
+    }
+
+    #[test]
+    fn round23_uniform_requeue_vertex_in_and_per_stage_defines() {
+        // (29) Same-line varying after a uniform converts (requeued),
+        // instead of leaking verbatim `varying` into GLSL 450.
+        let (v450, f450, _, _) = upgrade_to_naga_glsl450(
+            "uniform float g_A; varying vec4 v_X;\nvoid main() { }\n",
+            "uniform float g_B; varying vec4 v_X;\nvoid main() { }\n",
+        );
+        assert!(
+            v450.contains("layout(location = 0) out vec4 v_X;"),
+            "{v450}"
+        );
+        assert!(f450.contains("layout(location = 0) in vec4 v_X;"), "{f450}");
+        assert!(!v450.contains("varying vec4"), "{v450}");
+        assert!(!f450.contains("varying vec4"), "{f450}");
+        // Mid-line uniform after a same-line global is dropped to the UBO.
+        let (v450, _, _, _) = upgrade_to_naga_glsl450(
+            "float g_G; uniform float g_A;\nvoid main() { }\n",
+            "void main() { }\n",
+        );
+        assert!(v450.contains("float g_G;"), "{v450}");
+        assert!(!v450.contains("uniform float g_A;"), "{v450}");
+        assert!(v450.contains("g_A"), "{v450}");
+        // (33) Modern vertex `in` gets an attribute location.
+        let (v450, _, _, _) = upgrade_to_naga_glsl450(
+            "in vec3 a_Position;\nvoid main() { }\n",
+            "void main() { }\n",
+        );
+        assert!(
+            v450.contains("layout(location = 0) in vec3 a_Position;"),
+            "{v450}"
+        );
+        // (30) Fragment-only array sized by the fragment's own `#define N`.
+        let (_, _, fields, _) = upgrade_to_naga_glsl450(
+            "#define N 2\nvoid main() { }\n",
+            "#define N 4\nuniform float g_B[N];\nvoid main() { }\n",
+        );
+        let g_b = fields.iter().find(|f| f.name.starts_with("g_B")).unwrap();
+        assert_eq!(g_b.byte_size, 64, "{fields:?}");
     }
 }

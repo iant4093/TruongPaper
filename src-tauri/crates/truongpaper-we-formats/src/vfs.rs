@@ -918,7 +918,11 @@ fn is_video_host_alias(folded: &str) -> bool {
         // (or short) alphanumeric suffix counts.
         !suffix.is_empty()
             && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
-            && ext[1..].starts_with("ht")
+            // Byte-safe: `ext` starts at the ASCII '.', so byte 1 is a
+            // boundary today, but take the suffix via `get` so no
+            // non-boundary slicing can ever panic on a folded name like
+            // `__VIDE~1.é…`.
+            && ext.get(1..).is_some_and(|rest| rest.starts_with("ht"))
     }
     // Truncated-stem VFAT aliases of `__video_host__`: different alias generators
     // truncate the cleaned stem differently (`__VIDE~n` first-6, but `__VID~n` /
@@ -948,7 +952,7 @@ fn is_video_host_alias(folded: &str) -> bool {
     bytes.len() > 5
         && bytes[..4].iter().all(|b| b.is_ascii_hexdigit())
         && bytes[4] == b'~'
-        && suffix_then_ht(&rest[5..])
+        && rest.get(5..).is_some_and(suffix_then_ht)
 }
 
 /// Whether the OPENED handle still denotes the file at `path`. Both sides use
@@ -1823,6 +1827,17 @@ mod tests {
             builtin
         );
         assert_eq!(fold_case("a\u{203F}b\u{02CD}c"), "a_b_c");
+        // Byte-safe alias suffix extraction: a multi-byte char right
+        // after the dot must not panic the `ht` suffix check (and a
+        // non-`ht` extension is simply not the reserved alias).
+        assert!(!is_video_host_alias("__vide~1.\u{00E9}"));
+        assert!(!is_video_host_alias("__a3f9~1.\u{00E9}x"));
+        assert!(is_video_host_alias("__vide~1.htm"));
+        assert_eq!(
+            vfs.read_bytes("__VIDE~1.\u{00E9}").is_err(),
+            true,
+            "multi-byte extension is not the reserved page (and must not panic)"
+        );
         assert_eq!(fold_dos_char('\u{203F}'), '_');
         assert_eq!(fold_dos_char('\u{02CD}'), '_');
         // Fold-then-strip U+0307 for non-ASCII i sources (roman numeral,

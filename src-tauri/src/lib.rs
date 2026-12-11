@@ -83,6 +83,79 @@ fn data_dir(
 /// Argument the login item starts TruongPaper with: wallpapers start, Studio stays hidden.
 const AUTOSTART_ARG: &str = "--autostart";
 
+/// Stored hotkey strings that could not be registered at startup (invalid,
+/// taken, or duplicate). Startup registration failure used to be log-only:
+/// no orphan was tracked, so Settings kept showing the shortcut as
+/// configured while it was silently dead, and re-saving the same value
+/// never retried (`hotkeys_changed == false` and no orphans pending skipped
+/// registration entirely). Recording the failures here lets
+/// `settings_update` route a same-value save through `apply_hotkeys` again
+/// (surfacing the error if it still cannot register, clearing the record
+/// once it does) — the same retry contract as the orphan tracking in
+/// `controls.rs`, for the startup path controls cannot see.
+static STARTUP_HOTKEY_FAILURES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn startup_hotkey_failures() -> Vec<String> {
+    STARTUP_HOTKEY_FAILURES
+        .lock()
+        .map(|failures| failures.clone())
+        .unwrap_or_default()
+}
+
+pub(crate) fn has_startup_hotkey_failures() -> bool {
+    STARTUP_HOTKEY_FAILURES
+        .lock()
+        .map(|failures| !failures.is_empty())
+        .unwrap_or(false)
+}
+
+pub(crate) fn record_startup_hotkey_failure(raw: &str) {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return;
+    }
+    if let Ok(mut failures) = STARTUP_HOTKEY_FAILURES.lock() {
+        if !failures.iter().any(|failure| failure == raw) {
+            failures.push(raw.to_string());
+        }
+    }
+}
+
+pub(crate) fn clear_startup_hotkey_failures() {
+    if let Ok(mut failures) = STARTUP_HOTKEY_FAILURES.lock() {
+        failures.clear();
+    }
+}
+
+/// Startup registration with failure tracking: the combined attempt first,
+/// then the same single-shortcut fallback as
+/// `controls::register_startup_hotkeys`, but every stored shortcut that
+/// ends up not registered is recorded in [`STARTUP_HOTKEY_FAILURES`] so a
+/// later same-value Settings save retries (and surfaces) it instead of the
+/// shortcut staying silently dead forever.
+fn register_startup_hotkeys_tracked(app: &tauri::AppHandle, next: &str, pause: &str) {
+    let Err(err) = controls::apply_hotkeys(app, next, pause) else {
+        return;
+    };
+    tracing::warn!("global hotkeys not registered: {err}");
+    if !next.trim().is_empty() {
+        if controls::apply_hotkeys(app, next, "").is_ok() {
+            tracing::warn!("only the Next wallpaper hotkey is registered");
+            // Next is live; Pause (when configured) is the dead one.
+            record_startup_hotkey_failure(pause);
+            return;
+        }
+        record_startup_hotkey_failure(next);
+    }
+    if !pause.trim().is_empty() {
+        if controls::apply_hotkeys(app, "", pause).is_ok() {
+            tracing::warn!("only the Pause / Resume hotkey is registered");
+            return;
+        }
+        record_startup_hotkey_failure(pause);
+    }
+}
+
 /// Desktops that ship a StatusNotifierWatcher host for libappindicator tray icons
 /// by default (token = lower-cased `XDG_CURRENT_DESKTOP`/`DESKTOP_SESSION` entry).
 /// Only desktops verified to run a watcher out of the box belong here: a false
@@ -437,7 +510,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             });
         }
     }
-    controls::register_startup_hotkeys(app.handle(), &hotkeys.0, &hotkeys.1);
+    register_startup_hotkeys_tracked(app.handle(), &hotkeys.0, &hotkeys.1);
     power::start(app.handle());
     smart_pause::spawn(app.handle().clone(), settings, host);
     #[cfg(target_os = "windows")]
@@ -674,6 +747,26 @@ mod tests {
             .filter(|l| l.starts_with('\''))
             .filter_map(|l| l.split('\'').nth(1).map(str::to_string))
             .collect()
+    }
+
+    #[test]
+    fn startup_hotkey_failures_are_tracked_until_cleared() {
+        super::clear_startup_hotkey_failures();
+        assert!(!super::has_startup_hotkey_failures());
+        // Empty shortcuts are not failures.
+        super::record_startup_hotkey_failure("  ");
+        assert!(!super::has_startup_hotkey_failures());
+        super::record_startup_hotkey_failure("Ctrl+Alt+P");
+        super::record_startup_hotkey_failure("Ctrl+Alt+P");
+        super::record_startup_hotkey_failure("Ctrl+Alt+N");
+        assert!(super::has_startup_hotkey_failures());
+        assert_eq!(
+            super::startup_hotkey_failures(),
+            vec!["Ctrl+Alt+P".to_string(), "Ctrl+Alt+N".to_string()],
+            "failures are deduplicated, in recording order"
+        );
+        super::clear_startup_hotkey_failures();
+        assert!(!super::has_startup_hotkey_failures());
     }
 
     #[test]

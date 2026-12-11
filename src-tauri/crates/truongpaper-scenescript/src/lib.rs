@@ -400,7 +400,7 @@ globalThis.__WEColor = {
     const __symToPrimitive = Symbol.toPrimitive;
     const __arrIsArray = Array.isArray;
     const __fnCall = Function.prototype.call, __fnApply = Function.prototype.apply;
-    const __reflectApply = Reflect.apply;
+    const __reflectApply = Reflect.apply, __reflectConstruct = Reflect.construct;
     const __callVia = (fn, thisArg, args) => __reflectApply(__fnCall, fn, [thisArg, ...args]);
     const __applyVia = (fn, thisArg, args) => __reflectApply(__fnApply, fn, [thisArg, args]);
     const __MapProtoGet = Map.prototype.get, __MapProtoSet = Map.prototype.set, __MapProtoHas = Map.prototype.has, __MapProtoDelete = Map.prototype.delete, __MapProtoEntries = Map.prototype.entries, __MapProtoClear = Map.prototype.clear;
@@ -1131,6 +1131,131 @@ globalThis.__WEColor = {
             : function (a) { return __callVia(orig, this, [__reGuard(this, a)]); };
         __objDefineProperty(__reProto, sym, { value: wrapper, writable: true, configurable: true, enumerable: false });
     }
+    // Bounded RegExp CONSTRUCTION (round-23 slice-79 #7): the pattern
+    // length pre-check above guarded EXECUTION only, so repeatedly
+    // constructing (never executing) a multi-MB pattern paid the native
+    // compile cost every time, bypassing the 2048-char cap and stalling
+    // in native code the interrupt handler cannot poll. The global
+    // `RegExp` is therefore replaced with a wrapper that measures the
+    // pattern source BEFORE the native constructor compiles it and
+    // rejects overlong patterns with the same RangeError as `__reGuard`.
+    // Identity is preserved: the wrapper's `prototype` IS the original
+    // `RegExp.prototype` (so `instanceof`, literal prototypes and species
+    // construction agree), the original prototype's `constructor` is
+    // repointed at the wrapper (so `(/x/).constructor === RegExp`), the
+    // wrapper carries a `Symbol.species` getter returning `this` like
+    // the native one, and construction itself delegates through the
+    // captured `Reflect.construct` with the caller's `new.target`
+    // forwarded (plain calls construct as the wrapper; subclass
+    // `super()` calls construct with the subclass as new.target).
+    // RegExp-instance patterns keep the original argument (native
+    // identity/copy semantics, no compile when flags are absent);
+    // other objects are converted to a primitive string HERE (string
+    // hint, exactly once — the primitive is what gets constructed), so
+    // an object whose `toString` yields a multi-MB string is measured
+    // before any compile. Residual: pattern literals (`/…/`) still
+    // compile at parse time through the intrinsic; they are bounded by
+    // the script-source size cap and by the execution guard above.
+    const __origReCtor = RegExp;
+    const __symMatch = Symbol.match;
+    const __reCtorMeasure = (pattern) => {
+        // Returns `{ src, keep, isRe }`: `src` is the pattern source to
+        // length-check (`null` = delegate without a pre-check, only for
+        // inputs the native conversion rejects before compiling, e.g.
+        // symbols), `keep` means pass the original argument through,
+        // `isRe` marks a genuine RegExp instance (internal source read
+        // succeeded — used for the identity-return case below).
+        if (pattern === undefined) return { src: '', keep: true, isRe: false };
+        const tv = typeof pattern;
+        if (tv === 'string') return { src: pattern, keep: true, isRe: false };
+        if (tv === 'symbol') return { src: null, keep: true, isRe: false };
+        if (pattern !== null && (tv === 'object' || tv === 'function')) {
+            // RegExp instance/subclass: the captured proto-source getter
+            // reads the internal source (throws for non-RegExp objects,
+            // proxies included — those fall through to conversion).
+            if (__reSourceGet) {
+                try {
+                    const s = __callVia(__reSourceGet, pattern, []);
+                    if (typeof s === 'string') return { src: s, keep: true, isRe: true };
+                } catch {}
+            }
+            // RegExp-like (`@@match`) object: the native constructor
+            // keeps the original argument (its source/flags are read
+            // natively); measure `source` when readable, delegate the
+            // rest untouched.
+            try {
+                if (pattern[__symMatch]) {
+                    let s = null;
+                    try { const v = pattern.source; if (typeof v === 'string') s = v; } catch {}
+                    return { src: s, keep: true, isRe: false };
+                }
+            } catch {}
+            // String object: internal primitive via captured valueOf.
+            try {
+                const prim = __callVia(__strProtoValueOf, pattern, []);
+                if (typeof prim === 'string') return { src: prim, keep: false, isRe: false };
+            } catch {}
+            // Generic object: string-hint ToPrimitive exactly once (the
+            // result is constructed from, so a custom conversion runs a
+            // single time, like the BigInt pre-measure above).
+            let prim;
+            let foundPrim = false;
+            const exotic = pattern[__symToPrimitive];
+            if (exotic !== undefined && exotic !== null) {
+                if (typeof exotic !== 'function') throw new TypeError('Cannot convert object to primitive value');
+                prim = __callVia(exotic, pattern, ['string']);
+                if (prim !== null && (typeof prim === 'object' || typeof prim === 'function')) throw new TypeError('Cannot convert object to primitive value');
+                foundPrim = true;
+            } else {
+                for (const m of ['toString', 'valueOf']) {
+                    const fn = pattern[m];
+                    if (typeof fn !== 'function') continue;
+                    const r = __callVia(fn, pattern, []);
+                    if (r === null || (typeof r !== 'object' && typeof r !== 'function')) { prim = r; foundPrim = true; break; }
+                }
+            }
+            if (!foundPrim) return { src: null, keep: true, isRe: false };
+            if (typeof prim === 'symbol') throw new TypeError('Cannot convert a Symbol value to a string');
+            return { src: typeof prim === 'string' ? prim : __StringFn(prim), keep: false, isRe: false };
+        }
+        return { src: __StringFn(pattern), keep: true, isRe: false };
+    };
+    const __RegExpWrapper = function (pattern, flags) {
+        const measured = __reCtorMeasure(pattern);
+        if (measured.src !== null && measured.src.length > MAX_REGEXP_PATTERN_CHARS) {
+            throw new RangeError('RegExp pattern too large');
+        }
+        // Native identity return: `new RegExp(existing)` / `RegExp(existing)`
+        // with no flags returns the SAME object when the new target is
+        // the RegExp constructor itself (here: the wrapper, in call or
+        // `new` form). Reflect.construct with the wrapper as newTarget
+        // would NOT take that branch (the native check compares against
+        // the original constructor), so preserve it explicitly. With a
+        // subclass new.target the native copy semantics apply below.
+        if (measured.isRe && flags === undefined
+            && (new.target === undefined || new.target === __RegExpWrapper)) {
+            return pattern;
+        }
+        const patArg = measured.keep ? pattern : measured.src;
+        const nt = new.target !== undefined ? new.target : __RegExpWrapper;
+        return __reflectConstruct(__origReCtor, [patArg, flags], nt);
+    };
+    try { __objDefineProperty(__RegExpWrapper, 'name', { value: 'RegExp' }); } catch {}
+    try { __objDefineProperty(__RegExpWrapper, 'length', { value: 2 }); } catch {}
+    __objDefineProperty(__RegExpWrapper, 'prototype', {
+        value: __origReCtor.prototype, writable: false, configurable: false, enumerable: false,
+    });
+    __objDefineProperty(__RegExpWrapper, Symbol.species, {
+        get() { return this; }, configurable: true, enumerable: false,
+    });
+    try {
+        __objDefineProperty(__origReCtor.prototype, 'constructor', {
+            value: __RegExpWrapper, writable: true, configurable: true, enumerable: false,
+        });
+    } catch {}
+    __objDefineProperty(globalThis, 'RegExp', {
+        value: __RegExpWrapper, writable: true, configurable: true, enumerable: false,
+    });
     // Bounded BigInt surface: the constructor (string pre-check by radix
     // digit count + post-check on the result), `toString` (hex-length
     // pre-check before any decimal conversion), and asUintN/asIntN mask
@@ -2195,14 +2320,21 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         value: (tk, slotKey) => { if (tk === __tk) noteHoldersAfterSlot(slotKey); },
         writable: false, configurable: false, enumerable: false,
     });
-    // Post-drain ghost noting (round-22 slice-79 #1): the Rust host
-    // drain calls this after drained jobs run, with the stamped
-    // creator recorded at continuation-run time (`undefined` for
-    // unstamped segments — neutral baseline scan). This closes the
-    // attribution interval at the drain, so ghosts planted by drained
-    // microtasks are never first-attributed to the next slot noted.
+    // Post-drain holder + ghost noting (round-22 slice-79 #1, holders
+    // round-23 slice-79 #2): the Rust host drain calls this after
+    // drained jobs run (per creator switch in `drain_jobs` and at drain
+    // end in `guarded`), with the stamped creator recorded at
+    // continuation-run time (`undefined` for unstamped segments —
+    // neutral baseline noting). This closes the attribution interval
+    // at the drain, so ghosts planted AND holders wedged (`engine.
+    // userProperties`/`__parents`/`__layers`/victim layer objects) by
+    // drained microtasks are never first-attributed to the next slot
+    // noted. `noteHoldersAfterDrain` (defined with
+    // `noteHoldersAfterSlot` below) resolves attribution exactly like
+    // `noteGhostCreations`: the explicit drain-stamp creator when it
+    // matches the pending run stamp, otherwise neutral.
     __objDefineProperty(g, '__noteGhostsAfterDrain', {
-        value: (tk, creator) => { if (tk === __tk) noteGhostCreations(typeof creator === 'string' ? creator : undefined); },
+        value: (tk, creator) => { if (tk === __tk) noteHoldersAfterDrain(creator); },
         writable: false, configurable: false, enumerable: false,
     });
     // Canonical host objects captured at init: a script replacing `globalThis.engine` /
@@ -2506,6 +2638,33 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         try { noteLayerObjects(slotKey); } catch {}
         try { noteGhostCreations(slotKey); } catch {}
     };
+    // Drain-segment holder noting (round-23 slice-79 #2): drained
+    // continuations (promise jobs) run OUTSIDE any slot's update/init,
+    // so holder freezes/wedges they plant (`Object.freeze(
+    // engine.userProperties)`, a wedged `__parents`/`__layers`, a frozen
+    // victim layer) were previously noted only at the NEXT slot's
+    // boundary — that innocent slot was misrecorded as the wedger and
+    // struck on later merges/syncs while the planter evaded. Note the
+    // transitions HERE, attributed to the drain segment's stamped
+    // creator (the explicit `creator` argument when it matches the
+    // pending drain-run stamp; the stamp is captured BEFORE
+    // `noteGhostCreations` inside `noteHoldersAfterSlot` consumes it,
+    // and that function's own mismatch rule then agrees). Unstamped
+    // segments note NEUTRALLY (`undefined`): baselines (healthy flags,
+    // canonical holders, ghost scan cache) advance so the next innocent
+    // slot cannot absorb the transition, but no wedger/creator is
+    // recorded. Holders note BEFORE ghosts (mirrors
+    // `noteHoldersAfterSlot`): a ghost-flood purge inside the ghost scan
+    // replaces the registry wholesale and would otherwise hide a
+    // registry wedge planted in the same segment.
+    const noteHoldersAfterDrain = (creator) => {
+        try {
+            const pendingDrain = drainRunStampOf();
+            let attributed = typeof creator === 'string' ? creator : undefined;
+            if (pendingDrain !== undefined && pendingDrain !== attributed) attributed = undefined;
+            noteHoldersAfterSlot(attributed);
+        } catch {}
+    };
     __objDefineProperty(g, '__makeVec', {
         value: (tk, v) => (tk === __tk ? __makeVecImpl(v) : undefined),
         writable: false, configurable: false, enumerable: false,
@@ -2770,6 +2929,39 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             else g.__setCurSlot(__tk, undefined);
         }
     };
+    // Slot-key -> layer resolution (round-23 slice-79 #4): slot keys are
+    // `<layer>/<prop>` but LAYER NAMES may themselves contain `/`, so the
+    // naive `startsWith(sk, layerKey + '/')` prefix test misattributes:
+    // with layers `a` and `a/b`, slot `a/b/<prop>` was a prefix-owner
+    // candidate for layer `a` too, and registered-first-wins let it steal
+    // layer `a`'s reads/syncs (and their strikes/`ranClean`). Resolve by
+    // the LONGEST registered-layer prefix match instead: a slot's layer
+    // is the longest host-registered layer name (plus any layer keys the
+    // caller is presenting, e.g. the registry keys being collected or
+    // the names being synced) that is a `name + '/'` prefix of the slot
+    // key. A slot with NO registered-layer prefix falls back to the
+    // plain prefix test against the layer being resolved (its layer is
+    // not host-registered under any name we know, so no longer match can
+    // disambiguate it). Built once per collect/sync (`buildSlotLayerMap`)
+    // so per-layer filtering stays O(slots).
+    const longestLayerPrefix = (sk, extra) => {
+        let best = undefined;
+        const consider = (L) => {
+            if (typeof L === 'string' && __strStartsWith(sk, L + '/') && (best === undefined || L.length > best.length)) best = L;
+        };
+        for (const L of hostLayerNames) consider(L);
+        if (extra) for (const L of extra) consider(L);
+        return best;
+    };
+    const buildSlotLayerMap = (keys, extra) => {
+        const m = new __Map();
+        for (const sk of keys || []) __mapSet(m, sk, longestLayerPrefix(sk, extra));
+        return m;
+    };
+    const prefixOwnersFor = (layerKey, keys, slotLayers) => (keys || []).filter((sk) => {
+        const lk = slotLayers ? __mapGet(slotLayers, sk) : longestLayerPrefix(sk, [layerKey]);
+        return lk !== undefined ? lk === layerKey : __strStartsWith(sk, layerKey + '/');
+    });
     // Appends every layer whose state differs from the last exchanged one. `keys` is
     // Rust's registered-slot snapshot: a layer's owning slot (by `thisLayer` identity,
     // else the `<layer>/…` slot-key prefix) is made current before the layer is read,
@@ -2805,6 +2997,10 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         // no resolved owner; callers ignore the flag.
         let unattributed = false;
         const layerKeys = __objKeys(getLayersObj());
+        // Slot-key -> layer map for longest-prefix owner resolution
+        // (round-23 slice-79 #4; see `longestLayerPrefix`): presented
+        // layer keys join the host-registered names as candidates.
+        const slotLayers = buildSlotLayerMap(keys, layerKeys);
         // Prune committed snapshots for layers no longer present (the
         // registry keys are the snapshot identities; see `snaps`).
         pruneStaleSnaps(layerKeys);
@@ -2832,7 +3028,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             try {
             // Prefix-owner precomputation (string ops only) so a failure
             // before owner resolution still has a strike candidate.
-            preOwner = (keys || []).filter((sk) => __strStartsWith(sk, k + '/'))[0];
+            preOwner = prefixOwnersFor(k, keys, slotLayers)[0];
             // Descriptor-safe fetch: never invoke a getter installed on `__layers`.
             let desc = __objGetOwnPropertyDescriptor(getLayersObj(), k);
             if (!desc || !('value' in desc)) {
@@ -2853,15 +3049,18 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             const l = desc.value;
             layerObj = l;
             // Resolve the owner BEFORE touching the layer object (its own() reads can
-            // trigger Proxy traps): per-layer prefix slots from Rust's snapshot
-            // (preferring a slot that is not tombstoned), else thisLayer identity
-            // from the descriptor-safe registry above.
-            const prefixOwners = (keys || []).filter((sk) => __strStartsWith(sk, k + '/'));
+            // trigger Proxy traps): thisLayer IDENTITY first — a slot whose
+            // `thisLayer` IS this object is the owner regardless of slot-key
+            // shape (round-23 slice-79 #4: a prefix candidate from a
+            // slash-containing layer name must never outrank identity) —
+            // else the longest-prefix slot for THIS layer from Rust's
+            // snapshot, preferring a slot that is not tombstoned.
+            const prefixOwners = prefixOwnersFor(k, keys, slotLayers);
             const identityOwner = __mapGet(owners, l);
             const enabledPrefix = prefixOwners.find((sk) => !__setHas(disabledSet, sk));
-            const activeOwner = enabledPrefix
-                ?? (identityOwner !== undefined && !__setHas(disabledSet, identityOwner) ? identityOwner : undefined);
-            const anyOwner = prefixOwners[0] ?? identityOwner;
+            const activeOwner = (identityOwner !== undefined && !__setHas(disabledSet, identityOwner) ? identityOwner : undefined)
+                ?? enabledPrefix;
+            const anyOwner = identityOwner ?? prefixOwners[0];
             if (anyOwner !== undefined && activeOwner === undefined) {
                 // Every owner is tombstoned: skip without touching the layer at all,
                 // so a disabled owner's Proxy traps cannot hang the collect (or be
@@ -3119,6 +3318,16 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             if (tl && (typeof tl === 'object' || typeof tl === 'function')) __mapSet(owners, tl, sk);
         }
         restoreLastSlot(prevLastSync);
+        // Slot-key -> layer map for longest-prefix owner resolution
+        // (round-23 slice-79 #4): the names being synced join the
+        // host-registered names as longest-match candidates (they are
+        // registered into `hostLayerNames` per iteration below, but the
+        // map is built once, upfront).
+        const syncSlotLayers = buildSlotLayerMap(slotKeys, (() => {
+            const names = [];
+            for (let si = 0; si < strs.length / 2; si++) names.push(strs[2 * si]);
+            return names;
+        })());
         // Per-layer setField failures are collected here and returned so
         // the Rust caller can strike the attributed owner — never
         // swallowed silently (only the log line remains for context).
@@ -3143,17 +3352,18 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             }
             const l = desc.value;
             if (!l || (typeof l !== 'object' && typeof l !== 'function')) continue;
-            // Owner preference aligned with `collect` exactly: the first
-            // ENABLED `<layer>/…` prefix slot wins, else the thisLayer
-            // identity owner when enabled; when every owner is tombstoned
-            // the layer is skipped untouched (never synced into a disabled
-            // owner's object, never blamed on the last-running slot).
-            const prefixOwners = slotKeys.filter((sk) => __strStartsWith(sk, name + '/'));
+            // Owner preference aligned with `collect` exactly: the
+            // thisLayer IDENTITY owner when enabled wins over the
+            // longest-prefix `<layer>/…` slot for this layer (round-23
+            // slice-79 #4); when every owner is tombstoned the layer is
+            // skipped untouched (never synced into a disabled owner's
+            // object, never blamed on the last-running slot).
+            const prefixOwners = prefixOwnersFor(name, slotKeys, syncSlotLayers);
             const identityOwner = __mapGet(owners, l);
             const enabledPrefix = prefixOwners.find((sk) => !__setHas(disabledSet, sk));
-            const activeOwner = enabledPrefix
-                ?? (identityOwner !== undefined && !__setHas(disabledSet, identityOwner) ? identityOwner : undefined);
-            const anyOwner = prefixOwners[0] ?? identityOwner;
+            const activeOwner = (identityOwner !== undefined && !__setHas(disabledSet, identityOwner) ? identityOwner : undefined)
+                ?? enabledPrefix;
+            const anyOwner = identityOwner ?? prefixOwners[0];
             if (anyOwner !== undefined && activeOwner === undefined) continue;
             const owner = activeOwner;
             // Ownerless sync failures return UNATTRIBUTED: with no owning
@@ -3256,6 +3466,17 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     // next update. `ASYNC_PENDING` holds the per-slot generation token
     // so only the latest invocation's settlement counts.
     const ASYNC_ERR = new __Map(), ASYNC_PENDING = new __Map();
+    // Async-init settlement staging (round-23 slice-79 #3): an `init`
+    // returning a native Promise is never stored as the slot value and
+    // its registration does not complete until the promise settles
+    // (the Rust caller drains jobs, then `__finishAsyncInit` installs
+    // the resolved value — or the begin-time rollback restores the
+    // prior slot when it rejects). Keyed by slot; the record OBJECT
+    // itself is the generation token — settlement handlers only count
+    // while the map still holds their record, so a newer registration
+    // of the same slot invalidates older settlements (mirrors
+    // `ASYNC_PENDING` above).
+    const PENDING_INIT = new __Map();
     // Native-promise detection for async `update` returns (round-22
     // slice-79 #6): prototype-chain walk to the captured
     // `Promise.prototype` (descriptor-safe `__objGetPrototypeOf` only —
@@ -3302,6 +3523,29 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             ]);
         } catch {
             if (current()) __mapDelete(ASYNC_PENDING, k);
+        }
+    };
+    // Record an async init's settlement into its PENDING_INIT record
+    // (round-23 slice-79 #3), through the captured stamped `then` so
+    // the handlers run attributed to the registering slot during the
+    // host drain. A superseded record (a newer registration replaced
+    // the map entry) ignores its settlement entirely.
+    const attachInitSettle = (k, prom, rec) => {
+        try {
+            __reflectApply(__promiseThen, prom, [
+                (v) => {
+                    if (__mapGet(PENDING_INIT, k) !== rec) return;
+                    rec.state = 'resolved';
+                    rec.value = v;
+                },
+                (e) => {
+                    if (__mapGet(PENDING_INIT, k) !== rec) return;
+                    rec.state = 'rejected';
+                    rec.err = e;
+                },
+            ]);
+        } catch (e) {
+            if (__mapGet(PENDING_INIT, k) === rec) { rec.state = 'rejected'; rec.err = e; }
         }
     };
     const RES = [16, 32, 64];
@@ -3676,7 +3920,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             try { setField(s, 'disabled', true); } catch {}
         }
         __mapDelete(LAST, k); __mapDelete(ERR, k); __mapDelete(TIMER_ERR, k);
-        __mapDelete(ASYNC_ERR, k); __mapDelete(ASYNC_PENDING, k);
+        __mapDelete(ASYNC_ERR, k); __mapDelete(ASYNC_PENDING, k); __mapDelete(PENDING_INIT, k);
         if (stopTimers) g.__timersOffAdd(__tk, k);
     };
     g.__reenable = function (tk, k) {
@@ -3805,11 +4049,13 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             if (tl !== undefined && tl === l) { identityOwner = sk; }
         }
         restoreLastSlot(prevLastResolve);
-        const prefixOwners = (keys || []).filter((sk) => __strStartsWith(sk, key + '/'));
+        // Longest-prefix owners for THIS layer + identity priority
+        // (round-23 slice-79 #4, aligned with `collect`/`__sync`).
+        const prefixOwners = prefixOwnersFor(key, keys, undefined);
         const enabledPrefix = prefixOwners.find((sk) => !__setHas(disabledSet, sk));
-        const active = enabledPrefix
-            ?? (identityOwner !== undefined && !__setHas(disabledSet, identityOwner) ? identityOwner : undefined);
-        return { active, anyOwner: prefixOwners[0] ?? identityOwner };
+        const active = (identityOwner !== undefined && !__setHas(disabledSet, identityOwner) ? identityOwner : undefined)
+            ?? enabledPrefix;
+        return { active, anyOwner: identityOwner ?? prefixOwners[0] };
     };
     const isObjectLike = (v) => v !== null && v !== undefined && (typeof v === 'object' || typeof v === 'function');
     // Returns `[ok, struckSlots]`: every key is applied in isolation
@@ -4079,6 +4325,72 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     // attempt back exactly via `__rollbackRegistration`. Cleared only
     // by a successful finish or by the rollback itself.
     let registrationRollback = undefined;
+    // Holder/ghost attribution snapshot for registration-failure noting
+    // (round-23 slice-79 #1): captured at `__beginRegistration`, diffed
+    // at every failure cleanup (`__finishRegistration`'s `finally`,
+    // `__clearPendingRegistration`, the raw `__rollbackRegistration`)
+    // attributed to the FAILING slot. Without it, a module/init that
+    // froze `engine.userProperties`/`__parents`/`__layers` (or a victim
+    // layer) or planted ghosts and then threw left those transitions
+    // unnoted — the healthy-flag baselines still described the
+    // pre-registration world, so the NEXT innocent slot's
+    // `noteHoldersAfterSlot` recorded IT as creator/wedger and later
+    // merges/syncs struck/disable the victim while the planter evaded.
+    // The snapshot is the pre-registration baseline the noting
+    // functions diff against: healthy flags + recorded wedgers +
+    // canonical holders, per-layer wedge records, ghost creator records
+    // and the ghost-scan baseline/fingerprint. Restoring it before
+    // noting makes the diff exactly "what changed during THIS attempt"
+    // even if an intermediate unattributed observation advanced a
+    // baseline, and makes repeated cleanup passes idempotent (same
+    // snapshot, same current holders -> same failing-slot wedger).
+    const captureRegistrationSnap = () => ({
+        userPropsHealthy, userPropsWedger, userPropsCanonical,
+        parentsHealthy, parentsWedger, parentsCanonical,
+        layersHealthy, layersWedger, layersCanonical,
+        layerWedgers: new __Map(layerWedgers),
+        ghostCreators: new __Map(ghostCreators),
+        knownGhostNames: new __Set(knownGhostNames),
+        lastGhostScanObj, lastGhostScanCount, lastGhostScanFirst, lastGhostScanLast, lastGhostScanKeys,
+    });
+    const restoreRegistrationSnap = (snap) => {
+        if (!snap) return;
+        userPropsHealthy = snap.userPropsHealthy;
+        userPropsWedger = snap.userPropsWedger;
+        userPropsCanonical = snap.userPropsCanonical;
+        parentsHealthy = snap.parentsHealthy;
+        parentsWedger = snap.parentsWedger;
+        parentsCanonical = snap.parentsCanonical;
+        layersHealthy = snap.layersHealthy;
+        layersWedger = snap.layersWedger;
+        layersCanonical = snap.layersCanonical;
+        __mapClear(layerWedgers);
+        for (const [n, rec] of __reflectApply(__MapProtoEntries, snap.layerWedgers, [])) __mapSet(layerWedgers, n, rec);
+        __mapClear(ghostCreators);
+        for (const [n, c] of __reflectApply(__MapProtoEntries, snap.ghostCreators, [])) __mapSet(ghostCreators, n, c);
+        knownGhostNames = new __Set(snap.knownGhostNames);
+        lastGhostScanObj = snap.lastGhostScanObj;
+        lastGhostScanCount = snap.lastGhostScanCount;
+        lastGhostScanFirst = snap.lastGhostScanFirst;
+        lastGhostScanLast = snap.lastGhostScanLast;
+        lastGhostScanKeys = snap.lastGhostScanKeys;
+    };
+    // Note holder/ghost transitions from the snapshot baseline against
+    // the failing slot. A missing snapshot (the attempt never began)
+    // notes NOTHING: there is no attempt interval to attribute, and
+    // blaming the named slot for a pre-existing wedge would be wrong.
+    // Runs with the failing slot current (holder probes/traps blame it).
+    // Callers run their plain-state restores FIRST and this noting last
+    // (see `__rollbackRegistration`): noting probes can hang, and an
+    // uncatchable interrupt there must never skip a guaranteed restore.
+    const noteFailedRegistration = (slotKey, snap) => {
+        try {
+            if (!snap || typeof slotKey !== 'string') return;
+            restoreRegistrationSnap(snap);
+            g.__setCurSlot(__tk, slotKey);
+            noteHoldersAfterSlot(slotKey);
+        } catch {}
+    };
     g.__beginRegistration = function (tk, slotKey, layerName, propsJson) {
         if (tk !== __tk) return false;
         const props = __JSONParse(propsJson);
@@ -4115,11 +4427,19 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         // record so a failed registration restores it (see
         // `__clearPendingRegistration`/`__finishRegistration`).
         const wasTimersOff = timersOffRemoveFor(slotKey);
+        // Pre-registration holder/ghost baseline (round-23 slice-79 #1):
+        // failure cleanups diff against this snapshot, attributed to
+        // this slot — never to the next innocent slot noted.
+        const holderSnap = captureRegistrationSnap();
+        // A fresh attempt invalidates any async-init settlement staged
+        // by a previous incarnation of this slot.
+        __mapDelete(PENDING_INIT, slotKey);
         pendingRegistration = {
             thisLayer: layerVal === undefined ? {} : layerVal,
             createScriptProperties() { return builder; },
             store: spStore,
             timersOffWasOff: wasTimersOff,
+            holderSnap,
         };
         pendingSlotKey = slotKey;
         {
@@ -4133,6 +4453,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
                 prevValue: __mapGet(slotValues, slotKey),
                 wasDisabled: __setHas(disabledSet, slotKey),
                 wasOffender: __setHas(ghostOffenders, slotKey),
+                holderSnap,
             };
         }
         g.__setCurSlot(__tk, slotKey);
@@ -4148,9 +4469,18 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         // attempt cleared a timer stop at begin, put it back — the add
         // also purges timers the failed attempt created for the slot.
         const wasTimersOff = pendingRegistration ? pendingRegistration.timersOffWasOff === true : false;
+        const holderSnap = pendingRegistration ? pendingRegistration.holderSnap
+            : (registrationRollback ? registrationRollback.holderSnap : undefined);
         pendingRegistration = undefined;
         pendingSlotKey = undefined;
+        if (ghost !== undefined) __mapDelete(PENDING_INIT, ghost);
         if (wasTimersOff && ghost !== undefined) timersOffAddFor(ghost);
+        // Note holder/ghost transitions from the failing module/init
+        // against the begin snapshot, attributed to the failing slot
+        // (round-23 slice-79 #1), after the plain-state timer restore
+        // above (noting probes can hang on wedging traps; see
+        // `__rollbackRegistration`).
+        noteFailedRegistration(ghost, holderSnap);
         // Registration-failure path: also clear the lastSlot GHOST — the
         // slot was never registered, so leaving it as `__lastSlot` would
         // blame later unattributed host work on a slot that does not exist.
@@ -4180,8 +4510,11 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         const wasTimersOff = rb
             ? rb.timersOffWasOff === true
             : (pendingRegistration ? pendingRegistration.timersOffWasOff === true : false);
+        const holderSnap = rb ? rb.holderSnap
+            : (pendingRegistration ? pendingRegistration.holderSnap : undefined);
         pendingRegistration = undefined;
         pendingSlotKey = undefined;
+        if (key !== undefined) __mapDelete(PENDING_INIT, key);
         if (rb) {
             try {
                 const reg = own(g, '__registerSlot');
@@ -4192,9 +4525,27 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
                 else __mapDelete(slotValues, rb.slotKey);
             } catch {}
             try { if (rb.wasDisabled) __setAdd(disabledSet, rb.slotKey); else __setDelete(disabledSet, rb.slotKey); } catch {}
-            try { if (rb.wasOffender) __setAdd(ghostOffenders, rb.slotKey); else __setDelete(ghostOffenders, rb.slotKey); } catch {}
+            // Offender restore is ADD-ONLY on failure: the failure
+            // noting below may (re-)record this slot as a ghost
+            // offender for ghosts its failed init planted — deleting
+            // the mark here would erase that record (round-23
+            // slice-79 #1). Nothing in a failed attempt legitimately
+            // clears the mark (the success-path clear is exactly what
+            // a rollback undoes).
+            try { if (rb.wasOffender) __setAdd(ghostOffenders, rb.slotKey); } catch {}
         }
         if (wasTimersOff && key !== undefined) timersOffAddFor(key);
+        // Note holder/ghost transitions planted by the failed
+        // module/init against the begin snapshot, attributed to the
+        // FAILING slot (round-23 slice-79 #1): without this the
+        // wedges/ghosts were first observed at the next innocent
+        // slot's noting and misrecorded against it. Deliberately AFTER
+        // the plain-state restores above: noting probes
+        // script-reachable holders and can itself hang on a wedging
+        // trap; an uncatchable interrupt there must never skip the
+        // registry/timer rollback (the round-22 ordering rule this
+        // raw path exists to guarantee).
+        noteFailedRegistration(key, holderSnap);
         try {
             if (key !== undefined && g.__lastSlot === key) {
                 const clr = own(g, '__clearLastSlot');
@@ -4202,6 +4553,118 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
                 else g.__setCurSlot(__tk, undefined);
             } else g.__setCurSlot(__tk, undefined);
         } catch {}
+    };
+    // Shared slot-install step for `__finishRegistration` and the
+    // async-init finisher below (round-23 slice-79 #3): builds the
+    // frozen slot object, stringifies the value BEFORE installing it
+    // (a throwing toString fails the registration atomically), captures
+    // the pre-install state into `prevRec` for the callers' failure
+    // rollback, installs, and performs the fresh-(re-)registration
+    // clears — including the staged async-update records (round-23
+    // slice-79 #5): a successful registration is a NEW INCARNATION, so
+    // the previous incarnation's `ASYNC_PENDING` token is invalidated
+    // (deleted: its settlement handlers' token check then fails) and
+    // its staged `ASYNC_ERR` is dropped, instead of a stale settlement
+    // overwriting the new initial value or a stale rejection striking
+    // the new incarnation's first update. Callers that attach a NEW
+    // async settlement (the still-pending async-init fallback) attach
+    // AFTER this helper returns, so the clear cannot delete the new
+    // token.
+    const installRegistration = (slotKey, exports, cur, curVal, prevRec) => {
+        g.__setCurSlot(__tk, slotKey);
+        const slotObj = {};
+        __objDefineProperties(slotObj, {
+            exports: { value: exports, writable: false, configurable: false, enumerable: true },
+            thisLayer: { value: own(cur, 'thisLayer'), writable: false, configurable: false, enumerable: true },
+            currentValue: { value: curVal, writable: false, configurable: false, enumerable: true },
+            scriptProperties: { value: own(cur, 'store'), writable: false, configurable: false, enumerable: true },
+        });
+        __objFreeze(slotObj);
+        const strVal = __StringFn(curVal);
+        const registerFn = own(g, '__registerSlot');
+        if (typeof registerFn !== 'function') throw new __errorCtor('slot registry unavailable');
+        prevRec.prevSlot = getSlot(slotKey);
+        prevRec.hadPrev = prevRec.prevSlot !== undefined;
+        prevRec.prevHadValue = __mapHas(slotValues, slotKey);
+        if (prevRec.prevHadValue) prevRec.prevValue = __mapGet(slotValues, slotKey);
+        prevRec.wasDisabled = __setHas(disabledSet, slotKey);
+        prevRec.wasOffender = __setHas(ghostOffenders, slotKey);
+        __callVia(registerFn, undefined, [__tk, slotKey, slotObj]);
+        prevRec.installed = true;
+        setSlotValueField(slotKey, slotObj, curVal);
+        __mapDelete(ASYNC_PENDING, slotKey);
+        __mapDelete(ASYNC_ERR, slotKey);
+        // Fresh (re-)registration forgives persistent-ghost offending
+        // (round-21 slice-79 #1), like every other consecutive-strike
+        // record — cleared BEFORE noting so ghosts planted by this
+        // very init re-record the offender.
+        __setDelete(ghostOffenders, slotKey);
+        noteHoldersAfterSlot(slotKey);
+        __setDelete(disabledSet, slotKey);
+        try { setField(slotObj, 'disabled', false); } catch {}
+        g.__setCurSlot(__tk, undefined);
+        return strVal;
+    };
+    // Async-init finisher (round-23 slice-79 #3): called by the Rust
+    // caller after it drained the init promise's jobs. Resolved:
+    // install with the resolved value (the pre-init value when it
+    // resolved `undefined`, mirroring sync init) and return its string.
+    // Rejected: throw the rejection — the caller's failure path
+    // (`__clearPendingRegistration` in-closure + raw
+    // `__rollbackRegistration`) restores the prior slot/value, so a
+    // rejecting async init fails the registration atomically like a
+    // sync throw. Still pending after the drain (the init awaits work
+    // promise jobs alone cannot settle, e.g. a timer): install with
+    // the pre-init value and attach the settlement as an async-update
+    // result (resolved value lands later, rejection stages into
+    // `ASYNC_ERR`) — registration cannot block scene load on a timer.
+    g.__finishAsyncInit = function (tk, slotKey) {
+        if (tk !== __tk) return '';
+        const rec = __mapGet(PENDING_INIT, slotKey);
+        if (!rec) throw new __errorCtor('async init record missing');
+        const prevRec = {};
+        try {
+            if (rec.state === 'rejected') throw rec.err;
+            const stillPending = rec.state === 'pending';
+            const curVal = rec.state === 'resolved' && rec.value !== undefined ? rec.value : rec.curVal;
+            const strVal = installRegistration(slotKey, rec.exports, rec.cur, curVal, prevRec);
+            __mapDelete(PENDING_INIT, slotKey);
+            pendingRegistration = undefined;
+            pendingSlotKey = undefined;
+            registrationRollback = undefined;
+            if (stillPending) {
+                // Attach under this slot's attribution (the install
+                // helper cleared the current slot): the captured
+                // stamped `then` stamps the settlement reactions with
+                // the creator current at attach time.
+                g.__setCurSlot(__tk, slotKey);
+                try { attachAsyncResult(slotKey, rec.promise); }
+                finally { g.__setCurSlot(__tk, undefined); }
+            }
+            return strVal;
+        } catch (e) {
+            __mapDelete(PENDING_INIT, slotKey);
+            if (prevRec.installed) {
+                // Roll the registry install back (a re-registration
+                // restores the previous slot object and value).
+                try {
+                    const reg = own(g, '__registerSlot');
+                    if (typeof reg === 'function') __callVia(reg, undefined, [__tk, slotKey, prevRec.hadPrev ? prevRec.prevSlot : undefined]);
+                } catch {}
+                try {
+                    if (prevRec.hadPrev && prevRec.prevHadValue) setSlotValueField(slotKey, prevRec.prevSlot, prevRec.prevValue);
+                    else __mapDelete(slotValues, slotKey);
+                } catch {}
+                try { if (prevRec.wasDisabled) __setAdd(disabledSet, slotKey); else __setDelete(disabledSet, slotKey); } catch {}
+                try { if (prevRec.wasOffender) __setAdd(ghostOffenders, slotKey); } catch {}
+            }
+            throw e;
+        }
+    };
+    g.__initPendingState = function (tk, slotKey) {
+        if (tk !== __tk) return 'none';
+        const rec = __mapGet(PENDING_INIT, slotKey);
+        return rec ? rec.state : 'none';
     };
     g.__finishRegistration = function (tk, slotKey, ns, val) {
         if (tk !== __tk) return '';
@@ -4220,6 +4683,16 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         // restore through a raw call after `guarded` returns (see
         // `register_property_script_with_props`).
         let succeeded = false;
+        // Async-init staging (round-23 slice-79 #3): when `init` returns
+        // a native Promise the registration is NOT finished here — the
+        // Promise is never stored as the slot value (the old code
+        // stringified it to "[object Promise]" and handed it to the
+        // first update, swallowing async rejections a sync throw would
+        // have failed atomically). `asyncPending` keeps the `finally`
+        // restore below out of the way: the pending record, the
+        // begin-time rollback snapshot and the pending registration all
+        // stay alive for `__finishAsyncInit` after the Rust-side drain.
+        let asyncPending = false;
         let installed = false;
         let hadPrev = false, prevSlot = undefined;
         let prevHadValue = false, prevValue = undefined;
@@ -4231,52 +4704,61 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             let curVal = val;
             const initFn = exports.init;
             if (typeof initFn === 'function') {
+                // The init ENTRY runs under the attribution `__begin-
+                // Registration` established (`__setCurSlot(slotKey)`:
+                // hangs/throws blame this slot), and its settlement
+                // reactions attach through the captured stamped `then`
+                // below, so async completions attribute to this slot
+                // too (round-23 slice-79 #3). Deliberately NOT the
+                // `__stampContinuation` entry wrapper `__step` uses for
+                // `update`: that wrapper refuses to dispatch for a
+                // tombstoned creator, and a disabled slot being
+                // RE-registered is still tombstoned at init time (the
+                // tombstone clears only on successful install) — its
+                // init must actually run.
                 const r = __callVia(initFn, exports, [curVal]);
-                if (r !== undefined) curVal = r;
+                if (r !== undefined) {
+                    if (isNativePromise(r) && typeof __promiseThen === 'function') {
+                        const rec = {
+                            state: 'pending', value: undefined, err: undefined,
+                            promise: r, exports, cur, curVal,
+                        };
+                        __mapSet(PENDING_INIT, slotKey, rec);
+                        attachInitSettle(slotKey, r, rec);
+                        asyncPending = true;
+                        // Clear the begin-time current slot before the
+                        // Rust-side drain: unstamped await-resume jobs
+                        // must stay neutral (the documented residual),
+                        // while the stamped settlement reactions above
+                        // captured this slot at attach time.
+                        g.__setCurSlot(__tk, undefined);
+                        return '';
+                    }
+                    curVal = r;
+                }
             }
-            const slotObj = {};
-            __objDefineProperties(slotObj, {
-                exports: { value: exports, writable: false, configurable: false, enumerable: true },
-                thisLayer: { value: own(cur, 'thisLayer'), writable: false, configurable: false, enumerable: true },
-                currentValue: { value: curVal, writable: false, configurable: false, enumerable: true },
-                scriptProperties: { value: own(cur, 'store'), writable: false, configurable: false, enumerable: true },
-            });
-            __objFreeze(slotObj);
-            // Stringify BEFORE inserting the slot: a throwing toString must fail
-            // registration atomically (see the finally restore below).
-            const strVal = __StringFn(curVal);
-            const registerFn = own(g, '__registerSlot');
-            if (typeof registerFn !== 'function') throw new __errorCtor('slot registry unavailable');
-            // Capture the pre-install state so a failure after the
-            // install can roll the registry back exactly.
-            prevSlot = getSlot(slotKey);
-            hadPrev = prevSlot !== undefined;
-            prevHadValue = __mapHas(slotValues, slotKey);
-            if (prevHadValue) prevValue = __mapGet(slotValues, slotKey);
-            wasDisabled = __setHas(disabledSet, slotKey);
-            wasOffender = __setHas(ghostOffenders, slotKey);
-            __callVia(registerFn, undefined, [__tk, slotKey, slotObj]);
-            installed = true;
-            setSlotValueField(slotKey, slotObj, curVal);
-            // Fresh (re-)registration forgives persistent-ghost
-            // offending (round-21 slice-79 #1), like every other
-            // consecutive-strike record — cleared BEFORE noting so
-            // ghosts planted by this very init re-record the offender.
-            __setDelete(ghostOffenders, slotKey);
-            noteHoldersAfterSlot(slotKey);
-            __setDelete(disabledSet, slotKey);
-            try { setField(slotObj, 'disabled', false); } catch {}
-            g.__setCurSlot(__tk, undefined);
+            const prevRec = {};
+            const strVal = installRegistration(slotKey, exports, cur, curVal, prevRec);
+            hadPrev = prevRec.hadPrev === true;
+            prevSlot = prevRec.prevSlot;
+            prevHadValue = prevRec.prevHadValue === true;
+            prevValue = prevRec.prevValue;
+            wasDisabled = prevRec.wasDisabled === true;
+            wasOffender = prevRec.wasOffender === true;
+            installed = prevRec.installed === true;
             pendingRegistration = undefined;
             pendingSlotKey = undefined;
             registrationRollback = undefined;
             succeeded = true;
             return strVal;
         } finally {
-            if (!succeeded) {
+            if (!succeeded && !asyncPending) {
                 const wasTimersOff = pendingRegistration ? pendingRegistration.timersOffWasOff === true : false;
+                const holderSnap = pendingRegistration ? pendingRegistration.holderSnap
+                    : (registrationRollback ? registrationRollback.holderSnap : undefined);
                 pendingRegistration = undefined;
                 pendingSlotKey = undefined;
+                __mapDelete(PENDING_INIT, slotKey);
                 if (installed) {
                     // Roll the registry install back (a re-registration
                     // restores the previous slot object and value).
@@ -4289,11 +4771,24 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
                         else __mapDelete(slotValues, slotKey);
                     } catch {}
                     try { if (wasDisabled) __setAdd(disabledSet, slotKey); else __setDelete(disabledSet, slotKey); } catch {}
-                    try { if (wasOffender) __setAdd(ghostOffenders, slotKey); else __setDelete(ghostOffenders, slotKey); } catch {}
+                    // Add-only (see `__rollbackRegistration`): the
+                    // failure noting below may record this slot as a
+                    // ghost offender; no later restore may erase it.
+                    try { if (wasOffender) __setAdd(ghostOffenders, slotKey); } catch {}
                 }
                 // A timer stop cleared at begin is put back (purging
                 // timers created by the failed attempt).
                 if (wasTimersOff) timersOffAddFor(slotKey);
+                // Note holder/ghost transitions planted by this failed
+                // module/init against the begin snapshot, attributed to
+                // the FAILING slot (round-23 slice-79 #1). Deliberately
+                // AFTER the plain-state restores above (mirrors the
+                // round-22 ordering rationale at the top of this
+                // function): noting probes script-reachable holders and
+                // can itself hang on a wedging trap, and an uncatchable
+                // interrupt there must never skip the install/timer
+                // rollback. The Rust raw rollback repeats this pass.
+                noteFailedRegistration(slotKey, holderSnap);
                 // Clear the failed slot's current/last attribution ghost.
                 try {
                     if (g.__lastSlot === slotKey) {
@@ -4437,7 +4932,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         '__getCurSlot', '__getLastSlot', '__getDrainStamp', '__getDrainRunStamp', '__clearDrainRunStamp', '__noteGhostsAfterDrain', '__tpSafeStr',
         '__setHierarchy', '__registerOneLayer', '__layerStateOne', '__layerStatesJson',
         '__setInputState', '__localTimeOfDay', '__beginRegistration',
-        '__peekPendingRegistration', '__clearPendingRegistration', '__rollbackRegistration', '__finishRegistration',
+        '__peekPendingRegistration', '__clearPendingRegistration', '__rollbackRegistration', '__finishRegistration', '__finishAsyncInit', '__initPendingState',
         '__writeSlotValue', '__updateScriptProps', '__dispatchMediaIdle', '__dispatchMediaOne', '__applyUserPropsHost',
         '__commitCollected', '__discardCollected',
         '__audioDetachOwner', '__clearAudioDetachOwners']);
@@ -4451,7 +4946,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         '__getCurSlot', '__getLastSlot', '__getDrainStamp', '__getDrainRunStamp', '__clearDrainRunStamp', '__noteGhostsAfterDrain', '__tpSafeStr',
         '__setHierarchy', '__registerOneLayer', '__layerStateOne', '__layerStatesJson',
         '__setInputState', '__localTimeOfDay', '__beginRegistration',
-        '__peekPendingRegistration', '__clearPendingRegistration', '__rollbackRegistration', '__finishRegistration',
+        '__peekPendingRegistration', '__clearPendingRegistration', '__rollbackRegistration', '__finishRegistration', '__finishAsyncInit', '__initPendingState',
         '__writeSlotValue', '__updateScriptProps', '__dispatchMediaIdle', '__dispatchMediaOne', '__applyUserPropsHost',
         '__commitCollected', '__discardCollected',
         '__localMatrix', '__WEMath', '__WEColor', '__layers', '__scripts', '__parents', '__audioBuffers',
@@ -5761,9 +6256,14 @@ impl SceneScriptEngine {
 
     /// Notes ghost layers planted by drained continuations against
     /// their recorded creator (round-22 slice-79 #1; `None` =
-    /// unattributable segment, neutral baseline scan). Best-effort:
-    /// a scan interrupted by the deadline is swallowed and the JS
-    /// neutral fallback keeps the next-noted slot blameless.
+    /// unattributable segment, neutral baseline scan) AND holder/layer
+    /// wedges they planted (round-23 slice-79 #2: the JS side notes
+    /// holder transitions too, attributed to the drain stamp creator,
+    /// neutral when unstamped — a drained continuation that froze
+    /// `engine.userProperties`/`__parents`/`__layers` or a victim layer
+    /// is recorded as the wedger here, never the next innocent slot).
+    /// Best-effort: a scan interrupted by the deadline is swallowed and
+    /// the JS neutral fallback keeps the next-noted slot blameless.
     fn note_ghosts_after_drain(&self, ctx: &Ctx<'_>, creator: Option<String>) {
         let token = self.host_token.clone();
         let _ = host_fn(ctx, "__noteGhostsAfterDrain")
@@ -6236,7 +6736,13 @@ impl SceneScriptEngine {
         if raw_es_script.len() > MAX_SCRIPT_SOURCE_BYTES {
             anyhow::bail!("script is too large to register");
         }
-        let new_bytes = raw_es_script.len() + initial_value_expr.len() + script_props_json.len();
+        // Account the CANONICAL props length (round-23 slice-79 #6): the
+        // stored registration keeps the canonicalized `script_props`
+        // string and replacement subtracts that canonical length, so
+        // adding the raw (possibly whitespace-inflated) input length
+        // here permanently inflated `retained_bytes` on every
+        // re-registration and eventually refused unrelated slots.
+        let new_bytes = raw_es_script.len() + initial_value_expr.len() + script_props.len();
         if self.retained_bytes.get() + new_bytes > MAX_RETAINED_SCRIPT_BYTES
             && !self.registrations.borrow().contains_key(slot_key)
         {
@@ -6257,6 +6763,10 @@ impl SceneScriptEngine {
         };
         let token_js = self.token_js();
         let host_token = self.host_token.clone();
+        // Copied reference for the async-init drain inside the closure
+        // below (`drain_jobs` is a method; the closure otherwise only
+        // captures clones/locals).
+        let engine = self;
         let res = self.guarded(budget, |ctx| {
             // Pending registration (builder/store/thisLayer + attribution) lives
             // only in the runtime closure — never a plain global a script module
@@ -6306,7 +6816,50 @@ impl SceneScriptEngine {
                 ns,
                 val,
             )) {
-                Ok(s) => Ok(s),
+                Ok(s) => {
+                    // Async-init settle (round-23 slice-79 #3): when
+                    // `init` returned a native Promise,
+                    // `__finishRegistration` staged it (stamped) and
+                    // installed NOTHING yet. Drain its jobs here under
+                    // the same budget, then let `__finishAsyncInit`
+                    // complete the registration: resolved installs the
+                    // resolved value, rejected throws (the failure path
+                    // below + the raw rollback restore the prior slot —
+                    // an async init fails atomically like a sync throw
+                    // instead of registering "[object Promise]" and
+                    // swallowing the rejection), and still-pending
+                    // installs the pre-init value with the settlement
+                    // attached async-update-style. `guarded` drains
+                    // again after this closure, which is a no-op for an
+                    // emptied queue (and routes any stragglers through
+                    // the usual drain noting).
+                    let init_state = |ctx: &Ctx<'_>| -> String {
+                        host_fn(ctx, "__initPendingState")
+                            .ok()
+                            .and_then(|f| {
+                                f.call::<_, String>((host_token.clone(), slot_key.to_string()))
+                                    .ok()
+                            })
+                            .unwrap_or_else(|| "none".to_string())
+                    };
+                    if init_state(ctx) == "none" {
+                        return Ok(s);
+                    }
+                    let overran = engine.drain_jobs(ctx, Instant::now() + budget);
+                    if init_state(ctx) == "pending" && overran {
+                        clear_pending(ctx);
+                        return Err(anyhow::anyhow!("async init overran its budget"));
+                    }
+                    match host_fn(ctx, "__finishAsyncInit")?
+                        .call::<_, String>((host_token.clone(), slot_key.to_string()))
+                    {
+                        Ok(v) => Ok(v),
+                        Err(e) => {
+                            clear_pending(ctx);
+                            Err(js_err(ctx, e))
+                        }
+                    }
+                }
                 Err(e) => {
                     clear_pending(ctx);
                     Err(js_err(ctx, e))
@@ -10960,6 +11513,473 @@ export function update(v) { return v; }",
         assert!(
             e.take_failed_slots().iter().any(|s| s == "bad"),
             "rejecting async update must accumulate to error-disable"
+        );
+    }
+
+    #[test]
+    fn failed_registration_holder_wedge_blames_failing_slot_not_innocent() {
+        // Round-23 slice-79 #1: a registration whose init freezes
+        // `engine.userProperties` and then throws must note the wedge
+        // transition against the FAILING slot during cleanup. Without
+        // it the transition was first observed at the next innocent
+        // slot's noting, which was misrecorded as wedger and disabled
+        // by later merges while the planter evaded.
+        let e = engine();
+        e.register_property_script("bad", "L1", "export function update(v) { return v; }", "0")
+            .unwrap();
+        step(&e);
+        e.register_property_script(
+            "innocent",
+            "L2",
+            "export function update(v) { return v; }",
+            "0",
+        )
+        .unwrap();
+        // Each attempt freezes the holder and throws; each merge then
+        // heals the holder and strikes the recorded wedger exactly
+        // once. Repeated attempts accumulate strikes on the FAILING
+        // slot only if cleanup notes the transition against it —
+        // otherwise the innocent slot (noted next) absorbs them.
+        for _ in 0..HANDLER_ERROR_STRIKES {
+            let res = e.register_property_script(
+                "bad",
+                "L1",
+                "export function init(v) { Object.freeze(engine.userProperties); throw new Error('boom'); } \
+                 export function update(v) { return v; }",
+                "0",
+            );
+            assert!(res.is_err(), "throwing init must fail registration");
+            step(&e);
+            e.apply_user_properties("{\"x\":1}").unwrap();
+        }
+        let disabled = e.take_disabled_slots();
+        assert!(
+            disabled.iter().any(|s| s == "bad"),
+            "failing slot must be recorded as the holder wedger, got {disabled:?}"
+        );
+        assert!(
+            !disabled.iter().any(|s| s == "innocent"),
+            "innocent next slot must not absorb the wedger strike, got {disabled:?}"
+        );
+    }
+
+    #[test]
+    fn failed_registration_ghost_plant_blames_failing_slot_not_innocent() {
+        // Round-23 slice-79 #1 (ghost side): a registration whose init
+        // plants a non-configurable ghost layer and then throws must
+        // record the FAILING slot as the ghost creator during cleanup,
+        // not the next innocent slot noted afterwards.
+        let e = engine();
+        e.register_property_script("bad", "L1", "export function update(v) { return v; }", "0")
+            .unwrap();
+        step(&e);
+        let res = e.register_property_script(
+            "bad",
+            "L1",
+            r#"export function init(v) {
+                 Object.defineProperty(__layers, 'badghost', {
+                   value: { name: 'badghost' }, writable: true, configurable: false, enumerable: true });
+                 throw new Error('boom');
+               }
+               export function update(v) { return v; }"#,
+            "0",
+        );
+        assert!(res.is_err(), "throwing init must fail registration");
+        e.register_property_script(
+            "innocent",
+            "L2",
+            "export function update(v) { return 'ok'; }",
+            "0",
+        )
+        .unwrap();
+        for _ in 0..SLOW_STRIKES + 5 {
+            assert_eq!(step(&e)["innocent"], "ok");
+        }
+        let disabled = e.take_disabled_slots();
+        assert!(
+            disabled.iter().any(|s| s == "bad"),
+            "failing slot must be recorded as the persistent-ghost creator, got {disabled:?}"
+        );
+        assert!(
+            !disabled.iter().any(|s| s == "innocent"),
+            "innocent next slot must not absorb the ghost strikes, got {disabled:?}"
+        );
+    }
+
+    #[test]
+    fn drained_continuation_holder_wedge_blames_creator_not_next_slot() {
+        // Round-23 slice-79 #2: a drained promise continuation that
+        // freezes `engine.userProperties` runs outside any slot's
+        // update/init. Holder noting at the drain must attribute the
+        // wedge to the continuation's stamped creator; otherwise the
+        // next innocent slot noted is misrecorded as wedger.
+        let e = engine();
+        e.register_property_script(
+            "planter",
+            "L1",
+            "export function update(v) { \
+             Promise.resolve().then(() => { Object.freeze(engine.userProperties); }); \
+             return v; }",
+            "0",
+        )
+        .unwrap();
+        e.register_property_script(
+            "innocent",
+            "L2",
+            "export function update(v) { return v; }",
+            "0",
+        )
+        .unwrap();
+        for _ in 0..HANDLER_ERROR_STRIKES {
+            step(&e);
+            e.apply_user_properties("{\"x\":1}").unwrap();
+        }
+        let disabled = e.take_disabled_slots();
+        assert!(
+            disabled.iter().any(|s| s == "planter"),
+            "drained continuation creator must be recorded as wedger, got {disabled:?}"
+        );
+        assert!(
+            !disabled.iter().any(|s| s == "innocent"),
+            "innocent next slot must not absorb the drain wedge, got {disabled:?}"
+        );
+    }
+
+    #[test]
+    fn slash_layer_owner_resolution_uses_longest_prefix_not_first_registered() {
+        // Round-23 slice-79 #4: with layers `a` and `a/b`, slot
+        // `a/b/text` (registered FIRST) was a naive `<layer>/` prefix
+        // candidate for layer `a` and stole its owner attribution.
+        // Layer `a`'s object traps on read; read-path strikes must land
+        // on its true owner `a/text`, never on `a/b/text`.
+        let e = engine();
+        e.register_layer("a", [0.0; 3], [0.0; 3], [0.0; 3], 1.0, true)
+            .unwrap();
+        e.register_layer("a/b", [0.0; 3], [0.0; 3], [0.0; 3], 1.0, true)
+            .unwrap();
+        e.register_property_script(
+            "a/b/text",
+            "a/b",
+            "export function update(v) { return v; }",
+            "0",
+        )
+        .unwrap();
+        e.register_property_script(
+            "a/text",
+            "a",
+            "export function update(v) { return v; }",
+            "0",
+        )
+        .unwrap();
+        e.register_property_script(
+            "planter",
+            "L",
+            r#"let done = false;
+               export function update(v) {
+                 if (!done) {
+                   done = true;
+                   __layers['a'] = new Proxy({}, {
+                     getOwnPropertyDescriptor() { throw new Error('trap'); },
+                   });
+                 }
+                 return v;
+               }"#,
+            "0",
+        )
+        .unwrap();
+        step(&e);
+        for _ in 0..HANDLER_ERROR_STRIKES + 2 {
+            let _ = e.layer_state("a");
+        }
+        let disabled = e.take_disabled_slots();
+        assert!(
+            disabled.iter().any(|s| s == "a/text"),
+            "true layer-a owner must absorb its read strikes, got {disabled:?}"
+        );
+        assert!(
+            !disabled.iter().any(|s| s == "a/b/text"),
+            "slash-layer slot must not steal layer-a attribution, got {disabled:?}"
+        );
+    }
+
+    #[test]
+    fn layer_owner_resolution_prefers_thislayer_identity_over_prefix() {
+        // Round-23 slice-79 #4 (identity): slot `a/alpha` registered
+        // first for layer `a` (thisLayer = the original object); the
+        // registry entry is then replaced by a trapping object and
+        // slot `a/text` registers against THAT object. The identity
+        // owner (`a/text`) must win over the earlier prefix candidate.
+        let e = engine();
+        e.register_layer("a", [0.0; 3], [0.0; 3], [0.0; 3], 1.0, true)
+            .unwrap();
+        e.register_property_script(
+            "a/alpha",
+            "a",
+            "export function update(v) { return v; }",
+            "0",
+        )
+        .unwrap();
+        e.register_property_script(
+            "planter",
+            "L",
+            r#"let done = false;
+               export function update(v) {
+                 if (!done) {
+                   done = true;
+                   __layers['a'] = new Proxy({}, {
+                     getOwnPropertyDescriptor() { throw new Error('trap'); },
+                   });
+                 }
+                 return v;
+               }"#,
+            "0",
+        )
+        .unwrap();
+        step(&e);
+        e.register_property_script(
+            "a/text",
+            "a",
+            "export function update(v) { return v; }",
+            "0",
+        )
+        .unwrap();
+        for _ in 0..HANDLER_ERROR_STRIKES + 2 {
+            let _ = e.layer_state("a");
+        }
+        let disabled = e.take_disabled_slots();
+        assert!(
+            disabled.iter().any(|s| s == "a/text"),
+            "thisLayer identity owner must absorb the read strikes, got {disabled:?}"
+        );
+        assert!(
+            !disabled.iter().any(|s| s == "a/alpha"),
+            "earlier prefix candidate must not steal identity attribution, got {disabled:?}"
+        );
+    }
+
+    #[test]
+    fn reregistration_invalidates_stale_async_update_settlement() {
+        // Round-23 slice-79 #5: a still-enabled slot's pending async
+        // update from the PREVIOUS incarnation must not overwrite the
+        // new initial value (resolve) or strike the new incarnation's
+        // first update (reject) after a successful re-registration.
+        let e = engine();
+        e.set_error_disable_after(Duration::from_millis(1));
+        e.set_error_disable_min_frames(1);
+        e.register_property_script(
+            "s",
+            "L",
+            "export async function update(v) { \
+             await new Promise((res) => { shared.relS = res; }); return 'stale'; }",
+            "'s0'",
+        )
+        .unwrap();
+        e.register_property_script(
+            "r",
+            "L",
+            "export async function update(v) { \
+             await new Promise((res, rej) => { shared.rejR = rej; }); return 'stale'; }",
+            "'r0'",
+        )
+        .unwrap();
+        step(&e); // both updates pending, resolvers stashed in shared
+                  // Successful re-registration: new incarnation, stale tokens cleared.
+        e.register_property_script(
+            "s",
+            "L",
+            "export function update(v) { return 'n:' + String(v); }",
+            "'fresh'",
+        )
+        .unwrap();
+        e.register_property_script(
+            "r",
+            "L",
+            "export function update(v) { return String(v); }",
+            "'rfresh'",
+        )
+        .unwrap();
+        e.register_property_script(
+            "trigger",
+            "L",
+            "export function update(v) { \
+             if (shared.relS) { const f = shared.relS; shared.relS = null; f('go'); } \
+             if (shared.rejR) { const f = shared.rejR; shared.rejR = null; f(new Error('old')); } \
+             return 'go'; }",
+            "'t0'",
+        )
+        .unwrap();
+        let mut last = HashMap::new();
+        for _ in 0..4 {
+            last = step(&e);
+            assert!(
+                last.values().all(|v| !v.contains("stale")),
+                "stale async settlement must not overwrite new values: {last:?}"
+            );
+        }
+        assert_eq!(
+            last["s"], "n:n:n:n:fresh",
+            "new incarnation value must derive only from its fresh initial"
+        );
+        assert!(
+            e.take_failed_slots().is_empty(),
+            "stale rejection must not strike the new incarnation"
+        );
+        assert!(
+            e.take_disabled_slots().iter().all(|s| s != "r"),
+            "stale rejection must not disable the new incarnation"
+        );
+    }
+
+    #[test]
+    fn async_init_settles_before_registration_completes() {
+        // Round-23 slice-79 #3: an async init's Promise is never stored
+        // as the slot value. Registration completes only after the
+        // init settles: resolve installs the resolved value, reject
+        // fails the registration and keeps the prior slot/value, and
+        // an init still pending after the drain (awaiting a timer)
+        // installs the pre-init value with the settlement attached.
+        let e = engine();
+        let v = e
+            .register_property_script(
+                "a",
+                "L",
+                "export async function init(v) { await Promise.resolve(); return 'resolved'; } \
+                 export function update(v) { return String(v); }",
+                "'initval'",
+            )
+            .unwrap();
+        assert_eq!(
+            v, "resolved",
+            "registration returns the resolved value string"
+        );
+        assert_eq!(
+            step(&e)["a"],
+            "resolved",
+            "first update sees the resolved value"
+        );
+
+        let res = e.register_property_script(
+            "bad",
+            "L",
+            "export async function init(v) { await Promise.resolve(); throw new Error('nope'); } \
+             export function update(v) { return 'x'; }",
+            "'keep'",
+        );
+        assert!(res.is_err(), "rejecting async init must fail registration");
+        assert!(
+            !step(&e).contains_key("bad"),
+            "rejected async init must not install a slot"
+        );
+
+        e.register_property_script(
+            "keep",
+            "L",
+            "export function update(v) { return String(v); }",
+            "'keep'",
+        )
+        .unwrap();
+        assert_eq!(step(&e)["keep"], "keep");
+        let res = e.register_property_script(
+            "keep",
+            "L",
+            "export async function init(v) { await Promise.resolve(); throw new Error('nope'); } \
+             export function update(v) { return 'new'; }",
+            "'new'",
+        );
+        assert!(res.is_err(), "rejecting re-registration must fail");
+        assert_eq!(
+            step(&e)["keep"],
+            "keep",
+            "prior slot and value must be kept after async-init rejection"
+        );
+
+        let v = e
+            .register_property_script(
+                "slow",
+                "L",
+                "export async function init(v) { \
+                 await new Promise((r) => engine.setTimeout(r, 0)); return 'later'; } \
+                 export function update(v) { return String(v); }",
+                "'initval'",
+            )
+            .unwrap();
+        assert_eq!(
+            v, "initval",
+            "still-pending async init installs the pre-init value"
+        );
+        let first = step(&e)["slow"].clone();
+        assert_ne!(first, "[object Promise]");
+        assert_eq!(
+            step(&e)["slow"],
+            "later",
+            "settled async init value must land as the slot value"
+        );
+    }
+
+    #[test]
+    fn retained_bytes_account_canonical_props_length() {
+        // Round-23 slice-79 #6: re-registering one slot with
+        // whitespace-inflated (non-canonical) props JSON must account
+        // the CANONICAL length on both add and subtract; otherwise
+        // retained_bytes grows by the padding every time and unrelated
+        // registrations are eventually refused under the cap.
+        let e = engine();
+        let source = "export function update(v) { return v; }";
+        let inflated = format!("{{\"a\": 1}}{}", " ".repeat(1 << 20));
+        for _ in 0..20 {
+            e.register_property_script_with_props("s", "L", source, "0", &inflated)
+                .unwrap();
+        }
+        assert!(
+            e.retained_bytes.get() < 8192,
+            "canonical accounting must keep retained bytes small, got {}",
+            e.retained_bytes.get()
+        );
+        e.register_property_script("other", "L", source, "0")
+            .unwrap();
+    }
+
+    #[test]
+    fn regexp_constructor_prechecks_pattern_length_and_preserves_identity() {
+        // Round-23 slice-79 #7: constructing (never executing) a
+        // multi-MB pattern paid the native compile cost unbounded.
+        // The wrapped constructor rejects overlong patterns before
+        // compiling (string, String object, and toString-object forms)
+        // while preserving identity/species/subclass semantics.
+        let e = engine();
+        e.register_property_script(
+            "r",
+            "L",
+            r#"export function update(v) {
+              const out = [];
+              const attempt = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+              out.push(attempt(() => new RegExp('a'.repeat(3000))));
+              let calls = 0;
+              out.push(attempt(() => new RegExp({ toString() { calls++; return 'b'.repeat(3000); } })));
+              out.push('calls' + calls);
+              out.push(String((/x/).constructor === RegExp));
+              out.push(String(RegExp.prototype.constructor === RegExp));
+              out.push(String(Object.getPrototypeOf(RegExp) === Function.prototype));
+              out.push(String(RegExp[Symbol.species] === RegExp));
+              out.push(String(new RegExp('a+').test('aaa')));
+              out.push(String(RegExp('a') instanceof RegExp));
+              const r = /ab/;
+              out.push(String(new RegExp(r) === r));
+              out.push(String(new RegExp(r, 'i').test('AB')));
+              out.push(String(new RegExp(new String('a+')).source));
+              class Sub extends RegExp {}
+              const s = new Sub('a+');
+              out.push(String(s instanceof Sub) + String(s instanceof RegExp) + String(s.test('aa')));
+              out.push(RegExp.name + ':' + RegExp.length);
+              out.push(attempt(() => new RegExp('a'.repeat(3000)).test('a')));
+              return out.join('|');
+            }"#,
+            "0",
+        )
+        .unwrap();
+        assert_eq!(
+            step(&e)["r"],
+            "XRangeError|XRangeError|calls1|true|true|true|true|true|true|true|true|a+|truetruetrue|RegExp:2|XRangeError"
         );
     }
 

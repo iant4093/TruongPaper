@@ -39,6 +39,28 @@ pub(crate) fn new_budget() -> Arc<AtomicUsize> {
     Arc::new(AtomicUsize::new(MAX_TREE_INSTANCES))
 }
 
+/// Process-wide per-instance seed source: every instance (root or
+/// child) draws a distinct seed so simultaneous instances never
+/// spawn byte-identical patterns from a shared constant RNG state.
+static NEXT_INSTANCE_SEED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub(crate) fn next_instance_seed() -> u64 {
+    NEXT_INSTANCE_SEED.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Splitmix64 of an instance seed, as a nonzero spawn-RNG state.
+pub(crate) fn seeded_rng_state(instance_seed: u64) -> u64 {
+    let mut z = instance_seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    let seeded = z ^ (z >> 31);
+    if seeded == 0 {
+        0x853C_49E6_748F_EA9B
+    } else {
+        seeded
+    }
+}
+
 /// Per-component fallback: a non-finite component keeps `fallback`'s component instead
 /// of discarding the whole vector (the old all-or-nothing zeroing teleported anchors).
 /// `a + b` per component in f64, saturated to the finite f32 range on
@@ -266,21 +288,11 @@ impl ParticleSystemInstance {
         cursor: Vec3,
     ) -> ParticleSystemInstance {
         let mut inst = ParticleSystemInstance::new_unwarmed(Arc::clone(file));
-        static NEXT_SEED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        inst.instance_seed = NEXT_SEED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        // Seed the spawn RNG from the per-instance seed (splitmix64 of
-        // it): every child used to start from the same constant
-        // `rng_state`, so simultaneous burst/follow instances produced
-        // byte-identical spawn patterns.
-        let mut z = inst.instance_seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        let seeded = z ^ (z >> 31);
-        inst.rng_state = if seeded == 0 {
-            0x853C_49E6_748F_EA9B
-        } else {
-            seeded
-        };
+        // `new_unwarmed` already draws a distinct seed (shared with
+        // root instances); refresh it here so the child's seed is
+        // drawn at child-creation time, splitmix-seeded as before.
+        inst.instance_seed = next_instance_seed();
+        inst.rng_state = seeded_rng_state(inst.instance_seed);
         inst.anchor = finite_or_per_component(anchor, self.anchor);
         let parent_scale = sane_draw_scale(self.draw_scale, 1.0);
         inst.draw_scale = sane_draw_scale(parent_scale * spec.scale.x, parent_scale);
@@ -472,12 +484,28 @@ impl ParticleSystemInstance {
         sheets: &[Option<Arc<SpriteSheet>>],
         out: &mut [SetGeometry],
     ) {
+        // Index the plan by (rope, material) once per top-level call
+        // (one plan version): the linear scan string-compared the
+        // material for every instance every frame (2048 instances ×
+        // 4096 plan entries), while the lookup is now O(1). First
+        // entry wins on duplicate keys, matching `position` semantics.
+        let mut index: std::collections::HashMap<(bool, &str), usize> =
+            std::collections::HashMap::new();
+        for (i, s) in plan.iter().enumerate() {
+            index.entry((s.rope, s.material.as_str())).or_insert(i);
+        }
+        self.gather_geometry_indexed(&index, sheets, out);
+    }
+
+    fn gather_geometry_indexed(
+        &self,
+        index: &std::collections::HashMap<(bool, &str), usize>,
+        sheets: &[Option<Arc<SpriteSheet>>],
+        out: &mut [SetGeometry],
+    ) {
         if let Some(rope) = draw_kind(&self.spec) {
             let material = self.spec.material.as_str();
-            if let Some(i) = plan
-                .iter()
-                .position(|s| s.rope == rope && s.material == material)
-            {
+            if let Some(&i) = index.get(&(rope, material)) {
                 if let Some(geo) = out.get_mut(i) {
                     if rope {
                         self.push_rope(geo);
@@ -489,7 +517,7 @@ impl ParticleSystemInstance {
         }
         for g in &self.groups {
             for ci in &g.instances {
-                ci.inst.gather_geometry(plan, sheets, out);
+                ci.inst.gather_geometry_indexed(index, sheets, out);
             }
         }
     }

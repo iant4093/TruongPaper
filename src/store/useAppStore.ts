@@ -357,8 +357,108 @@ export function comparePlaylists(a: Playlist, b: Playlist): number {
 
 /** Backend list order for albums (`ORDER BY added_at, album_slug`, oldest first). */
 export function compareSavedAlbums(a: SavedAlbum, b: SavedAlbum): number {
+  // The slug column sorts BINARY in SQLite (byte order on UTF-8), so the
+  // tie-break is a code-unit compare (`compareIdsCodeUnit`), NOT
+  // `localeCompare`, whose locale collation would reorder equal-`addedAt`
+  // mixed-case/non-ASCII slugs on the next refresh.
   return (a.addedAt ?? 0) - (b.addedAt ?? 0)
-    || (a.albumSlug ?? '').localeCompare(b.albumSlug ?? '');
+    || compareIdsCodeUnit(a.albumSlug ?? '', b.albumSlug ?? '');
+}
+
+/**
+ * The value the backend `sanitize_settings` (state.rs + core `sanitize`)
+ * stores for one settings field, for the fields sanitize canonicalizes.
+ * The rollback intended-check in `updateSettings` must compare the re-read
+ * against THIS, not the verbatim patch value: e.g. the ColorPicker emits an
+ * uppercase `photoSchemeColor` while the backend stores lowercase
+ * `#rrggbb`, and legacy transition/battery spellings canonicalize to their
+ * modern names — a verbatim compare falsely rejects a landed write when the
+ * first verification read transiently fails. Mirrors the mock's
+ * `sanitizeMockSettings` field rules; unknown fields pass through verbatim.
+ */
+function canonicalizeSettingsPatchValue(key: string, value: unknown): unknown {
+  switch (key) {
+    case 'photoSchemeColor': {
+      if (typeof value !== 'string') return value;
+      // `PhotoSchemeColor::parse().to_setting()`: trim, case-fold "auto",
+      // bare/#-prefixed 6-digit hex → lowercase `#rrggbb`, else ''.
+      const raw = value.trim();
+      if (/^auto$/i.test(raw)) return 'auto';
+      const hex = raw.startsWith('#') ? raw.slice(1) : raw;
+      return /^[0-9a-fA-F]{6}$/.test(hex) ? `#${hex.toLowerCase()}` : '';
+    }
+    case 'transitionType':
+      if (value === 'smooth_crossfade') return 'crossfade';
+      if (value === 'liquid_glass_morph') return 'liquid_glass';
+      return value === 'crossfade' || value === 'blur_dissolve' || value === 'liquid_glass'
+        ? value : 'liquid_glass';
+    case 'batteryPolicy':
+      if (value === 'continue') return 'continue_playing';
+      return value === 'continue_playing' || value === 'pause_animations' || value === 'switch_to_photo'
+        ? value : 'pause_animations';
+    case 'defaultFitMode':
+      return value === 'fill' || value === 'fit_blur' || value === 'fit_black' || value === 'stretch'
+        ? value : 'fill';
+    case 'qualityPreset':
+      return value === 'low' || value === 'medium' || value === 'high' || value === 'ultra'
+        ? value : 'high';
+    case 'multiMonitorMode':
+      return value === 'independent' || value === 'span' || value === 'clone' ? value : 'independent';
+    case 'fpsCap':
+      return value === 'display_native' || value === 30 || value === 60 || value === 120 ? value : 60;
+    case 'rotationIntervalSeconds':
+      return typeof value === 'number' && value !== 0
+        ? Math.min(24 * 3600, Math.max(5 * 60, value)) : value;
+    case 'maxPhotoCacheBytes':
+      return typeof value === 'number'
+        ? Math.min(10 * 1024 * 1024 * 1024, Math.max(100 * 1024 * 1024, value)) : value;
+    case 'photoDownloadsPerDay':
+      return typeof value === 'number' && value > 0 ? Math.min(50, value) : value;
+    case 'transitionDurationSeconds':
+      // Stored as Rust f32 clamped to 0.3..=3.0 (default 1.2 when non-finite).
+      return typeof value === 'number' && Number.isFinite(value)
+        && Math.abs(value) < 3.4028234663852886e38 + 2 ** 103
+        ? Math.min(3, Math.max(Math.fround(0.3), Math.fround(value))) : Math.fround(1.2);
+    case 'nextHotkey':
+    case 'pauseHotkey':
+      // Backend `trim().chars().take(64)`: code points, not UTF-16 units.
+      return typeof value === 'string' ? [...value.trim()].slice(0, 64).join('') : value;
+    case 'renderGpu': {
+      if (typeof value !== 'string') return value;
+      const adapterName = value.startsWith('adapter:') ? value.slice('adapter:'.length) : null;
+      const valid = value === 'auto' || value === 'integrated' || value === 'dedicated'
+        || (adapterName !== null && adapterName.trim().length > 0 && [...adapterName].length <= 200);
+      return valid ? value : 'auto';
+    }
+    case 'photoCaptionByMonitor': {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+      // Core sanitize: drop empty/whitespace-only/overlong (>256 chars)/
+      // control-char keys, keep the first 64 (BTreeMap = code-point order),
+      // and default missing caption parts to false.
+      const compareCodePoints = (a: string, b: string): number => {
+        const aa = [...a];
+        const bb = [...b];
+        const n = Math.min(aa.length, bb.length);
+        for (let i = 0; i < n; i += 1) {
+          const diff = (aa[i].codePointAt(0) ?? 0) - (bb[i].codePointAt(0) ?? 0);
+          if (diff !== 0) return diff;
+        }
+        return aa.length - bb.length;
+      };
+      return Object.fromEntries(
+        Object.entries(value as Record<string, unknown>)
+          .filter(([k]) => k.trim().length > 0 && [...k].length <= 256 && !/[\u0000-\u001f\u007f-\u009f]/.test(k))
+          .sort(([a], [b]) => compareCodePoints(a, b))
+          .slice(0, 64)
+          .map(([k, parts]): [string, unknown] => {
+            const p = parts && typeof parts === 'object' ? parts as Record<string, unknown> : {};
+            return [k, { time: p.time === true, album: p.album === true, exif: p.exif === true }];
+          }),
+      );
+    }
+    default:
+      return value;
+  }
 }
 
 /** Structural equality for JSON-shaped settings values (key order ignored). */
@@ -1087,12 +1187,22 @@ export const useAppStore = create<AppState>((set, get) => {
       const legacy = legacyAlbumsToMigrate(legacyStored, backendAlbums);
       let failed = false;
       for (const album of legacy) {
+        // An unparseable legacy slug will NEVER succeed (the backend rejects
+        // it before any network/limiter spend with "Invalid album URL or
+        // slug"): drop the entry as migrated-skip instead of marking the
+        // migration failed — otherwise MIGRATED_KEY is never written, the
+        // legacy keys are never removed, and every launch re-runs the
+        // doomed `photo_add_album` network+limiter attempt forever.
+        // Retryable failures (offline/budget) still set `failed` below.
+        if (typeof album.albumSlug !== 'string' || parseCanonicalAlbumSlug(album.albumSlug) === null) continue;
         try {
           await invoke<SavedAlbum>('photo_add_album', { urlOrSlug: album.albumSlug, displayName: album.displayName });
           if (album.isEnabled === false) await invoke('photo_toggle_album', { albumSlug: album.albumSlug, enabled: false });
         } catch (error) {
           // An album deleted upstream will never succeed, so it must not block the flag.
-          if (!/not found/i.test(errorMessage(error))) failed = true; // offline or budget reached: try next launch
+          // The same goes for a permanent invalid-slug rejection (defense in
+          // depth if the backend parser and the local pre-check ever diverge).
+          if (!/not found/i.test(errorMessage(error)) && !/invalid album/i.test(errorMessage(error))) failed = true; // offline or budget reached: try next launch
         }
       }
       if (failed) return;
@@ -2500,6 +2610,15 @@ export const useAppStore = create<AppState>((set, get) => {
       // pre-delete snapshot lands after the delete settled.
       const deleteGenerationsAtCapture = deleteGenerationsAtStart();
       const deleteInFlightAtStart = deleteInFlightIdsAtStart();
+      // Pending-write snapshot at flight START (like every other landing):
+      // re-importing a wallpaper that is already present must not clobber a
+      // debounced property/adjustment edit that is locally pending — the
+      // bare upsert would revert it locally while its backend write lands,
+      // snapping back until the next refresh. The merge below preserves the
+      // pending fields over the imported snapshot, exactly like the other
+      // landings (capture at start + union with writes started during the
+      // flight inside `mergeListedWallpapers`).
+      const pendingWrites = capturePendingWrites(get().wallpapers);
       const item = await invoke<WallpaperItem>('library_import_local', { path });
       if (wasDeletedDuringFlight(item.wallpaperId, deleteGenerationsAtCapture, deleteInFlightAtStart)) {
         // Tombstone-suppressed is NOT a success: the row was deleted while
@@ -2511,7 +2630,10 @@ export const useAppStore = create<AppState>((set, get) => {
       spendDeletedWallpaperTombstones([item.wallpaperId], deleteInFlightAtStart);
       liveWallpapersLandedSeq += 1;
       set((state) => ({
-        wallpapers: upsertWallpaper(state.wallpapers, item),
+        wallpapers: upsertWallpaper(
+          state.wallpapers,
+          mergeListedWallpapers(state.wallpapers, [item], pendingWrites)[0] ?? item,
+        ),
         selectedWallpaperId: item.wallpaperId,
         selectedPhotoSource: false,
         selectedPlaylistId: null,
@@ -3018,6 +3140,25 @@ export const useAppStore = create<AppState>((set, get) => {
             wallpaperId: source.wallpaperId, monitorId, source, fingerprint, expectedFingerprint: fingerprint,
             applySeq: seq, ...(probeParked ? { probeParked: true } : {}),
           };
+          // Monitor-existence recheck at park time, after the trust/
+          // fingerprint awaits above (mirroring confirm/restore/promote, which
+          // all gate on the parked monitor still existing): a display
+          // unplugged during those awaits must NOT occupy the prompt slot —
+          // the stranded gone-display prompt would block every queued prompt
+          // behind it until the next landing/dismiss, and Trust & run would
+          // silently cancel. Queue this intent instead (promotion re-checks
+          // existence when the slot frees, so a replugged display can still
+          // surface it and a still-gone one is dropped there), then promote:
+          // a free/stale slot discards the gone entry and surfaces the next
+          // queued prompt instead of stranding it behind this one.
+          if (!get().monitors.some((m) => m.monitorId === monitorId)) {
+            queuedUntrustedApplications = [
+              ...queuedUntrustedApplications.filter((q) => q.pending.monitorId !== monitorId),
+              { pending, seq },
+            ];
+            promoteQueuedUntrustedApplication();
+            throw new CancelledError();
+          }
           const occupant = get().pendingUntrustedApplication;
           // An occupant whose applySeq is no longer the latest for ITS monitor is
           // stale: evict it and take the slot instead of queueing behind a ghost.
@@ -3393,6 +3534,10 @@ export const useAppStore = create<AppState>((set, get) => {
       settingsInFlight++;
       // Show the change at once; the backend value replaces it when the write returns.
       if (before) set({ settings: { ...before, ...partial } });
+      // Set once THIS write's `settings_update` invoke has resolved: only
+      // then can a catch below be a verification-read failure on a LANDED
+      // write (see the superseded intended-check in the catch).
+      let updateLanded = false;
       try {
         // Serialized globally: this invoke waits for the previous write's
         // `settings_update` invoke to settle (the optimistic value above is
@@ -3401,6 +3546,7 @@ export const useAppStore = create<AppState>((set, get) => {
         const chainedUpdate = settingsUpdateChain.then(() => invoke('settings_update', { settings: partial }));
         settingsUpdateChain = chainedUpdate.then(() => undefined, () => undefined);
         await chainedUpdate;
+        updateLanded = true;
         const settings = await invoke<AppSettings>('settings_get');
         // This read is backend-confirmed whichever write is latest (like favorites):
         // a superseded success still advances the rollback target to what the
@@ -3422,7 +3568,19 @@ export const useAppStore = create<AppState>((set, get) => {
         // `settings_update` succeeded and only the verifying `settings_get`
         // failed, so the write must resolve, not throw a false failure.
         let rollbackShowsIntended = false;
-        if (seq === settingsSeq) {
+        // Run the intended-check when this write is still latest OR when
+        // its `settings_update` already LANDED (`updateLanded`): a newer
+        // write may have started while this write's verification read was
+        // in flight (after the update landed), and skipping the check then
+        // falsely rejects a write that actually landed. The re-read may
+        // still RESOLVE this write below when it shows the intended
+        // values, but it must not PUBLISH over the newer seq: the publish
+        // stays gated on `seq === settingsSeq` after the re-read, and
+        // `noteConfirmedSettings` is seq-ordered, so a stale re-read
+        // cannot overwrite a newer confirmed value either. (A superseded
+        // write whose UPDATE itself failed never landed, so it keeps the
+        // no-read/no-publish fast path and simply rejects.)
+        if (updateLanded || seq === settingsSeq) {
           try {
             const settings = await invoke<AppSettings>('settings_get');
             // Seq-ordered like the success read: this rollback read may complete
@@ -3431,10 +3589,21 @@ export const useAppStore = create<AppState>((set, get) => {
             settingsWriteConfirmedSeq = Math.max(settingsWriteConfirmedSeq, seq);
             // The re-read carries every intended (patched) value: the update
             // landed backend-side and only the first verification read
-            // failed — resolve below instead of throwing.
+            // failed — resolve below instead of throwing. Compared against
+            // the SANITIZED intended value: the backend stores canonicalized
+            // forms (e.g. lowercase `photoSchemeColor`, legacy transition
+            // aliases mapped, invalid enums clamped to defaults), so a
+            // verbatim compare would falsely reject a landed write, while
+            // the re-read itself is already backend-sanitized and compared
+            // as-is. (Canonicalizing the re-read too would collapse
+            // distinct invalid values onto the same default and falsely
+            // resolve a write that never landed.)
             rollbackShowsIntended = Object.entries(partial).every(([key, intended]) =>
               intended === undefined
-              || jsonValueEqual((settings as unknown as Record<string, unknown>)[key], intended));
+              || jsonValueEqual(
+                (settings as unknown as Record<string, unknown>)[key],
+                canonicalizeSettingsPatchValue(key, intended),
+              ));
             // Recheck AFTER the re-read resolves: a newer write that started while
             // this rollback read was in flight owns the settings now, and publishing
             // this stale rollback would overwrite its (newer) optimistic value.

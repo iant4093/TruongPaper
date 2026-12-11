@@ -234,7 +234,7 @@ function pointerInsideElement(el: HTMLElement, point: { x: number; y: number } |
   return true;
 }
 
-const ToastItem: React.FC<{ toast: Toast; onDismiss: (id: number) => void }> = ({ toast, onDismiss: dismissAtRaw }) => {
+const ToastItem: React.FC<{ toast: Toast; onDismiss: (id: number) => void; stackSignature?: string }> = ({ toast, onDismiss: dismissAtRaw, stackSignature }) => {
   // Snapshot ONCE: every field read below (effect deps/arm, render, Undo)
   // uses this plain copy, so a foreign entry whose getters throw or change
   // shape on re-read can never crash a hook or handler after validation.
@@ -294,8 +294,24 @@ const ToastItem: React.FC<{ toast: Toast; onDismiss: (id: number) => void }> = (
     // at mount, so a stationary cursor over its settled spot can miss the
     // first sample: re-sample once the entrance has settled.
     const timer = window.setTimeout(sample, 140);
-    return () => window.clearTimeout(timer);
-  }, []);
+    // Pointer moves re-sample against the live point (elementFromPoint
+    // under the cursor): the mouseenter/leave pair alone misses moves
+    // where the STACK shifts under a cursor that is already inside,
+    // stale-true hover pinning the toast forever (or stale-false
+    // dismissing it while hovered).
+    const onPointerMove = (event: PointerEvent) => {
+      lastKnownPointer = { x: event.clientX, y: event.clientY };
+      if (rootRef.current) hovered.current = pointerInsideElement(rootRef.current, lastKnownPointer, hovered.current);
+    };
+    document.addEventListener('pointermove', onPointerMove, { passive: true });
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener('pointermove', onPointerMove);
+    };
+    // stackSignature changes whenever the visible stack's ids change
+    // (a dismissal above shifts this toast under a stationary cursor):
+    // re-sample on mount AND on every stack layout change.
+  }, [stackSignature]);
   useEffect(() => {
     // Pause auto-dismiss while an Undo is in flight: the timer must not take the
     // toast away underneath the pending undo.
@@ -717,6 +733,40 @@ export const UntrustedApplicationPrompt: React.FC = () => {
     if (!displayedIdentity) setError(null);
     else setError((prev) => (prev && prev.identity !== displayedIdentity ? null : prev));
   }, [displayedIdentity]);
+  // Malformed occupant eviction: a non-null raw slot that snapshots to
+  // null renders NOTHING above (displayed is null) and would squat in the
+  // slot forever, blocking every queued park behind it — the confirm
+  // dialog evicts its malformed entries, and this prompt must do the
+  // same: identity-clear the exact raw entry and promote the queue head
+  // (the trust-dismiss fallback shape), guarded so a throwing/foreign
+  // store can never crash render or loop.
+  const malformedEvictedRef = useRef<unknown>(null);
+  useEffect(() => {
+    if (!pendingRaw || pending || malformedEvictedRef.current === pendingRaw) return;
+    let cleared = false;
+    try {
+      useAppStore.setState((state) => {
+        try {
+          if (state.pendingUntrustedApplication !== pendingRaw) return state;
+          const rawQueue = (state as unknown as { queuedUntrustedApplications?: unknown }).queuedUntrustedApplications;
+          if (Array.isArray(rawQueue)) {
+            for (let qi = 0; qi < rawQueue.length; qi += 1) {
+              const entry = rawQueue[qi] as { pending?: unknown } | null;
+              const head = snapshotPending(entry && typeof entry === 'object' && 'pending' in entry ? entry.pending : entry);
+              if (!head) continue;
+              return {
+                pendingUntrustedApplication: head,
+                queuedUntrustedApplications: rawQueue.filter((_, i) => i !== qi),
+              } as unknown as typeof state;
+            }
+          }
+          return { pendingUntrustedApplication: null };
+        } catch { return { pendingUntrustedApplication: null }; }
+      });
+    } catch { /* guarded below */ }
+    try { cleared = safeAppState()?.pendingUntrustedApplication !== pendingRaw; } catch { cleared = false; }
+    if (cleared) malformedEvictedRef.current = pendingRaw;
+  }, [pendingRaw, pending]);
   // One modal at a time: a generic confirm dialog takes priority and this prompt waits.
   if (!displayed || confirmOpen) return null;
   const identity = displayedIdentity;
@@ -773,15 +823,23 @@ export const FeedbackHost: React.FC<{ floatingToasts?: boolean }> = ({ floatingT
       fresh.forEach((t) => { const id = safeToastId(t); if (id !== null) seenRef.current.add(id); });
       setQueued((prev) => [...prev, ...fresh]);
     };
+    // Subscribe FIRST, then sync: a reentrant push while the snapshot
+    // reads are in flight (a getter that pushes) would otherwise be
+    // missed by both the pre-subscribe sync and the later subscription.
+    // Events arriving during the sync are deduped by seenRef, and the
+    // second sync pass closes any remaining gap.
+    let unsubscribe: (() => void) | undefined;
+    try { unsubscribe = useFeedback.subscribe(sync); } catch { unsubscribe = undefined; }
     try { sync(useFeedback.getState()); } catch { /* safe accessor above already guards */ }
-    try { return useFeedback.subscribe(sync); } catch { return undefined; }
+    try { sync(useFeedback.getState()); } catch { /* safe accessor above already guards */ }
+    return unsubscribe;
   }, [floatingToasts]);
   return (
     <>
       {floatingToasts && (
         <div className="toast-stack" aria-live="polite">
           {queued.slice(0, MAX_VISIBLE_TOASTS).map((t) => (isValidToast(t)
-            ? <ToastItem key={t.id} toast={t} onDismiss={dismissAt} />
+            ? <ToastItem key={t.id} toast={t} onDismiss={dismissAt} stackSignature={queued.slice(0, MAX_VISIBLE_TOASTS).map((q) => safeToastId(q)).join(',')} />
             : null))}
         </div>
       )}
@@ -921,12 +979,19 @@ export const StatusBanner: React.FC = () => {
   // successors above it are gone the newest retained Undo resurfaces — even
   // if a superseded plain toast (invisible here, so nothing dismisses it)
   // still sits above it in the store list.
-  const shownIdsRef = useRef<Set<number>>(new Set(latest ? [latest.id] : []));
+  const shownIdsRef = useRef<Set<number>>(new Set(toasts.filter((t) => !t.undo).map((t) => t.id)));
   const [shownId, setShownId] = useState<number | null>(latest?.id ?? null);
   useEffect(() => {
     if (!latest) { setShownId(null); return; }
-    if (!shownIdsRef.current.has(latest.id)) {
-      shownIdsRef.current.add(latest.id);
+    // Was this latest already shown BEFORE this list arrived? Captured
+    // BEFORE the batch marking below: a batch (or a pre-present list) of
+    // plain toasts must ALL be marked shown when first rendered — not
+    // only the latest — or a predecessor that was never the banner still
+    // resurrects with a fresh STATUS_MS timer when its successor is
+    // dismissed. A genuinely new latest (not previously marked) shows.
+    const wasShown = shownIdsRef.current.has(latest.id);
+    for (const t of toasts) if (!t.undo) shownIdsRef.current.add(t.id);
+    if (!wasShown) {
       setShownId(latest.id);
     } else if (shownId === null || !toasts.some((t) => t.id === shownId)) {
       const undo = [...toasts].reverse().find((t) => t.undo);

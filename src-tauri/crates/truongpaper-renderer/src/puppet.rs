@@ -417,7 +417,13 @@ fn parse_mdla(
             // whole skeleton (bones + every clip parsed so far).
             let _ = standard;
         } else {
-            if standard.is_err() || !exact_header(bytes, r.pos) {
+            // The anchored fast-path (exact header: mode is
+            // loop/single/mirror) gates only anchored clips. A
+            // standard trailer that lands exactly on a plausible
+            // empty/unknown-mode header is trusted as-is: resyncing
+            // there skipped the middle clip to a later anchored one.
+            if standard.is_err() || !(exact_header(bytes, r.pos) || plausible_header(bytes, r.pos))
+            {
                 // Newer exports append extra per-clip blocks (e.g. float tracks); resync on the
                 // next valid clip header instead of trusting a fixed trailer size.
                 let next = if let Some(v) = resync_memo.get(&tracks_end) {
@@ -1174,6 +1180,66 @@ impl FollowingNulTracker {
     }
 }
 
+/// Best credible *non-anchored* header in `[from, limit)` (outside
+/// the ±2 shift cluster of `limit`): the fallback scan's
+/// prefilter + score, with the exact-header credibility threshold
+/// (score >= 60). Used to keep an anchored winner from preempting
+/// an earlier empty/unknown-mode clip header, which the anchored
+/// scan cannot generate candidates for.
+fn nonanchored_header_before(bytes: &[u8], from: usize, limit: usize) -> Option<usize> {
+    if limit <= from.saturating_add(2) {
+        return None;
+    }
+    let mut tracker = FollowingNulTracker::new(from);
+    let mut best: Option<(i32, usize)> = None;
+    let mut window_end: Option<usize> = None;
+    for p in from..limit {
+        if p + 2 >= limit {
+            break;
+        }
+        if let Some(we) = window_end {
+            if p > we {
+                break;
+            }
+        }
+        tracker.retain_from(p.saturating_add(8));
+        let prefilter_ok = (|| -> Option<bool> {
+            let id_bytes = bytes.get(p..p + 4)?;
+            if i32::from_le_bytes([id_bytes[0], id_bytes[1], id_bytes[2], id_bytes[3]]) <= 0 {
+                return Some(false);
+            }
+            let mut pos = p + 8;
+            let name_end = tracker.find(bytes, pos, pos.saturating_add(257))?;
+            if name_end - pos > 256 {
+                return Some(false);
+            }
+            pos = name_end + 1;
+            if pos == p + 9 {
+                let second_end = tracker.find(bytes, pos, pos.saturating_add(257))?;
+                if second_end - pos > 256 {
+                    return Some(false);
+                }
+                pos = second_end + 1;
+            }
+            let mode_end = tracker.find(bytes, pos, pos.saturating_add(65))?;
+            Some(mode_end - pos <= 64)
+        })()
+        .unwrap_or(false);
+        if !prefilter_ok || header_mode_is_anchor(bytes, p) {
+            continue;
+        }
+        if let Some(score) = header_score(bytes, p, false).filter(|s| *s >= 60) {
+            if best.is_none() {
+                window_end = Some(p.saturating_add(4096));
+            }
+            if best.is_none_or(|(bs, _)| score > bs) {
+                best = Some((score, p));
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
 /// First byte offset at or after `from` where a clip header starts.
 fn find_next_header(bytes: &[u8], from: usize) -> Option<usize> {
     find_next_header_inner(bytes, from).0
@@ -1380,6 +1446,9 @@ fn find_next_header_inner(bytes: &[u8], from: usize) -> (Option<usize>, bool) {
     }
     if early_exact_exit {
         if let Some(p) = stream_best_exact {
+            if let Some(q) = nonanchored_header_before(bytes, from, p) {
+                return (Some(q), false);
+            }
             return (Some(p), true);
         }
     }
@@ -1426,6 +1495,9 @@ fn find_next_header_inner(bytes: &[u8], from: usize) -> (Option<usize>, bool) {
         }
     }
     if let Some(p) = best_exact {
+        if let Some(q) = nonanchored_header_before(bytes, from, p) {
+            return (Some(q), false);
+        }
         return (Some(p), true);
     }
     let mut best: Option<(i32, usize)> = None;
@@ -1437,6 +1509,9 @@ fn find_next_header_inner(bytes: &[u8], from: usize) -> (Option<usize>, bool) {
         }
     }
     if let Some((_, p)) = best {
+        if let Some(q) = nonanchored_header_before(bytes, from, p) {
+            return (Some(q), false);
+        }
         return (Some(p), false);
     }
     // Fallback for headers with an unusual/empty mode string the anchors miss: a
@@ -1991,8 +2066,17 @@ impl PuppetDeformer {
                 // Renormalise the surviving terms to the full finite weight sum
                 // (a no-op when every term survived, the normal case).
                 let acc = if (used_weight - weight_sum).abs() > f64::EPSILON {
-                    let factor =
-                        (weight_sum / used_weight).clamp(f32::MIN as f64, f32::MAX as f64) as f32;
+                    // Clamp to the finite f32 range [-MAX, MAX] (most
+                    // negative is -f32::MAX, not f32::MIN_POSITIVE): a
+                    // negative ratio (negative weights surviving) must
+                    // pass through, not collapse to ~0. A non-finite
+                    // ratio falls back to factor 1 (keep `acc`).
+                    let ratio = weight_sum / used_weight;
+                    let factor = if ratio.is_finite() {
+                        ratio.clamp(-(f32::MAX as f64), f32::MAX as f64) as f32
+                    } else {
+                        1.0f32
+                    };
                     if factor.is_finite() {
                         acc * factor
                     } else {
@@ -2082,6 +2166,38 @@ mod resync_tests {
         let at = bytes.len();
         bytes.extend(header_custom(9, [0x41, 0, 0, 1], &vec![b'a'; 300]));
         assert_eq!(find_next_header(&bytes, 0), Some(at));
+    }
+
+    #[test]
+    fn round23_nonanchored_middle_clip_beats_later_anchored() {
+        // Empty-mode middle header: plausible (parser accepts it) but
+        // not exact/anchored. The anchored fast-path must not skip it
+        // to the later loop-mode header.
+        fn header_mode(id: i32, name: &[u8], mode: &[u8]) -> Vec<u8> {
+            let mut b = Vec::new();
+            b.extend(id.to_le_bytes());
+            b.extend(0i32.to_le_bytes());
+            b.extend(name);
+            b.push(0);
+            b.extend(mode);
+            b.push(0);
+            b.extend(30.0f32.to_le_bytes());
+            b.extend(10i32.to_le_bytes());
+            b.extend(0i32.to_le_bytes());
+            b.extend(2u32.to_le_bytes());
+            b.extend(vec![0u8; 16]);
+            b
+        }
+        let mut bytes = vec![0xffu8; 9];
+        let at_mid = bytes.len();
+        bytes.extend(header_mode(2, b"mid", b""));
+        bytes.extend([0xffu8; 3]);
+        let at_anchor = bytes.len();
+        bytes.extend(header_custom(3, [0, 0, 0, 0], b"wave"));
+        assert!(plausible_header(&bytes, at_mid));
+        assert!(!exact_header(&bytes, at_mid));
+        assert!(exact_header(&bytes, at_anchor));
+        assert_eq!(find_next_header(&bytes, 0), Some(at_mid));
     }
 
     #[test]

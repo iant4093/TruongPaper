@@ -112,9 +112,17 @@ export const WindowControls: React.FC = () => {
   useLayoutEffect(() => {
     let alive = true;
     let unlisten: (() => void) | undefined;
-    const sync = () => { void getCurrentWindow().isMaximized().then((m) => { if (alive) setMaximized(m); }).catch(() => {}); };
+    // Async-wrapped getter calls: a synchronously-throwing getCurrentWindow()
+    // (real getter dereferences __TAURI_INTERNALS__) must fail closed to the
+    // unknown state instead of escaping the layout effect to the boundary.
+    const sync = () => {
+      void Promise.resolve().then(() => getCurrentWindow().isMaximized())
+        .then((m) => { if (alive) setMaximized(m); }).catch(() => {});
+    };
     sync();
-    getCurrentWindow().onResized(sync).then((fn) => { if (alive) unlisten = fn; else fn(); }).catch(() => {});
+    try {
+      void getCurrentWindow().onResized(sync).then((fn) => { if (alive) unlisten = fn; else fn(); }).catch(() => {});
+    } catch { /* sync-throwing getter: stay in the unknown state, no resize sync */ }
     return () => { alive = false; unlisten?.(); };
   }, []);
   return (
@@ -147,9 +155,17 @@ export const WindowsCaptionButtons: React.FC = () => {
   useLayoutEffect(() => {
     let alive = true;
     let unlisten: (() => void) | undefined;
-    const sync = () => { void getCurrentWindow().isMaximized().then((m) => { if (alive) setMaximized(m); }).catch(() => {}); };
+    // Async-wrapped getter calls: a synchronously-throwing getCurrentWindow()
+    // (real getter dereferences __TAURI_INTERNALS__) must fail closed to the
+    // unknown state instead of escaping the layout effect to the boundary.
+    const sync = () => {
+      void Promise.resolve().then(() => getCurrentWindow().isMaximized())
+        .then((m) => { if (alive) setMaximized(m); }).catch(() => {});
+    };
     sync();
-    getCurrentWindow().onResized(sync).then((fn) => { if (alive) unlisten = fn; else fn(); }).catch(() => {});
+    try {
+      void getCurrentWindow().onResized(sync).then((fn) => { if (alive) unlisten = fn; else fn(); }).catch(() => {});
+    } catch { /* sync-throwing getter: stay in the unknown state, no resize sync */ }
     return () => { alive = false; unlisten?.(); };
   }, []);
   return (

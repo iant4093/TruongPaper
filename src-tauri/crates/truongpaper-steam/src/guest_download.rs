@@ -523,8 +523,18 @@ pub async fn download_guest_workshop(
 }
 
 fn safe_relative(path: &Path) -> bool {
+    // A leading `./` (CurDir components, e.g. a project.json preview or
+    // file of `./images/preview.jpg`) is dropped: it cannot escape the
+    // root, and rejecting it failed every mirror for valid wallpapers.
+    // The remainder must be non-empty and all-Normal (containment
+    // unchanged: no Parent/Root/Prefix anywhere).
+    let mut normals = 0usize;
     !path.as_os_str().is_empty()
         && path.components().all(|component| {
+            if matches!(component, Component::CurDir) {
+                return true;
+            }
+            normals += 1;
             let Component::Normal(name) = component else {
                 return false;
             };
@@ -544,6 +554,7 @@ fn safe_relative(path: &Path) -> bool {
                     && (stem.starts_with("COM") || stem.starts_with("LPT"))
                     && stem.as_bytes()[3].is_ascii_digit())
         })
+        && normals > 0
 }
 
 /// Total-entry count and archive offset from the ZIP End-of-Central-Directory
@@ -1740,6 +1751,29 @@ fn validate_archive(archive_path: &Path, cancelled: &std::sync::atomic::AtomicBo
                                 cursor = cursor.checked_add(4)?;
                                 remaining -= 4;
                                 if field_size > remaining {
+                                    // Overrun tolerance, like the prescan's
+                                    // `cd_extra_fields_valid`: a ZIP64 field
+                                    // whose DECLARED length runs past the
+                                    // extra field is still accepted when the
+                                    // sentinel bytes themselves (the offset
+                                    // at `skip`, 8 bytes) are present within
+                                    // the declared extra buffer. Breaking
+                                    // here first falsely failed prepended
+                                    // sentinel archives the zip crate (and
+                                    // the prescan) accept.
+                                    if field_id == 0x0001
+                                        && field_size >= skip + 8
+                                        && remaining >= skip + 8
+                                    {
+                                        if let Some(at) = cursor.checked_add(skip) {
+                                            if let Some(raw) = read_span_at(&magic_file, at, 8) {
+                                                last_offset = Some(u64::from_le_bytes([
+                                                    raw[0], raw[1], raw[2], raw[3], raw[4], raw[5],
+                                                    raw[6], raw[7],
+                                                ]));
+                                            }
+                                        }
+                                    }
                                     break;
                                 }
                                 if field_id == 0x0001 && field_size >= skip + 8 {
@@ -2024,6 +2058,22 @@ mod tests {
     use super::*;
     use std::io::Write;
     use zip::{write::SimpleFileOptions, ZipWriter};
+
+    #[test]
+    fn safe_relative_accepts_leading_curdir_only() {
+        // A project.json preview/file of `./images/preview.jpg` is a
+        // valid in-root path (leading CurDir dropped); traversal and
+        // all-CurDir paths stay rejected.
+        assert!(safe_relative(Path::new("./images/preview.jpg")));
+        assert!(safe_relative(Path::new("./project.json")));
+        assert!(safe_relative(Path::new("images/preview.jpg")));
+        assert!(!safe_relative(Path::new(".")));
+        assert!(!safe_relative(Path::new("./")));
+        assert!(!safe_relative(Path::new("./../secret.jpg")));
+        assert!(!safe_relative(Path::new("../secret.jpg")));
+        assert!(!safe_relative(Path::new("/etc/passwd")));
+        assert!(!safe_relative(Path::new("")));
+    }
 
     #[test]
     fn classifies_provider_replies() {
@@ -2339,6 +2389,69 @@ mod tests {
         ]) + prepend_len as u32;
         bytes[eocd_pos + 16..eocd_pos + 20].copy_from_slice(&cd_offset.to_le_bytes());
         let path = dir.path().join("prepended-zip64-comment.zip");
+        fs::write(&path, &bytes).unwrap();
+        let verdict = validate_archive(&path, &std::sync::atomic::AtomicBool::new(false));
+        assert!(verdict.is_ok(), "validate_archive: {verdict:?}");
+    }
+
+    #[test]
+    fn validate_zip64_magic_accepts_overlong_declared_extra_field() {
+        // Same prepended sentinel archive as the ZIP64 offset test, but
+        // the ZIP64 extra field DECLARES 100 bytes while only the 8
+        // sentinel bytes are present inside the extra field: the
+        // prescan (and zip) accept it, so the magic fallback must read
+        // the offset from the present sentinel bytes instead of
+        // breaking out of the walk at the overrun.
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("plain.zip");
+        let mut writer = ZipWriter::new(File::create(&plain).unwrap());
+        writer
+            .start_file("a.txt", SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(b"hello").unwrap();
+        writer.finish().unwrap();
+        let orig = fs::read(&plain).unwrap();
+        let cdfh_pos = orig
+            .windows(4)
+            .position(|w| w == b"PK\x01\x02")
+            .expect("central directory header");
+        let name_len = u16::from_le_bytes([orig[cdfh_pos + 28], orig[cdfh_pos + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([orig[cdfh_pos + 30], orig[cdfh_pos + 31]]) as usize;
+        let comment_len = u16::from_le_bytes([orig[cdfh_pos + 32], orig[cdfh_pos + 33]]) as usize;
+        let tail_start = cdfh_pos + 46 + name_len + extra_len + comment_len;
+        let prepend_len = 8u64;
+        let mut bytes = b"JUNKJUNK".to_vec();
+        bytes.extend_from_slice(&orig[..cdfh_pos]);
+        let mut hdr = orig[cdfh_pos..cdfh_pos + 46].to_vec();
+        hdr[42..46].copy_from_slice(&u32::MAX.to_le_bytes());
+        let new_extra_len = (extra_len + 12) as u16;
+        hdr[30..32].copy_from_slice(&new_extra_len.to_le_bytes());
+        bytes.extend_from_slice(&hdr);
+        bytes.extend_from_slice(&orig[cdfh_pos + 46..cdfh_pos + 46 + name_len]);
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // extra id 0x0001
+        bytes.extend_from_slice(&100u16.to_le_bytes()); // DECLARED size overruns
+        bytes.extend_from_slice(&prepend_len.to_le_bytes()); // 8 present bytes
+        bytes.extend_from_slice(&orig[cdfh_pos + 46 + name_len..tail_start]);
+        bytes.extend_from_slice(&orig[tail_start..]);
+        let eocd_pos = bytes
+            .windows(4)
+            .rposition(|w| w == b"PK\x05\x06")
+            .expect("end of central directory");
+        let cd_size = u32::from_le_bytes([
+            bytes[eocd_pos + 12],
+            bytes[eocd_pos + 13],
+            bytes[eocd_pos + 14],
+            bytes[eocd_pos + 15],
+        ]) + 12;
+        bytes[eocd_pos + 12..eocd_pos + 16].copy_from_slice(&cd_size.to_le_bytes());
+        let cd_offset = u32::from_le_bytes([
+            bytes[eocd_pos + 16],
+            bytes[eocd_pos + 17],
+            bytes[eocd_pos + 18],
+            bytes[eocd_pos + 19],
+        ]) + prepend_len as u32;
+        bytes[eocd_pos + 16..eocd_pos + 20].copy_from_slice(&cd_offset.to_le_bytes());
+        let path = dir.path().join("prepended-zip64-overlong.zip");
         fs::write(&path, &bytes).unwrap();
         let verdict = validate_archive(&path, &std::sync::atomic::AtomicBool::new(false));
         assert!(verdict.is_ok(), "validate_archive: {verdict:?}");

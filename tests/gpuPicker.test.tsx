@@ -609,15 +609,24 @@ describe('GpuPicker', () => {
       expect(screen.queryByRole('listbox')).toBeNull();
 
       // Keyup clears the held flag: the next held repeat is STILL swallowed
-      // at the trigger while held… (exercised above), and after keyup a
-      // fresh Escape falls through normally again.
+      // at the trigger while held… (exercised above)…
       const heldAgain = new KeyboardEvent('keydown', { key: 'Escape', repeat: true, bubbles: true, cancelable: true });
       await act(async () => { combo.dispatchEvent(heldAgain); });
       expect(heldAgain.defaultPrevented).toBe(true);
       expect(bubbleSpy).not.toHaveBeenCalled();
       await act(async () => { fireEvent.keyUp(combo, { key: 'Escape' }); });
+      // …and the DISTINGUISHING post-keyup probe is a REPEAT (round-23
+      // #95): with the held flag cleared it falls through (not
+      // prevented, reaches the bubble spy); if the keyup clear were
+      // deleted the repeat would still be swallowed. A fresh Escape
+      // would fall through either way (the swallow keys on `repeat`),
+      // so it cannot pin the clear — it is asserted AFTER the repeat.
+      const repeatAfterKeyup = new KeyboardEvent('keydown', { key: 'Escape', repeat: true, bubbles: true, cancelable: true });
+      await act(async () => { combo.dispatchEvent(repeatAfterKeyup); });
+      expect(repeatAfterKeyup.defaultPrevented).toBe(false);
+      expect(bubbleSpy).toHaveBeenCalledTimes(1);
       await act(async () => { fireEvent.keyDown(combo, { key: 'Escape' }); });
-      expect(bubbleSpy).toHaveBeenCalled();
+      expect(bubbleSpy).toHaveBeenCalledTimes(2);
     } finally {
       document.removeEventListener('keydown', bubbleSpy);
     }
@@ -1410,6 +1419,39 @@ describe('GpuPicker', () => {
       await act(async () => { fireEvent.keyDown(combo, { key: 'Escape' }); });
       expect(screen.queryByRole('listbox')).toBeNull();
       expect(competitor).not.toHaveBeenCalled();
+      expect(onChange).not.toHaveBeenCalled();
+    } finally {
+      document.removeEventListener('keydown', competitor, true);
+    }
+  });
+
+  it('Escape precedence with the competitor registered BEFORE open: the capture-phase close still wins', async () => {
+    // Twin of the leg above (round-23 #95): there the competitor
+    // registers AFTER the dropdown opened, so registration order alone
+    // could explain the dropdown running first. Here the document-
+    // capture competitor is registered BEFORE the dropdown ever opens
+    // (its capture handler therefore sits earlier at the capture
+    // node); opening happens by CLICK so the competitor's
+    // stopPropagation cannot block the keyboard-open path. Escape must
+    // still close the dropdown — the layer's capture handler runs at
+    // the capture node (stopPropagation from a same-node listener does
+    // not shield it) and stops the event before the trigger handler.
+    // Deleting that capture handler leaves the listbox open (the
+    // competitor's stopPropagation keeps the trigger's own Escape
+    // branch from ever seeing the key).
+    invokeMock.mockResolvedValue(twoGpus);
+    const onChange = vi.fn();
+    const competitor = vi.fn((e: KeyboardEvent) => { e.stopPropagation(); });
+    document.addEventListener('keydown', competitor, true);
+    try {
+      await act(async () => { render(<GpuPicker value="auto" onChange={onChange} />); });
+      const combo = screen.getByRole('combobox', { name: 'Graphics card' });
+      combo.focus();
+      await act(async () => { fireEvent.click(combo); });
+      expect(screen.getByRole('listbox', { name: 'Graphics card' })).toBeTruthy();
+      await act(async () => { fireEvent.keyDown(combo, { key: 'Escape' }); });
+      expect(screen.queryByRole('listbox'), 'dropdown capture handler closes despite the earlier-registered competitor').toBeNull();
+      expect(combo.getAttribute('aria-expanded')).toBe('false');
       expect(onChange).not.toHaveBeenCalled();
     } finally {
       document.removeEventListener('keydown', competitor, true);

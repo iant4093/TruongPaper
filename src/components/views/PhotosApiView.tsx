@@ -249,6 +249,66 @@ export const PhotosApiView: React.FC = () => {
   // Synchronous mirror for async rechecks (post-confirm gates, reloads):
   // the state counter lags a render behind a just-started mutation.
   const pendingActionsRef = useRef(0);
+  // Settle refocus for pending-disabled controls (ToggleRow pattern): the
+  // current-photo Next/Hide buttons, the queue Show-next/Hide buttons, the
+  // raw album checkboxes, the storage slider and Get-new-photos all disable
+  // while a photo action is in flight, dropping a focused control's focus
+  // to <body>. Record the initiating control (focus capture, plus the
+  // click itself for engines where a mouse click never focuses) and hand
+  // focus back on settle — only from the stranded-<body> state, and to the
+  // view heading when the recorded control unmounted (a hidden photo's
+  // tile) or stayed disabled. A move away during the flight (away
+  // listeners below) ends the record.
+  const photosRootRef = useRef<HTMLDivElement>(null);
+  const settleFocusKeyRef = useRef<string | null>(null);
+  const settleElForKey = (key: string): HTMLElement | null =>
+    photosRootRef.current?.querySelector<HTMLElement>(`[data-settle-key="${key.replace(/["\\]/g, '\\$&')}"]`) ?? null;
+  const prevPhotoPendingRef = useRef(photoActionPending);
+  useEffect(() => {
+    const was = prevPhotoPendingRef.current;
+    prevPhotoPendingRef.current = photoActionPending;
+    if (!was || photoActionPending) return;
+    const key = settleFocusKeyRef.current;
+    settleFocusKeyRef.current = null;
+    if (!key || document.activeElement !== document.body) return;
+    const el = settleElForKey(key);
+    if (el && !('disabled' in el && (el as HTMLButtonElement).disabled)) el.focus();
+    else photosRootRef.current?.querySelector<HTMLElement>('h2[tabindex="-1"]')?.focus();
+  }, [photoActionPending]);
+  useEffect(() => {
+    const insideRecorded = (target: EventTarget | null): boolean => {
+      const key = settleFocusKeyRef.current;
+      if (!key || !(target instanceof Node)) return false;
+      return !!settleElForKey(key)?.contains(target);
+    };
+    const clearIfOutside = (event: Event) => {
+      if (pendingActionsRef.current === 0) return;
+      if (!insideRecorded(event.target)) settleFocusKeyRef.current = null;
+    };
+    const clearAny = () => {
+      if (pendingActionsRef.current > 0) settleFocusKeyRef.current = null;
+    };
+    const onKeyDown = (event: Event) => {
+      const key = (event as KeyboardEvent).key;
+      if (key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== 'ArrowUp' && key !== 'ArrowDown'
+        && key !== 'PageDown' && key !== 'PageUp' && key !== 'Home' && key !== 'End' && key !== ' ' && key !== 'Spacebar') return;
+      clearIfOutside(event);
+    };
+    document.addEventListener('pointerdown', clearIfOutside, true);
+    document.addEventListener('focusin', clearIfOutside, true);
+    document.addEventListener('wheel', clearAny, true);
+    document.addEventListener('touchmove', clearAny, true);
+    document.addEventListener('scroll', clearAny, true);
+    document.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      document.removeEventListener('pointerdown', clearIfOutside, true);
+      document.removeEventListener('focusin', clearIfOutside, true);
+      document.removeEventListener('wheel', clearAny, true);
+      document.removeEventListener('touchmove', clearAny, true);
+      document.removeEventListener('scroll', clearAny, true);
+      document.removeEventListener('keydown', onKeyDown, true);
+    };
+  }, []);
   const [favoritesShown, setFavoritesShown] = useState(TILE_PAGE);
   const [queueShown, setQueueShown] = useState(TILE_PAGE);
   const favoritesSection = useRef<HTMLElement>(null);
@@ -625,7 +685,11 @@ export const PhotosApiView: React.FC = () => {
   const storagePercent = effectiveMaxCache > 0 ? Math.min(100, Math.max(0, (cached / effectiveMaxCache) * 100)) : 0;
 
   return (
-    <div>
+    <div ref={photosRootRef}
+      onFocusCapture={(event) => {
+        const key = (event.target as HTMLElement).closest?.('[data-settle-key]')?.getAttribute('data-settle-key') ?? null;
+        settleFocusKeyRef.current = key;
+      }}>
       <ViewHeader
         title="Ian Truong Photography"
         subtitle="Photo wallpapers from iantruongphotography.com"
@@ -665,8 +729,8 @@ export const PhotosApiView: React.FC = () => {
               {photoDims(currentPhoto)} · {formatBytes(currentPhoto.bytes)}
             </div>
             <div className="photo-actions">
-              <button type="button" className="button" disabled={!activeMonitorId || photoActionPending}
-                onClick={() => void runPhotoAction(() => rotateNextPhoto(activeMonitorId))}>
+              <button type="button" className="button" disabled={!activeMonitorId || photoActionPending} data-settle-key="next-photo"
+                onClick={() => { settleFocusKeyRef.current = 'next-photo'; void runPhotoAction(() => rotateNextPhoto(activeMonitorId)); }}>
                 <SkipForward size={14} /> Next photo
               </button>
               <button
@@ -679,8 +743,8 @@ export const PhotosApiView: React.FC = () => {
                 <Heart size={14} fill={currentPhoto.isFavorite ? 'currentColor' : 'none'} />
                 {currentPhoto.isFavorite ? 'Favorited' : 'Add to favorites'}
               </button>
-              <button type="button" className="button" disabled={photoActionPending}
-                onClick={() => void hide(currentPhoto)}>
+              <button type="button" className="button" disabled={photoActionPending} data-settle-key="hide-current-photo"
+                onClick={() => { settleFocusKeyRef.current = 'hide-current-photo'; void hide(currentPhoto); }}>
                 <EyeOff size={14} /> Hide
               </button>
               <button type="button" className="button" onClick={() => void openExternal(safeAlbumUrl(currentPhoto)).catch((err) => toast.error(err, 'Could not open the album page'))}>
@@ -863,8 +927,9 @@ export const PhotosApiView: React.FC = () => {
             <div className="album-title">{album.displayName}</div>
             {album.imageCount != null && <div className="view-subtitle" style={{ marginTop: 2 }}>{plural(album.imageCount, 'photo')}</div>}
             <label className="album-switch">
-              <input type="checkbox" className="toggle-switch" aria-label={`Use ${album.displayName}`} checked={album.isEnabled} disabled={photoActionPending || photoStatus?.isRefilling}
+              <input type="checkbox" className="toggle-switch" aria-label={`Use ${album.displayName}`} checked={album.isEnabled} disabled={photoActionPending || photoStatus?.isRefilling} data-settle-key={`album-toggle:${album.albumSlug}`}
                 onChange={(e) => {
+                  settleFocusKeyRef.current = `album-toggle:${album.albumSlug}`;
                   // Seq bump INSIDE the action (after runPhotoAction's
                   // backup-import gate, like catalog-add): a backup-
                   // rejected toggle must not discard an in-flight albums
@@ -934,8 +999,9 @@ export const PhotosApiView: React.FC = () => {
                 <button
                   type="button"
                   className="button button-primary"
+                  data-settle-key="show-next-photo"
                   disabled={photoActionPending || !activeMonitorId || !onPhotos}
-                  onClick={() => void runPhotoAction(() => rotateNextPhoto(activeMonitorId))}
+                  onClick={() => { settleFocusKeyRef.current = 'show-next-photo'; void runPhotoAction(() => rotateNextPhoto(activeMonitorId)); }}
                 >
                   <SkipForward size={12} /> Show next
                 </button>
@@ -944,7 +1010,9 @@ export const PhotosApiView: React.FC = () => {
                 type="button"
                 className="button"
                 disabled={photoActionPending}
-                onClick={() => void hide(photo)}
+                data-settle-key={`hide-queue:${photo.id}`}
+                aria-label={`Hide photo from ${photoAlbumName(photo)} (${photo.id})`}
+                onClick={() => { settleFocusKeyRef.current = `hide-queue:${photo.id}`; void hide(photo); }}
               >
                 <EyeOff size={12} /> Hide
               </button>
@@ -1004,7 +1072,9 @@ export const PhotosApiView: React.FC = () => {
             step={50 * MB}
             value={displayedCache}
             disabled={storageLoading || photoActionPending || photoStatus?.isRefilling}
+            data-settle-key="storage-limit"
             onChange={(e) => {
+              settleFocusKeyRef.current = 'storage-limit';
               if (storageLoading || photoActionPending || photoStatus?.isRefilling || pendingActionsRef.current > 0) return;
               setCacheDraft(Number(e.target.value));
             }}
@@ -1050,7 +1120,7 @@ export const PhotosApiView: React.FC = () => {
         </div>
 
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          <button type="button" className="button button-primary" disabled={!photoStatus || photoStatus?.isRefilling || photoActionPending} onClick={() => void runPhotoAction(async () => {
+          <button type="button" className="button button-primary" data-settle-key="get-new-photos" disabled={!photoStatus || photoStatus?.isRefilling || photoActionPending} onClick={() => { settleFocusKeyRef.current = 'get-new-photos'; void runPhotoAction(async () => {
             const beforeStatus = useAppStore.getState().photoStatus;
             const before = beforeStatus?.downloadsToday ?? 0;
             await triggerPhotoRefill();
@@ -1119,7 +1189,7 @@ export const PhotosApiView: React.FC = () => {
             toast.info(after?.downloadsPerDay && (after.downloadsToday ?? 0) >= after.downloadsPerDay
               ? 'Today’s new photos are downloaded. More tomorrow, or raise “New photos”.'
               : 'No new photos right now.');
-          })}>
+          })}}>
             <RefreshCw size={14} /> {photoStatus?.isRefilling ? 'Downloading…' : 'Get new photos'}
           </button>
           <button type="button" className="button" disabled={storageLoading || photoStatus?.isRefilling || photoActionPending} onClick={() => void clearCache()}>

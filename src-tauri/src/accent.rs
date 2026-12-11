@@ -378,6 +378,14 @@ mod imp {
         let Some(state) = app.try_state::<AppState>() else {
             return;
         };
+        // Allocate this apply's photo sequence at entry, before the
+        // primary-drawn verification and the blocking `enabled()` lock read
+        // below: allocating it only after those let a concurrent primary
+        // apply complete and bump in between, after which this (now stale)
+        // thread allocated the newest sequence and broadcast its scheme over
+        // the newer apply's color. Captured here, a later primary allocation
+        // supersedes this apply naturally at its tracked-broadcast checks.
+        let seq = PHOTO_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
         // Primary-drawn check: the entry this apply landed on (the target,
         // or the span source it routed to) must be the entry the primary
         // display actually draws. That covers a scene applied *via* a
@@ -415,7 +423,6 @@ mod imp {
             // with no primary drawn entry the gated supersede above
             // is all that remains, exactly as before.
             let drawn_before = primary_drawn_snapshot(app, &state);
-            let seq = PHOTO_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
             supersede_queued_broadcasts_gated(Some(seq));
             let drawn_after = primary_drawn_snapshot(app, &state);
             if drawn_after.is_some() || drawn_after != drawn_before {
@@ -427,10 +434,9 @@ mod imp {
             return;
         }
         // A photo's color still being worked out must not land after this wallpaper's.
-        // Capture the bumped sequence: the apply is tracked against it (a photo shown
+        // The apply is tracked against the entry-allocated sequence (a photo shown
         // meanwhile bumps it and aborts this broadcast at the tail), and the supersede
         // below is gated on it still being current.
-        let seq = PHOTO_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
         if let Some(rgb) = scheme_color(item) {
             apply_tracked(rgb, Some(seq), Some(app));
         } else {

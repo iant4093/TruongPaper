@@ -169,6 +169,17 @@ export const DetailsDrawer: React.FC<{
       ?? document.querySelector<HTMLElement>('.view-content h2[tabindex="-1"]');
     target?.focus();
   }, [applying, closeRef, modalOpenPresentApply, selectionKey, monitor.id, current, monitor.sourceKind]);
+  // Stale external-current record clearing: the settle effect above runs
+  // FIRST on a selection/monitor-change commit (consuming a genuine
+  // same-selection flip); this effect then clears any surviving
+  // applyHadFocus record from the PREVIOUS selection/monitor, so it can
+  // never pair with a later external flip on the new selection.
+  const prevApplyFocusContextRef = useRef({ key: selectionKey, monitorId: monitor.id });
+  useEffect(() => {
+    const prev = prevApplyFocusContextRef.current;
+    prevApplyFocusContextRef.current = { key: selectionKey, monitorId: monitor.id };
+    if (prev.key !== selectionKey || prev.monitorId !== monitor.id) applyHadFocusRef.current = false;
+  }, [selectionKey, monitor.id]);
   // Favorite toggle: guarded by the shared pending registry (a card star
   // write in flight disables this toggle and vice versa).
   const favPending = useWallpaperFavoritePending(selected?.wallpaperId ?? '');
@@ -358,6 +369,16 @@ export const DetailsDrawer: React.FC<{
   const remove = async () => {
     if (!selected || removingRef.current || favPendingRenderRef.current || applyingRenderRef.current) return;
     const capturedWallpaperId = selected.wallpaperId;
+    // Selection at remove start: the delete's own scrub clears
+    // selectedWallpaperId BEFORE the success check below, so the close
+    // decision must recognise "selection null because OUR delete scrubbed
+    // it" (captured selection, now empty) as still-showing-captured —
+    // otherwise onClose never fires, App's detailsOpen latch stays set,
+    // and a later selection resurrects the drawer (focus to Close).
+    const selectionAtStart = (() => {
+      const s = useAppStore.getState();
+      return { wallpaperId: s.selectedWallpaperId, playlistId: s.selectedPlaylistId, photo: s.selectedPhotoSource };
+    })();
     // Shared removing registry: this card's star (and any other surface's
     // remove for the same wallpaper) must see the removal in flight.
     if (!beginWallpaperRemoving(capturedWallpaperId)) return;
@@ -375,13 +396,19 @@ export const DetailsDrawer: React.FC<{
       // would race it and produce contradictory Removed/Now-showing toasts.
       if (applyingRenderRef.current) { removeOutcomeRef.current = 'cancel'; return; }
       removeOutcomeRef.current = 'failure';
-      await deleteWallpaper(selected.wallpaperId);
+      await deleteWallpaper(capturedWallpaperId);
       removeOutcomeRef.current = 'success';
       toast.success(`Removed ${selected.title}`);
-      // Close only if the drawer still shows the captured wallpaper: a
-      // mid-flight selection switch must not close the new selection's drawer.
+      // Close if the drawer still shows the captured wallpaper — OR the
+      // selection is now null because OUR delete scrubbed it (the scrub
+      // lands before this check, so ===captured alone never fires). A
+      // mid-flight switch to a DIFFERENT selection (another wallpaper,
+      // playlist, or the photo source) must not close its drawer.
       const now = useAppStore.getState();
-      if (now.selectedWallpaperId === capturedWallpaperId && !now.selectedPhotoSource && !now.selectedPlaylistId) onClose();
+      const stillCaptured = now.selectedWallpaperId === capturedWallpaperId && !now.selectedPhotoSource && !now.selectedPlaylistId;
+      const ownScrub = !now.selectedWallpaperId && !now.selectedPhotoSource && !now.selectedPlaylistId
+        && selectionAtStart.wallpaperId === capturedWallpaperId;
+      if (stillCaptured || ownScrub) onClose();
     } catch (err) { toast.error(err, 'Could not remove'); }
     finally {
       endWallpaperRemoving(capturedWallpaperId);

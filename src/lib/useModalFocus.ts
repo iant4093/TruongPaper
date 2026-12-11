@@ -2,7 +2,7 @@
 // Keyboard behaviour shared by modal dialogs: focus moves in, Tab stays inside,
 // Escape closes, and focus returns to the opener.
 import { useEffect, useLayoutEffect, useRef, type RefObject } from 'react';
-import { hasNewerEscapeLayer, isTopEscapeLayer, popEscapeLayer, pushEscapeLayer, setEscapeLayerPrePushFlush } from './escapeStack';
+import { escapeLayerOrder, hasNewerEscapeLayer, insertEscapeLayerBefore, isTopEscapeLayer, popEscapeLayer, pushEscapeLayer, setEscapeLayerPrePushFlush } from './escapeStack';
 
 const FOCUSABLE =
   'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [href], area[href], [tabindex]:not([tabindex="-1"]), summary, details, [contenteditable]:not([contenteditable="false"]), audio[controls], video[controls], iframe';
@@ -176,9 +176,13 @@ function isReadingFlowContainer(el: Element): boolean {
       // and must fall through to the computed style, and a lone hyphenated
       // keyword is a real container the computed style may not report.
       const tokens = chosen.split(/\s+/).filter(Boolean);
+      // The spec's reading-flow keyword set ONLY (CSS Reading Flow): values
+      // like `columns` / `rows` / `source-order` / `flex-source-order` are
+      // not valid keywords — keeping them made an invalid declaration count
+      // as a reading-flow container from the inline text alone.
       const validValues = new Set([
-        'normal', 'columns', 'rows', 'source-order',
-        'flex-visual', 'flex-flow', 'flex-source-order',
+        'normal',
+        'flex-visual', 'flex-flow',
         'grid-rows', 'grid-columns', 'grid-order',
       ]);
       if (tokens.length === 1 && validValues.has(tokens[0])) {
@@ -194,6 +198,36 @@ function isReadingFlowContainer(el: Element): boolean {
     }
   } catch { /* not a reading-flow container */ }
   return false;
+}
+
+/** The element's `reading-order` value (integer, default 0): the inline
+ *  style declaration wins (last winning declaration, like the cascade for
+ *  duplicates), then the computed value where the engine reports it.
+ *  Only meaningful inside a reading-flow container — the tab-order sort
+ *  applies it there as the PRIMARY key (before rect and DOM order), per
+ *  the reading-flow spec's simplified traversal. */
+function readingOrderOf(el: Element | null): number {
+  if (!el) return 0;
+  try {
+    const styleAttr = (el as HTMLElement).getAttribute?.('style') ?? '';
+    let chosen: string | null = null;
+    for (const match of styleAttr.matchAll(/(?:^|;)\s*reading-order\s*:\s*([^;]*)/gi)) {
+      chosen = match[1] ?? '';
+    }
+    if (chosen !== null) {
+      const value = stripImportantPriority(chosen);
+      if (/^[+-]?\d+$/.test(value)) return Number.parseInt(value, 10);
+      // An invalid inline value drops the declaration: fall through.
+    }
+  } catch { /* fall through to computed style */ }
+  try {
+    if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+      const raw = (window.getComputedStyle(el as HTMLElement) as CSSStyleDeclaration & { readingOrder?: string }).readingOrder;
+      const value = raw ? stripImportantPriority(raw) : raw;
+      if (value && /^[+-]?\d+$/.test(value)) return Number.parseInt(value, 10);
+    }
+  } catch { /* not a reading-order item */ }
+  return 0;
 }
 
 function isPopoverElement(node: Element): boolean {
@@ -520,8 +554,31 @@ function isModalDialogStop(node: Element): boolean {
     // stop (last in document order — the top of the modal stack) escape
     // ancestor inert. (alertdialog is the other modal dialog role — the
     // confirm/trust prompts use it — and stops the walk exactly like dialog.)
-    const role = node.getAttribute?.('role');
-    if ((role === 'dialog' || role === 'alertdialog') && node.getAttribute?.('aria-modal') === 'true') return true;
+    // `role` is a space-separated TOKEN LIST (ASCII case-insensitive): the
+    // first VALID role token decides — an unrecognized token is skipped,
+    // a recognized non-dialog role (button, link, …) is authoritative and
+    // stops the search. `aria-modal` is an enumerated attribute compared
+    // ASCII case-insensitively (`"TRUE"` is true).
+    const roleTokens = (node.getAttribute?.('role') ?? '').trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const KNOWN_NON_DIALOG_ROLES = new Set([
+      'alert', 'application', 'article', 'banner', 'button', 'checkbox', 'code',
+      'columnheader', 'combobox', 'complementary', 'contentinfo', 'definition', 'deleted', 'directory',
+      'document', 'emphasis', 'feed', 'figure', 'form', 'generic', 'grid', 'gridcell', 'group', 'heading',
+      'img', 'insertion', 'link', 'list', 'listbox', 'listitem', 'log', 'main', 'marquee', 'math', 'menu',
+      'menubar', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'meter', 'navigation', 'none', 'note',
+      'option', 'paragraph', 'presentation', 'progressbar', 'radio', 'radiogroup', 'region', 'row',
+      'rowgroup', 'rowheader', 'scrollbar', 'search', 'searchbox', 'separator', 'slider', 'spinbutton',
+      'status', 'strong', 'subscript', 'superscript', 'switch', 'tab', 'table', 'tablist', 'tabpanel',
+      'term', 'textbox', 'time', 'toolbar', 'tooltip', 'tree', 'treegrid', 'treeitem',
+    ]);
+    let modalRole = false;
+    for (const token of roleTokens) {
+      if (token === 'dialog' || token === 'alertdialog') { modalRole = true; break; }
+      if (KNOWN_NON_DIALOG_ROLES.has(token)) break;
+      // Unrecognized token: not a valid role token — keep scanning.
+    }
+    const ariaModal = (node.getAttribute?.('aria-modal') ?? '').trim().toLowerCase();
+    if (modalRole && ariaModal === 'true') return true;
   } catch { /* not a stop */ }
   return false;
 }
@@ -1207,6 +1264,10 @@ function tabbableIn(root: HTMLElement, includeForOrder?: HTMLElement | null): HT
     const readingFlow = scopeOwnerEl ? isReadingFlowContainer(scopeOwnerEl) : false;
     const byReadingOrder = (a: ScopedEntry, b: ScopedEntry): number => {
       if (readingFlow) {
+        // `reading-order` is the primary key inside a reading-flow
+        // container (spec traversal), then visual rect, then DOM/flat order.
+        const orderDiff = readingOrderOf(a.el) - readingOrderOf(b.el);
+        if (orderDiff !== 0) return orderDiff;
         try {
           const ra = a.el.getBoundingClientRect?.();
           const rb = b.el.getBoundingClientRect?.();
@@ -1274,6 +1335,8 @@ function tabbableIn(root: HTMLElement, includeForOrder?: HTMLElement | null): HT
       event.kind === 'item' ? event.entry.el : (anchorByChildScope.get(event.key) ?? scopeOwnerElement(event.key));
     const compareByReading = (a: ScopeEvent, b: ScopeEvent): number => {
       if (readingFlow) {
+        const orderDiff = readingOrderOf(eventEl(a)) - readingOrderOf(eventEl(b));
+        if (orderDiff !== 0) return orderDiff;
         try {
           const ea = eventEl(a);
           const eb = eventEl(b);
@@ -1333,45 +1396,101 @@ let pendingEscapeLayers: PendingEscapeLayer[] = [];
 let pendingEscapeSeq = 0;
 let escapeFlushScheduled = false;
 let escapeFlushRunning = false;
-function compareEscapeTreeOrder(a: PendingEscapeLayer, b: PendingEscapeLayer): number {
-  const ea = a.dialogRef.current;
-  const eb = b.dialogRef.current;
-  if (ea && eb && ea !== eb) {
-    try {
-      const pos = ea.compareDocumentPosition(eb);
-      const disconnected = typeof Node !== 'undefined' ? Node.DOCUMENT_POSITION_DISCONNECTED : 1;
-      if (!(pos & disconnected)) {
-        if (pos & Node.DOCUMENT_POSITION_PRECEDING) return 1; // b precedes a: a sorts later (on top)
-        if (pos & Node.DOCUMENT_POSITION_FOLLOWING) return -1; // b follows a: a sorts earlier
-      }
-      // Disconnected pair: document position is meaningless (and a depth
-      // fallback made a deeper earlier sibling sort ABOVE a later shallow
-      // one, with mixed connected/disconnected pairs cycling the
-      // comparator). Fall back to mount sequence — a deterministic total
-      // order consistent for every pair in the batch.
-    } catch { /* fall through to sequence */ }
-  }
-  return a.seq - b.seq;
+/** Tree-order comparison of two elements (negative = `a` sorts first /
+ *  below `b`). Disconnected pairs (different trees) have no document
+ *  position — reported as 0 ("no opinion") so seq/group keys decide. */
+function compareElementsTreeOrder(a: Element, b: Element): number {
+  if (a === b) return 0;
+  try {
+    const pos = a.compareDocumentPosition(b);
+    const disconnected = typeof Node !== 'undefined' ? Node.DOCUMENT_POSITION_DISCONNECTED : 1;
+    if (pos & disconnected) return 0;
+    if (pos & Node.DOCUMENT_POSITION_PRECEDING) return 1; // b precedes a
+    if (pos & Node.DOCUMENT_POSITION_FOLLOWING) return -1; // b follows a
+  } catch { /* not comparable */ }
+  return 0;
 }
-function flushPendingEscapeLayers(): void {
-  if (escapeFlushRunning) return;
+/** Total-order comparator for one flush batch: rank tuple (tree-root
+ *  group, document position within the group, mount sequence).
+ *
+ *  The old pairwise comparator mixed document order (connected pairs)
+ *  with mount sequence (disconnected pairs) in ONE comparison — with a
+ *  disconnected layer interleaved, pairwise verdicts could cycle
+ *  (A<B by document, B<C by seq, C<A by seq) and Array.sort landed in
+ *  an arbitrary, engine-dependent order. Grouping fixes transitivity:
+ *  every layer belongs to exactly one tree-root group (its topmost
+ *  composed ancestor; detached subtrees are their own groups, and a
+ *  missing element is the null group). Groups order by their first
+ *  layer's mount seq; within a group, document position is a total
+ *  order (same tree), with mount seq breaking same-element ties. */
+function escapeBatchComparator(batch: PendingEscapeLayer[]): (a: PendingEscapeLayer, b: PendingEscapeLayer) => number {
+  const rootOf = new Map<PendingEscapeLayer, Element | null>();
+  const groupFirstSeq = new Map<Element | null, number>();
+  for (const entry of batch) {
+    const el = entry.dialogRef.current;
+    let root: Element | null = null;
+    if (el) {
+      try { root = topmostComposedAncestor(el); } catch { root = null; }
+    }
+    rootOf.set(entry, root);
+    const prev = groupFirstSeq.get(root);
+    if (prev === undefined || entry.seq < prev) groupFirstSeq.set(root, entry.seq);
+  }
+  const groups = [...groupFirstSeq.entries()].sort((x, y) => x[1] - y[1]).map(([root]) => root);
+  const groupIndex = new Map<Element | null, number>(groups.map((root, i) => [root, i]));
+  return (a, b) => {
+    const ga = groupIndex.get(rootOf.get(a) ?? null) ?? 0;
+    const gb = groupIndex.get(rootOf.get(b) ?? null) ?? 0;
+    if (ga !== gb) return ga - gb;
+    const ea = a.dialogRef.current;
+    const eb = b.dialogRef.current;
+    if (ea && eb && ea !== eb) {
+      const byTree = compareElementsTreeOrder(ea, eb);
+      if (byTree !== 0) return byTree;
+    }
+    return a.seq - b.seq;
+  };
+}
+function flushPendingEscapeLayers(): Array<{ entry: PendingEscapeLayer; token: symbol }> {
+  if (escapeFlushRunning) return [];
   escapeFlushScheduled = false;
-  if (pendingEscapeLayers.length === 0) return;
+  if (pendingEscapeLayers.length === 0) return [];
   escapeFlushRunning = true;
   try {
     const batch = pendingEscapeLayers;
     pendingEscapeLayers = [];
     const live = batch.filter((entry) => !entry.cancelled);
-    live.sort(compareEscapeTreeOrder);
-    for (const entry of live) entry.assign(pushEscapeLayer());
+    live.sort(escapeBatchComparator(live));
+    const flushed: Array<{ entry: PendingEscapeLayer; token: symbol }> = [];
+    for (const entry of live) {
+      const token = pushEscapeLayer();
+      entry.assign(token);
+      flushed.push({ entry, token });
+    }
+    return flushed;
   } finally {
     escapeFlushRunning = false;
   }
 }
 // Direct passive pushes (menus, dropdowns) flush this queue first (see
 // escapeStack.pushEscapeLayer), so a same-commit passive layer lands ABOVE
-// the modal tokens its commit queued instead of being buried under them.
-setEscapeLayerPrePushFlush(flushPendingEscapeLayers);
+// the modal tokens its commit queued instead of being buried under them —
+// UNLESS the direct pusher is an ANCESTOR of a queued layer (the details
+// drawer pushing directly in its layout effect while a descendant modal
+// queued earlier that commit): then it slots BELOW that descendant (and
+// everything after it in tree order) instead of on top.
+setEscapeLayerPrePushFlush((directToken, anchor) => {
+  const flushed = flushPendingEscapeLayers();
+  if (!anchor || flushed.length === 0) return;
+  for (const { entry, token } of flushed) {
+    const el = entry.dialogRef.current;
+    if (!el || el === anchor) continue;
+    if (compareElementsTreeOrder(anchor, el) < 0) {
+      insertEscapeLayerBefore(directToken, token);
+      return;
+    }
+  }
+});
 function queueEscapeLayer(
   dialogRef: RefObject<HTMLElement | null>,
   assign: (token: symbol) => void,
@@ -1386,6 +1505,22 @@ function queueEscapeLayer(
   return entry;
 }
 
+/** Still-open modal scopes, for nested close-restore resolution: a child
+ *  mounted in the SAME commit as its parent captures `previous` BEFORE the
+ *  parent's (deferred, non-top) effect focuses anything inside it, so its
+ *  saved previous points outside the still-open parent. On close, the
+ *  restore must therefore resolve against the scopes that REMAIN open:
+ *  previous inside the top remaining scope wins; otherwise focus lands
+ *  inside that scope (its last-focused element, its initial target, or
+ *  its first tabbable item) instead of escaping the parent trap. */
+interface ModalScopeRecord {
+  dialogRef: RefObject<HTMLElement | null>;
+  initialFocusRef?: RefObject<HTMLElement | null>;
+  token: symbol | null;
+  lastFocused: HTMLElement | null;
+}
+const openModalScopes: ModalScopeRecord[] = [];
+
 export function useModalFocus(
   active: boolean,
   dialogRef: RefObject<HTMLElement | null>,
@@ -1393,8 +1528,11 @@ export function useModalFocus(
   initialFocusRef?: RefObject<HTMLElement | null>,
 ) {
   // Read through a ref so a caller's inline function never re-runs the effect (and steals focus).
+  // Assigned in a LAYOUT effect (committed renders only): a render-phase
+  // assignment leaked an abandoned concurrent render's onClose into the
+  // ref, so Escape could invoke a callback that never committed.
   const closeRef = useRef(onClose);
-  closeRef.current = onClose;
+  useLayoutEffect(() => { closeRef.current = onClose; });
   // The escape layer registers in a LAYOUT effect (during the commit,
   // before any passive-effect layers of same-commit descendants), but the
   // push itself is batched and tree-ordered (see queueEscapeLayer above):
@@ -1419,7 +1557,21 @@ export function useModalFocus(
     if (!active) return;
     const previous = deepActiveElement(document) as HTMLElement | null;
     flushPendingEscapeLayers();
-    const layer = layerRef.current ?? pushEscapeLayer();
+    const layer = layerRef.current ?? pushEscapeLayer(dialogRef.current);
+    // Register this scope for nested close-restore resolution (see
+    // ModalScopeRecord): the record's last-focused element is tracked on
+    // focusin inside the dialog so a child's close can land back inside
+    // this scope when its saved previous predates this scope's focus.
+    const scopeRecord: ModalScopeRecord = { dialogRef, initialFocusRef, token: layer, lastFocused: null };
+    openModalScopes.push(scopeRecord);
+    const onScopeFocusIn = (event: FocusEvent) => {
+      const target = event.target;
+      const dialog = dialogRef.current;
+      if (dialog && target instanceof Element && composedContains(dialog, target)) {
+        scopeRecord.lastFocused = target as HTMLElement;
+      }
+    };
+    document.addEventListener('focusin', onScopeFocusIn, true);
     const focusable = () => (dialogRef.current ? tabbableIn(dialogRef.current) : []);
     const initial = initialFocusRef?.current;
     // The initial-focus path applies the same grouping/visibility rules as Tab
@@ -1794,6 +1946,7 @@ export function useModalFocus(
     return () => {
       document.removeEventListener('keydown', onKey, true);
       document.removeEventListener('focusin', onFocusInBoundary, true);
+      document.removeEventListener('focusin', onScopeFocusIn, true);
       iframeObserver?.disconnect();
       for (const cleanup of iframeCleanups) cleanup();
       // A newer dialog is still open on top of this one: it owns focus, so restoring
@@ -1801,7 +1954,43 @@ export function useModalFocus(
       const newerOpen = hasNewerEscapeLayer(layer);
       popEscapeLayer(layer);
       if (layerRef.current === layer) layerRef.current = null;
-      if (!newerOpen && previous?.isConnected) previous.focus();
+      const scopeAt = openModalScopes.indexOf(scopeRecord);
+      if (scopeAt >= 0) openModalScopes.splice(scopeAt, 1);
+      if (!newerOpen) {
+        // Restore-target resolution: `previous` was captured at mount —
+        // for a same-commit nested mount that predates the parent's own
+        // initial focus, so it can point OUTSIDE a scope that is still
+        // open. When a scope remains, only a previous inside the TOP
+        // remaining scope may be restored directly; anything else lands
+        // inside that scope (last focused → initial target → first item).
+        const order = escapeLayerOrder();
+        let topRemaining: ModalScopeRecord | null = null;
+        let topIndex = -2;
+        for (const scope of openModalScopes) {
+          const at = scope.token ? order.indexOf(scope.token) : -1;
+          if (at > topIndex) { topIndex = at; topRemaining = scope; }
+        }
+        const prev = previous;
+        const topDialog = topRemaining?.dialogRef.current ?? null;
+        const prevUsable = !!prev?.isConnected && prev !== document.body && prev !== document.documentElement
+          && (!topRemaining || (!!topDialog && composedContains(topDialog, prev)));
+        if (prevUsable && prev) {
+          prev.focus();
+        } else if (topRemaining && topDialog) {
+          const usable = (el: HTMLElement | null | undefined): el is HTMLElement =>
+            !!el && el.isConnected && composedContains(topDialog, el);
+          let target: HTMLElement | undefined;
+          try {
+            target = (usable(topRemaining.lastFocused) ? topRemaining.lastFocused
+              : usable(topRemaining.initialFocusRef?.current) ? topRemaining.initialFocusRef.current
+              : tabbableIn(topDialog)[0]) as HTMLElement | undefined;
+          } catch { target = undefined; }
+          if (target) target.focus();
+          else if (prev?.isConnected) prev.focus();
+        } else if (prev?.isConnected) {
+          prev.focus();
+        }
+      }
     };
   }, [active, dialogRef, initialFocusRef]);
 }

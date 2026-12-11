@@ -98,7 +98,7 @@ export function ColorPicker({ label, labelText, value, onChange, disabled = fals
   // close on one Escape. Works with focus on the trigger too.
   useEffect(() => {
     if (!open) return;
-    const layer = pushEscapeLayer();
+    const layer = pushEscapeLayer(panel.current ?? document.getElementById(`${id}-trigger`));
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return;
       // A picker left open inside a drawer that has since been hidden/inert

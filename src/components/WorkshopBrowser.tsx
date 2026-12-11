@@ -124,7 +124,11 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
     void invoke<WorkshopBrowsePage>('steam_browse_workshop', { query }).then((page) => {
       if (!cancelled) { setData(page); setLoading(false); }
     }, (err) => {
-      if (!cancelled) { setError(String(err)); setLoading(false); }
+      // Clear the previous successful page on error: keeping it made the
+      // pager total (and tag groups) pose as the FAILED query's, with a
+      // stale totalPages from different filters. With data undefined the
+      // pager/results-info hide and the error banner's Retry owns recovery.
+      if (!cancelled) { setData(null); setError(String(err)); setLoading(false); }
     });
     return () => { cancelled = true; };
   }, [query, retry]);

@@ -170,15 +170,28 @@ export const AllWallpapersView: React.FC<{
   const favoriteInFlightRef = useRef<Set<string>>(new Set());
   const favoriteCardElRef = useRef<Map<string, Element | null>>(new Map());
   useEffect(() => {
+    // Live-card resolution: the card element captured at initiation goes
+    // stale when the virtualized grid remounts the tile (a new DOM node
+    // for the same wallpaper) — events inside the REMOUNTED card must
+    // read as inside, not away. Resolve the event's own card root from
+    // the target and refresh the captured element when its identity
+    // (data-wallpaper-id / data-workshop-id) matches this flight.
     const insideCardFor = (id: string, target: EventTarget | null): boolean => {
       if (!(target instanceof Element)) return false;
+      const card = target.closest?.('.wallpaper-card');
+      if (card) {
+        const cid = card.getAttribute('data-wallpaper-id') ?? card.getAttribute('data-workshop-id');
+        if (cid === id) { favoriteCardElRef.current.set(id, card); return true; }
+        // A different card: inside only under the null-initiation
+        // fallback (no card was captured for this flight).
+        return favoriteCardElRef.current.get(id) == null;
+      }
       const cardEl = favoriteCardElRef.current.get(id);
-      if (cardEl) return cardEl.contains(target);
-      return !!target.closest?.('.wallpaper-card');
+      return !!cardEl?.isConnected && cardEl.contains(target);
     };
     const onAway = (event: Event) => {
       for (const id of favoriteInFlightRef.current) {
-        if (!insideCardFor(id, event.target)) favoriteAwayRef.current.set(id, true);
+        favoriteAwayRef.current.set(id, !insideCardFor(id, event.target));
       }
     };
     const onScrollKey = (event: Event) => {
@@ -278,17 +291,45 @@ export const AllWallpapersView: React.FC<{
     const insideDownloadCard = (target: EventTarget | null) =>
       target instanceof Element && !!target.closest?.('.wallpaper-card.is-downloading');
     const clearIfOutside = (event: Event) => {
-      if (!insideDownloadCard(event.target)) { downloadCardHadFocusRef.current = false; focusedDownloadIdRef.current = null; }
+      if (!insideDownloadCard(event.target)) { downloadCardHadFocusRef.current = false; focusedDownloadIdRef.current = null; return; }
+      // Focus returning via a POINTERDOWN inside the card (a mouse press
+      // on a non-focusable part, or a WKWebView button click that never
+      // focuses) fires no focusin: re-establish the had-focus/focused-id
+      // records and clear the stale away entry here, keyed by the LIVE
+      // card the event landed in (refreshing the captured element).
+      if (event.type === 'pointerdown' && event.target instanceof Element) {
+        const card = event.target.closest('.wallpaper-card.is-downloading');
+        const id = card?.getAttribute('data-workshop-id');
+        if (card && id) {
+          downloadCardHadFocusRef.current = true;
+          focusedDownloadIdRef.current = id;
+          downloadCardElRef.current.set(id, card);
+          downloadAwayByIdRef.current.delete(id);
+        }
+      }
     };
+    // Live-card resolution (see the favorite tracker above): resolve the
+    // event's own card root and refresh the captured element on identity
+    // match, so a remounted (virtualized) card's in-card events read as
+    // inside rather than away.
     const insideCardFor = (id: string, target: EventTarget | null): boolean => {
       if (!(target instanceof Element)) return false;
+      const card = target.closest?.('.wallpaper-card');
+      if (card) {
+        const cid = card.getAttribute('data-workshop-id') ?? card.getAttribute('data-wallpaper-id');
+        if (cid === id) { downloadCardElRef.current.set(id, card); return true; }
+        return downloadCardElRef.current.get(id) == null;
+      }
       const cardEl = downloadCardElRef.current.get(id);
-      if (cardEl) return cardEl.contains(target);
-      return insideDownloadCard(target);
+      return !!cardEl?.isConnected && cardEl.contains(target);
     };
     const awayIfOutside = (event: Event) => {
       for (const id of downloadInFlightRef.current) {
-        if (!insideCardFor(id, event.target)) downloadAwayByIdRef.current.set(id, true);
+        // An event INSIDE this flight's live card is a return, not an
+        // away: clear any stale away record from a prior flight instead
+        // of only ever setting it.
+        if (insideCardFor(id, event.target)) downloadAwayByIdRef.current.delete(id);
+        else downloadAwayByIdRef.current.set(id, true);
       }
     };
     // NOTE: focusin deliberately does NOT mark away (only clears the
@@ -324,7 +365,10 @@ export const AllWallpapersView: React.FC<{
       clearIfOutside(event);
       const cardEl = event.target instanceof Element ? event.target.closest('.wallpaper-card.is-downloading') : null;
       const id = cardEl?.getAttribute?.('data-workshop-id');
-      if (id) downloadAwayByIdRef.current.delete(id);
+      if (id) {
+        downloadAwayByIdRef.current.delete(id);
+        if (cardEl) downloadCardElRef.current.set(id, cardEl);
+      }
     };
     document.addEventListener('focusin', onDownloadFocusIn, true);
     return () => {
@@ -355,7 +399,8 @@ export const AllWallpapersView: React.FC<{
       // gone) downloads have no card (the DownloadCard unmount clear below
       // normally handles this, but a settle in the same commit as the
       // unmount must not let the stale id block another card's recovery).
-      if (focusedId && focusedId !== id && (!downloadsById[focusedId] || downloadsById[focusedId].state === 'completed')) {
+      if (focusedId && focusedId !== id && (!downloadsById[focusedId] || downloadsById[focusedId].state === 'completed'
+        || !document.querySelector(`.wallpaper-card[data-workshop-id="${focusedId.replace(/["\\]/g, '\\$&')}"]`))) {
         focusedDownloadIdRef.current = null;
         focusedId = null;
       }
@@ -705,6 +750,7 @@ export const AllWallpapersView: React.FC<{
   // different card's settle recovery (focusedId !== settling id).
   const handleDownloadCardUnmount = useCallback((workshopId: string) => {
     if (focusedDownloadIdRef.current === workshopId) focusedDownloadIdRef.current = null;
+    downloadCardElRef.current.delete(workshopId);
   }, []);
 
   // Stable across renders that don't change what a tile shows, so memoized cards can skip.
@@ -738,8 +784,12 @@ export const AllWallpapersView: React.FC<{
       const card = (event.target as HTMLElement).closest?.('.wallpaper-card.is-downloading');
       downloadCardHadFocusRef.current = !!card;
       focusedDownloadIdRef.current = card?.getAttribute?.('data-workshop-id') ?? null;
-      // Focus returning to this card clears its retained away record.
-      if (focusedDownloadIdRef.current) downloadAwayByIdRef.current.delete(focusedDownloadIdRef.current);
+      // Focus returning to this card clears its retained away record, and
+      // the captured element refreshes to the live (possibly remounted) card.
+      if (focusedDownloadIdRef.current) {
+        downloadAwayByIdRef.current.delete(focusedDownloadIdRef.current);
+        if (card) downloadCardElRef.current.set(focusedDownloadIdRef.current, card);
+      }
     }}>
       <ViewHeader title="Library" subtitle="Your wallpapers, all in one place."
         actions={<LocalImport onStatus={(m) => { if (m && !/^Copying/.test(m)) toast.info(m); }} onError={(m) => toast.error(m)} onImported={() => { setQuery(''); setFilter('all'); }} />} />

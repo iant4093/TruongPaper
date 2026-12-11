@@ -18,7 +18,8 @@ const win = {
   onResized: vi.fn(async (cb: ResizeHandler) => { resizeHandler = cb; return resizeUnlisten; }),
   max: false,
 };
-vi.mock('@tauri-apps/api/window', () => ({ getCurrentWindow: () => win }));
+const getterThrows = { value: false };
+vi.mock('@tauri-apps/api/window', () => ({ getCurrentWindow: () => { if (getterThrows.value) throw new Error('window getter down'); return win; } }));
 
 const invokeMock = vi.hoisted(() => vi.fn());
 vi.mock('@tauri-apps/api/core', () => ({ invoke: (...args: unknown[]) => invokeMock(...args) }));
@@ -47,6 +48,7 @@ const restoreMockDefaults = () => {
   invokeMock.mockReset();
   win.max = false;
   resizeHandler = null;
+  getterThrows.value = false;
 };
 
 beforeEach(restoreMockDefaults);
@@ -102,6 +104,9 @@ describe('WindowsCaptionButtons', () => {
     expect(restoreSvg.querySelector('rect')!.getAttribute('x')).toBe('0.5');
     expect(restoreSvg.querySelector('rect')!.getAttribute('y')).toBe('2.5');
     expect(restoreSvg.querySelectorAll('path')).toHaveLength(1);
+    // The restore path's geometry pinned exactly (round-23 #96): the
+    // overlapping-squares shoulder path, not merely "some path".
+    expect(restoreSvg.querySelector('path')!.getAttribute('d')).toBe('M2.5 2.5V1.5a1 1 0 0 1 1-1h5a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1h-1');
     expect(restoreSvg.querySelector('[stroke-dasharray]')).toBeNull();
     const restoreHTML = restoreSvg.innerHTML; // snapshot: the same node re-renders in place
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Restore window' })); });
@@ -276,6 +281,77 @@ describe('WindowsCaptionButtons', () => {
     expect(screen.getByRole('button', { name: 'Maximize window' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Toggle window size' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Restore window' })).toBeNull();
+  });
+
+  it('sync-throwing getCurrentWindow: mount stays unknown (no crash), a throwing resize sync keeps the previous label, recovery works (both variants)', async () => {
+    // Desired behavior (round-23 #96 production fix): the layout-effect
+    // sync/subscribe must wrap getCurrentWindow() calls so a
+    // SYNCHRONOUSLY throwing getter (window unavailable at first paint,
+    // a foreign bridge) degrades to the unknown state instead of
+    // crashing the effect — the async-rejection twins above cannot
+    // catch it because `.catch` never sees a sync throw. Mount throw →
+    // 'Toggle window size' unknown; resize throw after a healthy sync
+    // keeps the previous known label; a later healthy sync recovers.
+    getterThrows.value = true;
+    await act(async () => { render(<WindowsCaptionButtons />); });
+    const pendingBtn = screen.getByRole('button', { name: 'Toggle window size' });
+    expect(pendingBtn.getAttribute('title')).toBe('Window size');
+    expect(pendingBtn.querySelector('svg rect')?.getAttribute('stroke-dasharray')).toBe('2 2');
+    expect(screen.queryByRole('button', { name: 'Maximize window' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Restore window' })).toBeNull();
+    // Traffic-light twin: same mount-throw degradation.
+    cleanup();
+    getterThrows.value = true;
+    await act(async () => { render(<WindowControls />); });
+    expect(screen.getByRole('button', { name: 'Toggle window size' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Toggle window size' }).getAttribute('title')).toBe('Window size');
+
+    // Resize leg (Windows variant): healthy mount lands Maximize, then
+    // the getter starts throwing — the resize sync must keep Maximize
+    // (no crash, no flip to unknown/Restore) — then recovery to Restore.
+    cleanup();
+    getterThrows.value = false;
+    win.max = false;
+    await act(async () => { render(<WindowsCaptionButtons />); });
+    expect(screen.getByRole('button', { name: 'Maximize window' })).toBeTruthy();
+    getterThrows.value = true;
+    await act(async () => { await resizeHandler!(); });
+    expect(screen.getByRole('button', { name: 'Maximize window' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Toggle window size' })).toBeNull();
+    getterThrows.value = false;
+    win.max = true;
+    await act(async () => { await resizeHandler!(); });
+    expect(screen.getByRole('button', { name: 'Restore window' })).toBeTruthy();
+
+    // Resize leg (traffic-light twin): same keep-previous on throw.
+    cleanup();
+    getterThrows.value = false;
+    win.max = false;
+    restoreMockDefaults();
+    getterThrows.value = false;
+    await act(async () => { render(<WindowControls />); });
+    expect(screen.getByRole('button', { name: 'Maximize window' })).toBeTruthy();
+    getterThrows.value = true;
+    await act(async () => { await resizeHandler!(); });
+    expect(screen.getByRole('button', { name: 'Maximize window' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Toggle window size' })).toBeNull();
+  });
+
+  it('traffic-light DOM order and dot colours are pinned (close/minimize/maximize, red/yellow/green)', async () => {
+    // macOS order is close · minimize · zoom left-to-right; a swapped
+    // pair (or a wrong dot colour) passes label-only pins. Colours are
+    // matched against either serialization (hex in cssText or the
+    // rgb() the CSSOM may normalize to).
+    await act(async () => { render(<WindowControls />); });
+    const buttons = screen.getAllByRole('button');
+    expect(buttons.map((b) => b.getAttribute('aria-label'))).toEqual(['Close window', 'Minimize window', 'Maximize window']);
+    const painted = (el: HTMLElement, hex: string, rgb: string) => {
+      const style = el.getAttribute('style') ?? '';
+      return style.includes(hex) || style.replace(/\s+/g, '').includes(rgb);
+    };
+    expect(painted(buttons[0], '#ff5f57', 'rgb(255,95,87)'), 'close dot is red').toBe(true);
+    expect(painted(buttons[1], '#febc2e', 'rgb(254,188,46)'), 'minimize dot is yellow').toBe(true);
+    expect(painted(buttons[2], '#28c840', 'rgb(40,200,64)'), 'maximize dot is green').toBe(true);
   });
 
   it('onResized subscription REJECTION keeps the mount-synced label and registers no handler (both variants)', async () => {

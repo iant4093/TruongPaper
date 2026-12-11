@@ -290,7 +290,7 @@ export function Dropdown<T extends string | number>({
   const escapeHeldRef = useRef(false);
   useEffect(() => {
     if (!open) return;
-    const layer = pushEscapeLayer();
+    const layer = pushEscapeLayer(trigger.current);
     escapeLayerRef.current = layer;
     const onKey = (event: globalThis.KeyboardEvent) => {
       if (event.key !== 'Escape') return;

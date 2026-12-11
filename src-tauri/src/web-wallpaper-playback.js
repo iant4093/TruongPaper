@@ -382,9 +382,18 @@
     },
   });
 
-  function trackMedia(element) {
-    noteMediaConnected(element);
-    if (!trackedMedia.has(element)) {
+  // Listener wiring (`pause`/`ended`/`emptied`) is separate from active
+  // tracking: an element can carry intent without ever passing through
+  // `trackMedia` — already playing when the preload landed (parked
+  // was-playing by a removal), or paused only by the host sweep's
+  // document-query leg (`pauseMedia`). Every path that records intent
+  // (track, park, host pause) ensures the listeners first, so the
+  // `emptied` reset leg can actually reach `clearDeferredPlay` for a
+  // parked element: without this, a reset while detached-parked left
+  // the park in place and a reinsertion replayed the new resource.
+  function ensureMediaEventListeners(element) {
+    try {
+      if (!element || trackedMedia.has(element)) return;
       trackedMedia.add(element);
       for (const event of ['pause', 'ended', 'emptied']) {
         element.addEventListener(event, (ev) => {
@@ -401,7 +410,11 @@
           if (ev && ev.type === 'emptied') clearDeferredPlay(element);
         });
       }
-    }
+    } catch {}
+  }
+  function trackMedia(element) {
+    noteMediaConnected(element);
+    ensureMediaEventListeners(element);
     activeMedia.add(element);
     syncMedia(element);
   }
@@ -446,6 +459,9 @@
           try { everConnectedMedia.add(cur); } catch {}
           const hadIntent = playingMedia.has(cur);
           const wasPlaying = !hadIntent && isActivelyPlaying(cur);
+          // A park must be withdrawable by an `emptied` reset while
+          // detached, even if this element never passed trackMedia.
+          if (hadIntent || wasPlaying) ensureMediaEventListeners(cur);
           playingMedia.delete(cur);
           activeMedia.delete(cur);
           if (hadIntent) parkDetachedResume(cur);
@@ -582,6 +598,9 @@
           if (element.isConnected === false && everConnectedMedia.has(element)) {
             const hadIntent = playingMedia.has(element);
             const wasPlaying = !hadIntent && isActivelyPlaying(element);
+            // As in dropRemovedMediaNodes: the park must be
+            // `emptied`-withdrawable even for never-tracked elements.
+            if (hadIntent || wasPlaying) ensureMediaEventListeners(element);
             playingMedia.delete(element);
             activeMedia.delete(element);
             if (hadIntent) parkDetachedResume(element);
@@ -1174,6 +1193,10 @@
   function pauseMedia(element) {
     noteMediaConnected(element);
     if (element.paused || element.ended) return;
+    // Intent recorded here (possibly via the sweep's document query,
+    // for an element `trackMedia` never saw): its resets — `emptied`
+    // included — must be able to withdraw this intent.
+    ensureMediaEventListeners(element);
     playingMedia.add(element);
     pause.call(element);
   }

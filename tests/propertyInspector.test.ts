@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   evaluatePropertyCondition,
   hexToWeColor,
+  markdownPlainText,
   propertyBoolValue,
   resolveLocalizedText,
   weColorToHex,
@@ -282,6 +283,56 @@ describe('project.json Localization Lookup (resolveLocalizedText)', () => {
     expect(resolveLocalizedText('toString', sampleProject)).toBe('toString');
     expect(resolveLocalizedText('hasOwnProperty', sampleProject)).toBe('hasOwnProperty');
     expect(resolveLocalizedText('__proto__', sampleProject)).toBe('__proto__');
+  });
+});
+
+describe('markdown plain-text + oversized-label bounds (round-23 #97)', () => {
+  const sampleProject: ProjectJsonSchema = {
+    title: 'Neon Rain', type: 'scene', file: 'scene.json',
+    general: { localization: { 'en-us': {} } },
+  };
+
+  it('oversized "<" flood: resolveLocalizedText completes <1s; no ">" means no tag exists, so the literal returns whole', () => {
+    // The naive /<[^>]+>/g rescans the suffix at every '<' (~4s+
+    // measured at 100k). The bounded single-pass strip returns the
+    // tagless flood literally and fast.
+    const raw = '<'.repeat(100000);
+    const t0 = performance.now();
+    const out = resolveLocalizedText(raw, sampleProject);
+    expect(performance.now() - t0).toBeLessThan(1000);
+    expect(out).toBe(raw);
+    // Normal tag stripping still works after the flood leg.
+    expect(resolveLocalizedText('<b>Rain</b>', sampleProject)).toBe('Rain');
+  });
+
+  it('oversized "[" flood: markdownPlainText completes <1s; unmatched brackets stay literal', () => {
+    // Rescanning to end-of-text per '[' is quadratic (measured ~10s
+    // at 100k). The linear scan ends the link search at the first
+    // unmatched '[' and emits the rest literally.
+    const raw = '['.repeat(100000);
+    const t0 = performance.now();
+    const out = markdownPlainText(raw);
+    expect(performance.now() - t0).toBeLessThan(1000);
+    expect(out).toBe(raw);
+  });
+
+  it('escaped single star inside emphasis: *em \\* literal* → "em * literal" (unit)', () => {
+    expect(markdownPlainText('*em \\* literal*')).toBe('em * literal');
+    expect(markdownPlainText('\\*not emphasis\\*')).toBe('*not emphasis*');
+  });
+
+  it('plain-text literal */~ are PRESERVED (only paired emphasis markers strip)', () => {
+    // DESIRED (views production fix): markdownPlainText currently
+    // deletes EVERY */~ run, mangling plain labels ('2*3'→'23',
+    // 'a * b'→'a b', '~5'→'5') that reach aria-labels/combo options.
+    // Unpaired markers are literal text; paired emphasis still strips.
+    expect(markdownPlainText('2*3')).toBe('2*3');
+    expect(markdownPlainText('a * b')).toBe('a * b');
+    expect(markdownPlainText('~5')).toBe('~5');
+    expect(markdownPlainText('*em*')).toBe('em');
+    expect(markdownPlainText('**bold**')).toBe('bold');
+    expect(markdownPlainText('~~gone~~')).toBe('gone');
+    expect(markdownPlainText('a *b* c')).toBe('a b c');
   });
 });
 

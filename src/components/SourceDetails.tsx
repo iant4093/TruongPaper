@@ -579,6 +579,25 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     // THIS (what would actually be discarded), not against the playlist the
     // user switched TO.
     const deletingSnapshot = playlist;
+    // Selection at delete start + close decision captured by identity:
+    // the delete scrub clears selectedPlaylistId and UNMOUNTS this panel
+    // (mountedRef goes false) before the success path below — gating
+    // onClose on mountedRef skipped it and left App's detailsOpen latch
+    // set. The parent owns the latch, so close is decided from the
+    // captured identity against the LIVE selection regardless of mount:
+    // still showing the deleted playlist, or selection cleared by our
+    // own scrub with no different selection in its place.
+    const selectionAtStart = (() => {
+      const s = useAppStore.getState();
+      return { playlistId: s.selectedPlaylistId, wallpaperId: s.selectedWallpaperId, photo: s.selectedPhotoSource };
+    })();
+    const shouldCloseAfterDelete = (): boolean => {
+      const now = useAppStore.getState();
+      if (now.selectedPlaylistId === deletingFor) return true;
+      return !now.selectedPlaylistId
+        && now.selectedWallpaperId === selectionAtStart.wallpaperId
+        && now.selectedPhotoSource === selectionAtStart.photo;
+    };
     let deletedOk = false;
     deletingRef.current = true;
     setDeleting(true);
@@ -604,7 +623,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
       // selection mid-delete must not close the drawer on the new playlist.
       // The mounted check matters when the switch unmounted this panel
       // (playlistRef is then frozen at the deleted id and would pass alone).
-      if (mountedRef.current && playlistRef.current.playlistId === deletingFor) onClose();
+      if (shouldCloseAfterDelete()) onClose();
       toast.info(`Deleted “${playlist.name}”`, undoDelete);
     } catch (err) {
       // Post-row backend failure ("Playlist deleted, but …" — the row is
@@ -616,7 +635,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
       if (message.startsWith('Playlist deleted, but') && rowGone) {
         deletedOk = true;
         onPlaylistDeleted?.(playlist.playlistId);
-        if (mountedRef.current && playlistRef.current.playlistId === deletingFor) onClose();
+        if (shouldCloseAfterDelete()) onClose();
         toast.info(message, undoDelete);
       } else {
         toast.error(err, 'Could not delete');

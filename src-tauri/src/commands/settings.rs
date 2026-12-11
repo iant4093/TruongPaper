@@ -63,14 +63,27 @@ pub async fn settings_update(
             before.next_hotkey != after.next_hotkey || before.pause_hotkey != after.pause_hotkey;
         // Registered first: a shortcut that is invalid or taken rejects the whole update.
         // Same-value saves still route through apply_hotkeys when orphaned shortcuts are
-        // pending, so their retry (apply_hotkeys' first step) isn't skipped indefinitely.
+        // pending, so their retry (apply_hotkeys' first step) isn't skipped indefinitely —
+        // and likewise when a shortcut failed to register at startup (tracked in lib.rs):
+        // a stored shortcut that is silently dead must surface on re-save and retry, not
+        // stay configured-but-dead because nothing compared changed.
         // During the updater install window registration is skipped entirely: the
         // shutdown unregistered every shortcut on purpose, and re-arming them here would
         // let a stray press respawn a host the installer is tearing down.
-        if (hotkeys_changed || crate::controls::has_orphaned_hotkeys())
+        if (hotkeys_changed
+            || crate::controls::has_orphaned_hotkeys()
+            || crate::has_startup_hotkey_failures())
             && !crate::commands::updater::updater_shutdown_requested()
         {
-            crate::controls::apply_hotkeys(&app, &after.next_hotkey, &after.pause_hotkey)?;
+            if let Err(err) =
+                crate::controls::apply_hotkeys(&app, &after.next_hotkey, &after.pause_hotkey)
+            {
+                // Keep (or seed) the failure record so the next same-value
+                // save retries again instead of skipping registration.
+                crate::record_startup_hotkey_failure(&after.next_hotkey);
+                crate::record_startup_hotkey_failure(&after.pause_hotkey);
+                return Err(err);
+            }
             // Double-check (settings-side; the atomic recheck belongs inside
             // `apply_hotkeys`' own APPLYING lock in `controls.rs`): the flag check
             // above and the registration are not atomic against the updater
@@ -79,6 +92,12 @@ pub async fn settings_update(
             // respawn a host the installer is tearing down.
             if crate::commands::updater::updater_shutdown_requested() {
                 let _ = crate::controls::apply_hotkeys(&app, "", "");
+                crate::record_startup_hotkey_failure(&after.next_hotkey);
+                crate::record_startup_hotkey_failure(&after.pause_hotkey);
+            } else {
+                // Both configured shortcuts are registered now: any startup
+                // failure record (for these or superseded values) is stale.
+                crate::clear_startup_hotkey_failures();
             }
         }
         // Rollback failures are reported, not just logged: the returned error must say when

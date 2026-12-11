@@ -2485,16 +2485,16 @@ where
 }
 
 /// The spawn argument list with a unique Steam LogonID guaranteed:
-/// when the caller did not set `-loginid` (in either `-loginid <n>` or
-/// `-loginid=<n>` form), a fresh [`crate::commands::generate_login_id`]
-/// pair is appended, so concurrent runs never share DepotDownloader's
-/// default LogonID and kick each other off Steam. A caller-set login id
-/// is passed through untouched.
+/// when the caller did not set `-loginid`, a fresh
+/// [`crate::commands::generate_login_id`] pair is appended, so concurrent
+/// runs never share DepotDownloader's default LogonID and kick each other
+/// off Steam. A caller-set login id is passed through untouched. Only the
+/// exact `-loginid` token counts as caller-set: DepotDownloader 3.4.0
+/// matches that exact token, so a `-loginid=<n>` form is ignored by the
+/// binary (it would fall back to the shared default) and must NOT
+/// suppress the fresh pair.
 fn args_with_unique_login_id(args: &[String]) -> Vec<String> {
-    if args
-        .iter()
-        .any(|a| a == "-loginid" || a.starts_with("-loginid="))
-    {
+    if args.iter().any(|a| a == "-loginid") {
         return args.to_vec();
     }
     let mut out = args.to_vec();
@@ -2884,8 +2884,16 @@ mod tests {
             "12345".to_string(),
         ];
         assert_eq!(args_with_unique_login_id(&caller), caller);
+        // DD 3.4.0 matches only the exact `-loginid` token and ignores the
+        // `-loginid=<n>` form, so that form does NOT count as caller-set:
+        // a fresh pair is appended after it.
         let caller_eq = vec!["-loginid=678".to_string()];
-        assert_eq!(args_with_unique_login_id(&caller_eq), caller_eq);
+        let appended = args_with_unique_login_id(&caller_eq);
+        assert_eq!(appended[0], "-loginid=678");
+        assert_eq!(appended[1], "-loginid");
+        let id: u32 = appended[2].parse().unwrap();
+        assert_ne!(id, 0);
+        assert_ne!(id, 678);
     }
 
     #[test]

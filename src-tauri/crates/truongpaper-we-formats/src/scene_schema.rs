@@ -446,8 +446,11 @@ pub fn resolve_bound_value<T: Clone + DeserializeOwned + Serialize>(
     };
     // Explicit null user value = no value (binding default wins). Filtering here also
     // covers `T = serde_json::Value`, where converting null would otherwise succeed
-    // and replace the default with `Value::Null`.
-    let Some(actual) = user_prop_value(user_props, key).filter(|v| !v.is_null()) else {
+    // and replace the default with `Value::Null`. Array/object values are
+    // likewise "value-less" for every T (the `usable_bound_value` rule the
+    // bool/json resolvers already apply): for `T = Value` they would
+    // otherwise convert successfully and replace the default wholesale.
+    let Some(actual) = user_prop_value(user_props, key).filter(|v| usable_bound_value(v)) else {
         return value.clone();
     };
     // Convert, then guard the RESULT: the overflow check is scoped to numeric
@@ -1151,7 +1154,16 @@ where
     Ok(match v {
         serde_json::Value::Object(obj) => obj
             .into_iter()
-            .filter_map(|(k, val)| tolerant_int_value::<i32>(&val).map(|n| (k, n)))
+            .filter_map(|(k, val)| {
+                // Booleans map 0/1 (mirroring the renderer's combo parser):
+                // dropping them lost the combo entirely and let the
+                // material's own combos win the merge.
+                let n = match &val {
+                    serde_json::Value::Bool(b) => Some(i32::from(*b)),
+                    _ => tolerant_int_value::<i32>(&val),
+                };
+                n.map(|n| (k, n))
+            })
             .collect(),
         _ => HashMap::new(),
     })
@@ -2018,6 +2030,42 @@ mod tests {
         let scripted: UserBoundValue<String> =
             serde_json::from_value(json!({ "script": "x", "value": "960 540 0" })).unwrap();
         assert_eq!(resolve_bound_value(&scripted, &props), "960 540 0");
+
+        // T = Value: array/object user values are value-less (the
+        // usable rule the bool/json resolvers apply) and must fall back
+        // to the binding default instead of replacing it wholesale;
+        // scalar user values still win.
+        let raw: UserBoundValue<serde_json::Value> =
+            serde_json::from_value(json!({ "user": "bad", "value": "default" })).unwrap();
+        assert_eq!(
+            resolve_bound_value(&raw, &props),
+            serde_json::Value::String("default".to_string())
+        );
+        let scalar_props = parse_user_properties(r#"{ "bad": 7 }"#).unwrap();
+        assert_eq!(
+            resolve_bound_value(&raw, &scalar_props),
+            serde_json::Value::Number(7.into())
+        );
+    }
+
+    #[test]
+    fn combos_accept_bool_values_as_zero_one() {
+        // Bool combo values map 0/1 (renderer parity) instead of
+        // dropping the combo entry entirely.
+        #[derive(serde::Deserialize)]
+        struct ComboHolder {
+            #[serde(default, deserialize_with = "combos_map")]
+            combos: std::collections::HashMap<String, i32>,
+        }
+        let holder: ComboHolder = serde_json::from_value(json!({
+            "combos": { "on": true, "off": false, "num": 2, "str": "3", "bad": [] }
+        }))
+        .unwrap();
+        assert_eq!(holder.combos.get("on"), Some(&1));
+        assert_eq!(holder.combos.get("off"), Some(&0));
+        assert_eq!(holder.combos.get("num"), Some(&2));
+        assert_eq!(holder.combos.get("str"), Some(&3));
+        assert!(!holder.combos.contains_key("bad"));
     }
 
     #[test]

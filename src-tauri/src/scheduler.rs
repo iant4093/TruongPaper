@@ -305,6 +305,15 @@ pub struct RotationScheduler {
     /// and in the DB) when the rotation that advanced it exhausts its retries, so the persisted
     /// position never permanently desyncs from the displayed item.
     position_prev: HashMap<String, (String, usize)>,
+    /// Detached (still-running) plans per monitor, keyed by plan `seq`:
+    /// recorded by `note_outcome` when a plan outlives `PLAN_TIMEOUT`, cleared
+    /// when its real outcome arrives. While an entry stands, the [`plan`]
+    /// position loop must not overwrite `position_prev` (see there): the
+    /// in-flight advance's intermediate index was never shown, so basing a
+    /// newer advance's rollback on it would restore an unshown item on
+    /// retry exhaustion while the persisted position desyncs from the
+    /// display.
+    detached_in_flight: HashMap<String, u64>,
     /// Earliest instant at which [`Self::plan`] could have work again (`None` = nothing timed).
     next_wake: Option<Instant>,
     /// Workshop ids that can actually be shown right now (installed, readable, OS-supported,
@@ -345,6 +354,7 @@ impl RotationScheduler {
             revision_deferred_positions: std::collections::BTreeSet::new(),
             deferred_origin_positions: std::collections::BTreeSet::new(),
             position_prev: HashMap::new(),
+            detached_in_flight: HashMap::new(),
             next_wake: None,
             playable_workshop_ids: None,
             retries: Vec::new(),
@@ -1539,10 +1549,19 @@ impl RotationScheduler {
                         // A forced press that cleared a pending retry this tick must
                         // not re-base rollback on the failed advance's unshown index:
                         // keep the originally-displayed `position_prev` (if any).
+                        // The same holds while a previous advance is still running
+                        // detached (`detached_in_flight`): `prev` here is the
+                        // persisted position the in-flight advance moved to, which
+                        // has not been shown yet — overwriting the rollback base
+                        // with it would restore that unshown intermediate on this
+                        // advance's retry exhaustion (the in-flight plan's own
+                        // late outcome is stale by then and dropped), desyncing
+                        // the persisted position from the displayed item.
                         if prev.0 == current.0
                             && advanced
                             && prev_displayable
                             && !forced_suppress_position_prev.contains(&m.monitor_id)
+                            && !self.detached_in_flight.contains_key(&m.monitor_id)
                         {
                             self.position_prev.insert(m.monitor_id.clone(), prev);
                         }
@@ -1983,92 +2002,114 @@ pub(crate) fn live_reset_snapshot(
     monitor_id: &str,
     current_source: &WallpaperSource,
 ) -> LiveResetSnapshot {
-    // The routed group first, under host locks alone (never nested inside
-    // the scheduler statics below): this monitor plus every candidate —
-    // host entries and queued-note ids — routed to the same entry.
-    let routed = routed_entry_for_group(host, monitor_id);
-    let mut routed_group: Vec<String> = vec![monitor_id.to_string(), routed.clone()];
-    let mut group_candidates: Vec<String> = host
-        .monitors_snapshot()
-        .into_iter()
-        .map(|(id, _)| id)
-        .collect();
-    for id in MANUAL_NOTES
-        .lock()
-        .iter()
-        .filter_map(|note| note.monitor_id.clone())
-    {
-        if !group_candidates.contains(&id) {
-            group_candidates.push(id);
+    // The routed group must be computed from the *final* simultaneous
+    // hold's queued + drained note ids: computing it from an earlier
+    // candidate read missed a pruned sibling whose note arrived and
+    // drained between that read and the final hold (the drained-revert
+    // decision keys on the final sets, but the group did not, so
+    // `manual_revert_index` came back `None` and `controls` simulated an
+    // unshown index). Host locks are never nested inside the scheduler
+    // statics, so the group is computed between holds and the hold is
+    // re-taken: the decision below only runs when the re-read queued +
+    // drained ids are exactly the ones the group was computed from. A
+    // note arriving/draining between the reads changes the id set and
+    // the loop recomputes the group from the new final read.
+    let mut routed_group: Vec<String> = Vec::new();
+    let mut grouped_ids: Option<Vec<String>> = None;
+    loop {
+        let live = LIVE_SCHEDULES.lock();
+        let entryless = LIVE_PENDING_PLAYLIST_RESTARTS.lock();
+        let queued = MANUAL_NOTES.lock();
+        let position_prev = LIVE_POSITION_PREV.lock();
+        let drained_notes = LIVE_DRAINED_MANUAL_NOTES.lock();
+        let live_state = live.get(monitor_id).map(|mirror| LiveScheduleState {
+            playlist_index: mirror.playlist_index,
+            source_changed: mirror.source != *current_source,
+            restart_playlist_pending: mirror.restart_playlist_pending,
+            restore_pending: mirror.restore_pending,
+        });
+        let entryless_playlist_restart_pending = entryless.contains(monitor_id);
+        let queued_playlist_restart_pending = queued
+            .iter()
+            .any(|note| note.restart_playlist && note.monitor_id.as_deref() == Some(monitor_id));
+        // Final-read note ids (queued + drained-this-tick), sorted for a
+        // stable comparison against the ids the group was computed from.
+        let mut ids: Vec<String> = queued
+            .iter()
+            .filter_map(|note| note.monitor_id.clone())
+            .collect();
+        for (id, _) in drained_notes.iter() {
+            if !ids.contains(id) {
+                ids.push(id.clone());
+            }
         }
-    }
-    // Drained-this-tick ids too: a note drained earlier in this tick is
-    // already out of `MANUAL_NOTES`, so a pruned/absent sibling named only
-    // by its drained note was missing from the routed group and the
-    // drained-revert check below (which does key on the drained set)
-    // missed it in the drain -> plan-end window. Scoped lock here, under
-    // host locks alone like the queued-note read above; the statics hold
-    // below re-reads the set itself for the revert decision.
-    for (id, _) in LIVE_DRAINED_MANUAL_NOTES.lock().iter() {
-        if !group_candidates.contains(id) {
-            group_candidates.push(id.clone());
+        ids.sort();
+        ids.dedup();
+        if grouped_ids.as_deref() == Some(ids.as_slice()) {
+            let revert_note_queued = queued.iter().any(|note| match &note.monitor_id {
+                // Own non-restart note: reverts (an own restart note resets to the
+                // first item instead, handled by the caller via the restart flags).
+                Some(id) if id == monitor_id => !note.restart_playlist,
+                // Routed sibling note: reverts this monitor too (its restart
+                // applies only to the noted monitor).
+                Some(id) => routed_group.iter().any(|member| member == id),
+                // Global notes match Photo API monitors only in `plan`.
+                None => false,
+            }) || drained_notes.iter().any(|(id, restart)| {
+                // A note drained earlier this tick (already out of `MANUAL_NOTES`)
+                // counts exactly like its queued form above until the plan-end
+                // mirror clears the drained window.
+                if id == monitor_id {
+                    !restart
+                } else {
+                    routed_group.iter().any(|member| member == id)
+                }
+            });
+            let manual_revert_index = revert_note_queued.then(|| {
+                position_prev.get(monitor_id).and_then(
+                    |(playlist_id, index)| match current_source {
+                        WallpaperSource::Playlist {
+                            playlist_id: current,
+                        } if current == playlist_id => Some(*index),
+                        _ => None,
+                    },
+                )
+            });
+            let manual_revert_index = manual_revert_index.flatten();
+            return LiveResetSnapshot {
+                live: live_state,
+                entryless_playlist_restart_pending,
+                queued_playlist_restart_pending,
+                manual_revert_index,
+            };
         }
-    }
-    for id in group_candidates {
-        if routed_entry_for_group(host, &id) == routed && !routed_group.contains(&id) {
-            routed_group.push(id);
+        // Drop every scheduler static before the host reads below (host
+        // locks are never taken nested inside them), then compute the
+        // group from this final read's ids plus the host entries, and
+        // loop to re-take the hold and confirm the id set is unchanged.
+        drop(drained_notes);
+        drop(position_prev);
+        drop(queued);
+        drop(entryless);
+        drop(live);
+        let routed = routed_entry_for_group(host, monitor_id);
+        routed_group = vec![monitor_id.to_string(), routed.clone()];
+        let mut group_candidates: Vec<String> = host
+            .monitors_snapshot()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        for id in &ids {
+            if !group_candidates.contains(id) {
+                group_candidates.push(id.clone());
+            }
         }
-    }
-    let live = LIVE_SCHEDULES.lock();
-    let entryless = LIVE_PENDING_PLAYLIST_RESTARTS.lock();
-    let queued = MANUAL_NOTES.lock();
-    let position_prev = LIVE_POSITION_PREV.lock();
-    let drained_notes = LIVE_DRAINED_MANUAL_NOTES.lock();
-    let live_state = live.get(monitor_id).map(|mirror| LiveScheduleState {
-        playlist_index: mirror.playlist_index,
-        source_changed: mirror.source != *current_source,
-        restart_playlist_pending: mirror.restart_playlist_pending,
-        restore_pending: mirror.restore_pending,
-    });
-    let entryless_playlist_restart_pending = entryless.contains(monitor_id);
-    let queued_playlist_restart_pending = queued
-        .iter()
-        .any(|note| note.restart_playlist && note.monitor_id.as_deref() == Some(monitor_id));
-    let revert_note_queued = queued.iter().any(|note| match &note.monitor_id {
-        // Own non-restart note: reverts (an own restart note resets to the
-        // first item instead, handled by the caller via the restart flags).
-        Some(id) if id == monitor_id => !note.restart_playlist,
-        // Routed sibling note: reverts this monitor too (its restart
-        // applies only to the noted monitor).
-        Some(id) => routed_group.iter().any(|member| member == id),
-        // Global notes match Photo API monitors only in `plan`.
-        None => false,
-    }) || drained_notes.iter().any(|(id, restart)| {
-        // A note drained earlier this tick (already out of `MANUAL_NOTES`)
-        // counts exactly like its queued form above until the plan-end
-        // mirror clears the drained window.
-        if id == monitor_id {
-            !restart
-        } else {
-            routed_group.iter().any(|member| member == id)
+        for id in group_candidates {
+            if routed_entry_for_group(host, &id) == routed && !routed_group.contains(&id) {
+                routed_group.push(id);
+            }
         }
-    });
-    let manual_revert_index = revert_note_queued.then(|| {
-        position_prev
-            .get(monitor_id)
-            .and_then(|(playlist_id, index)| match current_source {
-                WallpaperSource::Playlist {
-                    playlist_id: current,
-                } if current == playlist_id => Some(*index),
-                _ => None,
-            })
-    });
-    let manual_revert_index = manual_revert_index.flatten();
-    LiveResetSnapshot {
-        live: live_state,
-        entryless_playlist_restart_pending,
-        queued_playlist_restart_pending,
-        manual_revert_index,
+        grouped_ids = Some(ids);
     }
 }
 
@@ -3223,7 +3264,23 @@ fn note_outcome(
     manual_current: bool,
 ) {
     if outcome.still_running {
+        // Record the in-flight detached plan (maximal `seq` wins): while it
+        // stands, `plan` must not overwrite `position_prev` with this
+        // advance's not-yet-shown intermediate index (see the position loop
+        // in `plan`). Cleared below when the real outcome for this `seq`
+        // arrives; a stale outcome for an older `seq` must not clear a
+        // newer in-flight plan.
+        let tracked = scheduler
+            .detached_in_flight
+            .entry(plan.monitor_id.clone())
+            .or_insert(plan.seq);
+        if plan.seq > *tracked {
+            *tracked = plan.seq;
+        }
         return;
+    }
+    if scheduler.detached_in_flight.get(&plan.monitor_id) == Some(&plan.seq) {
+        scheduler.detached_in_flight.remove(&plan.monitor_id);
     }
     if outcome.revision_dropped && manual_current {
         // The playlist was edited after this plan's snapshot, so the plan
@@ -3448,11 +3505,17 @@ async fn execute(
                 }
                 // Suspended/renderable recheck under the apply lock, like
                 // `execute_plan`: a sleep/lock (or pause) landing while
-                // this draw waited must not rotate a hidden monitor.
+                // this draw waited must not rotate a hidden monitor. A
+                // forced user "next" (`Manual`) is exempt for the same
+                // reason as in `execute_plan`: `plan` emitted it while
+                // paused on purpose and dropping it here would lose a
+                // press `controls` already accepted.
                 let not_renderable = app2
                     .try_state::<AppState>()
                     .is_some_and(|s| !s.host.monitor_should_render(&monitor_id));
-                if crate::power::rendering_suspended() || not_renderable {
+                if !plan_runs_despite_suspended(&draw_plan)
+                    && (crate::power::rendering_suspended() || not_renderable)
+                {
                     tracing::debug!(
                         "rotation scheduler: {} became suspended or unrenderable; cloned draw skipped for this monitor",
                         draw_plan.monitor_id
@@ -3645,7 +3708,7 @@ async fn run_plan_with_timeout(
     // otherwise the watcher would later queue the deferred cloned outcome as
     // a detached *success* without any draw ever happening (the rotation is
     // silently lost while `position_prev`/timers record it shown). The
-    // detached watcher's own outcome is then suppressed below (still-running):
+    // detached watcher's own outcome is then not queued at all (below):
     // the cloned-draw phase's outcome is the single authoritative recording.
     let cloned_photo = clone_photos
         && plan.action == RotationAction::NextPhoto
@@ -3678,16 +3741,17 @@ async fn run_plan_with_timeout(
                         PLAN_FAILED
                     }
                 };
-                let outcome = if cloned_photo {
-                    PlanOutcome {
-                        cloned_draw: false,
-                        still_running: true,
-                        ..PlanOutcome::default()
-                    }
-                } else {
-                    outcome
-                };
-                queue_detached_outcome(watcher_plan, outcome);
+                // A cloned-photo plan's detached outcome is not queued at
+                // all: `execute`'s cloned-draw phase records the single
+                // authoritative outcome for it (entered via the
+                // `cloned_draw` still-running outcome above). Queueing the
+                // suppressed still-running outcome used to be a no-op in
+                // `note_outcome`, but it would now re-arm the detached
+                // in-flight tracking the draw phase's real outcome already
+                // cleared.
+                if !cloned_photo {
+                    queue_detached_outcome(watcher_plan, outcome);
+                }
             });
             if cloned_photo {
                 PlanOutcome {
@@ -3742,6 +3806,19 @@ async fn wait_bounded<T>(
             Bounded::StillRunning
         }
     }
+}
+
+/// Whether `plan` executes despite the monitor having become
+/// suspended/unrenderable since emission: forced user "next" presses
+/// (`RotationTrigger::Manual`, including their retries) and launch /
+/// reconnect restores (a `Restore` action, or a resumed launch plan).
+/// Their pending flags were cleared at plan time, so the
+/// execute-time/suspended rechecks must not drop them (see
+/// `execute_plan`). Normal timer/wake advances return `false` and defer.
+fn plan_runs_despite_suspended(plan: &PlannedRotation) -> bool {
+    plan.trigger == RotationTrigger::Manual
+        || plan.action == RotationAction::Restore
+        || (plan.trigger == RotationTrigger::AppLaunch && plan.resumed)
 }
 
 /// Runs one rotation; the caller holds the monitor's apply lock.
@@ -3813,7 +3890,20 @@ async fn execute_plan(app: &AppHandle, p: PlannedRotation, clone_photos: bool) -
     // execute against a hidden/paused monitor. Dropped as superseded
     // (advance discarded, replanned from the displayed base on resume),
     // never confirmed or retried as a failure.
-    if crate::power::rendering_suspended() || !state.host.monitor_should_render(id) {
+    //
+    // Restore and forced-Next plans are exempt: `plan` emits them while
+    // paused/suspended on purpose (a paused-at-launch restore, a "next"
+    // press accepted by `controls`), and their pending flags were already
+    // cleared at plan time (`restore_pending`/`wake_pending`), so dropping
+    // them here would lose them for good — a paused-at-launch monitor
+    // would never install on unpause (blank until the next due rotation,
+    // forever at interval 0), and a forced Next pressed while paused
+    // would vanish after `controls` accepted it. They are user/launcher
+    // intent, so they execute despite the suspension; only normal timer /
+    // wake rotations defer.
+    if !plan_runs_despite_suspended(&p)
+        && (crate::power::rendering_suspended() || !state.host.monitor_should_render(id))
+    {
         tracing::debug!(
             "rotation scheduler: {id} became suspended or unrenderable since this rotation was planned; rotation dropped"
         );
@@ -4871,6 +4961,68 @@ mod tests {
         );
         assert_eq!(s.retries.len(), 1);
         assert!(s.failures.contains_key("m"));
+    }
+
+    #[test]
+    fn a_detached_in_flight_advance_does_not_overwrite_position_prev() {
+        let _guard = MANUAL_NOTES_TEST_LOCK.lock();
+        let t0 = Instant::now();
+        let p = playlist(PlaylistMode::Mixed, vec![ws("a"), ws("b"), ws("c")]);
+        let ticks = [playlist_tick("A", &p)];
+        let mut s = RotationScheduler::new(0);
+        s.restore_positions(HashMap::from([("A".to_string(), ("p1".to_string(), 0))]));
+        let launch = s.plan(t0, &ticks, 0, false);
+        assert_eq!(s.position_prev.get("A"), Some(&("p1".into(), 0)));
+        // The launch advance outlives the timeout and keeps running detached.
+        note_outcome(&mut s, launch[0].clone(), PLAN_STILL_RUNNING, t0, true);
+        assert!(s.detached_in_flight.contains_key("A"));
+        // The next timer advance is emitted while the first is in flight: its
+        // rollback base must stay the originally displayed item (index 0),
+        // not the in-flight advance's unshown intermediate (index 1).
+        let second = s.plan(secs(t0, 60), &ticks, 0, false);
+        assert_eq!(second.len(), 1);
+        assert_eq!(
+            s.position_prev.get("A"),
+            Some(&("p1".into(), 0)),
+            "unshown detached intermediate must not become the rollback base"
+        );
+        // The detached outcome arriving clears the in-flight tracking (its
+        // stale failure is dropped by generation as before).
+        note_outcome(&mut s, launch[0].clone(), PLAN_FAILED, secs(t0, 60), true);
+        assert!(!s.detached_in_flight.contains_key("A"));
+        assert_eq!(s.position_prev.get("A"), Some(&("p1".into(), 0)));
+    }
+
+    #[test]
+    fn restore_and_forced_next_plans_run_despite_suspension() {
+        let _guard = MANUAL_NOTES_TEST_LOCK.lock();
+        let t0 = Instant::now();
+        // A paused-at-launch restore: emitted while suspended, its pending
+        // flags already cleared at plan time.
+        let mut s = RotationScheduler::new(0);
+        let paused = MonitorTick {
+            renderable: false,
+            ..photo_tick("m", 0)
+        };
+        let launch = s.plan(t0, &[paused], 0, false);
+        assert_eq!(launch.len(), 1);
+        assert!(plan_runs_despite_suspended(&launch[0]));
+        // A forced user "next" while paused is likewise exempt.
+        let mut s = RotationScheduler::new(0);
+        let monitors = [photo_tick("m", 0)];
+        s.plan(t0, &monitors, 0, false);
+        s.note_force_next("m");
+        let forced = s.plan(secs(t0, 1), &monitors, 0, false);
+        assert_eq!(forced.len(), 1);
+        assert_eq!(forced[0].trigger, RotationTrigger::Manual);
+        assert!(plan_runs_despite_suspended(&forced[0]));
+        // A normal timer advance is not exempt: it defers while suspended.
+        let mut s = RotationScheduler::new(0);
+        let monitors = [photo_tick("m", 60)];
+        s.plan(t0, &monitors, 0, false);
+        let timer = s.plan(secs(t0, 60), &monitors, 0, false);
+        assert_eq!(timer.len(), 1);
+        assert!(!plan_runs_despite_suspended(&timer[0]));
     }
 
     #[test]

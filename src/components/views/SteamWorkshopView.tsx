@@ -152,6 +152,13 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
       downloadHadFocusRef.current = insideCard(event.target);
       const card = event.target instanceof Element ? event.target.closest?.('.download-card') : null;
       focusedDownloadIdRef.current = card instanceof Element ? card.getAttribute('data-workshop-id') : null;
+      // Focus RETURNING to a card clears that card's stale away record
+      // from a prior flight — without it, a later natural settle reads
+      // the retained away flag and strands focus on <body>.
+      if (focusedDownloadIdRef.current) {
+        downloadAwayByIdRef.current.delete(focusedDownloadIdRef.current);
+        downloadCardElRef.current.set(focusedDownloadIdRef.current, card);
+      }
     };
     const onScrollKey = (event: Event) => {
       const key = (event as KeyboardEvent).key;
@@ -214,6 +221,22 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
       if (downloadsById[id]?.state !== 'downloading') clearDownloadCancelling(id);
     }
   }, [downloadsById]);
+  // A download card unmounting (dismissed, completed and pruned, or
+  // removed) clears the focused-id record FOR THAT CARD: a stale id would
+  // block a different card's settle recovery below. Runs before the
+  // settle effect (declaration order) so the same commit's recovery
+  // validates against the post-unmount records.
+  const prevDownloadIdsRef = useRef<ReadonlySet<string>>(new Set());
+  useEffect(() => {
+    const ids = new Set(Object.keys(downloadsById));
+    for (const id of prevDownloadIdsRef.current) {
+      if (!ids.has(id)) {
+        if (focusedDownloadIdRef.current === id) focusedDownloadIdRef.current = null;
+        downloadCardElRef.current.delete(id);
+      }
+    }
+    prevDownloadIdsRef.current = ids;
+  }, [downloadsById]);
   // A download state flip swaps Cancel for Retry/Dismiss (or removes the card):
   // recover focus lost to <body> the same way the Library does.
   const prevDownloadsRef = useRef<Record<string, (typeof downloadsById)[string]>>({});
@@ -231,7 +254,20 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
     // (B's own settle owns that recovery).
     const eligible = settlingIds.some((id) => {
       if (downloadAwayByIdRef.current.get(id)) return false;
-      const focusedId = focusedDownloadIdRef.current;
+      let focusedId = focusedDownloadIdRef.current;
+      // Validate the focused id is still MOUNTED: a completed/gone card
+      // has no element in the document, and its stale id must not block
+      // another flight's recovery (the unmount cleanup above normally
+      // clears it, but a settle in the same commit as the unmount — or a
+      // completed entry still in the map — must not pair with it). A
+      // still-mounted OTHER card is a genuine different-flight focus and
+      // keeps blocking, via the check below.
+      if (focusedId && focusedId !== id) {
+        const escaped = focusedId.replace(/["\\]/g, '\\$&');
+        const mounted = focusedId in downloadsById
+          && !!document.querySelector(`.download-card[data-workshop-id="${escaped}"]`);
+        if (!mounted) { focusedDownloadIdRef.current = null; focusedId = null; }
+      }
       if (focusedId && focusedId !== id) return false;
       for (const other of downloadInFlightRef.current) {
         if (!settlingIds.includes(other) && !downloadAwayByIdRef.current.get(other)) return false;
@@ -458,6 +494,27 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
     }
     wasLoadFailed.current = loadFailed;
   }, [loadFailed, active]);
+  // Block-unmount reclaim on ANY path (not only the loadFailed transition
+  // above): the Retry lives in the load-error banner (stale list) or the
+  // empty state, and either block can unmount while loadFailed stays true
+  // — items becoming non-empty swaps the empty block for the banner, the
+  // unfiltered count dropping to 0 swaps the banner for the empty state.
+  // The focused Retry unmounts with its block (focus drops to <body>);
+  // reclaim to search once, and CLEAR the stale had-focus either way so a
+  // later unrelated transition never pairs with it.
+  const prevLoadRetryBlocksRef = useRef('');
+  useEffect(() => {
+    const banner = loadFailed && workshopCount > 0;
+    const emptyBlock = items.length === 0 && (loaded || loadFailed);
+    const key = `${banner ? 1 : 0}:${emptyBlock ? 1 : 0}`;
+    const prevKey = prevLoadRetryBlocksRef.current;
+    prevLoadRetryBlocksRef.current = key;
+    if (prevKey === key || !prevKey) return;
+    const blockGone = (prevKey[0] === '1' && !banner) || (prevKey[2] === '1' && !emptyBlock);
+    if (!blockGone || !loadRetryHadFocusRef.current) return;
+    loadRetryHadFocusRef.current = false;
+    if (active && document.activeElement === document.body) searchRef.current?.focus();
+  }, [loadFailed, workshopCount, items.length, loaded, active]);
   // Refresh library is disabled while syncing, which drops its focus to
   // <body>: on settle, mirror the Retry recovery above and land on search —
   // only when the flight started from the focused button and the user did

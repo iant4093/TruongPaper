@@ -1017,7 +1017,7 @@ describe('<PropertyInspector />', () => {
     expect(screen.getByRole('button', { name: /Assign shortcut for Gate Shortcut/ })).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Choose file for Gate File' })).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Choose file for Gate Texture' })).toBeTruthy();
-    expect(screen.getByRole('button', { name: 'Choose file for Gate Directory' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Choose folder for Gate Directory' })).toBeTruthy();
   });
 
   it("Framing section: project.type 'Scene' / ' scene ' (case/trim) still count as scene; a non-scene type hides it", () => {
@@ -1101,6 +1101,71 @@ describe('<PropertyInspector />', () => {
     expect(fieldText.some((t) => t.startsWith('[[['))).toBe(true);
   });
 
+  it('markdown oversized LABELS (100k "<" and "["): render completes bounded-degraded and dependents still judge correctly', () => {
+    // Round-23 #97 render-path twin of the unit timing legs: a 100k
+    // '<' flood hits resolveLocalizedText's tag scan and a 100k '['
+    // flood hits markdownPlainText's link scan (computed for EVERY
+    // prop's plain label) — both unbounded pre-fix (seconds-to-hang).
+    // DESIRED: the inspector renders (controls present), and a
+    // dependent gated on a NORMAL sibling still shows/hides correctly.
+    const floodProject = {
+      title: 'Flood', type: 'scene', file: 'scene.json',
+      general: {
+        properties: {
+          big_lt: { type: 'bool', text: '<'.repeat(100000), order: 0, value: true },
+          big_bracket: { type: 'bool', text: '['.repeat(100000), order: 1, value: true },
+          gate: { type: 'bool', text: 'Gate', order: 2, value: true },
+          dep: { type: 'textinput', text: 'Dependent', order: 3, value: 'x', condition: 'gate.value == true' },
+        },
+      },
+    } as unknown as ProjectJsonSchema;
+    const { container } = renderInspector({ gate: true }, floodProject);
+    // Both oversized controls rendered (checkboxes present in the DOM).
+    expect(container.querySelectorAll('input[type="checkbox"]')).toHaveLength(3);
+    // Dependent of the normal gate judges correctly despite the floods.
+    expect(screen.getByRole('textbox', { name: 'Dependent' })).toBeTruthy();
+    cleanup();
+    const second = renderInspector({ gate: false }, floodProject);
+    expect(screen.queryByRole('textbox', { name: 'Dependent' })).toBeNull();
+    expect(second.container.querySelectorAll('input[type="checkbox"]')).toHaveLength(3);
+  });
+
+  it('markdown escaped single star renders inside emphasis (renderer leg): *em \\* literal* shows an em containing the literal star', () => {
+    const starProject = {
+      title: 'Star', type: 'scene', file: 'scene.json',
+      general: {
+        properties: {
+          em_prop: { type: 'bool', text: '*em \\* literal*', order: 0, value: true },
+        },
+      },
+    } as unknown as ProjectJsonSchema;
+    const { container } = renderInspector({}, starProject);
+    expect(container.querySelector('em')?.textContent).toBe('em * literal');
+  });
+
+  it('plain-text literal */~ preserved in aria/combo: label "2*3", options "~5" and "a * b" keep their markers', () => {
+    // DESIRED (views production fix): markdownPlainText must preserve
+    // UNPAIRED */~ so accessible names match the literal label. The
+    // combo's aria name is the plain label; option names are the plain
+    // option labels — both mangled pre-fix ('23', '5', 'a b').
+    const literalProject = {
+      title: 'Literal', type: 'scene', file: 'scene.json',
+      general: {
+        properties: {
+          formula: {
+            type: 'combo', text: '2*3', order: 0, value: 1,
+            options: [{ label: '~5', value: 1 }, { label: 'a * b', value: 2 }],
+          },
+        },
+      },
+    } as unknown as ProjectJsonSchema;
+    renderInspector({}, literalProject);
+    const combo = screen.getByRole('combobox', { name: '2*3' });
+    fireEvent.keyDown(combo, { key: 'ArrowDown' });
+    expect(screen.getByRole('option', { name: '~5' })).toBeTruthy();
+    expect(screen.getByRole('option', { name: 'a * b' })).toBeTruthy();
+  });
+
   it('a crafted prop own `key` field does NOT override the authoritative map key (read/write use the map key)', () => {
     // sortedProperties spreads the prop FIRST and assigns the map key
     // LAST ({...prop, key}): a project.json prop carrying its own bogus
@@ -1180,7 +1245,7 @@ describe('<PropertyInspector />', () => {
     });
     invokeMock.mockClear();
     // directory inside the install dir: directory dialog, stored relative.
-    fireEvent.click(screen.getByRole('button', { name: 'Choose file for Assets Folder' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Choose folder for Assets Folder' }));
     await vi.waitFor(() => expect(onPropertyChange).toHaveBeenCalledWith('dir', 'subfolder'));
     expect(dialogOpenMock).toHaveBeenCalledWith({ directory: true, multiple: false });
     expect(invokeMock).toHaveBeenCalledWith('monitor_update_property', {

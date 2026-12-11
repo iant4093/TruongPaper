@@ -663,6 +663,101 @@ describe('context menu', () => {
     }
   });
 
+  it('STABLE layer leg: an in-menu right-click reposition must not re-push the menu layer above a newer layer (Escape still closes the newer layer, not the menu)', async () => {
+    // The menu's escape layer is keyed on the open INSTANCE, not the
+    // menu object: an in-menu right-click replaces the menu object
+    // (reposition only). If that re-push happened, the menu would jump
+    // above a newer layer pushed meanwhile and Escape would close the
+    // menu out from under it. Pin: open menu → push newer layer →
+    // right-click inside the menu (assert the reposition landed) →
+    // Escape closes NEITHER visually (newer layer owns it; menu stays,
+    // focus un-restored) → pop newer → Escape closes + restores.
+    const opener = document.createElement('button');
+    opener.textContent = 'opener';
+    document.body.appendChild(opener);
+    opener.focus();
+    render(<ContextMenu onOpenSettings={() => {}} />);
+    try {
+      await act(async () => { fireEvent.contextMenu(opener, { clientX: 10, clientY: 10 }); });
+      const menuEl = screen.getByRole('menu');
+      expect(menuEl).toBeTruthy();
+      expect(document.activeElement).toBe(menuEl);
+      const newer = pushEscapeLayer();
+      try {
+        // Right-click INSIDE the open menu: reposition only (same
+        // instance/items), proven by the clamped style landing.
+        await act(async () => { fireEvent.contextMenu(menuEl, { clientX: 120, clientY: 80 }); });
+        expect(screen.getByRole('menu')).toBeTruthy();
+        expect(screen.getByRole('menu').style.left).toBe('120px');
+        expect(screen.getByRole('menu').style.top).toBe('80px');
+        // Escape belongs to the newer layer: the menu must NOT close
+        // and focus must NOT be restored underneath it.
+        await act(async () => { fireEvent.keyDown(screen.getByRole('menu'), { key: 'Escape' }); });
+        expect(screen.getByRole('menu'), 'newer layer owns Escape after reposition').toBeTruthy();
+        expect(document.activeElement).toBe(screen.getByRole('menu'));
+      } finally {
+        popEscapeLayer(newer);
+      }
+      await act(async () => { fireEvent.keyDown(screen.getByRole('menu'), { key: 'Escape' }); });
+      expect(screen.queryByRole('menu'), 'menu top again: Escape closes it').toBeNull();
+      expect(document.activeElement).toBe(opener);
+    } finally {
+      opener.remove();
+    }
+  });
+
+  it('GATED KEYS leg: Arrow/Home/End/Enter/Space navigation+activation stand down under a newer layer (highlight frozen, nothing runs)', async () => {
+    // The menu's React keydown handler is layer-gated for EVERY key it
+    // acts on, not just Escape/Tab (which the window-capture handler
+    // covers): under a newer layer, Arrow/Home/End must not move the
+    // highlight and Enter/Space must not run the highlighted item
+    // (closing/restoring focus underneath the newer layer). Highlight
+    // is set BEFORE the newer layer pushes so a missing gate is
+    // observable as a highlight move / an item run.
+    const onOpenSettings = vi.fn();
+    const opener = document.createElement('button');
+    opener.textContent = 'opener';
+    document.body.appendChild(opener);
+    opener.focus();
+    render(<ContextMenu onOpenSettings={onOpenSettings} />);
+    try {
+      await act(async () => { fireEvent.contextMenu(opener); });
+      const menuEl = screen.getByRole('menu');
+      const descendant = () => menuEl.getAttribute('aria-activedescendant');
+      // Set a highlight while the menu IS top (End → last enabled item).
+      await act(async () => { fireEvent.keyDown(menuEl, { key: 'End' }); });
+      const highlighted = descendant();
+      expect(highlighted).toBeTruthy();
+      const newer = pushEscapeLayer();
+      try {
+        for (const key of ['ArrowDown', 'ArrowUp', 'Home', 'End']) {
+          await act(async () => { fireEvent.keyDown(menuEl, { key }); });
+          expect(descendant(), `${key} under newer layer`).toBe(highlighted);
+          expect(screen.getByRole('menu'), `${key} under newer layer`).toBeTruthy();
+        }
+        await act(async () => { fireEvent.keyDown(menuEl, { key: 'Enter' }); });
+        expect(screen.getByRole('menu'), 'Enter under newer layer runs nothing').toBeTruthy();
+        expect(onOpenSettings).not.toHaveBeenCalled();
+        await act(async () => { fireEvent.keyDown(menuEl, { key: ' ' }); });
+        expect(screen.getByRole('menu'), 'Space under newer layer runs nothing').toBeTruthy();
+        expect(onOpenSettings).not.toHaveBeenCalled();
+        expect(descendant()).toBe(highlighted);
+        expect(document.activeElement).toBe(menuEl);
+      } finally {
+        popEscapeLayer(newer);
+      }
+      // Gate released: navigation moves again (Home → first enabled,
+      // distinguishable from the End highlight as long as ≥2 enabled).
+      await act(async () => { fireEvent.keyDown(menuEl, { key: 'Home' }); });
+      expect(descendant()).not.toBe(highlighted);
+      await act(async () => { fireEvent.keyDown(menuEl, { key: 'Escape' }); });
+      expect(screen.queryByRole('menu')).toBeNull();
+      expect(document.activeElement).toBe(opener);
+    } finally {
+      opener.remove();
+    }
+  });
+
   it('Escape at window capture beats a modal competitor and restores focus to the opener; Tab closes the same way', async () => {
     const opener = document.createElement('button');
     opener.textContent = 'opener';
@@ -759,6 +854,26 @@ describe('context menu', () => {
         window.getSelection()?.removeAllRanges();
         div.remove();
       }
+
+      // 2b) Paste: navigator.clipboard UNDEFINED → clean 'Could not
+      // paste: Clipboard is unavailable' toast (the readText typeof
+      // guard throws into the SAME catch — no synchronous escape, the
+      // value and selection intact).
+      useFeedback.setState({ toasts: [] });
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined });
+      const fieldP = document.createElement('input');
+      fieldP.value = 'hello';
+      document.body.appendChild(fieldP);
+      try {
+        fieldP.focus();
+        fieldP.setSelectionRange(1, 3);
+        await byLabel(contextMenuItems(fieldP, actions()), 'Paste').run();
+        expect(toasts()).toEqual([expect.objectContaining({ tone: 'error', message: expect.stringContaining('Could not paste') })]);
+        expect(toasts()[0].message).toContain('Clipboard is unavailable');
+        expect(fieldP.value).toBe('hello');
+        expect(fieldP.selectionStart).toBe(1);
+        expect(fieldP.selectionEnd).toBe(3);
+      } finally { fieldP.remove(); }
 
       // 3) Copy: writeText REJECTS → 'Could not copy' toast with the error.
       useFeedback.setState({ toasts: [] });
@@ -1025,6 +1140,116 @@ describe('context menu', () => {
     }
   });
 
+  it('Cut/Copy RECHECKS intent after writeText: detached/focus-moved legs never delete, yank, or toast (incl. late reject)', async () => {
+    // Twins of the Paste recheck leg above for the writeText path
+    // (runFieldCommand): execCommand reports false, so Cut/Copy fall to
+    // the gated writeText await. Detaching the field or moving focus to
+    // another real control during that await must cancel the post-await
+    // action — for Cut that means NO insertText('') deletion of whatever
+    // the selection holds now and no focus-yank back; a late writeText
+    // rejection must not toast over the replacement surface either.
+    const byLabel = (items: ReturnType<typeof contextMenuItems>, label: string) => items.find((i) => i.label === label)!;
+    const exec = vi.fn(() => false);
+    Object.defineProperty(document, 'execCommand', { configurable: true, value: exec });
+    const restoreClipboard = () => {
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: vi.fn(async () => {}), readText: vi.fn(async () => '') } });
+    };
+    const makeField = (value = 'hello') => {
+      const field = document.createElement('input');
+      field.value = value;
+      document.body.appendChild(field);
+      field.focus();
+      field.setSelectionRange(1, 3);
+      return field;
+    };
+    try {
+      // (a) CUT detached during writeText (resolves): no deletion.
+      useFeedback.setState({ toasts: [] });
+      exec.mockClear();
+      let releaseWriteA!: () => void;
+      const gateA = new Promise<void>((resolve) => { releaseWriteA = resolve; });
+      const writeA = vi.fn(() => gateA);
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: writeA, readText: vi.fn(async () => '') } });
+      const fieldA = makeField();
+      const runA = byLabel(contextMenuItems(fieldA, actions()), 'Cut').run();
+      await vi.waitFor(() => expect(writeA).toHaveBeenCalledWith('el'));
+      fieldA.remove();
+      expect(fieldA.isConnected).toBe(false);
+      releaseWriteA();
+      await runA;
+      expect(fieldA.value).toBe('hello'); // selection NOT deleted post-await
+      expect(exec).not.toHaveBeenCalledWith('insertText', false, '');
+      expect(useFeedback.getState().toasts).toEqual([]);
+      expect(document.activeElement).not.toBe(fieldA);
+
+      // (b) CUT focus-moved during writeText: no deletion, no yank.
+      useFeedback.setState({ toasts: [] });
+      exec.mockClear();
+      let releaseWriteB!: () => void;
+      const gateB = new Promise<void>((resolve) => { releaseWriteB = resolve; });
+      const writeB = vi.fn(() => gateB);
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: writeB, readText: vi.fn(async () => '') } });
+      const fieldB = makeField();
+      const otherB = document.createElement('button');
+      otherB.textContent = 'other';
+      document.body.appendChild(otherB);
+      try {
+        const runB = byLabel(contextMenuItems(fieldB, actions()), 'Cut').run();
+        await vi.waitFor(() => expect(writeB).toHaveBeenCalledWith('el'));
+        otherB.focus();
+        expect(document.activeElement).toBe(otherB);
+        releaseWriteB();
+        await runB;
+        expect(fieldB.value).toBe('hello');
+        expect(exec).not.toHaveBeenCalledWith('insertText', false, '');
+        expect(document.activeElement).toBe(otherB); // no focus-yank back
+        expect(useFeedback.getState().toasts).toEqual([]);
+      } finally { fieldB.remove(); otherB.remove(); }
+
+      // (c) COPY writeText REJECTS late, after detach: no toast.
+      useFeedback.setState({ toasts: [] });
+      let rejectWriteC!: (err: Error) => void;
+      const gateC = new Promise<void>((_resolve, reject) => { rejectWriteC = reject; });
+      const writeC = vi.fn(() => gateC);
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: writeC, readText: vi.fn(async () => '') } });
+      const fieldC = makeField();
+      const runC = byLabel(contextMenuItems(fieldC, actions()), 'Copy').run();
+      await vi.waitFor(() => expect(writeC).toHaveBeenCalledWith('el'));
+      fieldC.remove();
+      rejectWriteC(new Error('write denied late'));
+      await runC;
+      expect(fieldC.value).toBe('hello');
+      expect(useFeedback.getState().toasts).toEqual([]);
+
+      // (d) CUT writeText REJECTS late, after focus moved: no toast, no
+      // deletion, focus stays with the other control.
+      useFeedback.setState({ toasts: [] });
+      exec.mockClear();
+      let rejectWriteD!: (err: Error) => void;
+      const gateD = new Promise<void>((_resolve, reject) => { rejectWriteD = reject; });
+      const writeD = vi.fn(() => gateD);
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: writeD, readText: vi.fn(async () => '') } });
+      const fieldD = makeField();
+      const otherD = document.createElement('button');
+      otherD.textContent = 'other';
+      document.body.appendChild(otherD);
+      try {
+        const runD = byLabel(contextMenuItems(fieldD, actions()), 'Cut').run();
+        await vi.waitFor(() => expect(writeD).toHaveBeenCalledWith('el'));
+        otherD.focus();
+        rejectWriteD(new Error('write denied late'));
+        await runD;
+        expect(fieldD.value).toBe('hello');
+        expect(useFeedback.getState().toasts).toEqual([]);
+        expect(document.activeElement).toBe(otherD);
+      } finally { fieldD.remove(); otherD.remove(); }
+    } finally {
+      delete (document as unknown as Record<string, unknown>).execCommand;
+      restoreClipboard();
+      useFeedback.setState({ toasts: [] });
+    }
+  });
+
   it('right-clicking INSIDE a FIELD-opened menu keeps Cut/Copy/Paste/Select all (in-menu guard, field twin)', async () => {
     // The plain-opener inOwnMenu leg above pins focus restore; this is
     // the field twin: the menu was built for a text field, so an in-menu
@@ -1187,6 +1412,25 @@ describe('context menu', () => {
       expect(byLabel(roItems, 'Paste').disabled).toBe(true);
       expect(byLabel(roItems, 'Copy').disabled).toBeFalsy();
       ro.remove();
+
+      // DISABLED field (round-23 #95): `readOnly` in the items builder
+      // folds in field.disabled, so Cut/Paste are disabled (and Select
+      // all, keyed directly on field.disabled); Copy is NOT disabled by
+      // the disabled flag itself — only by no-selection/password. Pin
+      // the full matrix on a disabled field WITH a selection, so
+      // !some cannot mask the disabled wiring.
+      const dis = document.createElement('input');
+      dis.disabled = true;
+      dis.value = 'hello';
+      document.body.appendChild(dis);
+      try {
+        dis.setSelectionRange(1, 3);
+        const disItems = contextMenuItems(dis, actions());
+        expect(byLabel(disItems, 'Cut').disabled, 'disabled field Cut').toBe(true);
+        expect(byLabel(disItems, 'Paste').disabled, 'disabled field Paste').toBe(true);
+        expect(byLabel(disItems, 'Select all').disabled, 'disabled field Select all').toBe(true);
+        expect(byLabel(disItems, 'Copy').disabled, 'disabled field Copy (selection present)').toBeFalsy();
+      } finally { dis.remove(); }
 
       // Ordinary field: Paste really replaces the selection; Cut/Copy run execCommand.
       const input = document.createElement('input');

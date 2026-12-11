@@ -287,16 +287,22 @@ fn file_has_nonzero_byte(path: &Path, len: u64) -> bool {
     false
 }
 
-/// Whether `sub` contains at least one regular file with real (nonzero)
-/// content anywhere beneath it (bounded walk; symlinks are not followed).
-/// Zero-filled pre-allocated placeholders do not count (see
-/// [`file_has_nonzero_byte`]).
-fn has_nonempty_regular_file(sub: &Path) -> bool {
-    // Bounded so a huge or self-referential tree cannot spin the check:
-    // past the budget, whatever was (or was not) found decides.
+/// Whether every regular file beneath `sub` is complete-looking: at
+/// least one file exists, and EVERY file found is nonzero-length with
+/// real (nonzero-sampled) content (bounded walk; symlinked dirs are not
+/// followed). A single zero-length or zero-filled pre-allocated
+/// placeholder anywhere fails the subdir: a bootstrap interrupted after
+/// landing one chunk in each subdirectory (the rest still pre-allocated
+/// zeros / not yet written) must NOT read as complete (see
+/// [`file_has_nonzero_byte`]). The expected file set is the depot
+/// manifest's, which this crate does not enumerate, so "no incomplete
+/// file present" plus the completion marker (preferred) is the
+/// strongest in-crate completeness signal available.
+fn subdir_files_complete(sub: &Path) -> bool {
     const MAX_WALK_ENTRIES: usize = 65_536;
     let mut stack = vec![sub.to_path_buf()];
     let mut entries = 0usize;
+    let mut found_file = false;
     while let Some(dir) = stack.pop() {
         let Ok(read_dir) = std::fs::read_dir(&dir) else {
             return false;
@@ -311,26 +317,31 @@ fn has_nonempty_regular_file(sub: &Path) -> bool {
             };
             if meta.is_dir() && !entry.file_type().is_ok_and(|t| t.is_symlink()) {
                 stack.push(entry.path());
-            } else if meta.is_file()
-                && meta.len() > 0
-                && file_has_nonzero_byte(&entry.path(), meta.len())
-            {
-                return true;
+            } else if meta.is_file() {
+                if meta.len() == 0 || !file_has_nonzero_byte(&entry.path(), meta.len()) {
+                    return false;
+                }
+                found_file = true;
             }
         }
     }
-    false
+    found_file
 }
 
 /// True when a previous bootstrap COMPLETED: either the completion marker
 /// written after a successful run is present, or every expected `assets/`
-/// subdirectory holds at least one regular file with real content.
-/// Directory existence alone is not enough — DepotDownloader pre-creates the
-/// filtered directories before downloading file chunks, and pre-allocates
-/// each file at full length — so an interrupted bootstrap would otherwise
-/// leave empty dirs / zero-filled files that look like a finished sentinel
-/// and the missing assets would never be retried. All-zero files are
-/// treated as the placeholders they are (see [`file_has_nonzero_byte`]).
+/// subdirectory holds files and NONE of them is zero-length or
+/// zero-filled. Directory existence alone is not enough —
+/// DepotDownloader pre-creates the filtered directories before
+/// downloading file chunks, and pre-allocates each file at full length —
+/// so an interrupted bootstrap would otherwise leave empty dirs /
+/// zero-filled files that look like a finished sentinel and the missing
+/// assets would never be retried. At-least-one-nonzero-file per subdir
+/// (the old check) also falsely completed a run interrupted after its
+/// first landed chunk in each subdir while the rest sat
+/// zero-filled/partial; requiring every present file to look complete
+/// closes that. All-zero files are treated as the placeholders they are
+/// (see [`file_has_nonzero_byte`]).
 pub fn core_assets_bootstrapped(dir: &Path) -> bool {
     if dir.join(CORE_ASSETS_COMPLETE_MARKER).is_file() {
         return true;
@@ -338,7 +349,7 @@ pub fn core_assets_bootstrapped(dir: &Path) -> bool {
     let assets = dir.join("assets");
     CORE_ASSETS_SUBDIRS
         .iter()
-        .all(|sub| has_nonempty_regular_file(&assets.join(sub)))
+        .all(|sub| subdir_files_complete(&assets.join(sub)))
 }
 
 #[cfg(test)]
@@ -491,9 +502,17 @@ mod tests {
             .unwrap();
         }
         assert!(!core_assets_bootstrapped(&dir));
-        // One file with real content in every expected subdirectory counts.
+        // One landed file per subdirectory is NOT completion while the
+        // zero-length file and the zero-filled placeholders are still
+        // present (an interrupted run looks exactly like this).
         for sub in ["shaders", "materials", "effects", "models"] {
             std::fs::write(dir.join(format!("assets/{sub}/sample.bin")), b"x").unwrap();
+        }
+        assert!(!core_assets_bootstrapped(&dir));
+        // With every present file complete-looking, completion counts.
+        std::fs::remove_file(dir.join("assets/shaders/empty.frag")).unwrap();
+        for sub in ["shaders", "materials", "effects", "models"] {
+            std::fs::remove_file(dir.join(format!("assets/{sub}/placeholder.bin"))).unwrap();
         }
         assert!(core_assets_bootstrapped(&dir));
         let _ = std::fs::remove_dir_all(&dir);

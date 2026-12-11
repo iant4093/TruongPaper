@@ -1796,7 +1796,16 @@ impl SceneRuntime {
                             continue;
                         }
                         any_owner_enabled = true;
-                        let disabled_before = self.disabled_slots.len();
+                        // Attribution is restricted to slots disabled BY this
+                        // single-layer sync call: drain any unattributed
+                        // pending disables first (from the batch sync / reads
+                        // above, or an earlier re-strike round), snapshot the
+                        // disabled set, then diff after this call's own drop.
+                        // A slot drained merely during the loop (pending from
+                        // before this sync) is never credited to this layer.
+                        self.drop_disabled_slots(DisableContext::LayerExchange);
+                        let disabled_before: HashSet<String> =
+                            self.disabled_slots.iter().cloned().collect();
                         if self
                             .engine
                             .sync_layer_states(std::slice::from_ref(state))
@@ -1809,9 +1818,10 @@ impl SceneRuntime {
                         self.drop_disabled_slots(DisableContext::LayerExchange);
                         let drained: Vec<String> = self
                             .disabled_slots
-                            .get(disabled_before..)
-                            .unwrap_or_default()
-                            .to_vec();
+                            .iter()
+                            .filter(|slot| !disabled_before.contains(*slot))
+                            .cloned()
+                            .collect();
                         if !drained.is_empty() {
                             wedger_candidates
                                 .entry(state.name.clone())

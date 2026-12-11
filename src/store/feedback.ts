@@ -205,7 +205,35 @@ const safeToastWithId = (entry: unknown): { toast: Toast; id: number } | null =>
     return { toast, id };
   } catch { return null; }
 };
-const safeToast = (entry: unknown): Toast | null => safeToastWithId(entry)?.toast ?? null;
+/** A toast entry snapshotted with its id preserved in ONE pass (mirroring
+ *  `safeConfirmSnapshot`): the id is read in its own guarded pass and kept
+ *  even when a LATER field getter throws or is malformed (`shapeValid`
+ *  false), so callers that snapshot the occupied-id set AND the kept entry
+ *  from the same object never read `id` twice. A per-read-varying `id`
+ *  getter must not pair the occupied set's first read with the kept
+ *  entry's second read (which could equal `nextId` and allocate a
+ *  colliding duplicate that `dismiss` then removes both of). */
+const safeToastSnapshot = (entry: unknown): { toast: Toast; id: number; shapeValid: boolean } | null => {
+  let candidate: Toast;
+  let id: number;
+  try {
+    if (!entry || typeof entry !== 'object') return null;
+    candidate = entry as Toast;
+    const readId = candidate.id;
+    if (typeof readId !== 'number' || !Number.isFinite(readId)) return null;
+    id = readId;
+  } catch { return null; }
+  let shapeValid = true;
+  try {
+    const message = candidate.message;
+    if (typeof message !== 'string') shapeValid = false;
+    const tone = candidate.tone;
+    if (tone !== 'info' && tone !== 'success' && tone !== 'error') shapeValid = false;
+    const undo = candidate.undo;
+    if (undo !== undefined && typeof undo !== 'function') shapeValid = false;
+  } catch { shapeValid = false; }
+  return { toast: candidate, id, shapeValid };
+};
 
 /** A confirm entry snapshotted in ONE pass: id/title/message/confirmLabel are
  *  each read exactly once here, so the returned id and `shapeValid` always
@@ -557,10 +585,16 @@ export const useFeedback = create<FeedbackState>((set, get) => {
         const existing: Toast[] = [];
         const occupiedIds = new Set<number>();
         for (const candidate of safeArraySnapshot(safeToastsOf(state))) {
-          const occupiedId = safeEntryId(candidate);
-          if (occupiedId !== null) occupiedIds.add(occupiedId);
-          const kept = safeToast(candidate);
-          if (kept) existing.push(kept);
+          // SINGLE read per entry per attempt: the occupied id and the kept
+          // entry come from ONE snapshot, so a per-read-varying `id` getter
+          // can never pair the occupied set's read with a different second
+          // read that happens to equal `nextId` (allocating a duplicate id
+          // the host then dedupes/dismisses together). Even a shape-invalid
+          // entry's preserved id stays occupied.
+          const snap = safeToastSnapshot(candidate);
+          if (!snap) continue;
+          occupiedIds.add(snap.id);
+          if (snap.shapeValid) existing.push(snap.toast);
         }
         while (occupiedIds.has(nextId)) nextId += 1;
         attemptEntryHolder.entry = { ...snapshot, tone, id: nextId++ };

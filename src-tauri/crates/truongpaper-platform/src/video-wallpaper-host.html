@@ -113,6 +113,13 @@
         if (frameRequest !== undefined) video.cancelVideoFrameCallback?.(frameRequest);
         frameRequest = undefined;
         held.hidden = true;
+        // Consuming the held frame must restore the live video:
+        // showHeldFrame hid it, and the remaining unhide paths miss a
+        // resume at readyState < HAVE_CURRENT_DATA (loadeddata does not
+        // refire merely because playback resumed; syncPlayback's unhide
+        // is readyState-gated). Without this the fg-video stayed
+        // invisible — held gone, fg still hidden — until the next toggle.
+        video.style.visibility = 'visible';
         if (mac) rememberFrame();
       }
 
@@ -125,7 +132,18 @@
           return;
         }
         if (!video.paused && video.style.visibility === 'visible') return;
-        if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) video.style.visibility = 'visible';
+        // Unhide when data is ready, or when no held frame is covering:
+        // while a held frame is shown it stays on top (z-index) until
+        // showFreshFrame consumes it, and the fg-video may stay hidden
+        // underneath meanwhile. But with no held frame up, a resume at
+        // readyState < HAVE_CURRENT_DATA has nothing covering a
+        // still-hidden fg-video and loadeddata may never refire —
+        // leaving it invisible until the next toggle. (While the opaque
+        // error box is up, keep the video hidden under it.)
+        if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA
+          || (held.hidden && errorBox.hidden)) {
+          video.style.visibility = 'visible';
+        }
         awaitingFrame = true;
         resumedAt = video.currentTime;
         frameRequest = video.requestVideoFrameCallback?.(showFreshFrame);

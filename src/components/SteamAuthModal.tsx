@@ -15,6 +15,30 @@ export const SteamAuthModal: React.FC = () => {
   const submitSteam2FaCode = useAppStore((s) => s.submitSteam2FaCode);
 
   const [tab, setTab] = useState<'qr' | 'password'>('qr');
+  // Tab switch clears the shared auth error: `steamAuthError` carries no
+  // origin, so a password failure left visible on the QR tab (or a QR
+  // failure on the password tab) misattributes the failure. Switching
+  // tabs is the user turning to a fresh method — the stale error goes.
+  const switchTab = (next: 'qr' | 'password') => {
+    setTab(next);
+    try { useAppStore.setState({ steamAuthError: null }); } catch { /* guarded */ }
+  };
+  // Whether a QR code has actually been generated in this modal session:
+  // the QR button's label keys off THIS, not any auth error (a password
+  // failure must not relabel the never-generated QR button "New QR code").
+  const [qrGenerated, setQrGenerated] = useState(false);
+  useEffect(() => { if (qrMatrix) setQrGenerated(true); }, [qrMatrix]);
+  // The label flips to "New QR code" only once an attempt has actually
+  // settled (signing-in ends) or a matrix arrived — NOT at click time:
+  // while an attempt is still unpublished (awaiting cancel settlement)
+  // the same button is the supersede affordance and must keep reading
+  // "Show QR code" so a second click can supersede it.
+  const prevSigningInRef = useRef(steamSigningIn);
+  useEffect(() => {
+    const prev = prevSigningInRef.current;
+    prevSigningInRef.current = steamSigningIn;
+    if (prev && !steamSigningIn && tab === 'qr') setQrGenerated(true);
+  }, [steamSigningIn, tab]);
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [verifying, setVerifying] = useState(false);
@@ -98,8 +122,22 @@ export const SteamAuthModal: React.FC = () => {
 
   // Nothing typed here outlives the window: the component stays mounted after it closes.
   useEffect(() => {
-    if (!authModalOpen) { setUsername(''); setPassword(''); setTwoFaCode(''); setVerifying(false); }
+    if (!authModalOpen) { setUsername(''); setPassword(''); setTwoFaCode(''); setVerifying(false); setQrGenerated(false); }
   }, [authModalOpen]);
+  // QR ready: announce via the live region (below) and keep focus on the
+  // heading — the canvas swap unmounts the focused QR button, and the
+  // canvas itself is not tabbable, so the heading park (not a canvas
+  // focus) is the landing for a stranded focus.
+  const prevQrMatrixRef = useRef(qrMatrix);
+  useEffect(() => {
+    const prev = prevQrMatrixRef.current;
+    prevQrMatrixRef.current = qrMatrix;
+    if (prev || !qrMatrix || !authModalOpen || tab !== 'qr') return;
+    if (document.activeElement === document.body || document.activeElement === titleRef.current) {
+      headingLandedRef.current = true;
+      titleRef.current?.focus();
+    }
+  }, [qrMatrix, authModalOpen, tab]);
   // A new 2FA prompt (or its disappearance) is a new attempt: reset verifying with it.
   // Clear the typed code on EVERY prompt identity change, not only on
   // disappearance: a consecutive re-prompt (backend consumed the prior code
@@ -245,7 +283,7 @@ export const SteamAuthModal: React.FC = () => {
             aria-pressed={tab === 'qr'}
             disabled={tabsDisabled}
             style={{ flex: 1 }}
-            onClick={() => setTab('qr')}
+            onClick={() => switchTab('qr')}
           >
             Steam app (QR)
           </button>
@@ -255,7 +293,7 @@ export const SteamAuthModal: React.FC = () => {
             aria-pressed={tab === 'password'}
             disabled={tabsDisabled}
             style={{ flex: 1 }}
-            onClick={() => setTab('password')}
+            onClick={() => switchTab('password')}
           >
             Username and code
           </button>
@@ -274,6 +312,9 @@ export const SteamAuthModal: React.FC = () => {
             </p>
             {qrMatrix ? (
               <>
+                <div role="status" aria-live="polite" style={{ position: 'absolute', width: 1, height: 1, overflow: 'hidden', clip: 'rect(0 0 0 0)', clipPath: 'inset(50%)', whiteSpace: 'nowrap' }}>
+                  QR code ready
+                </div>
                 <canvas
                   ref={qrCanvasRef}
                   role="img"
@@ -289,15 +330,15 @@ export const SteamAuthModal: React.FC = () => {
                 </p>
               </>
             ) : steamSigningIn ? (
-              <div style={{ padding: '48px 0', color: 'var(--text-muted)', fontSize: 13 }}>
+              <div role="status" aria-live="polite" style={{ padding: '48px 0', color: 'var(--text-muted)', fontSize: 13 }}>
                 Generating Steam QR session...
               </div>
             ) : (
               <button type="button" ref={qrButtonRef} className="button button-primary"
                 onFocus={() => { qrButtonHadFocusRef.current = true; }}
                 onBlur={(event) => { if (event.relatedTarget instanceof Node) qrButtonHadFocusRef.current = false; }}
-                onClick={() => runSignInAttempt(() => startSteamQrLogin(), () => qrButtonRef.current)}>
-                {steamAuthError ? 'New QR code' : 'Show QR code'}
+                onClick={() => { runSignInAttempt(() => startSteamQrLogin(), () => qrButtonRef.current); }}>
+                {qrGenerated ? 'New QR code' : 'Show QR code'}
               </button>
             )}
           </div>

@@ -440,7 +440,10 @@ export const App: React.FC = () => {
   const drawerEscapeLayerRef = useRef<symbol | null>(null);
   useLayoutEffect(() => {
     if (!showInspector) return;
-    const layer = pushEscapeLayer();
+    // Anchor at the inspector slot: a descendant modal queued earlier in
+    // this same commit must land ABOVE this ancestor drawer layer (the
+    // flush slots the drawer token below it by tree order).
+    const layer = pushEscapeLayer(inspectorSlotRef.current);
     drawerEscapeLayerRef.current = layer;
     return () => {
       popEscapeLayer(layer);

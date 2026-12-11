@@ -934,6 +934,25 @@ export function evaluatePropertyCondition(
   }
 }
 
+/** Single-pass tag strip (same match shape as /<[^>]+>/g, incl. keeping a
+ *  literal `<>`): each '<' either consumes through its '>' or ends the
+ *  scan with the rest literal — O(n) total, where the regex rescanned the
+ *  suffix at every '<' (~4s on a 100k '<' flood). */
+function stripTagsSinglePass(s: string): string {
+  let out = '';
+  let i = 0;
+  while (i < s.length) {
+    const lt = s.indexOf('<', i);
+    if (lt < 0) { out += s.slice(i); break; }
+    out += s.slice(i, lt);
+    const gt = s.indexOf('>', lt + 1);
+    if (gt < 0) { out += s.slice(lt); break; }
+    if (gt === lt + 1) { out += '<'; i = lt + 1; continue; } // '<>' is not a tag match
+    i = gt + 1;
+  }
+  return out;
+}
+
 /**
  * Resolves localized labels (e.g. "ui_browse_properties_scheme_color") from project.json.
  */
@@ -943,16 +962,30 @@ export function resolveLocalizedText(
   locale = 'en-us'
 ): string {
   if (rawText === undefined || rawText === null) return '';
-  if (typeof rawText !== 'string') return String(rawText).replace(/<[^>]+>/g, '').trim();
+  if (typeof rawText !== 'string') return stripTagsSinglePass(String(rawText)).trim();
   if (!rawText) return '';
   const localization = project.general?.localization;
   // Own-property, string-only lookup: rawText like "constructor"/"toString" would otherwise
   // resolve through Object.prototype to a function and throw on .replace below.
   const lookup = (map: Record<string, string> | undefined): string | undefined =>
     map && Object.hasOwn(map, rawText) && typeof map[rawText] === 'string' ? map[rawText] : undefined;
-  const translated = lookup(localization?.[locale]) ?? lookup(localization?.['en-us']);
-  const text = (translated ?? rawText).replace(/<[^>]+>/g, '').trim();
-  if (!translated && /^ui_browse_properties_[a-z0-9_]+$/i.test(text)) {
+  // Empty-after-strip counts as MISSING: a whitespace/tag-only translation
+  // kept by `??` produced an empty label and the fallback chain (en-us →
+  // raw key → caller's prop.key) never fired, stranding the internal key
+  // or a blank. Walk locale → en-us → raw, first non-empty stripped wins.
+  const strip = (s: string): string => stripTagsSinglePass(s).trim();
+  const candidates: Array<{ text: string; fromRaw: boolean }> = [];
+  const localized = lookup(localization?.[locale]);
+  if (localized !== undefined) candidates.push({ text: strip(localized), fromRaw: false });
+  if (locale !== 'en-us') {
+    const english = lookup(localization?.['en-us']);
+    if (english !== undefined) candidates.push({ text: strip(english), fromRaw: false });
+  }
+  candidates.push({ text: strip(rawText), fromRaw: true });
+  const winner = candidates.find((c) => c.text !== '');
+  if (!winner) return '';
+  const text = winner.text;
+  if (winner.fromRaw && /^ui_browse_properties_[a-z0-9_]+$/i.test(text)) {
     return text.replace(/^ui_browse_properties_/i, '').split('_').filter(Boolean)
       .map((word) => word.charAt(0).toUpperCase() + word.slice(1)).join(' ');
   }
@@ -973,8 +1006,12 @@ function markdownLinkHref(rawUrl: string): string | null {
   // whose closer search is paren-balanced): the URL must still have no
   // whitespace and its parens must nest without going negative.
   const balancedParens = (s: string): boolean => {
+    // Escape-aware: \( and \) are literal parens in the destination (the
+    // closer search already skips them) and must not count toward balance.
     let depth = 0;
-    for (const c of s) {
+    for (let i = 0; i < s.length; i += 1) {
+      const c = s[i];
+      if (c === '\\') { i += 1; continue; }
       if (c === '(') depth += 1;
       else if (c === ')') { depth -= 1; if (depth < 0) return false; }
     }
@@ -996,40 +1033,120 @@ function markdownLinkHref(rawUrl: string): string | null {
  *  links/images reduced to their label text, backslash escapes resolved. */
 export function markdownPlainText(text: string): string {
   const escapable = '*~[]()\\';
-  let out = '';
-  let i = 0;
-  while (i < text.length) {
-    const ch = text[i];
-    if (ch === '\\' && i + 1 < text.length && escapable.includes(text[i + 1])) { out += text[i + 1]; i += 2; continue; }
-    if (ch === '[' || text.startsWith('![', i)) {
-      const labelStart = text.startsWith('![', i) ? i + 2 : i + 1;
-      let j = labelStart;
-      while (j < text.length) {
-        if (text[j] === '\\' && j + 1 < text.length && escapable.includes(text[j + 1])) { j += 2; continue; }
-        if (text[j] === ']') break;
-        j += 1;
+  // Paired-marker stripping with LINEAR scans: only PAIRED emphasis
+  // markers strip (unpaired * / ~ are literal text — '2*3', 'a * b',
+  // '~5' keep their markers for aria/combo names), closers are found
+  // escape-aware (odd backslash run = escaped, never a closer), and an
+  // unmatched '[' ends the link scan with the rest literal instead of
+  // rescanning the suffix per '[' (quadratic on a 100k '[' flood). A
+  // failed ']' candidate is cached so a run of '[' before it stays O(n).
+  const parse = (s: string, depth: number): string => {
+    if (depth > 8) return s;
+    const isEscapedAt = (idx: number): boolean => {
+      let bs = 0;
+      for (let b = idx - 1; b >= 0 && s[b] === '\\'; b -= 1) bs += 1;
+      return bs % 2 === 1;
+    };
+    const findCloseFrom = (needle: string, from: number): number => {
+      let pos = from;
+      while (pos < s.length) {
+        const at = s.indexOf(needle[0], pos);
+        if (at < 0) return -1;
+        if (!isEscapedAt(at) && s.startsWith(needle, at)) return at;
+        pos = at + 1;
       }
-      if (j < text.length && text[j + 1] === '(') {
-        let depth = 1;
-        let k = j + 2;
-        while (k < text.length && depth > 0) {
-          if (text[k] === '\\') { k += 2; continue; }
-          if (text[k] === '(') depth += 1;
-          else if (text[k] === ')') depth -= 1;
-          if (depth === 0) break;
-          k += 1;
+      return -1;
+    };
+    const findStrongClose = (from: number): number => {
+      let pos = from;
+      let italicOpen = false;
+      while (pos < s.length) {
+        const at = s.indexOf('*', pos);
+        if (at < 0) return -1;
+        if (isEscapedAt(at)) { pos = at + 1; continue; }
+        if (s[at + 1] === '*') {
+          if (s[at + 2] === '*' && italicOpen) { italicOpen = false; pos = at + 1; continue; }
+          return at;
         }
-        if (depth === 0) { out += markdownPlainText(text.slice(labelStart, j)); i = k + 1; continue; }
+        italicOpen = !italicOpen;
+        pos = at + 1;
       }
-      out += ch; i += 1; continue;
+      return -1;
+    };
+    const findSingleClose = (from: number): number => {
+      let pos = from;
+      while (pos < s.length) {
+        const at = s.indexOf('*', pos);
+        if (at < 0) return -1;
+        if (isEscapedAt(at)) { pos = at + 1; continue; }
+        if (s[at + 1] === '*') {
+          const pairClose = findCloseFrom('**', at + 2);
+          pos = pairClose < 0 ? at + 2 : pairClose + 2;
+          continue;
+        }
+        return at;
+      }
+      return -1;
+    };
+    let out = '';
+    let i = 0;
+    let failedLinkClose = -1;
+    while (i < s.length) {
+      const ch = s[i];
+      if (ch === '\\' && i + 1 < s.length && escapable.includes(s[i + 1])) { out += s[i + 1]; i += 2; continue; }
+      if (ch === '[' || s.startsWith('![', i)) {
+        const labelStart = s.startsWith('![', i) ? i + 2 : i + 1;
+        let j = failedLinkClose >= labelStart ? failedLinkClose : -1;
+        if (j < 0) {
+          let k = labelStart;
+          while (k < s.length) {
+            if (s[k] === '\\' && k + 1 < s.length && escapable.includes(s[k + 1])) { k += 2; continue; }
+            if (s[k] === ']') { j = k; break; }
+            k += 1;
+          }
+          if (j < 0) { out += s.slice(i); i = s.length; break; }
+        }
+        if (s[j + 1] === '(') {
+          let linkDepth = 1;
+          let k = j + 2;
+          let end = -1;
+          while (k < s.length) {
+            const c = s[k];
+            if (c === '\\') { k += 2; continue; }
+            if (c === '(') linkDepth += 1;
+            else if (c === ')') { linkDepth -= 1; if (linkDepth === 0) { end = k; break; } }
+            k += 1;
+          }
+          if (end >= 0) { out += parse(s.slice(labelStart, j), depth + 1); i = end + 1; failedLinkClose = -1; continue; }
+        }
+        failedLinkClose = j;
+        out += ch; i += 1; continue;
+      }
+      if (s.startsWith('***', i)) {
+        const close = findCloseFrom('***', i + 3);
+        if (close > i + 3) { out += parse(s.slice(i + 3, close), depth + 1); i = close + 3; continue; }
+        out += '***'; i += 3; continue;
+      }
+      if (s.startsWith('**', i)) {
+        const close = findStrongClose(i + 2);
+        if (close > i + 2) { out += parse(s.slice(i + 2, close), depth + 1); i = close + 2; continue; }
+        out += '**'; i += 2; continue;
+      }
+      if (s.startsWith('~~', i)) {
+        const close = findCloseFrom('~~', i + 2);
+        if (close > i + 2) { out += parse(s.slice(i + 2, close), depth + 1); i = close + 2; continue; }
+        out += '~~'; i += 2; continue;
+      }
+      if (ch === '*') {
+        const close = findSingleClose(i + 1);
+        if (close > i + 1) { out += parse(s.slice(i + 1, close), depth + 1); i = close + 1; continue; }
+        out += '*'; i += 1; continue;
+      }
+      out += ch; i += 1;
     }
-    if (ch === '*' || ch === '~') {
-      while (i < text.length && (text[i] === '*' || text[i] === '~')) i += 1;
-      continue;
-    }
-    out += ch; i += 1;
-  }
-  return out.replace(/\s+/g, ' ').trim();
+    return out;
+  };
+  return parse(text, 0).replace(/\s+/g, ' ').trim();
 }
 
 /** Bounds for the markdown-lite renderer: past the length cap the text
@@ -1089,6 +1206,13 @@ function renderMarkdownLite(text: string, depth = 0): React.ReactNode {
       if (text[pos] === '\\' && pos + 1 < text.length && '*~[]()\\'.includes(text[pos + 1])) { pos += 2; continue; }
       const star = text.indexOf('*', pos);
       if (star === -1 || star >= limit) return -1;
+      // indexOf jumps over backslashes: a star preceded by an ODD run of
+      // backslashes is escaped (\*) and must not close — skip it and keep
+      // scanning (an even run means the backslashes escape each other and
+      // the star is live).
+      let backslashes = 0;
+      for (let b = star - 1; b >= from && text[b] === '\\'; b -= 1) backslashes += 1;
+      if (backslashes % 2 === 1) { pos = star + 1; continue; }
       if (text[star + 1] === '*') {
         const pairClose = findClose('**', star + 2);
         pos = pairClose === -1 ? star + 2 : pairClose + 2;
@@ -1289,6 +1413,11 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
   };
   // The usershortcut property currently capturing a key assignment, if any.
   const [capturingShortcutKey, setCapturingShortcutKey] = useState<string | null>(null);
+  // Enter/Space key whose press ASSIGNED a shortcut: its held repeats and
+  // its keyup arrive after capture disarmed, when the assign BUTTON's
+  // native activation would re-arm capture and overwrite the assignment
+  // in a machine-gun loop. The button's key handlers check this ref.
+  const assignKeyHeldRef = useRef<string | null>(null);
   // Load-failed image properties (key -> src that failed): a loadable-looking
   // src that fails to load falls back to the placeholder instead of a
   // broken glyph. Keyed by src so a changed image retries.
@@ -1359,6 +1488,14 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
       // IME-composing keydowns are not a chosen shortcut yet: ignore them
       // (capture stays armed for the real key choice).
       if (event.isComposing || event.keyCode === 229) return;
+      // Held-key auto-repeat must never re-fire an assignment: repeats of
+      // the assigning press (and of modifier/dead presses that stayed
+      // armed) are swallowed here, at capture phase, outright.
+      if (event.repeat) {
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
@@ -1366,7 +1503,8 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
         return;
       }
       if (event.key === 'Control' || event.key === 'Shift' || event.key === 'Alt' || event.key === 'Meta'
-        || event.key === 'AltGraph' || event.key === 'CapsLock' || event.key === 'Process') return;
+        || event.key === 'AltGraph' || event.key === 'CapsLock' || event.key === 'NumLock'
+        || event.key === 'ScrollLock' || event.key === 'Process') return;
       // Dead-key compositions and unidentified keys are not a chosen
       // shortcut: ignore them and stay armed for the real key choice.
       if (event.key === 'Dead' || event.key === 'Unidentified') return;
@@ -1376,6 +1514,7 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
       const shortcut = [event.ctrlKey && 'ctrl', event.altKey && 'alt', event.shiftKey && 'shift', event.metaKey && 'meta', keyName]
         .filter(Boolean)
         .join('+');
+      if (event.key === 'Enter' || event.key === ' ') assignKeyHeldRef.current = event.key;
       handleChange(capturingShortcutKey, shortcut);
       setCapturingShortcutKey(null);
     };
@@ -1473,7 +1612,13 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
           if (!isVisible || (!activeGroupVisible && !activeGroupRefs.has(prop.key))) return null;
 
           const label = resolveLocalizedText(prop.text, project) || prop.key;
-          const plainLabel = markdownPlainText(label);
+          // Lazy plain label: only the aria-label branches (color, combo,
+          // file/directory, usershortcut) need the markdown-stripped form;
+          // computing it unconditionally rescanned every label on every
+          // render for branches that never use it.
+          const plainLabel = (propType === 'color' || propType === 'combo' || propType === 'file'
+            || propType === 'scenetexture' || propType === 'directory' || propType === 'usershortcut')
+            ? markdownPlainText(label) : '';
           const currentVal = (Object.hasOwn(values, prop.key) ? values[prop.key] : undefined) ?? prop.value;
 
           // Title entries are layout headings: display-only static text,
@@ -1507,7 +1652,9 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
             // Accessible-name fallback: a linked image with no text gets
             // its filename rather than an empty name (the link's name
             // would vanish entirely in a screen reader list).
-            const srcName = typeof imageValue === 'string' && imageValue !== ''
+            // data: URIs have no filename — deriving one from the base64
+            // payload produced a gibberish accessible name; skip it there.
+            const srcName = typeof imageValue === 'string' && imageValue !== '' && !/^data:/i.test(imageValue)
               ? (() => {
                   const base = imageValue.split(/[?#]/)[0].replace(/[\\/]+$/, '').split(/[\\/]/).pop() ?? '';
                   try { return decodeURIComponent(base); } catch { return base; }
@@ -1622,9 +1769,11 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
           if (prop.type === 'file' || prop.type === 'scenetexture' || prop.type === 'directory') {
             const fileValueText = currentVal ? String(currentVal) : '';
             // Trailing-separator values ('folder/') pop to '' — trim the
-            // separator tail first, then fall back to the full value.
+            // separator tail first, then fall back to the full value. A
+            // separator-ONLY value ('/' root) has no name segment at all:
+            // fall back to the placeholder instead of a blank-ish '/' label.
             const poppedName = fileValueText.replace(/[\\/]+$/, '').split(/[\\/]/).pop() ?? '';
-            const rawDisplayName = poppedName || fileValueText;
+            const rawDisplayName = poppedName || (!/^[\\/]+$/.test(fileValueText) ? fileValueText : '');
             let fileDisplayName = rawDisplayName;
             try { fileDisplayName = decodeURIComponent(rawDisplayName); } catch { /* keep raw */ }
             return (
@@ -1633,7 +1782,7 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
                 <button
                   type="button"
                   className="button"
-                  aria-label={`Choose file for ${plainLabel}${fileValueText ? `: ${fileValueText}` : ''}`}
+                  aria-label={`Choose ${prop.type === 'directory' ? 'folder' : 'file'} for ${plainLabel}${fileValueText ? `: ${fileValueText}` : ''}`}
                   onClick={async () => {
                     try {
                       // WE fileType restricts the picker: "image"/"video"
@@ -1665,7 +1814,7 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
                     }
                   }}
                 >
-                  {fileDisplayName || 'Choose File...'}
+                  {fileDisplayName || (prop.type === 'directory' ? 'Choose Folder...' : 'Choose File...')}
                 </button>
               </div>
             );
@@ -1682,7 +1831,23 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
                 <span>{renderMarkdownLite(label)}</span>
                 <button type="button" className="button" data-usershortcut-key={prop.key}
                   aria-label={`Assign shortcut for ${plainLabel}${capturing ? ' (press a key)' : assigned ? `: ${assigned}` : ''}`} aria-pressed={capturing}
-                  onClick={() => setCapturingShortcutKey(capturing ? null : prop.key)}>
+                  onKeyDown={(e) => {
+                    // Held Enter/Space repeats of the ASSIGNING press arrive
+                    // here after capture disarmed: preventDefault kills the
+                    // native button activation (Enter on keydown, Space
+                    // scroll+keyup click) that would re-arm and overwrite.
+                    if (e.repeat && (e.key === 'Enter' || e.key === ' ')) {
+                      assignKeyHeldRef.current = e.key;
+                      e.preventDefault();
+                    }
+                  }}
+                  onKeyUp={(e) => {
+                    if (assignKeyHeldRef.current === e.key) {
+                      assignKeyHeldRef.current = null;
+                      e.preventDefault();
+                    }
+                  }}
+                  onClick={() => { assignKeyHeldRef.current = null; setCapturingShortcutKey(capturing ? null : prop.key); }}>
                   {capturing ? 'Press a key… (Esc to cancel)' : assigned ?? 'Assign shortcut'}
                 </button>
               </div>

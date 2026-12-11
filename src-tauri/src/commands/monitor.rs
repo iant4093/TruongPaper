@@ -574,6 +574,71 @@ pub(crate) fn persist_monitor_source_checked(
     Ok(())
 }
 
+/// Persists a rollback source for `monitor_id` plus its previous
+/// `current_photo_id`, under ONE DB-lock hold and ONE transaction: the
+/// backing-row existence check for `preferred`, the source write, and the
+/// photo-assignment restore all land together or not at all. Checking
+/// existence in one lock scope and persisting in another let a playlist /
+/// wallpaper delete between the two scopes leave a dangling persisted
+/// source (and a `current_photo_id` restored separately could resurrect an
+/// assignment for a source that was already gone). When the preferred
+/// source's backing row is gone (or it never had one to lose), the
+/// `PhotoApi` fallback — which needs no backing row — is persisted in the
+/// same transaction instead. A DB read/write error aborts fail-closed:
+/// nothing is persisted and the caller keeps the source it committed
+/// before the failed show. Returns the source actually persisted.
+pub(crate) fn persist_monitor_source_checked_with_photo(
+    state: &AppState,
+    monitor_id: &str,
+    preferred: &WallpaperSource,
+    current_photo_id: Option<&str>,
+) -> Result<WallpaperSource, String> {
+    let mut conn = state.db.lock();
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let preferred_exists = match preferred {
+        WallpaperSource::Playlist { playlist_id } => db::get_playlist(&tx, playlist_id)?.is_some(),
+        WallpaperSource::Workshop { wallpaper_id } => {
+            db::get_wallpaper(&tx, wallpaper_id)?.is_some()
+        }
+        WallpaperSource::PhotoApi | WallpaperSource::None => true,
+    };
+    let chosen = if preferred_exists {
+        preferred.clone()
+    } else {
+        WallpaperSource::PhotoApi
+    };
+    db::set_monitor_source(&tx, monitor_id, &chosen)?;
+    if let Some(photo_id) = current_photo_id {
+        tx.execute(
+            "UPDATE monitor_assignments SET current_photo_id = ?1 WHERE monitor_id = ?2",
+            rusqlite::params![photo_id, monitor_id],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(chosen)
+}
+
+/// Persists one monitor volume (and its routed span-source entry, when it
+/// draws through a different entry) in ONE transaction, so a failure of
+/// the routed write cannot leave the target persisted while the routed
+/// entry keeps its old value (the two persisted values — and, after a
+/// restart, the target/routed volumes — would diverge). The caller runs
+/// the host setters only after this commits.
+fn persist_monitor_volumes_atomic(
+    conn: &mut rusqlite::Connection,
+    monitor_id: &str,
+    routed: &str,
+    volume: f32,
+) -> Result<(), String> {
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    crate::controls::persist_monitor_volume(&tx, monitor_id, volume)?;
+    if routed != monitor_id {
+        crate::controls::persist_monitor_volume(&tx, routed, volume)?;
+    }
+    tx.commit().map_err(|e| e.to_string())
+}
+
 fn settings_modes(state: &AppState) -> (IpcFitMode, IpcTransitionType) {
     let s = state.settings.lock();
     (
@@ -3522,6 +3587,20 @@ pub(crate) fn forward_adjustments(
         if !complete {
             continue;
         }
+        // Two passes: every routed `set_source` first, then every
+        // `set_transition_secs`. Interleaving them let a later write's
+        // routed `set_source` snapshot the routed entry's
+        // `transition_secs` (the previous secondary's length, just set)
+        // into its stash `written`, and a later write's standing refresh
+        // could overwrite an earlier entry's stashed length — so the
+        // restore below materialized a `written` snapshot captured
+        // *before* that secondary's own seconds were (last) refreshed.
+        // With all `set_source` writes landed first, this second pass
+        // refreshes each secondary's stash `written` AFTER its seconds
+        // are set (standing entry refresh, or the target's own
+        // `written.transition_secs` when not standing), and no later
+        // routed write in the group snapshots over it before the restore
+        // materializes each entry onto its own secondary.
         for write in &group {
             state.host.set_source(
                 &write.monitor_id,
@@ -3529,14 +3608,15 @@ pub(crate) fn forward_adjustments(
                 write.wallpaper_id.clone(),
                 write.uniforms,
             );
+        }
+        for write in &group {
             // Refresh this secondary's stash entry with its *own*
             // transition length before the restore below materializes the
             // stash onto it (see `ShadowWrite::transition_secs`): routed
             // `set_transition_secs` lands on the span source entry now and
-            // updates the stash `written` snapshot (standing entry refresh,
-            // or the target's own `written.transition_secs` when not
-            // standing), so the materialized secondary carries its own
-            // duration/global instead of the source's.
+            // updates the stash `written` snapshot, so the materialized
+            // secondary carries its own duration/global instead of the
+            // source's (or a sibling secondary's).
             state
                 .host
                 .set_transition_secs(&write.monitor_id, write.transition_secs);
@@ -4026,6 +4106,37 @@ pub(crate) async fn apply_source(
     }
 }
 
+/// The `(active_source, active_wallpaper_id)` `monitors_list` reports for a
+/// display: those of the entry actually drawn (`routed_id` — the span
+/// source for a spanned secondary, the display itself otherwise), exactly
+/// like the reported volume. A spanned secondary's own host entry and
+/// persisted source are stale leftovers its display never draws, so
+/// reporting them would name a wallpaper/source the display is not
+/// showing; its own *persisted* source is untouched (used internally for
+/// restore after un-spanning). A generation-0 / missing drawn entry falls
+/// back to the drawn entry's persisted source (never the secondary's own),
+/// with no wallpaper id until a runtime installs.
+fn reported_drawn_source_wallpaper(
+    host_snapshot: &HashMap<String, crate::host::MonitorRuntime>,
+    sources: &HashMap<String, WallpaperSource>,
+    monitor_id: &str,
+    routed_id: &str,
+) -> (WallpaperSource, Option<String>) {
+    let drawn_id = if routed_id != monitor_id {
+        routed_id
+    } else {
+        monitor_id
+    };
+    let runtime = host_snapshot.get(drawn_id).filter(|rt| rt.generation != 0);
+    (
+        runtime
+            .map(|rt| rt.source.clone())
+            .or_else(|| sources.get(drawn_id).cloned())
+            .unwrap_or_default(),
+        runtime.and_then(|rt| rt.wallpaper_id.clone()),
+    )
+}
+
 #[tauri::command]
 pub async fn monitors_list(
     app: AppHandle,
@@ -4070,7 +4181,6 @@ pub async fn monitors_list(
         // `host_entry` is unfiltered: policy (and pause/volume seeding) can be recorded
         // before any runtime is applied (generation 0), and must still be reported.
         let host_entry = host_snapshot.get(&m.id);
-        let runtime = host_entry.filter(|rt| rt.generation != 0);
         // A recreated (reconnected) generation-0 entry carries host defaults that would
         // shadow the persisted pause/volume. Seed it from the persisted values now (so the
         // next runtime install inherits them) and report the persisted values for it.
@@ -4133,12 +4243,15 @@ pub async fn monitors_list(
                 None => persisted_paused,
             }
         };
+        // Report the source/wallpaper of the entry actually drawn, like the
+        // volume above: a spanned secondary's own entry/persisted source
+        // are stale leftovers. Its own persisted source stays in the DB
+        // untouched for restore after un-spanning.
+        let (active_source, active_wallpaper_id) =
+            reported_drawn_source_wallpaper(&host_snapshot, &sources, &m.id, &routed_id);
         out.push(MonitorInfo {
-            active_source: runtime
-                .map(|rt| rt.source.clone())
-                .or_else(|| sources.get(&m.id).cloned())
-                .unwrap_or_default(),
-            active_wallpaper_id: runtime.and_then(|rt| rt.wallpaper_id.clone()),
+            active_source,
+            active_wallpaper_id,
             is_portrait: m.is_portrait(),
             user_paused,
             policy_state,
@@ -4378,7 +4491,7 @@ pub async fn monitor_set_volume(
     // (see `apply_user_pause`) so concurrent writers/seeders cannot leave host/DB
     // diverged by interleaving their persist and setter steps.
     {
-        let conn = state.db.lock();
+        let mut conn = state.db.lock();
         // Route to the entry actually drawn: on a spanned secondary the
         // audible runtime lives on the span source, whose `monitor_volume`
         // governs playback — setting only the secondary's own entry would
@@ -4387,12 +4500,12 @@ pub async fn monitor_set_volume(
         // the monitor itself otherwise) and persist/set both entries so the
         // persisted values, the host entries, and `monitors_list` reporting
         // (which resolves the same routed entry) stay consistent, including
-        // after a later un-span.
+        // after a later un-span. Both persists land in ONE transaction
+        // (`persist_monitor_volumes_atomic`): two autocommit writes let the
+        // routed write fail after the target committed, diverging DB/host
+        // until restart. The host setters run only after the commit.
         let routed = state.host.routed_entry_id(&monitor_id);
-        crate::controls::persist_monitor_volume(&conn, &monitor_id, volume)?;
-        if routed != monitor_id {
-            crate::controls::persist_monitor_volume(&conn, &routed, volume)?;
-        }
+        persist_monitor_volumes_atomic(&mut conn, &monitor_id, &routed, volume)?;
         state.host.set_monitor_volume(&monitor_id, volume);
         if routed != monitor_id {
             state.host.set_monitor_volume(&routed, volume);
@@ -4423,6 +4536,268 @@ mod tests {
         );
         drop(outer);
         assert!(pending_apply_monitors_for_playlist("pl-1").is_empty());
+    }
+
+    #[test]
+    fn reported_source_follows_the_drawn_entry_for_a_spanned_secondary() {
+        fn runtime(
+            source: WallpaperSource,
+            wallpaper_id: Option<&str>,
+            generation: u64,
+        ) -> crate::host::MonitorRuntime {
+            crate::host::MonitorRuntime {
+                source,
+                wallpaper_id: wallpaper_id.map(str::to_string),
+                generation,
+                ..Default::default()
+            }
+        }
+        let mut snapshot: HashMap<String, crate::host::MonitorRuntime> = HashMap::new();
+        // Span source SRC installs a workshop wallpaper; secondary SEC's own
+        // stale entry still names a different one.
+        snapshot.insert(
+            "SRC".into(),
+            runtime(
+                WallpaperSource::Workshop {
+                    wallpaper_id: "drawn".into(),
+                },
+                Some("drawn"),
+                3,
+            ),
+        );
+        snapshot.insert(
+            "SEC".into(),
+            runtime(
+                WallpaperSource::Workshop {
+                    wallpaper_id: "stale".into(),
+                },
+                Some("stale"),
+                2,
+            ),
+        );
+        let mut sources: HashMap<String, WallpaperSource> = HashMap::new();
+        sources.insert(
+            "SEC".into(),
+            WallpaperSource::Workshop {
+                wallpaper_id: "stale".into(),
+            },
+        );
+        sources.insert("SRC".into(), WallpaperSource::PhotoApi);
+        // Spanned secondary reports the routed (drawn) source/wallpaper.
+        let (source, wallpaper) =
+            reported_drawn_source_wallpaper(&snapshot, &sources, "SEC", "SRC");
+        assert_eq!(
+            source,
+            WallpaperSource::Workshop {
+                wallpaper_id: "drawn".into(),
+            }
+        );
+        assert_eq!(wallpaper.as_deref(), Some("drawn"));
+        // Unrouted monitor reports its own entry.
+        let (source, wallpaper) =
+            reported_drawn_source_wallpaper(&snapshot, &sources, "SEC", "SEC");
+        assert_eq!(
+            source,
+            WallpaperSource::Workshop {
+                wallpaper_id: "stale".into(),
+            }
+        );
+        assert_eq!(wallpaper.as_deref(), Some("stale"));
+        // Generation-0 drawn entry: fall back to the drawn entry's persisted
+        // source (SRC's PhotoApi), never the secondary's own persisted one.
+        snapshot.insert("SRC".into(), runtime(WallpaperSource::default(), None, 0));
+        let (source, wallpaper) =
+            reported_drawn_source_wallpaper(&snapshot, &sources, "SEC", "SRC");
+        assert_eq!(source, WallpaperSource::PhotoApi);
+        assert_eq!(wallpaper, None);
+    }
+
+    #[test]
+    fn routed_volume_persists_both_entries_in_one_transaction() {
+        let mut conn = crate::state::test_db();
+        persist_monitor_volumes_atomic(&mut conn, "MON-A", "MON-B", 0.5).unwrap();
+        let volumes = crate::controls::load_monitor_volumes(&conn);
+        assert_eq!(volumes.get("MON-A"), Some(&0.5));
+        assert_eq!(volumes.get("MON-B"), Some(&0.5));
+
+        // A failure of the routed write must roll the target write back too:
+        // both persists are one transaction, committed only at the end.
+        crate::controls::persist_monitor_volume(&conn, "MON-A", 0.25).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_routed_volume
+             BEFORE UPDATE ON settings
+             WHEN NEW.key = 'monitor_volumes' AND NEW.value_json LIKE '%MON-B%'
+                 AND NEW.value_json LIKE '%0.5%'
+             BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+        )
+        .unwrap();
+        assert!(persist_monitor_volumes_atomic(&mut conn, "MON-A", "MON-B", 0.5).is_err());
+        let volumes = crate::controls::load_monitor_volumes(&conn);
+        assert_eq!(
+            volumes.get("MON-A"),
+            Some(&0.25),
+            "the target write must roll back with the failed routed write"
+        );
+    }
+
+    #[test]
+    fn rollback_source_persist_checks_and_restores_photo_atomically() {
+        let state = AppState::new(
+            crate::state::test_db(),
+            std::env::temp_dir(),
+            reqwest::Client::new(),
+        );
+        // Preferred source whose backing row is gone: falls back to PhotoApi
+        // in the same transaction, restoring the previous photo assignment.
+        let missing = WallpaperSource::Workshop {
+            wallpaper_id: "workshop:gone".into(),
+        };
+        let chosen =
+            persist_monitor_source_checked_with_photo(&state, "MON-1", &missing, Some("photo-1"))
+                .unwrap();
+        assert_eq!(chosen, WallpaperSource::PhotoApi);
+        {
+            let conn = state.db.lock();
+            let sources = db::monitor_sources(&conn).unwrap();
+            assert_eq!(sources.get("MON-1"), Some(&WallpaperSource::PhotoApi));
+            let current: String = conn
+                .query_row(
+                    "SELECT current_photo_id FROM monitor_assignments WHERE monitor_id = 'MON-1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(current, "photo-1");
+        }
+        // Preferred source that still exists (a playlist row): persisted as-is.
+        {
+            let conn = state.db.lock();
+            db::save_playlist(
+                &conn,
+                Playlist {
+                    playlist_id: "pl-1".into(),
+                    name: "P".into(),
+                    mode: crate::models::PlaylistMode::Mixed,
+                    interval_seconds: 900,
+                    transition: None,
+                    items: vec![PlaylistItem::PhotoApiDraw],
+                },
+            )
+            .unwrap();
+        }
+        let playlist = WallpaperSource::Playlist {
+            playlist_id: "pl-1".into(),
+        };
+        let chosen =
+            persist_monitor_source_checked_with_photo(&state, "MON-1", &playlist, Some("photo-2"))
+                .unwrap();
+        assert_eq!(chosen, playlist);
+        {
+            let conn = state.db.lock();
+            let sources = db::monitor_sources(&conn).unwrap();
+            assert_eq!(sources.get("MON-1"), Some(&playlist));
+            let current: String = conn
+                .query_row(
+                    "SELECT current_photo_id FROM monitor_assignments WHERE monitor_id = 'MON-1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(current, "photo-2");
+        }
+    }
+
+    #[test]
+    fn forward_adjustments_preserves_each_shadowed_secondarys_transition_secs() {
+        // SRC (span source) shows w1 via a crossfade playlist (2.5s); two
+        // secondaries installed their own blur-dissolve playlists (1s / 2s)
+        // before span mode made SRC the drawn entry. A global-crossfade
+        // adjustments forward must restore each secondary's own transition
+        // length/mode from the stash written by its routed fixup, and put
+        // SRC's own 9s back — never a sibling's or the source's length.
+        let state = AppState::new(
+            crate::state::test_db(),
+            std::env::temp_dir(),
+            reqwest::Client::new(),
+        );
+        let save = |id: &str, kind: &str, secs: f32| {
+            let conn = state.db.lock();
+            db::save_playlist(
+                &conn,
+                Playlist {
+                    playlist_id: id.into(),
+                    name: id.into(),
+                    mode: crate::models::PlaylistMode::Mixed,
+                    interval_seconds: 900,
+                    transition: Some(crate::models::PlaylistTransition {
+                        transition_type: kind.into(),
+                        duration_seconds: secs,
+                    }),
+                    items: vec![PlaylistItem::Workshop {
+                        wallpaper_id: "w1".into(),
+                    }],
+                },
+            )
+            .unwrap();
+        };
+        save("src-pl", "crossfade", 2.5);
+        save("sec-pl", "blur_dissolve", 1.0);
+        save("sec2-pl", "blur_dissolve", 2.0);
+
+        let scene = || {
+            crate::host::ActiveRuntime::Scene(crate::host::SceneDescriptor {
+                install_dir: PathBuf::new(),
+                core_assets_dir: PathBuf::new(),
+                scene_file: String::new(),
+                content_revision: 0,
+                user_properties_json: String::new(),
+            })
+        };
+        let host = &state.host;
+        let install = |id: &str, playlist: &str, kind: IpcTransitionType, secs: f32| {
+            host.set_source(
+                id,
+                WallpaperSource::Playlist {
+                    playlist_id: playlist.into(),
+                },
+                Some("w1".into()),
+                UniversalAdjustments::default().compositor_uniforms(kind),
+            );
+            host.set_transition_secs(id, Some(secs));
+            host.set_runtime(id, scene(), UniversalAdjustments::default(), false);
+        };
+        install("SRC", "src-pl", IpcTransitionType::Crossfade, 2.5);
+        install("SEC", "sec-pl", IpcTransitionType::BlurDissolve, 1.0);
+        install("SEC2", "sec2-pl", IpcTransitionType::BlurDissolve, 2.0);
+        host.set_span_source(Some("SRC".into()));
+
+        let adjusted = UniversalAdjustments::default();
+        forward_adjustments(&state, "w1", &adjusted, IpcTransitionType::Crossfade);
+
+        let sec = host.monitor("SEC").unwrap();
+        assert_eq!(sec.transition_secs, Some(1.0), "SEC keeps its own 1s");
+        assert_eq!(
+            sec.source,
+            WallpaperSource::Playlist {
+                playlist_id: "sec-pl".into()
+            }
+        );
+        assert_eq!(
+            sec.uniforms.transition_mode,
+            truongpaper_renderer::TransitionMode::BlurDissolve as u32
+        );
+        let sec2 = host.monitor("SEC2").unwrap();
+        assert_eq!(sec2.transition_secs, Some(2.0), "SEC2 keeps its own 2s");
+        assert_eq!(
+            sec2.uniforms.transition_mode,
+            truongpaper_renderer::TransitionMode::BlurDissolve as u32
+        );
+        let src = host.monitor("SRC").unwrap();
+        assert_eq!(src.transition_secs, Some(2.5), "SRC keeps its own 2.5s");
+        assert_eq!(
+            src.uniforms.transition_mode,
+            truongpaper_renderer::TransitionMode::Crossfade as u32
+        );
     }
 
     #[test]

@@ -207,30 +207,45 @@ fn find_id3v2_in_window(slice: &[u8], search_limit: usize) -> Option<usize> {
     if limit < 3 {
         return None;
     }
-    slice[..limit]
+    // Match on the FULL slice (signature start must be < limit, but its
+    // bytes may run past the window edge): truncating the slice to the
+    // limit first missed a tag starting at limit-2/limit-1 (only 1-2
+    // signature bytes inside the window), so symphonia's 2-byte-prefix
+    // search stripped it and reset its window while our stripper did
+    // not — a zero-rate header after such a tag bypassed the guard.
+    let end = limit.saturating_add(2).min(slice.len());
+    slice[..end]
         .windows(3)
         .position(|w| w == b"ID3")
-        .filter(|&pos| pos + 10 <= slice.len())
+        .filter(|&pos| pos < limit && pos + 10 <= slice.len())
 }
 
-/// WAV `fmt ` sample rate when a fmt chunk with a full rate field is
-/// present (`Some(0)` is a declared zero rate — see the zero-rate gate
-/// in [`decoded_size_bound`]).
-fn wav_fmt_sample_rate(bytes: &[u8]) -> Option<u64> {
+/// Whether ANY `fmt ` chunk before the `data` chunk declares a zero
+/// sample rate. Symphonia's WAV reader applies EVERY fmt chunk before
+/// data (later ones overwrite its params), and a zero anywhere in that
+/// run feeds its TimeBase construction a zero denominator — checking
+/// only the first fmt (the old behaviour) missed a second rate-0 fmt.
+fn wav_any_fmt_zero_rate(bytes: &[u8]) -> bool {
     let mut pos = 12usize;
     while pos + 8 <= bytes.len() {
         let chunk_len = le32(&bytes[pos + 4..pos + 8]) as usize;
-        if &bytes[pos..pos + 4] == b"fmt " {
-            return bytes
-                .get(pos + 8 + 4..pos + 8 + 8)
-                .map(|b| u64::from(le32(b)));
+        let id = &bytes[pos..pos + 4];
+        if id == b"data" {
+            break;
+        }
+        if id == b"fmt " && chunk_len >= 4 {
+            if let Some(rate) = bytes.get(pos + 12..pos + 16) {
+                if le32(rate) == 0 {
+                    return true;
+                }
+            }
         }
         match pos.checked_add(8).and_then(|p| p.checked_add(chunk_len)) {
             Some(next) => pos = next + (chunk_len & 1),
-            None => return None,
+            None => return false,
         }
     }
-    None
+    false
 }
 
 /// Offset of the first non-ID3 byte the way the probe chains metadata
@@ -261,11 +276,11 @@ fn id3_stripped_start(bytes: &[u8]) -> usize {
 }
 
 /// Whether the stream the probe would select declares a zero sample
-/// rate (WAV fmt rate 0, or FLAC STREAMINFO rate 0 with no
-/// explicit-rate frame). Checked BEFORE probing in
-/// [`decode_sound_capped`]: symphonia itself panics constructing a
-/// zero-denominator `TimeBase` from a rate-0 WAV/FLAC header, so a
-/// post-probe check would never run.
+/// rate (any pre-data WAV fmt rate 0, any FLAC/OggFLAC STREAMINFO rate
+/// 0 anywhere in the metadata blocks, or an Ogg Vorbis identification
+/// rate 0). Checked BEFORE probing in [`decode_sound_capped`]:
+/// symphonia itself panics constructing a zero-denominator `TimeBase`
+/// from a rate-0 header, so a post-probe check would never run.
 fn declared_zero_sample_rate(bytes: &[u8]) -> bool {
     let start = id3_stripped_start(bytes);
     if start >= bytes.len() {
@@ -273,21 +288,23 @@ fn declared_zero_sample_rate(bytes: &[u8]) -> bool {
     }
     let slice = &bytes[start..];
     let wav_zero = |sub: &[u8]| {
-        sub.starts_with(b"RIFF")
-            && sub.get(8..12) == Some(b"WAVE")
-            && wav_fmt_sample_rate(sub) == Some(0)
+        sub.starts_with(b"RIFF") && sub.get(8..12) == Some(b"WAVE") && wav_any_fmt_zero_rate(sub)
     };
-    let flac_zero = |sub: &[u8]| {
-        sub.starts_with(b"fLaC")
-            && flac_verified_sample_rate(sub) == Some(0)
-            && !flac_scanned_samples(sub).1
-    };
+    // ANY STREAMINFO block anywhere in the metadata declares the rate
+    // symphonia builds its TimeBase from — a rate-0 STREAMINFO after a
+    // first non-STREAMINFO block, or explicit-rate frames, does not
+    // save it (see `flac_streaminfo_rates`).
+    let flac_zero = |sub: &[u8]| flac_any_streaminfo_zero_rate(sub);
     if wav_zero(slice) || flac_zero(slice) {
+        return true;
+    }
+    if slice.starts_with(b"OggS") && ogg_declared_zero_rate(slice) {
         return true;
     }
     match probe_window_marker(slice, PROBE_SEARCH_LIMIT) {
         Some((offset, ProbeKind::Wav)) => wav_zero(&slice[offset..]),
         Some((offset, ProbeKind::Flac)) => flac_zero(&slice[offset..]),
+        Some((offset, ProbeKind::Ogg)) => ogg_declared_zero_rate(&slice[offset..]),
         _ => false,
     }
 }
@@ -324,7 +341,7 @@ fn decoded_size_bound(bytes: &[u8]) -> u64 {
     if slice.starts_with(b"RIFF") && slice.get(8..12) == Some(b"WAVE") {
         // Zero declared sample rate: the decode must never be attempted
         // (kira would advance at rate 0 forever) — fail the pre-bound.
-        if wav_fmt_sample_rate(slice) == Some(0) {
+        if wav_any_fmt_zero_rate(slice) {
             return u64::MAX;
         }
         if let Some(bound) = wav_decoded_bound(slice) {
@@ -339,6 +356,9 @@ fn decoded_size_bound(bytes: &[u8]) -> u64 {
             .map(|b| b.saturating_add(prefix))
             .unwrap_or(u64::MAX);
     } else if slice.starts_with(b"OggS") {
+        if ogg_declared_zero_rate(slice) {
+            return u64::MAX;
+        }
         return ogg_decoded_bound(slice)
             .map(|b| b.saturating_add(prefix))
             .unwrap_or(u64::MAX);
@@ -355,14 +375,20 @@ fn decoded_size_bound(bytes: &[u8]) -> u64 {
             ProbeKind::Flac => flac_decoded_bound(sub)
                 .map(|b| b.saturating_add(charge))
                 .unwrap_or(u64::MAX),
-            ProbeKind::Ogg => ogg_decoded_bound(sub)
-                .map(|b| b.saturating_add(charge))
-                .unwrap_or(u64::MAX),
+            ProbeKind::Ogg => {
+                if ogg_declared_zero_rate(sub) {
+                    u64::MAX
+                } else {
+                    ogg_decoded_bound(sub)
+                        .map(|b| b.saturating_add(charge))
+                        .unwrap_or(u64::MAX)
+                }
+            }
             ProbeKind::Mp3 => mp3_decoded_bound(sub)
                 .map(|b| b.saturating_add(charge))
                 .unwrap_or(u64::MAX),
             ProbeKind::Wav => {
-                if wav_fmt_sample_rate(sub) == Some(0) {
+                if wav_any_fmt_zero_rate(sub) {
                     u64::MAX
                 } else {
                     wav_decoded_bound(sub)
@@ -572,20 +598,132 @@ fn flac_scanned_samples(bytes: &[u8]) -> (u64, bool) {
     (total, has_explicit_rate)
 }
 
-/// The verified STREAMINFO sample rate (20-bit field at streaminfo
-/// bytes 10..13), under the same first-block-is-STREAMINFO verification
-/// as [`flac_verified_total`]. `Some(0)` is a declared zero rate.
-fn flac_verified_sample_rate(bytes: &[u8]) -> Option<u64> {
-    let header = bytes.get(4..8)?;
-    if header[0] & 0x7F != 0 {
-        return None;
+/// Sample rates of every STREAMINFO (type 0) metadata block at/after
+/// `pos` (just past the `fLaC` marker), in order: the 20-bit field at
+/// streaminfo bytes 10..13 of each block whose declared length covers
+/// the field and whose bytes are present. The walk stops at the
+/// last-block flag or when a block header runs past the buffer.
+/// Symphonia builds its track TimeBase from the STREAMINFO rate
+/// wherever that block sits in the metadata (not only as the first
+/// block), and explicit-rate frame headers do not override it — so
+/// zero-rate detection must consider every STREAMINFO block, not just
+/// a verified first one.
+fn flac_streaminfo_rates(bytes: &[u8], mut pos: usize) -> Vec<u64> {
+    let mut rates = Vec::new();
+    loop {
+        let Some(header) = bytes.get(pos..pos + 4) else {
+            break;
+        };
+        let last = header[0] & 0x80 != 0;
+        let block_type = header[0] & 0x7F;
+        let block_len = u32::from_be_bytes([0, header[1], header[2], header[3]]) as usize;
+        let data_start = pos + 4;
+        if block_type == 0 && block_len >= 13 {
+            if let Some(data) = bytes.get(data_start..data_start + 13) {
+                rates.push(
+                    (u64::from(data[10]) << 12)
+                        | (u64::from(data[11]) << 4)
+                        | u64::from(data[12] >> 4),
+                );
+            }
+        }
+        pos = data_start.saturating_add(block_len);
+        if last {
+            break;
+        }
     }
-    let block_len = u32::from_be_bytes([0, header[1], header[2], header[3]]);
-    if block_len != 34 {
-        return None;
+    rates
+}
+
+/// Whether any STREAMINFO block in a native FLAC stream (`fLaC` +
+/// metadata blocks) declares a zero sample rate.
+fn flac_any_streaminfo_zero_rate(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"fLaC")
+        && flac_streaminfo_rates(bytes, 4)
+            .iter()
+            .any(|&rate| rate == 0)
+}
+
+/// Whether one reassembled Ogg packet declares a zero rate: a Vorbis
+/// identification header (rate field at packet bytes 12..16) with rate
+/// 0, or an OggFLAC packet (`fLaC` native mapping, or the legacy
+/// 0x7F + `FLAC` mapping) whose metadata blocks include a rate-0
+/// STREAMINFO.
+fn ogg_packet_declares_zero_rate(packet: &[u8]) -> bool {
+    if packet.len() >= 16 && packet.starts_with(b"\x01vorbis") {
+        return le32(&packet[12..16]) == 0;
     }
-    let data = bytes.get(8..8 + 34)?;
-    Some((u64::from(data[10]) << 12) | (u64::from(data[11]) << 4) | u64::from(data[12] >> 4))
+    if packet.starts_with(b"fLaC") {
+        return flac_streaminfo_rates(packet, 4)
+            .iter()
+            .any(|&rate| rate == 0);
+    }
+    if packet.starts_with(b"\x7FFLAC") {
+        return flac_streaminfo_rates(packet, 5)
+            .iter()
+            .any(|&rate| rate == 0);
+    }
+    false
+}
+
+/// Whether an Ogg stream declares a zero sample rate in its opening
+/// packets (see [`ogg_packet_declares_zero_rate`]). Pages are walked
+/// sequentially and packets reassembled across page boundaries
+/// (continuation flag), with reassembly capped at 1 MiB per packet: a
+/// packet past the cap is abandoned unexamined (identification and
+/// FLAC-metadata packets are far below it; symphonia reads the rate
+/// from those first packets, so what it would panic on is what this
+/// scan sees). Malformed/truncated pages end the scan.
+fn ogg_declared_zero_rate(bytes: &[u8]) -> bool {
+    const MAX_PACKET_BYTES: usize = 1024 * 1024;
+    let mut pos = 0usize;
+    let mut packet: Vec<u8> = Vec::new();
+    let mut abandon_packet = false;
+    while pos + 27 <= bytes.len() && &bytes[pos..pos + 4] == b"OggS" {
+        let continued = bytes[pos + 5] & 0x01 != 0;
+        let seg_count = bytes[pos + 26] as usize;
+        let seg_start = pos + 27;
+        let body_start = seg_start + seg_count;
+        if body_start > bytes.len() {
+            break;
+        }
+        let page_len: usize = bytes[seg_start..body_start]
+            .iter()
+            .map(|&n| n as usize)
+            .sum();
+        let Some(body_end) = body_start.checked_add(page_len) else {
+            break;
+        };
+        if body_end > bytes.len() {
+            break;
+        }
+        if !continued {
+            packet.clear();
+            abandon_packet = false;
+        }
+        let mut p = body_start;
+        for &seg in &bytes[seg_start..body_start] {
+            let seg = seg as usize;
+            if !abandon_packet {
+                if packet.len() + seg > MAX_PACKET_BYTES {
+                    abandon_packet = true;
+                    packet.clear();
+                } else {
+                    packet.extend_from_slice(&bytes[p..p + seg]);
+                }
+            }
+            p += seg;
+            if seg < 255 {
+                if !abandon_packet && ogg_packet_declares_zero_rate(&packet) {
+                    return true;
+                }
+                packet.clear();
+                abandon_packet = false;
+            }
+        }
+        pos = body_end;
+    }
+    false
 }
 
 /// The STREAMINFO-declared total samples, but ONLY when the first
@@ -640,13 +778,17 @@ fn flac_decoded_bound(bytes: &[u8]) -> Option<u64> {
     // header-only/truncated stream decodes to no samples); frame bytes
     // present but no parseable frame header fails closed rather than
     // falling back to the declaration.
-    let (scanned, has_explicit_rate) = flac_scanned_samples(bytes);
-    // Zero effective rate fails the pre-bound: STREAMINFO declares 0
-    // and no frame header declares its own rate (encoding 0 everywhere
-    // means "use STREAMINFO"), so the decoded sound would carry rate 0
-    // — `decode_sound_capped` rejects it too, but the pre-bound must not
-    // admit it in the first place.
-    if flac_verified_sample_rate(bytes) == Some(0) && !has_explicit_rate {
+    let (scanned, _has_explicit_rate) = flac_scanned_samples(bytes);
+    // Zero effective rate fails the pre-bound: symphonia derives its
+    // TimeBase from a STREAMINFO rate wherever that block sits, and a
+    // rate-0 STREAMINFO would panic it even when frame headers carry
+    // explicit rates of their own — so ANY rate-0 STREAMINFO block
+    // fails closed here (`decode_sound_capped` rejects it too, but the
+    // pre-bound must not admit it in the first place).
+    if flac_streaminfo_rates(bytes, 4)
+        .iter()
+        .any(|&rate| rate == 0)
+    {
         return None;
     }
     let samples = match (flac_verified_total(bytes), scanned > 0) {
@@ -2862,6 +3004,136 @@ mod tests {
         frame.extend_from_slice(&[0xAA; 8]);
         flac.extend_from_slice(&frame);
         assert_eq!(decoded_size_bound(&flac), u64::MAX);
+    }
+
+    #[test]
+    fn zero_rate_in_later_headers_is_rejected() {
+        fn crc8(bytes: &[u8]) -> u8 {
+            let mut crc: u8 = 0;
+            for &b in bytes {
+                crc ^= b;
+                for _ in 0..8 {
+                    crc = if crc & 0x80 != 0 {
+                        (crc << 1) ^ 0x07
+                    } else {
+                        crc << 1
+                    };
+                }
+            }
+            crc
+        }
+        fn explicit_frame(sequence: u8) -> Vec<u8> {
+            // blocksize enc 0xC, sample-rate enc 9 (44100), CRC-8.
+            let mut f = vec![0xFF, 0xF8, 0xC9, 0x08, sequence];
+            f.push(crc8(&f));
+            f.extend_from_slice(&[0xAA; 8]);
+            f
+        }
+        fn streaminfo(rate: u32, total: u32) -> Vec<u8> {
+            let mut si = vec![0u8; 34];
+            si[10] = (rate >> 12) as u8;
+            si[11] = (rate >> 4) as u8;
+            si[12] = ((rate & 0xF) << 4) as u8;
+            si[14..18].copy_from_slice(&total.to_be_bytes());
+            si
+        }
+        // FLAC: STREAMINFO is the SECOND metadata block (first is a
+        // PADDING block) with rate 0, frames explicit-rate: still zero.
+        let mut flac = b"fLaC".to_vec();
+        flac.extend_from_slice(&[0x01, 0, 0, 4]); // type 1, not last, len 4
+        flac.extend_from_slice(&[0xAA; 4]);
+        flac.extend_from_slice(&[0x80, 0, 0, 34]); // STREAMINFO, last
+        flac.extend_from_slice(&streaminfo(0, 12_000));
+        for i in 0..3 {
+            flac.extend_from_slice(&explicit_frame(i));
+        }
+        assert_eq!(decoded_size_bound(&flac), u64::MAX);
+        assert!(declared_zero_sample_rate(&flac));
+        // FLAC: valid first STREAMINFO, rate-0 second STREAMINFO.
+        let mut flac2 = b"fLaC".to_vec();
+        flac2.extend_from_slice(&[0x00, 0, 0, 34]); // STREAMINFO, not last
+        flac2.extend_from_slice(&streaminfo(44_100, 12_000));
+        flac2.extend_from_slice(&[0x80, 0, 0, 34]); // STREAMINFO, last, rate 0
+        flac2.extend_from_slice(&streaminfo(0, 12_000));
+        for i in 0..3 {
+            flac2.extend_from_slice(&explicit_frame(i));
+        }
+        assert_eq!(decoded_size_bound(&flac2), u64::MAX);
+        assert!(declared_zero_sample_rate(&flac2));
+        // WAV: a SECOND fmt chunk before data declaring rate 0 (the
+        // first fmt — rate 8000 — is what the old check read).
+        let mut wav = wav_bytes(100);
+        let data_at = wav.windows(4).position(|w| w == b"data").unwrap();
+        let mut fmt2 = b"fmt ".to_vec();
+        fmt2.extend_from_slice(&16u32.to_le_bytes());
+        fmt2.extend_from_slice(&1u16.to_le_bytes());
+        fmt2.extend_from_slice(&1u16.to_le_bytes());
+        fmt2.extend_from_slice(&0u32.to_le_bytes()); // rate 0
+        fmt2.extend_from_slice(&0u32.to_le_bytes());
+        fmt2.extend_from_slice(&2u16.to_le_bytes());
+        fmt2.extend_from_slice(&16u16.to_le_bytes());
+        wav.splice(data_at..data_at, fmt2);
+        assert_eq!(decoded_size_bound(&wav), u64::MAX);
+        assert!(declared_zero_sample_rate(&wav));
+        // OGG: helpers to build one BOS page per packet.
+        fn ogg_page(payload: &[u8]) -> Vec<u8> {
+            let mut p = b"OggS".to_vec();
+            p.push(0); // version
+            p.push(2); // BOS
+            p.extend_from_slice(&0i64.to_le_bytes()); // granule
+            p.extend_from_slice(&1234u32.to_le_bytes()); // serial
+            p.extend_from_slice(&0u32.to_le_bytes()); // sequence
+            p.extend_from_slice(&0u32.to_le_bytes()); // crc (not verified)
+            let mut segs = Vec::new();
+            let mut rem = payload.len();
+            while rem >= 255 {
+                segs.push(255u8);
+                rem -= 255;
+            }
+            segs.push(rem as u8);
+            p.push(segs.len() as u8);
+            p.extend_from_slice(&segs);
+            p.extend_from_slice(payload);
+            p
+        }
+        fn vorbis_id(rate: u32) -> Vec<u8> {
+            let mut pkt = vec![0x01u8];
+            pkt.extend_from_slice(b"vorbis");
+            pkt.extend_from_slice(&0u32.to_le_bytes());
+            pkt.push(1); // channels
+            pkt.extend_from_slice(&rate.to_le_bytes());
+            pkt.extend_from_slice(&[0u8; 12]);
+            pkt.push(1); // framing bit
+            pkt
+        }
+        let ogg_zero = ogg_page(&vorbis_id(0));
+        assert_eq!(decoded_size_bound(&ogg_zero), u64::MAX);
+        assert!(declared_zero_sample_rate(&ogg_zero));
+        let ogg_ok = ogg_page(&vorbis_id(8000));
+        assert_ne!(decoded_size_bound(&ogg_ok), u64::MAX);
+        assert!(!declared_zero_sample_rate(&ogg_ok));
+        // OggFLAC: fLaC packet carrying a rate-0 STREAMINFO.
+        let mut flac_pkt = b"fLaC".to_vec();
+        flac_pkt.extend_from_slice(&[0x80, 0, 0, 34]);
+        flac_pkt.extend_from_slice(&streaminfo(0, 1000));
+        let ogg_flac = ogg_page(&flac_pkt);
+        assert_eq!(decoded_size_bound(&ogg_flac), u64::MAX);
+        assert!(declared_zero_sample_rate(&ogg_flac));
+        // ID3 signature starting at LIMIT-2 (2 of its 3 bytes inside
+        // the probe window): the tag is stripped (window resets after
+        // it) and the zero-rate WAV behind it is still caught.
+        let mut tagged = vec![0u8; PROBE_SEARCH_LIMIT - 2];
+        tagged.extend_from_slice(b"ID3");
+        tagged.extend_from_slice(&[3, 0, 0, 0, 0, 0, 0]); // v3, flags 0, size 0
+        assert_eq!(
+            find_id3v2_in_window(&tagged, PROBE_SEARCH_LIMIT),
+            Some(PROBE_SEARCH_LIMIT - 2)
+        );
+        let mut wav0 = wav_bytes(100);
+        wav0[24..28].copy_from_slice(&0u32.to_le_bytes());
+        tagged.extend_from_slice(&wav0);
+        assert!(declared_zero_sample_rate(&tagged));
+        assert_eq!(decoded_size_bound(&tagged), u64::MAX);
     }
 
     #[test]

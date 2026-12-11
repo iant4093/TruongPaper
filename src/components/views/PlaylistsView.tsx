@@ -351,11 +351,17 @@ export const PlaylistsView: React.FC<{
     if (!draft || !focusNewDraftRef.current) return;
     focusNewDraftRef.current = false;
     if (document.activeElement !== document.body) return;
-    (draftCardRef.current?.querySelector<HTMLElement>('input[aria-label="Playlist name"]:not(:disabled)')
-      ?? draftCardRef.current)?.focus();
+    const nameInput = draftCardRef.current?.querySelector<HTMLElement>('input[aria-label="Playlist name"]:not(:disabled)');
+    if (nameInput) { nameInput.focus(); return; }
+    // The name field is disabled/unavailable (a save/import/delete started
+    // with the draft): the draft CARD div has no tabindex, so focusing it
+    // silently no-ops and strands focus on <body> — fall back to the view
+    // heading instead.
+    document.querySelector<HTMLElement>('.view-content h2[tabindex="-1"]')?.focus();
   }, [draft]);
 
   const startNewPlaylist = () => {
+    if (anyPlaylistsBusy()) return;
     focusNewDraftRef.current = true;
     openDraft({
       playlistId: newPlaylistId(),
@@ -1060,12 +1066,12 @@ export const PlaylistsView: React.FC<{
           <div className="empty-state" role="status">
             No playlists yet.
             <div className="empty-actions">
-              <button type="button" className="button button-primary" onClick={startNewPlaylist}>Create your first playlist</button>
+              <button type="button" className="button button-primary" disabled={savingDraft || importingPlaylists || deletingPlaylist} onClick={startNewPlaylist}>Create your first playlist</button>
             </div>
           </div>
         )}
         {!draft && playlists.length > 0 && (
-          <button type="button" className="button" style={{ alignSelf: 'flex-start' }} onClick={startNewPlaylist}>
+          <button type="button" className="button" style={{ alignSelf: 'flex-start' }} disabled={savingDraft || importingPlaylists || deletingPlaylist} onClick={startNewPlaylist}>
             <Plus size={14} /> New playlist
           </button>
         )}

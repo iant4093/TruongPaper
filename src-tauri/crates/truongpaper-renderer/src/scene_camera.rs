@@ -382,6 +382,11 @@ fn active_camera_inner(
     attachments: &[Vec3],
     current: &[Option<(Vec3, Vec3, Vec3, bool)>],
 ) -> Option<CameraView> {
+    // No camera objects: skip the O(objects) id map and cycle arrays
+    // this runs on every refresh for scripted-output scenes.
+    if refs.is_empty() {
+        return None;
+    }
     let mut id_to_index: HashMap<i32, usize> = HashMap::new();
     for (i, obj) in objects.iter().enumerate() {
         if let Some(id) = obj.id {

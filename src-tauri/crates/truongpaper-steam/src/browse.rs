@@ -532,6 +532,11 @@ struct ForeignHtmlStack {
     /// cannot change the verdict) leave the stamp untouched, while any
     /// removal/rebuild of the blocker slot invalidates the entry.
     stamps: Vec<u64>,
+    /// `foreign_elem_stack.len()` when each entry was pushed (parallel to
+    /// `open`): the foreign elements inserted AFTER an HTML ancestor are
+    /// exactly the tail above this length, which is what an in-body
+    /// pop-through-ancestor must remove (and what its scope check walks).
+    elem_lens: Vec<usize>,
     next_stamp: u64,
     counts: HashMap<usize, HashMap<String, usize>>,
     depth_totals: HashMap<usize, usize>,
@@ -550,7 +555,7 @@ struct ForeignHtmlStack {
 }
 
 impl ForeignHtmlStack {
-    fn push_entry(&mut self, name: String, depth: usize) {
+    fn push_entry(&mut self, name: String, depth: usize, elem_len: usize) {
         // No special_blocked clear: a push appends ABOVE every cached
         // blocker, which cannot unblock a verdict (a push of the cached
         // tag itself is caught by the cached segment count at lookup).
@@ -576,6 +581,7 @@ impl ForeignHtmlStack {
         self.open.push(name);
         self.depths.push(depth);
         self.stamps.push(stamp);
+        self.elem_lens.push(elem_len);
     }
 
     fn uncount_in(
@@ -610,6 +616,7 @@ impl ForeignHtmlStack {
         let name = self.open.pop()?;
         let depth = self.depths.pop().expect("depths parallel to open");
         self.stamps.pop();
+        self.elem_lens.pop();
         Self::uncount_in(&mut self.counts, &mut self.depth_totals, &name, depth);
         Some(name)
     }
@@ -635,6 +642,7 @@ impl ForeignHtmlStack {
         self.open.truncate(new_len);
         self.depths.truncate(new_len);
         self.stamps.truncate(new_len);
+        self.elem_lens.truncate(new_len);
     }
 
     /// Start index of the contiguous suffix segment at `depth` (the
@@ -705,6 +713,21 @@ impl ForeignHtmlStack {
         } else {
             self.depths.iter().position(|&d| d > pos)
         }
+    }
+
+    /// Whether any entry BELOW `depth`'s segment (an HTML ancestor of
+    /// the current foreign subtree) is named `tag` (per-depth counts).
+    fn has_ancestor_below(&self, tag: &str, depth: usize) -> bool {
+        self.counts
+            .iter()
+            .any(|(&d, per_tag)| d < depth && per_tag.contains_key(tag))
+    }
+
+    /// Topmost entry index named `tag` at a depth below `depth`.
+    fn rposition_below(&self, tag: &str, depth: usize) -> Option<usize> {
+        (0..self.open.len())
+            .rev()
+            .find(|&idx| self.depths[idx] < depth && self.open[idx] == tag)
     }
 
     /// The segment's top element: the stack top, but only when it sits
@@ -1041,6 +1064,15 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         // segment indexes (see `ForeignHtmlStack`): segment starts and
         // membership tests are O(1)/O(log n), never rescans.
         let mut foreign_html_stack = ForeignHtmlStack::default();
+        // Ordinary HTML ancestors opened OUTSIDE foreign content
+        // (non-void start tags at an HTML current node): only tracked so
+        // an in-body end tag inside foreign content naming such an
+        // ancestor can pop through it (and the foreign root above it),
+        // like the spec's stack-of-open-elements rules. Normal end tags
+        // pop through their match here; start-tag auto-close (p/li/…)
+        // is not modelled, which can only stale an entry the scope
+        // checks below still gate.
+        let mut html_ancestor_stack: Vec<String> = Vec::new();
         // Integration-point kind for a foreign element inserted under
         // namespace `ns` ("svg"/"math"): SVG foreignObject/desc/title
         // are HTML integration points (1); MathML mi/mo/mn/ms/mtext are
@@ -1366,6 +1398,166 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 foreign_html_stack.pop_entry();
             }
         }
+        // HTML elements that stop an in-body "has element in scope"
+        // search (default scope list, HTML part): an end tag naming an
+        // ancestor BELOW one of these is ignored, not popped through.
+        const HTML_SCOPE_STOP_TAGS: [&str; 9] = [
+            "applet", "caption", "html", "table", "td", "th", "marquee", "object", "template",
+        ];
+        // In-body specific end tags (mirrors `handle_foreign_html_end_tag`'s
+        // SPECIFIC list plus dt/headings, minus `p` whose foreign-content
+        // rule is the br/p breakout above): these pop through their match
+        // anywhere in scope, including an HTML ancestor below the current
+        // foreign root.
+        const IN_BODY_ANCESTOR_END_TAGS: [&str; 38] = [
+            "address",
+            "article",
+            "aside",
+            "blockquote",
+            "button",
+            "center",
+            "details",
+            "dialog",
+            "dir",
+            "div",
+            "dl",
+            "fieldset",
+            "figcaption",
+            "figure",
+            "footer",
+            "header",
+            "hgroup",
+            "main",
+            "menu",
+            "nav",
+            "ol",
+            "pre",
+            "listing",
+            "search",
+            "section",
+            "summary",
+            "ul",
+            "form",
+            "table",
+            "li",
+            "dd",
+            "dt",
+            "h1",
+            "h2",
+            "h3",
+            "h4",
+            "h5",
+            "h6",
+        ];
+        // In-body pop-through for an end tag naming an HTML ancestor
+        // BELOW the current SVG/MathML root: the segment handler found
+        // no match in the current root's segment, but the spec searches
+        // the whole stack of open elements — a `</div>` inside
+        // `<svg><g>` (or inside a nested root above a foreignObject div)
+        // pops implied ends and then everything up to and including the
+        // ancestor, foreign root(s) included, after which the marker
+        // script following it is on an HTML current node again. Ignoring
+        // the token (the old behaviour) left the foreign root open and
+        // the real marker inert. Scope stops gate the search: an
+        // integration-point foreign element inserted after the ancestor
+        // (foreignObject/desc/title, MathML text integration points,
+        // html annotation-xml — kind != 0) or a scope-list HTML element
+        // above it ends the search. Returns true when popped through.
+        #[allow(clippy::too_many_arguments)]
+        fn pop_through_html_ancestor(
+            html_ancestor_stack: &mut Vec<String>,
+            foreign_html_stack: &mut ForeignHtmlStack,
+            foreign_stack: &mut Vec<String>,
+            foreign_counts: &mut NameIndex,
+            foreign_elem_stack: &mut Vec<(String, u8, String)>,
+            foreign_elem_counts: &mut NameIndex,
+            tag: &str,
+        ) -> bool {
+            let depth = foreign_stack.len();
+            if depth == 0 {
+                return false;
+            }
+            // Heading end tags pop through ANY heading ancestor.
+            const HEADINGS: [&str; 6] = ["h1", "h2", "h3", "h4", "h5", "h6"];
+            let is_heading = HEADINGS.contains(&tag);
+            // Ancestor inside foreign content (outer segment): pop
+            // through it, removing the nested root(s) and foreign
+            // elements inserted after it.
+            let has_ancestor = if is_heading {
+                foreign_html_stack
+                    .open
+                    .iter()
+                    .zip(foreign_html_stack.depths.iter())
+                    .any(|(n, &d)| d < depth && HEADINGS.contains(&n.as_str()))
+            } else {
+                foreign_html_stack.has_ancestor_below(tag, depth)
+            };
+            if has_ancestor {
+                let idx_opt = if is_heading {
+                    (0..foreign_html_stack.open.len()).rev().find(|&idx| {
+                        foreign_html_stack.depths[idx] < depth
+                            && HEADINGS.contains(&foreign_html_stack.open[idx].as_str())
+                    })
+                } else {
+                    foreign_html_stack.rposition_below(tag, depth)
+                };
+                if let Some(idx) = idx_opt {
+                    let elem_base = foreign_html_stack.elem_lens[idx];
+                    // A foreign element with this name inserted after
+                    // the ancestor sits above it: it matches first.
+                    let foreign_above = foreign_elem_counts
+                        .rposition(tag)
+                        .is_some_and(|pos| pos >= elem_base);
+                    let scope_stopped = foreign_elem_stack
+                        .iter()
+                        .skip(elem_base.min(foreign_elem_stack.len()))
+                        .any(|(_, kind, _)| *kind != 0)
+                        || foreign_html_stack.open[idx + 1..]
+                            .iter()
+                            .any(|n| HTML_SCOPE_STOP_TAGS.contains(&n.as_str()));
+                    if !foreign_above && !scope_stopped {
+                        let ancestor_depth = foreign_html_stack.depths[idx];
+                        foreign_html_stack.truncate(idx);
+                        foreign_elem_truncate(
+                            foreign_elem_stack,
+                            foreign_elem_counts,
+                            elem_base.min(foreign_elem_stack.len()),
+                        );
+                        foreign_stack_truncate(foreign_stack, foreign_counts, ancestor_depth);
+                        return true;
+                    }
+                    return false;
+                }
+            }
+            // Ordinary HTML ancestor below every foreign root: every
+            // open foreign element sits above it, so any integration
+            // point (or scope-stop HTML element) blocks the search.
+            if foreign_elem_stack.iter().any(|(_, kind, _)| *kind != 0) {
+                return false;
+            }
+            if foreign_html_stack
+                .open
+                .iter()
+                .any(|n| HTML_SCOPE_STOP_TAGS.contains(&n.as_str()))
+            {
+                return false;
+            }
+            let pos_opt = if is_heading {
+                html_ancestor_stack
+                    .iter()
+                    .rposition(|n| HEADINGS.contains(&n.as_str()))
+            } else {
+                html_ancestor_stack.iter().rposition(|n| n == tag)
+            };
+            let Some(pos) = pos_opt else {
+                return false;
+            };
+            html_ancestor_stack.truncate(pos);
+            foreign_html_stack.truncate(0);
+            foreign_elem_truncate(foreign_elem_stack, foreign_elem_counts, 0);
+            foreign_stack_truncate(foreign_stack, foreign_counts, 0);
+            true
+        }
         // Breakout start tags: in foreign content (current node not an
         // integration point) these are processed as HTML tokens, becoming
         // HTML elements below the integration point.
@@ -1562,6 +1754,13 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         // comment within a template has its own raw/comment state (a literal
         // `</template>` inside such a script's text must not close the template).
         let mut template_nested = String::new();
+        // Precomputed `</{template_nested}` needle for the current nested
+        // raw-text element, keyed by the element name it was built for:
+        // rebuilt once when the nested element changes, compared as a
+        // slice per byte (the old per-byte `format!` allocated on every
+        // byte of a multi-MiB raw-text element inside a template).
+        let mut template_nested_needle: Vec<u8> = Vec::new();
+        let mut template_nested_needle_for: String = String::new();
         let mut template_in_comment = false;
         let mut template_in_bogus_comment = false;
         let mut template_script_escape = 0u8;
@@ -1849,10 +2048,13 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                             i += 1;
                             continue;
                         }
-                        let endpfx = format!("</{template_nested}");
-                        if end_tag_at(i, endpfx.as_bytes()) {
+                        if template_nested_needle_for != template_nested {
+                            template_nested_needle_for = template_nested.clone();
+                            template_nested_needle = format!("</{template_nested}").into_bytes();
+                        }
+                        if end_tag_at(i, &template_nested_needle) {
                             template_nested.clear();
-                            i = skip_tag_tail(i + endpfx.len());
+                            i = skip_tag_tail(i + template_nested_needle.len());
                             continue;
                         }
                         i += 1;
@@ -2112,6 +2314,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                                     foreign_html_stack.push_entry(
                                                         eff_name.to_string(),
                                                         foreign_stack.len(),
+                                                        foreign_elem_stack.len(),
                                                     );
                                                 }
                                             }
@@ -2168,6 +2371,18 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                             | "plaintext"
                                     ) {
                                         template_nested = tname;
+                                    } else {
+                                        // Ordinary HTML ancestor inside the
+                                        // template (mirror of the main
+                                        // scanner's tracking): a later
+                                        // in-body end tag inside foreign
+                                        // content in the template may pop
+                                        // through it.
+                                        let eff_name: &str =
+                                            if tname == "image" { "img" } else { &tname };
+                                        if !VOID_HTML_TAGS.contains(&eff_name) {
+                                            html_ancestor_stack.push(eff_name.to_string());
+                                        }
                                     }
                                 } else if ended && closing {
                                     if tname == "svg" || tname == "math" {
@@ -2269,7 +2484,27 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                                 &tname,
                                                 &SPECIAL_HTML_TAGS,
                                             );
+                                            // In-body pop-through of an
+                                            // HTML ancestor below the
+                                            // foreign root (template
+                                            // mirror of the main scanner).
+                                            let mut popped_ancestor = false;
                                             if !matched
+                                                && IN_BODY_ANCESTOR_END_TAGS
+                                                    .contains(&tname.as_str())
+                                            {
+                                                popped_ancestor = pop_through_html_ancestor(
+                                                    &mut html_ancestor_stack,
+                                                    &mut foreign_html_stack,
+                                                    &mut foreign_stack,
+                                                    &mut foreign_counts,
+                                                    &mut foreign_elem_stack,
+                                                    &mut foreign_elem_counts,
+                                                    &tname,
+                                                );
+                                            }
+                                            if !matched
+                                                && !popped_ancestor
                                                 && tname != "br"
                                                 && tname != "p"
                                                 && !below_now
@@ -2287,6 +2522,13 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                                 }
                                             }
                                         }
+                                    } else if let Some(pos) =
+                                        html_ancestor_stack.iter().rposition(|n| n == &tname)
+                                    {
+                                        // Ordinary end tag inside the
+                                        // template on an HTML current
+                                        // node: pop the tracked match.
+                                        html_ancestor_stack.truncate(pos);
                                     }
                                 }
                                 continue;
@@ -2549,7 +2791,31 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                     &tag_name,
                                     &SPECIAL_HTML_TAGS,
                                 );
-                                if !matched && !below_html && tag_name != "br" && tag_name != "p" {
+                                // In-body pop-through: an end tag naming
+                                // an HTML ancestor below the current
+                                // foreign root pops through that ancestor
+                                // (foreign root included) instead of being
+                                // ignored with the root stranded open.
+                                let mut popped_ancestor = false;
+                                if !matched
+                                    && IN_BODY_ANCESTOR_END_TAGS.contains(&tag_name.as_str())
+                                {
+                                    popped_ancestor = pop_through_html_ancestor(
+                                        &mut html_ancestor_stack,
+                                        &mut foreign_html_stack,
+                                        &mut foreign_stack,
+                                        &mut foreign_counts,
+                                        &mut foreign_elem_stack,
+                                        &mut foreign_elem_counts,
+                                        &tag_name,
+                                    );
+                                }
+                                if !matched
+                                    && !popped_ancestor
+                                    && !below_html
+                                    && tag_name != "br"
+                                    && tag_name != "p"
+                                {
                                     if foreign_elem_counts.contains_key(&tag_name) {
                                         if let Some(pos) = foreign_elem_counts.rposition(&tag_name)
                                         {
@@ -2561,6 +2827,16 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                         }
                                     }
                                 }
+                            }
+                        } else {
+                            // Ordinary end tag on an HTML current node:
+                            // pop through its match in the tracked
+                            // ancestor stack (tracking only — the rest
+                            // of in-body processing is unaffected).
+                            if let Some(pos) =
+                                html_ancestor_stack.iter().rposition(|n| n == &tag_name)
+                            {
+                                html_ancestor_stack.truncate(pos);
                             }
                         }
                     } else if (tag_name == "svg" || tag_name == "math") && !self_closing {
@@ -2696,8 +2972,11 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                 && !VOID_HTML_TAGS.contains(&eff_name)
                                 && (!self_closing || solidus_ignored)
                             {
-                                foreign_html_stack
-                                    .push_entry(eff_name.to_string(), foreign_stack.len());
+                                foreign_html_stack.push_entry(
+                                    eff_name.to_string(),
+                                    foreign_stack.len(),
+                                    foreign_elem_stack.len(),
+                                );
                             }
                         } else if !in_select_ignored && !self_closing && !frameset_ignored {
                             // A foreign element of the enclosing root's
@@ -2724,6 +3003,27 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                 &mut foreign_elem_counts,
                                 (tag_name.clone(), kind, parent_ns),
                             );
+                        }
+                    }
+                    // Track ordinary HTML ancestors (non-void start tags
+                    // on an HTML current node outside foreign content;
+                    // svg/math roots and foreign-inserted elements are
+                    // tracked by their own stacks, voids never nest).
+                    // The HTML solidus is ignored for non-void elements,
+                    // so self-closing spelling still pushes.
+                    if !tag_closing
+                        && !was_foreign
+                        && tag_name != "svg"
+                        && tag_name != "math"
+                        && !frameset_ignored
+                    {
+                        let eff_name: &str = if tag_name == "image" {
+                            "img"
+                        } else {
+                            &tag_name
+                        };
+                        if !VOID_HTML_TAGS.contains(&eff_name) {
+                            html_ancestor_stack.push(eff_name.to_string());
                         }
                     }
                     // Current-node check: an HTML element opened inside
@@ -3758,6 +4058,19 @@ mod tests {
             // though it pops every foreign element, so the frameset
             // token is ignored and the marker inside it still counts.
             format!("<svg></br><frameset>{real}</frameset>"),
+            // In-body pop-through: `</div>` inside the svg names the
+            // ordinary HTML ancestor below the root — it pops through
+            // the ancestor AND the foreign root, so the marker after
+            // it is back on an HTML current node.
+            format!("<div><svg><g></div>{real}"),
+            // Same, with the ancestor an HTML element inside
+            // foreignObject and the root a NESTED svg: `</div>` pops
+            // through the div and the inner root; the marker sits at
+            // the foreignObject integration point.
+            format!("<svg><foreignObject><div><svg><g></div>{real}</foreignObject></svg>"),
+            // Template mirror: the ancestor div is inside the template,
+            // the svg inside it; `</div>` pops through both.
+            format!("<template><div><svg><g></div></template>{real}"),
         ] {
             let page = parse_browse_page(&positive)
                 .unwrap_or_else(|e| panic!("positive case {positive:?} rejected: {e}"));

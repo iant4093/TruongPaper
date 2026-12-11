@@ -533,14 +533,31 @@ fn install(staging: &Path, local_root: &Path, folder: &str) -> Result<Discovered
             // must not survive: recovery would otherwise resurrect the stale
             // `.previous` if the user later deletes dest on purpose. Dest is
             // untouched; clear OUR marker before failing.
-            let _ = fs::remove_file(&marker);
+            let _ = remove_marker_path(&marker);
             return Err(err).context(
                 "Could not replace the earlier import. If it is on screen, switch to another wallpaper and import again",
             );
         }
         Some(aside)
     } else {
-        None
+        // Dest absent, but a crashed prior swap may have left the
+        // `.previous` + `.installing` pair behind with no scan since:
+        // adopt the aside copy as `previous` (and the marker as ours)
+        // instead of ignoring the pair. Leaving it in place meant a
+        // successful install kept the stale aside+marker (cleanup below
+        // requires `previous`/`marker_written`), and the next scan —
+        // after the user deletes the new dest — would resurrect the
+        // superseded aside copy. Adopted, the pair follows the normal
+        // rules: restored on failure, cleared+removed on success.
+        let aside = local_root.join(format!(".{folder}.previous"));
+        let pair_present =
+            fs::symlink_metadata(&marker).is_ok() && fs::symlink_metadata(&aside).is_ok();
+        if pair_present {
+            marker_written = true;
+            Some(aside)
+        } else {
+            None
+        }
     };
     if let Err(err) = fs::rename(staging, &dest) {
         // Restore the previous copy; only clear the crash marker when the
@@ -564,7 +581,7 @@ fn install(staging: &Path, local_root: &Path, folder: &str) -> Result<Discovered
         // after a successful restore: a pre-existing marker from an earlier
         // interrupted install is crash evidence and stays for the next scan.
         if restored && marker_written {
-            let _ = fs::remove_file(&marker);
+            let _ = remove_marker_path(&marker);
         }
         return Err(err).context("Could not finish the import");
     }
@@ -575,7 +592,7 @@ fn install(staging: &Path, local_root: &Path, folder: &str) -> Result<Discovered
         Ok(found) => {
             // Validated: the install is no longer "in progress".
             if marker_written {
-                let _ = fs::remove_file(&marker);
+                let _ = remove_marker_path(&marker);
             }
             // Hold the lock THROUGH the superseded-copy deletion below:
             // releasing it first lets a concurrent same-folder install
@@ -635,7 +652,7 @@ fn install(staging: &Path, local_root: &Path, folder: &str) -> Result<Discovered
                 },
             };
             if restored && marker_written {
-                let _ = fs::remove_file(&marker);
+                let _ = remove_marker_path(&marker);
             }
             Err(finish_err)
         }
@@ -918,13 +935,20 @@ fn newest_mtime_within(
         if *seen > MAX_SWEEP_VISITS {
             return false;
         }
-        if let Ok(modified) = dir.metadata().and_then(|m| m.modified()) {
-            if newest.is_none_or(|n| modified > n) {
-                *newest = Some(modified);
+        // A metadata failure makes the measurement INCOMPLETE, exactly
+        // like a read_dir failure below: abort as not-provably-stale
+        // instead of sweeping a staging folder whose freshest entry
+        // merely failed to stat.
+        match dir.metadata().and_then(|m| m.modified()) {
+            Ok(modified) => {
+                if newest.is_none_or(|n| modified > n) {
+                    *newest = Some(modified);
+                }
+                if modified > fresh_after {
+                    return false;
+                }
             }
-            if modified > fresh_after {
-                return false;
-            }
+            Err(_) => return false,
         }
         // Any read_dir failure makes the measurement INCOMPLETE ("not provably
         // stale" → the caller keeps the staging folder): a folder we cannot
@@ -953,7 +977,15 @@ fn newest_mtime_within(
                 if !walk(&path, seen, newest, fresh_after, depth + 1) {
                     return false;
                 }
-            } else if let Ok(modified) = entry.metadata().and_then(|m| m.modified()) {
+            } else {
+                // Metadata errors abort the sweep (not-provably-stale),
+                // mirroring the directory arm above and the read_dir /
+                // file_type failures: skipping the entry could delete a
+                // staging tree whose newest file merely failed to stat.
+                let modified = match entry.metadata().and_then(|m| m.modified()) {
+                    Ok(modified) => modified,
+                    Err(_) => return false,
+                };
                 if newest.is_none_or(|n| modified > n) {
                     *newest = Some(modified);
                 }
@@ -1026,6 +1058,12 @@ pub fn scan_local_root(local_root: &Path) -> Vec<DiscoveredWorkshopWallpaper> {
     // restore bookkeeping. The lock is released before listing below.
     {
         let _guard = install_lock().lock();
+        // Folders whose marker the recovery pass above deliberately kept
+        // (a failed broken-dest removal/restore): the orphan-marker
+        // pass below must not re-decide and clear them in the same scan —
+        // a later scan (dest unlocked, permissions fixed) retries the
+        // restore only while the marker survives.
+        let mut kept_markers: std::collections::HashSet<String> = std::collections::HashSet::new();
         if let Ok(entries) = fs::read_dir(local_root) {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
@@ -1124,7 +1162,9 @@ pub fn scan_local_root(local_root: &Path) -> Vec<DiscoveredWorkshopWallpaper> {
                         aside.display()
                     );
                 }
-                if !keep_marker {
+                if keep_marker {
+                    kept_markers.insert(folder.to_string());
+                } else {
                     let _ = remove_marker_path(&marker);
                 }
             }
@@ -1167,7 +1207,11 @@ pub fn scan_local_root(local_root: &Path) -> Vec<DiscoveredWorkshopWallpaper> {
                     // aside that later scans never retry restoring.
                     let dest_valid =
                         dest_present && dest_path.exists() && finish(&dest_path, folder).is_ok();
-                    if !aside_present || dest_valid {
+                    // A recovery-kept marker (failed restore this scan)
+                    // always survives, whatever the dest/aside probes
+                    // re-read here; otherwise clear only truly orphaned
+                    // markers (no aside, or dest present-and-valid).
+                    if !kept_markers.contains(folder) && (!aside_present || dest_valid) {
                         let _ = remove_marker_path(&entry.path());
                     }
                 }
@@ -1372,6 +1416,93 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].title, "Good");
         assert!(!marker.exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn orphan_pass_retains_marker_when_dest_subdir_is_read_only() {
+        // Variant of the read-only-root case: the root stays writable
+        // but a subdir inside the broken dest is read-only, so
+        // `remove_entry_tree(dest)` fails mid-tree. The recovery pass
+        // keeps marker+aside for a retry; the orphan pass must not
+        // clear the marker in the same scan (a later scan would treat
+        // the aside as unmarked and never retry the restore).
+        use std::os::unix::fs::PermissionsExt;
+        let base = tmp("orphanretainro");
+        let root = base.join("local");
+        fs::create_dir_all(&root).unwrap();
+        let dest = root.join("BrokenRo");
+        let locked = dest.join("locked");
+        fs::create_dir_all(&locked).unwrap();
+        fs::write(locked.join("junk.bin"), b"junk").unwrap();
+        fs::write(dest.join("junk2.bin"), b"junk").unwrap();
+        let aside = root.join(".BrokenRo.previous");
+        fs::create_dir_all(&aside).unwrap();
+        fs::write(
+            aside.join("project.json"),
+            r#"{"title":"Good","type":"scene"}"#,
+        )
+        .unwrap();
+        let marker = root.join(".BrokenRo.installing");
+        fs::write(&marker, b"installing").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+        let _ = scan_local_root(&root);
+        assert!(
+            marker.exists(),
+            "marker kept by recovery must survive the orphan pass"
+        );
+        assert!(aside.is_dir(), "aside copy must survive the failed restore");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        let found = scan_local_root(&root);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].title, "Good");
+        assert!(!marker.exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn install_with_dest_absent_adopts_crashed_previous_pair() {
+        // A crashed prior swap left `.previous` + `.installing` with no
+        // scan since (dest absent). The next install must adopt the
+        // pair: on success the stale aside+marker are cleared, so
+        // deleting the new dest later does not resurrect the superseded
+        // copy during scan recovery.
+        let base = tmp("adoptpair");
+        let src = base.join("My Scene");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(
+            src.join("project.json"),
+            r#"{"title":"Neon","type":"scene"}"#,
+        )
+        .unwrap();
+        let root = base.join("local");
+        let first = import_local(&src, &root).unwrap();
+        let dest = PathBuf::from(&first.install_dir);
+        let folder = dest.file_name().unwrap().to_str().unwrap().to_string();
+        fs::remove_dir_all(&dest).unwrap();
+        let aside = root.join(format!(".{folder}.previous"));
+        fs::create_dir_all(&aside).unwrap();
+        fs::write(
+            aside.join("project.json"),
+            r#"{"title":"Old","type":"scene"}"#,
+        )
+        .unwrap();
+        let marker = root.join(format!(".{folder}.installing"));
+        fs::write(&marker, b"installing").unwrap();
+        // Reinstall over the absent dest with the crashed pair present.
+        let second = import_local(&src, &root).unwrap();
+        assert_eq!(second.wallpaper_id, first.wallpaper_id);
+        assert!(dest.join("project.json").is_file());
+        assert!(!aside.exists(), "adopted aside must be cleared on success");
+        assert!(
+            !marker.exists(),
+            "adopted marker must be cleared on success"
+        );
+        // Deleting the new dest must not resurrect the superseded copy.
+        fs::remove_dir_all(&dest).unwrap();
+        assert!(scan_local_root(&root).is_empty());
+        assert!(!aside.exists());
         let _ = fs::remove_dir_all(&base);
     }
 

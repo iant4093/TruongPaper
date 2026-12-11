@@ -1554,6 +1554,11 @@ struct GpuParticleSet {
     rope: bool,
     /// Set for `REFRACT` materials: the sprite shows the scene behind it.
     refract: Option<GpuRefract>,
+    /// Colour slot 0 binds `_rt_FullFrameBuffer` (bound at load): the
+    /// plain draw path must refresh the full-frame copy before
+    /// drawing (only the refract path used to), or it samples a
+    /// blank/stale frame.
+    binds_full_frame: bool,
 }
 
 /// Normal map and strength of a refracting particle material.
@@ -2014,7 +2019,14 @@ fn scene_texture_paths(vfs: &WeVirtualFileSystem, graph: &SceneGraph) -> Vec<Str
                             // Whitespace-only slots are no texture (the
                             // model-path filter): they must not become a
                             // bogus `materials/.tex` predecode entry.
-                            if !t.trim().is_empty() {
+                            // `_rt_` slots are render targets, not
+                            // assets: skip them by their raw name (the
+                            // `add` guard only sees the mangled
+                            // `materials/_rt_*.tex` path otherwise).
+                            if !t.trim().is_empty()
+                                && rt_slot_kind(t, layer.id).is_none()
+                                && !t.trim().starts_with("_rt_")
+                            {
                                 add(&material_texture_path(t));
                             }
                         }
@@ -3184,11 +3196,13 @@ fn parse_tex_header_dims_with_cancel(
                 };
                 let charge_payload: &[u8] = wide_payload.as_deref().unwrap_or(&payload);
                 if wide_payload.is_some() {
-                    // Charge the wide probe's reserved capacity (the LZ4
-                    // head reserves `min(decompressed, PROBE_SCAN_BYTES)`
-                    // bytes whether or not the decoded prefix fills it):
-                    // the allocation itself is live during the estimate.
-                    let capacity = (decomp as u64).min(PROBE_SCAN_BYTES as u64);
+                    // Charge the wide probe's reserved capacity in
+                    // full: `lz4_block_head(payload, PROBE_SCAN_BYTES)`
+                    // reserves `with_capacity(cap)` = the full 256 MiB
+                    // cap whether or not the decoded prefix (or the
+                    // claimed decompressed length) fills it, and that
+                    // allocation is live during the estimate.
+                    let capacity = PROBE_SCAN_BYTES as u64;
                     dims.probe_wide_capacity_bytes = dims.probe_wide_capacity_bytes.max(capacity);
                 }
                 // Largest single part's RGBA (atlas parts decode one at a
@@ -5278,9 +5292,15 @@ impl SceneRenderer {
                                 .get(p)
                                 .map(|t| &t.view)
                                 .unwrap_or(&self.transparent.view),
-                            None => slot0_rt_kind
-                                .and_then(|k| self.rt_slot_view(k))
-                                .unwrap_or(&self.soft_particle),
+                            // An unresolvable `_rt_` slot (e.g. a LayerOutput
+                            // that was never allocated) draws nothing —
+                            // transparent, like refract's missing group —
+                            // instead of a soft-particle dot. The soft dot
+                            // is only for sets with no colour slot at all.
+                            None => match slot0_rt_kind {
+                                Some(k) => self.rt_slot_view(k).unwrap_or(&self.transparent.view),
+                                None => &self.soft_particle,
+                            },
                         };
                         let draw = Self::make_simple_draw_raw(
                             device,
@@ -5335,6 +5355,7 @@ impl SceneRenderer {
                             blending,
                             index_count: 0,
                             refract,
+                            binds_full_frame: matches!(slot0_rt_kind, Some(RtSlotKind::FullFrame)),
                         });
                         set_plan.push(pi);
                     }
@@ -7304,6 +7325,22 @@ impl SceneRenderer {
                     while end < sets.len() && sets[end].refract.is_none() {
                         end += 1;
                     }
+                    // Plain sets binding `_rt_FullFrameBuffer` sample the
+                    // full-frame copy bound at load: refresh it first
+                    // (scene-so-far for the scene target, the group's
+                    // own contents otherwise — mirroring refract), or
+                    // they sample a blank/stale frame.
+                    let run_binds_full_frame = sets[idx..end]
+                        .iter()
+                        .any(|s| s.binds_full_frame && s.index_count != 0);
+                    let into_scene_plain = std::ptr::eq(dest, &self.scene);
+                    if run_binds_full_frame {
+                        if into_scene_plain {
+                            self.copy_scene_to_full_frame(encoder);
+                        } else {
+                            self.copy_target_to_full_frame(encoder, dest);
+                        }
+                    }
                     self.mark_drawn(dest);
                     run_pass(encoder, "scene_particles", &dest.view, None, |rp| {
                         for set in sets[idx..end].iter().filter(|s| s.index_count != 0) {
@@ -7317,6 +7354,11 @@ impl SceneRenderer {
                             rp.draw_indexed(0..set.index_count, 0, 0..1);
                         }
                     });
+                    if run_binds_full_frame && !into_scene_plain {
+                        // The dest-so-far copy transiently replaced the
+                        // scene snapshot in `full_frame` (see refract).
+                        self.restore_scene_to_full_frame(encoder);
+                    }
                     idx = end;
                 }
             }
@@ -7453,6 +7495,15 @@ impl SceneRenderer {
                         }
                         if let Some(mg) = &mfx.group {
                             stack.extend(mg.members.iter().copied());
+                        }
+                    }
+                    // Particle members binding `_rt_FullFrameBuffer`
+                    // need the copy too (their own draw refreshes it,
+                    // but the group-entry scene snapshot must be fresh).
+                    if let Some(Some(GpuLayer::Particles(mps))) = self.layers.get(mi) {
+                        if mps.sets.iter().any(|s| s.binds_full_frame) {
+                            need = true;
+                            break;
                         }
                     }
                 }

@@ -94,6 +94,49 @@ describe('caption settings', () => {
     });
   });
 
+  it('__proto__ OWN entry is a real override (no phantom without one, no prototype write on patch); a null-valued own entry reads all-off', () => {
+    // Round-23 #96 twins of the toString/constructor leg above:
+    // '__proto__' is the dangerous spelling — an object literal entry
+    // would invoke the setter, and a spread/patch that assigns (rather
+    // than defines) could mutate the result's prototype or pollute
+    // Object.prototype for every later caption lookup.
+    const protoParts = { time: false, album: true, exif: true };
+    const withProto = settings({
+      photoCaptionByMonitor: Object.fromEntries([['__proto__', protoParts]]) as never,
+    });
+    expect(hasOwnCaption(withProto, '__proto__')).toBe(true);
+    expect(captionFor(withProto, '__proto__')).toEqual(protoParts);
+    // Patching it keeps an OWN entry with the patched parts, on a
+    // normal-prototype map (the computed-key write must DEFINE, not set).
+    const patched = captionPatch(withProto, '__proto__', 'exif', false);
+    const patchedMap = patched.photoCaptionByMonitor!;
+    expect(Object.hasOwn(patchedMap, '__proto__')).toBe(true);
+    expect(patchedMap['__proto__']).toEqual({ time: false, album: true, exif: false });
+    expect(Object.getPrototypeOf(patchedMap)).toBe(Object.prototype);
+    // No pollution leaked to unrelated objects.
+    expect(({} as Record<string, unknown>).album).toBeUndefined();
+    // Without an own entry, '__proto__' is NOT a phantom override: it
+    // falls back to the default, and patching mints a genuine own entry.
+    const bare = settings();
+    expect(hasOwnCaption(bare, '__proto__')).toBe(false);
+    expect(captionFor(bare, '__proto__')).toEqual({ time: true, album: false, exif: false });
+    const minted = captionPatch(bare, '__proto__', 'album', true);
+    expect(Object.hasOwn(minted.photoCaptionByMonitor!, '__proto__')).toBe(true);
+    expect(Object.getPrototypeOf(minted.photoCaptionByMonitor!)).toBe(Object.prototype);
+
+    // Null-valued OWN entry: hasOwn is true (the display HAS an override
+    // record), captionFor normalizes it to all-off (never the default,
+    // never a crash reading .time of null), and patch/follow operate on
+    // it like any other entry.
+    const nullS = settings({ photoCaptionByMonitor: { B: null } as never });
+    expect(hasOwnCaption(nullS, 'B')).toBe(true);
+    expect(captionFor(nullS, 'B')).toEqual({ time: false, album: false, exif: false });
+    expect(captionPatch(nullS, 'B', 'album', true)).toEqual({
+      photoCaptionByMonitor: { B: { time: false, album: true, exif: false } },
+    });
+    expect(followDefaultCaptionPatch(nullS, 'B')).toEqual({ photoCaptionByMonitor: {} });
+  });
+
   it('a change for one display copies the default and leaves the others alone', () => {
     const s = settings({ photoCaptionByMonitor: { B: { time: false, album: true, exif: false } } });
     expect(captionPatch(s, 'A', 'exif', true)).toEqual({

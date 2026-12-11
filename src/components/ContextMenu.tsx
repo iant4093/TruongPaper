@@ -79,18 +79,45 @@ export function contextMenuItems(
     // the async clipboard API — the selection Copy below is hardened the
     // same way. Only a total failure (both paths) toasts.
     const runFieldCommand = async (command: 'cut' | 'copy') => {
+      // Entry recheck (Paste has one): the field may have detached or
+      // become non-editable between menu build and the click.
+      if (!field.isConnected) return;
+      if (command === 'cut' && (field.readOnly || field.disabled)) return;
       field.focus();
-      // Intent at start (same pattern as Paste below): after the clipboard
-      // await, a detached field or a focus the user has since moved must
-      // not be written to — insertText(field, '') would focus-yank the
-      // field back and delete whatever selection it holds NOW.
+      // Intent snapshot at start (same pattern as Paste below): after the
+      // clipboard await, a detached field, a focus the user has since
+      // moved, a CHANGED selection/value, or a field that stopped being
+      // editable must not be written to — insertText(field, '') for Cut
+      // would focus-yank the field back and delete whatever selection it
+      // holds NOW (the clipboard would hold the OLD text). The body
+      // exemption is gone for a not-field start: focus landing on <body>
+      // from another element is a genuine move away, not a disable-drop
+      // (an unchanged start focus — including an unchanged <body> — is
+      // still not a loss, via the now===focusAtStart check).
       const focusAtStart = document.activeElement;
+      let valueAtStart: string | null = null;
+      try { valueAtStart = field.value; } catch { valueAtStart = null; }
+      let selAtStart: { start: number; end: number } | null = null;
+      try {
+        if (field.selectionStart !== null && field.selectionEnd !== null) {
+          selAtStart = { start: field.selectionStart, end: field.selectionEnd };
+        }
+      } catch { selAtStart = null; }
       const intentLost = (): boolean => {
         if (!field.isConnected) return true;
+        if (command === 'cut' && (field.readOnly || field.disabled)) return true;
+        if (valueAtStart !== null) {
+          try { if (field.value !== valueAtStart) return true; } catch { /* unreadable: skip */ }
+        }
+        if (selAtStart) {
+          try {
+            if (field.selectionStart !== selAtStart.start || field.selectionEnd !== selAtStart.end) return true;
+          } catch { /* selection API unavailable: skip */ }
+        }
         const now = document.activeElement;
         if (now === field) return false;
         if (focusAtStart === field) return true;
-        return now !== focusAtStart && now !== document.body;
+        return now !== focusAtStart;
       };
       let ok = false;
       try { ok = typeof document.execCommand === 'function' && document.execCommand(command); }
@@ -116,19 +143,39 @@ export function contextMenuItems(
       {
         label: 'Paste', icon: <ClipboardPaste size={14} />, disabled: readOnly,
         run: async () => {
-          if (!field.isConnected) return;
-          // Intent at start: paste only lands if the user has not moved on
-          // during the clipboard await — a field that unmounted (detached)
+          if (!field.isConnected || field.readOnly || field.disabled) return;
+          // Intent snapshot at start: paste only lands if the user has not
+          // moved on during the clipboard await — a field that unmounted
+          // (detached), stopped being editable, changed value/selection,
           // or lost focus to another control meanwhile must not be pasted
-          // into (insertText would focus-yank it back), and a late
-          // rejection must not toast over whatever replaced it.
+          // into (insertText would focus-yank it back and replace the NEW
+          // selection), and a late rejection must not toast over whatever
+          // replaced it. No body exemption for a not-field start (see
+          // runFieldCommand): landing on <body> from another element is a
+          // genuine move; an unchanged start focus is not a loss.
           const focusAtStart = document.activeElement;
+          let valueAtStart: string | null = null;
+          try { valueAtStart = field.value; } catch { valueAtStart = null; }
+          let selAtStart: { start: number; end: number } | null = null;
+          try {
+            if (field.selectionStart !== null && field.selectionEnd !== null) {
+              selAtStart = { start: field.selectionStart, end: field.selectionEnd };
+            }
+          } catch { selAtStart = null; }
           const intentLost = (): boolean => {
-            if (!field.isConnected) return true;
+            if (!field.isConnected || field.readOnly || field.disabled) return true;
+            if (valueAtStart !== null) {
+              try { if (field.value !== valueAtStart) return true; } catch { /* skip */ }
+            }
+            if (selAtStart) {
+              try {
+                if (field.selectionStart !== selAtStart.start || field.selectionEnd !== selAtStart.end) return true;
+              } catch { /* skip */ }
+            }
             const now = document.activeElement;
             if (now === field) return false;
             if (focusAtStart === field) return true;
-            return now !== focusAtStart && now !== document.body;
+            return now !== focusAtStart;
           };
           try {
             if (typeof navigator.clipboard?.readText !== 'function') throw new Error('Clipboard is unavailable');
@@ -189,7 +236,10 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
   /** Close and give keyboard focus back to whatever opened the menu. */
   const closeAndRestore = useCallback(() => {
     setMenu(null);
-    const opener = openerRef.current;
+    // A <body> opener is NO opener (its focus() trivially "lands" on
+    // <body> itself, bypassing the heading fallback below).
+    const rawOpener = openerRef.current;
+    const opener = rawOpener && rawOpener !== document.body && rawOpener !== document.documentElement ? rawOpener : null;
     const openerDisabled = !!opener && (opener as HTMLButtonElement).disabled === true;
     if (opener?.isConnected && !openerDisabled) {
       opener.focus();
@@ -237,9 +287,15 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
       // or restoring focus would target the unmounting menu. Keep the old opener.
       const inOwnMenu = !!fromTarget && !!listRef.current?.contains(fromTarget);
       const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      // <body>/<html> as the captured opener counts as NONE: focusing
+      // <body> "succeeds" (activeElement === opener) while stranding
+      // focus there — closeAndRestore must fall through to the heading.
+      const usableFromTarget = fromTarget && fromTarget !== document.body && fromTarget !== document.documentElement ? fromTarget : null;
+      const usableActive = activeEl && activeEl !== document.body && activeEl !== document.documentElement
+        && (activeEl as HTMLButtonElement).disabled !== true ? activeEl : null;
       openerRef.current = inOwnMenu
         ? openerRef.current
-        : fromTarget ?? (activeEl && (activeEl as HTMLButtonElement).disabled !== true ? activeEl : null);
+        : usableFromTarget ?? usableActive;
       const s = useAppStore.getState();
       const monitor = s.monitors.find((m) => m.monitorId === s.selectedMonitorId) ?? s.monitors[0];
       const kind = monitor?.activeSource.kind;
@@ -281,7 +337,7 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
     // color pickers): this menu closes on Escape only while it is the top
     // layer, whatever the capture registration order is. Tab still always
     // closes+restores (focus is leaving the menu either way).
-    const layer = pushEscapeLayer();
+    const layer = pushEscapeLayer(listRef.current);
     layerRef.current = layer;
     const onKey = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
@@ -345,9 +401,13 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
       setHighlight(at < 0 ? enabled[step === 1 ? 0 : enabled.length - 1]
         : enabled[(at + step + enabled.length) % enabled.length]);
     }
-    if ((event.key === 'Enter' || event.key === ' ') && highlight >= 0) {
+    // Enter/Space are activation keys whether or not anything is
+    // highlighted: always preventDefault (a no-highlight Space otherwise
+    // scrolls the focused <ul>, and the capture scroll listener closes
+    // the menu); only a highlighted item actually runs.
+    if (event.key === 'Enter' || event.key === ' ' || event.key === 'Spacebar') {
       event.preventDefault();
-      run(menu.items[highlight]);
+      if (highlight >= 0) run(menu.items[highlight]);
     }
   };
   return (

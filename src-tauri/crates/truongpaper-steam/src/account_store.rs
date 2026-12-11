@@ -102,6 +102,50 @@ fn read_store_bounded(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
     Ok((buf.len() as u64 <= MAX_STORE_BYTES).then_some(buf))
 }
 
+/// Simple case folding of one character, mirroring .NET
+/// `OrdinalIgnoreCase` (Unicode simple case folding per codepoint, NOT
+/// full folding): where the full lowercase mapping is a single char it
+/// is the simple fold for almost every codepoint, but a handful of
+/// codepoints fold differently from (or despite having no) lowercase
+/// mapping — Kelvin sign U+212A → `k`, long s U+017F → `s`, micro sign
+/// U+00B5 → Greek mu U+03BC, final sigma U+03C2 → sigma U+03C3,
+/// combining ypogegrammeni U+0345 → U+03B9, long-s-with-dot U+1E9B →
+/// `s`. Chars whose full lowercase expands (U+0130 İ → i + combining
+/// dot) have NO simple fold and fold to themselves.
+fn fold_key_char(c: char) -> char {
+    match c {
+        '\u{212A}' => 'k',
+        '\u{017F}' | '\u{1E9B}' => 's',
+        '\u{00B5}' => '\u{03BC}',
+        '\u{03C2}' => '\u{03C3}',
+        '\u{0345}' => '\u{03B9}',
+        _ => {
+            let mut lower = c.to_lowercase();
+            match (lower.next(), lower.next()) {
+                (Some(one), None) => one,
+                _ => c,
+            }
+        }
+    }
+}
+
+/// `.NET OrdinalIgnoreCase` equality for account keys: codepoint-wise
+/// simple-fold equality (see [`fold_key_char`]), so keys Steam/.NET
+/// treat as the same account (`KELVIN` vs `Kelvin`, `ſteam` vs
+/// `steam`) match here too — `eq_ignore_ascii_case` missed every
+/// non-ASCII fold.
+fn ordinal_ignore_case_eq(a: &str, b: &str) -> bool {
+    let mut ai = a.chars();
+    let mut bi = b.chars();
+    loop {
+        match (ai.next(), bi.next()) {
+            (None, None) => return true,
+            (Some(x), Some(y)) if fold_key_char(x) == fold_key_char(y) => {}
+            _ => return false,
+        }
+    }
+}
+
 /// `store` without the entries of `account` in the maps `remove` (field numbers). `None` when
 /// `store` is not an `AccountSettingsStore` or holds nothing for `account`.
 fn without_account(store: &[u8], account: &str, remove: &[u64]) -> Option<Vec<u8>> {
@@ -117,7 +161,7 @@ fn without_account(store: &[u8], account: &str, remove: &[u64]) -> Option<Vec<u8
             && f.body
                 .clone()
                 .and_then(|body| entry_key(&store[body]))
-                .is_some_and(|key| key.eq_ignore_ascii_case(account));
+                .is_some_and(|key| ordinal_ignore_case_eq(&key, account));
         if drop {
             removed = true;
         } else {
@@ -752,10 +796,10 @@ fn store_has_login_entry(raw: &[u8], account: &str, include_guard: bool) -> bool
     parsed.iter().any(|f| {
         let key = f.body.clone().and_then(|body| entry_key(&raw[body]));
         match f.number {
-            LOGIN_TOKENS => key.is_none_or(|k| k.eq_ignore_ascii_case(account)),
+            LOGIN_TOKENS => key.is_none_or(|k| ordinal_ignore_case_eq(&k, account)),
             GUARD_DATA => match key {
                 None => include_guard,
-                Some(k) => include_guard && k.eq_ignore_ascii_case(account),
+                Some(k) => include_guard && ordinal_ignore_case_eq(&k, account),
             },
             _ => false,
         }
@@ -950,6 +994,35 @@ mod tests {
         bytes_field(4, &[0xff], &mut unreadable_token);
         assert!(store_has_login_entry(&unreadable_token, "ian_t", false));
         assert!(store_has_login_entry(&unreadable_token, "ian_t", true));
+    }
+
+    #[test]
+    fn account_keys_compare_with_dotnet_ordinal_ignore_case() {
+        // Simple-fold-only equivalences .NET OrdinalIgnoreCase accepts
+        // but eq_ignore_ascii_case missed: Kelvin sign, long s, micro
+        // sign, final sigma.
+        assert!(ordinal_ignore_case_eq("\u{212A}ELVIN", "kelvin"));
+        assert!(ordinal_ignore_case_eq("\u{017F}team", "STEAM"));
+        assert!(ordinal_ignore_case_eq("\u{00B5}", "\u{039C}"));
+        assert!(ordinal_ignore_case_eq("\u{03C2}", "\u{03A3}"));
+        assert!(ordinal_ignore_case_eq("ian_t", "IAN_T"));
+        assert!(!ordinal_ignore_case_eq("ian_t", "ian_u"));
+        assert!(!ordinal_ignore_case_eq("ian", "ian_t"));
+        // U+0130 has no simple fold (full fold is two codepoints): it
+        // equals only itself, never plain `i`.
+        assert!(ordinal_ignore_case_eq("\u{0130}", "\u{0130}"));
+        assert!(!ordinal_ignore_case_eq("\u{0130}", "i"));
+        // End to end: a token stored under a Kelvin-spelled key is found
+        // (and removable) under its ASCII-folded account name.
+        let mut keyed = Vec::new();
+        bytes_field(
+            4,
+            &string_entry("\u{212A}elvin_\u{017F}", "tok"),
+            &mut keyed,
+        );
+        assert!(store_has_login_entry(&keyed, "kelvin_s", false));
+        let out = without_account(&keyed, "KELVIN_S", &[LOGIN_TOKENS]).unwrap();
+        assert!(keys(&out, 4).is_empty());
     }
 
     #[test]

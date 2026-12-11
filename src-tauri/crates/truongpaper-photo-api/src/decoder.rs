@@ -720,6 +720,31 @@ fn webp_prescan<R: BufRead + Seek>(reader: &mut R) -> WebpPrescan {
         reader.read_exact(&mut buf).ok()?;
         Some(buf)
     };
+    // Partial span read: whatever bytes are actually present (up to
+    // `max_len`), never zero-padding a short read into a full span and
+    // never discarding a short read's bytes. Used for the VP8 partition
+    // size array, where a truncated stream whose first partition is
+    // complete but fewer than 21 size bytes follow must still charge
+    // the allocations the vendored decoder made from the sizes present.
+    let read_span_at_partial = |reader: &mut R, rel: u64, max_len: usize| -> Vec<u8> {
+        if reader
+            .seek(SeekFrom::Start(start.saturating_add(rel)))
+            .is_err()
+        {
+            return Vec::new();
+        }
+        let mut buf = vec![0u8; max_len];
+        let mut filled = 0usize;
+        while filled < max_len {
+            match reader.read(&mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(_) => break,
+            }
+        }
+        buf.truncate(filled);
+        buf
+    };
     // Inner VP8 dims from a frame header at payload rel `payload_rel`
     // (frame tag 3 B, `9D 01 2A` start code, then 14-bit LE dims),
     // INCLUDING zero dims — a zero-dimension VP8 header is a mismatch
@@ -798,9 +823,11 @@ fn webp_prescan<R: BufRead + Seek>(reader: &mut R) -> WebpPrescan {
                 None => 21,
             };
             if sizes_present > 0 {
-                if let Some(sizes) = read_span_at(reader, sizes_start, sizes_present as usize) {
-                    buf.extend_from_slice(&sizes);
-                }
+                // Partial-capable read: present size bytes charge even
+                // when fewer than the full 21 follow (or the stream
+                // length was unavailable and the read comes up short).
+                let sizes = read_span_at_partial(reader, sizes_start, sizes_present as usize);
+                buf.extend_from_slice(&sizes);
             }
         }
         // Pad the synthetic buffer like the vendored partition allocation
@@ -1287,7 +1314,61 @@ fn progressive_coeff_bytes(w: u32, h: u32, sampling: &[(u32, u32)]) -> u64 {
     total
 }
 
-/// Bounded JPEG header prescan: walks marker segments until SOS/EOI,
+/// Entropy-coded scan-data skip after an SOS payload: advances to the
+/// next marker byte, mirroring zune-jpeg's `advance_to_next_sos` between
+/// scans — FF00-stuffed bytes are data, FF fill bytes are skipped, RSTn
+/// markers are skipped, and any other FF-prefixed byte is returned as
+/// the next marker (EOI included, handled by the caller). `None` on EOF
+/// or when the entropy `budget` (total scan-data bytes across all scans)
+/// is exhausted. Chunked reads keep this off the per-byte syscall path.
+fn jpeg_entropy_next_marker<R: BufRead + Seek>(reader: &mut R, budget: &mut u64) -> Option<u8> {
+    let mut chunk = [0u8; 8192];
+    let mut idx = 0usize;
+    let mut end = 0usize;
+    let mut chunk_start = 0u64;
+    let mut in_ff = false;
+    loop {
+        if idx >= end {
+            chunk_start = reader.stream_position().unwrap_or(0);
+            end = match reader.read(&mut chunk) {
+                Ok(0) => return None,
+                Ok(n) => n,
+                Err(_) => return None,
+            };
+            idx = 0;
+        }
+        let b = chunk[idx];
+        idx += 1;
+        if *budget == 0 {
+            return None;
+        }
+        *budget -= 1;
+        if !in_ff {
+            if b == 0xFF {
+                in_ff = true;
+            }
+            continue;
+        }
+        if b == 0xFF {
+            continue; // fill byte
+        }
+        in_ff = false;
+        match b {
+            0x00 | 0xD0..=0xD7 => continue, // stuffed byte / RSTn: scan data
+            marker => {
+                // The chunked read may have buffered past the marker:
+                // rewind to just past the marker byte so the caller's
+                // seek-based segment walk resumes at the right offset.
+                let _ = reader.seek(SeekFrom::Start(chunk_start + idx as u64));
+                return Some(marker);
+            }
+        }
+    }
+}
+
+/// Bounded JPEG header prescan: walks marker segments until EOI,
+/// across scans (entropy data between SOS payloads is skipped to the
+/// next marker so inter-scan APP segments are counted too),
 /// collecting (a) the first SOF0/SOF1/SOF2's dimensions (zune-jpeg treats
 /// other SOF markers as unsupported and never records a frame from them),
 /// (b) retained coefficient-block bounds from the SOF sampling factors —
@@ -1312,7 +1393,8 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
     #[derive(Default)]
     struct Acc {
         info: JpegPrescanInfo,
-        finished: bool, // reached SOS/EOI
+        finished: bool, // reached EOI (or non-JPEG input)
+        saw_sos: bool,
         sof_marker: Option<u8>,
         sof_num_components: usize,
         sof_sampling: Vec<(u32, u32)>,
@@ -1331,62 +1413,84 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
         // Junk/fill byte budget for the resync scan (segment payloads are
         // seeked over and do not count). Exhaustion fails closed below.
         let mut scan_budget: usize = 1 << 20;
-        for _ in 0..256 {
-            // Marker: byte-scan resync mirroring zune-jpeg's header loop.
-            let marker: u8;
-            'scan: loop {
-                let mut found_ff = false;
-                while scan_budget > 0 {
-                    scan_budget -= 1;
-                    let mut b = [0u8; 1];
-                    match reader.read_exact(&mut b) {
-                        Ok(()) => {}
-                        Err(_) => return Some(acc),
+        // Inter-scan walk: zune keeps parsing markers between scans
+        // (progressive spectral scans — and baseline restarts via
+        // `advance_to_next_sos`), push-accumulating APP copies (ICC,
+        // gain-map, Extended-XMP, …) into never-cleared info Vecs, so
+        // an APP segment AFTER the first SOS is retained exactly like a
+        // header one. The 256-segment budget applies per scan run (it
+        // resets after each SOS payload, mirroring the per-scan header
+        // parse); entropy data between scans is skipped by
+        // `jpeg_entropy_next_marker` under its own byte budget.
+        let mut entropy_budget: u64 = MAX_DECODE_BYTES;
+        let mut pending_marker: Option<u8> = None;
+        let mut segments_in_run = 0usize;
+        while segments_in_run < 256 {
+            segments_in_run += 1;
+            // Marker: byte-scan resync mirroring zune-jpeg's header loop
+            // (or the marker the entropy skip already located).
+            let marker: u8 = if let Some(m) = pending_marker.take() {
+                m
+            } else {
+                'scan: loop {
+                    let mut found_ff = false;
+                    while scan_budget > 0 {
+                        scan_budget -= 1;
+                        let mut b = [0u8; 1];
+                        match reader.read_exact(&mut b) {
+                            Ok(()) => {}
+                            Err(_) => return Some(acc),
+                        }
+                        if b[0] == 0xFF {
+                            found_ff = true;
+                            break;
+                        }
                     }
-                    if b[0] == 0xFF {
-                        found_ff = true;
+                    if !found_ff {
+                        return Some(acc);
+                    }
+                    let mut prev = 0xFFu8;
+                    loop {
+                        if scan_budget == 0 {
+                            return Some(acc);
+                        }
+                        scan_budget -= 1;
+                        let mut b = [0u8; 1];
+                        if reader.read_exact(&mut b).is_err() {
+                            return Some(acc);
+                        }
+                        if b[0] == 0xFF || b[0] == 0x00 {
+                            prev = b[0];
+                            continue;
+                        }
+                        if prev == 0xFF {
+                            break 'scan b[0];
+                        }
+                        // FF00-stuffed: zune drops this byte as junk (its
+                        // fill loop ends with prev == 0x00, so the marker
+                        // test fails) and resumes scanning after it.
                         break;
                     }
                 }
-                if !found_ff {
-                    return Some(acc);
-                }
-                let mut prev = 0xFFu8;
-                loop {
-                    if scan_budget == 0 {
-                        return Some(acc);
-                    }
-                    scan_budget -= 1;
-                    let mut b = [0u8; 1];
-                    if reader.read_exact(&mut b).is_err() {
-                        return Some(acc);
-                    }
-                    if b[0] == 0xFF || b[0] == 0x00 {
-                        prev = b[0];
-                        continue;
-                    }
-                    if prev == 0xFF {
-                        marker = b[0];
-                        break 'scan;
-                    }
-                    // FF00-stuffed: zune drops this byte as junk (its
-                    // fill loop ends with prev == 0x00, so the marker
-                    // test fails) and resumes scanning after it.
-                    break;
-                }
-            }
+            };
             match marker {
                 0xD9 => {
                     acc.finished = true;
                     break;
                 }
                 0xDA => {
-                    acc.finished = true;
                     // First-scan component count (SOS payload byte 0):
                     // a baseline/extended frame whose first scan carries
                     // fewer components than the frame retains full-frame
                     // coefficient blocks in zune, exactly like progressive.
-                    if acc.sof_marker.is_some_and(|m| m != 0xC2) {
+                    // (Only the FIRST scan decides this; later scans fall
+                    // through to the generic length-skip below.)
+                    if !acc.saw_sos && acc.sof_marker.is_some_and(|m| m != 0xC2) {
+                        // Peek the length + Ns, then seek back: the
+                        // generic length-skip below re-reads them (the
+                        // old code broke out of the walk here, so the
+                        // consumption never mattered).
+                        let sos_len_pos = reader.stream_position().ok();
                         let mut len_bytes = [0u8; 2];
                         if reader.read_exact(&mut len_bytes).is_ok()
                             && u16::from_be_bytes(len_bytes) >= 3
@@ -1401,8 +1505,11 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
                                 }
                             }
                         }
+                        if let Some(pos) = sos_len_pos {
+                            let _ = reader.seek(SeekFrom::Start(pos));
+                        }
                     }
-                    break;
+                    acc.saw_sos = true;
                 }
                 _ => {}
             }
@@ -1505,13 +1612,27 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
                 acc.sof_num_components = num_components;
                 acc.info.dims = Some((width, height));
             }
-            // Skip this segment's payload by seek (bounded header read:
-            // entropy data is never touched because SOS ends the walk).
+            // Skip this segment's payload by seek (bounded header read).
             if reader
                 .seek(SeekFrom::Start(payload_start.saturating_add(payload_len)))
                 .is_err()
             {
                 return Some(acc);
+            }
+            if marker == 0xDA {
+                // SOS payload skipped: walk the entropy-coded scan data
+                // to the next marker and keep counting segments (APP
+                // copies between scans are retained by zune exactly
+                // like header ones). EOF/budget exhaustion here means
+                // the walk never reached EOI: fail closed below.
+                match jpeg_entropy_next_marker(reader, &mut entropy_budget) {
+                    Some(next) => {
+                        pending_marker = Some(next);
+                        segments_in_run = 0;
+                        continue;
+                    }
+                    None => return Some(acc),
+                }
             }
         }
         Some(acc)
@@ -1839,8 +1960,16 @@ fn swaps_axes(orientation: Orientation) -> bool {
 /// [`inspect_display_dimensions_from_reader`] body once the size/SOF prescans
 /// have passed: build the decoder under the inspect allocation budget.
 fn inspect_with_decoder<R: BufRead + Seek>(reader: R, prescan: &WebpPrescan) -> Option<(u32, u32)> {
+    // GIF verdict PRE-construction: `GifDecoder::new` (inside
+    // `into_decoder`) runs `read_info`, accumulating the XMP/ICC
+    // application-extension Vecs with NO max_alloc gate (the gif
+    // decoder ignores the image-crate limits the PNG/JPEG paths carry),
+    // charged at Vec capacity by the prescan walk. Anything over the
+    // 8 MiB inspect allocation budget rejects here, before the Vecs
+    // are ever grown.
     if jpeg_header_transient_over(prescan, MAX_INSPECT_BYTES)
         || png_ancillary_transient_over(prescan)
+        || prescan.gif_extension_bytes > INSPECT_MAX_ALLOC_BYTES
     {
         return None;
     }
@@ -2506,6 +2635,68 @@ mod tests {
         let info = jpeg_prescan(&mut Cursor::new(&fake), 0);
         assert_eq!(info.dims, Some((800, 800)));
         assert_eq!(info.coeff_bytes, 15_000 * 128);
+    }
+
+    #[test]
+    fn jpeg_prescan_counts_inter_scan_app_segments() {
+        // zune parses markers BETWEEN scans (progressive spectral
+        // selection, baseline restart via advance_to_next_sos) and
+        // push-accumulates APP copies into never-cleared info Vecs: an
+        // APP2 ICC segment after the first SOS is retained exactly like
+        // a header one, so the prescan must walk inter-scan segments
+        // (skipping entropy data incl. FF00-stuffed bytes and RSTn)
+        // instead of stopping at the first SOS.
+        fn seg(marker: u8, payload: &[u8]) -> Vec<u8> {
+            let mut out = vec![0xFF, marker];
+            out.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+            out.extend_from_slice(payload);
+            out
+        }
+        fn sof(marker: u8) -> Vec<u8> {
+            seg(
+                marker,
+                &[
+                    8u8, 0x03, 0x20, 0x03, 0x20, 3, 1, 0x22, 0, 2, 0x11, 0, 3, 0x11, 0,
+                ],
+            )
+        }
+        fn app2_icc(n: usize) -> Vec<u8> {
+            let mut p = b"ICC_PROFILE\0".to_vec();
+            p.extend_from_slice(&[1, 1]);
+            p.extend_from_slice(&vec![b'y'; n]);
+            seg(0xE2, &p)
+        }
+        // Entropy bytes: plain data, an FF00-stuffed byte, an RST3.
+        let entropy: [u8; 6] = [0x11, 0xFF, 0x00, 0x22, 0xFF, 0xD3];
+        // Progressive: APP2 ICC (500 B copy) after scan 1, APP1
+        // Extended-XMP (300 B, charged twice: segment + reassembled)
+        // after scan 2, then EOI.
+        let mut prog = vec![0xFF, 0xD8];
+        prog.extend(sof(0xC2));
+        prog.extend(seg(0xDA, &[1u8, 0, 0, 0, 0, 0]));
+        prog.extend_from_slice(&entropy);
+        prog.extend(app2_icc(500));
+        prog.extend(seg(0xDA, &[1u8, 0, 0, 0, 0, 0]));
+        prog.extend_from_slice(&entropy);
+        let mut ext = b"http://ns.adobe.com/xmp/extension/\0".to_vec();
+        ext.extend_from_slice(&vec![b'x'; 300]);
+        prog.extend(seg(0xE1, &ext));
+        prog.extend_from_slice(&[0xFF, 0xD9]);
+        let info = jpeg_prescan(&mut Cursor::new(&prog), 0);
+        assert_eq!(info.dims, Some((800, 800)));
+        assert_eq!(info.header_metadata_bytes, 500 + 2 * 300);
+        // Baseline: same walk after its single SOS (advance_to_next_sos
+        // restart): the inter-scan APP2 is counted too.
+        let mut base = vec![0xFF, 0xD8];
+        base.extend(sof(0xC0));
+        base.extend(seg(0xDA, &[3u8, 0, 0, 0, 0, 0, 0]));
+        base.extend_from_slice(&entropy);
+        base.extend(app2_icc(700));
+        base.extend_from_slice(&[0xFF, 0xD9]);
+        let info = jpeg_prescan(&mut Cursor::new(&base), 0);
+        assert_eq!(info.dims, Some((800, 800)));
+        assert_eq!(info.coeff_bytes, 0);
+        assert_eq!(info.header_metadata_bytes, 700);
     }
 
     #[test]

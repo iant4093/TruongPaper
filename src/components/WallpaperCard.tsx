@@ -460,7 +460,7 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
     }
   }, [canApply, active, applying, modalOpenPresent]);
   return (
-    <article ref={cardRef} className={`wallpaper-card${active ? ' is-current' : ''}`}
+    <article ref={cardRef} className={`wallpaper-card${active ? ' is-current' : ''}`} data-wallpaper-id={id}
       onBlurCapture={(event) => {
         // Focus leaving the card entirely (to a real outside control, or to
         // <body> from an in-card control other than Apply itself — Apply's

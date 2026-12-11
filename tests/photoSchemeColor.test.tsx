@@ -206,8 +206,26 @@ describe('PhotoSchemeColorControls', () => {
     expect(screen.queryByRole('option')).toBeNull();
   });
 
-  it('says when Settings turned the Windows color off', () => {
-    render(<PhotoSchemeColorControls settings={settings({ adjustWindowsColor: false })} onChange={vi.fn()} />);
+  it('says when Settings turned the Windows color off — and the stored auto/custom mode + picker still show ENABLED', () => {
+    // Round-23 #96: the turned-off note changes only the subtitle. A
+    // stored 'auto' still reads as Match-each-photo and a stored custom
+    // hex still reads Custom with its Color picker present — and
+    // neither the combobox nor the picker is disabled by the turned-off
+    // state (the stored choice must not be masked as Don't-change).
+    const onChange = vi.fn();
+    const { rerender } = render(<PhotoSchemeColorControls settings={settings({ adjustWindowsColor: false, photoSchemeColor: 'auto' })} onChange={onChange} />);
     expect(screen.getByText('Turned off in Settings › Windows color.')).toBeTruthy();
+    const autoCombo = screen.getByRole('combobox', { name: 'Windows color for photos' }) as HTMLButtonElement;
+    expect(autoCombo.textContent).toContain('Match each photo');
+    expect(autoCombo.disabled).toBe(false);
+    expect(screen.queryByRole('button', { name: /^Color(:|$)/ })).toBeNull();
+    rerender(<PhotoSchemeColorControls settings={settings({ adjustWindowsColor: false, photoSchemeColor: '#1e90ff' })} onChange={onChange} />);
+    expect(screen.getByText('Turned off in Settings › Windows color.')).toBeTruthy();
+    const customCombo = screen.getByRole('combobox', { name: 'Windows color for photos' }) as HTMLButtonElement;
+    expect(customCombo.textContent).toContain('Custom color');
+    expect(customCombo.disabled).toBe(false);
+    const picker = screen.getByRole('button', { name: /^Color(:|$)/ }) as HTMLButtonElement;
+    expect(picker.textContent).toContain('#1E90FF');
+    expect(picker.disabled).toBe(false);
   });
 });

@@ -257,6 +257,29 @@ fn same_dir_suffix(a: &str, b: &str) -> bool {
     eq_ignore_case_unicode(&lexical_normalize_dir(a), &lexical_normalize_dir(b))
 }
 
+/// [`same_dir_suffix`] with canonicalization: suffixes under a
+/// junction/symlink spelling of a root and suffixes under its physical
+/// spelling denote the same folder, but their lexical forms differ — the
+/// marker merge lookup must still group them (canonicalizing each suffix
+/// resolves the longest existing ancestor, e.g. a supplied root that is
+/// itself a junction) or a later merge overwrites the earlier row's value
+/// unmerged and strands the variant key.
+fn same_dir_suffix_canonical(a: &str, b: &str) -> bool {
+    // Canonicalize through the OS separator form: a suffix first rewritten
+    // by `rewrite_dir_prefix` + `lexical_normalize_dir` carries `\`
+    // separators even on Unix, where `Path` would treat the whole tail as
+    // one component and never resolve the symlinked ancestor — the
+    // junction/physical pair then compared unequal, merged in separate
+    // passes, and the exact key created by the first pass (holding the
+    // legacy token) outranked the canonical-head row in the second.
+    fn canonical_suffix_key(value: &str) -> String {
+        let lex = lexical_normalize_dir(value);
+        let os_form = lex.replace('\\', &std::path::MAIN_SEPARATOR.to_string());
+        canonical_dir_string(Path::new(&os_form))
+    }
+    same_dir_suffix(&canonical_suffix_key(a), &canonical_suffix_key(b))
+}
+
 /// Canonicalizes the longest existing ancestor of `path` and appends the
 /// remaining tail with `.`/`..` resolved lexically (mirrors the library's
 /// `canonical_or_lexical`, which the deleting-set key uses): answers for a
@@ -632,6 +655,16 @@ fn identical_identity(a: &Path, b: &Path) -> Option<VerifiedFileIdentity> {
 /// other folder is not this migration's resume state and must not drive the move.
 fn marker_matches(marker_old: &Path, expected_old: &Path) -> bool {
     if marker_old == expected_old {
+        return true;
+    }
+    // Canonicalized comparison: a marker written under the physical
+    // spelling must still match when this launch's supplied old root is
+    // itself a junction (or vice versa) — otherwise the marker is ignored
+    // and cleared, the move/rewrite never resumes, and every stored path
+    // stays stranded at the old root.
+    let marker_canon = canonical_dir_string(marker_old);
+    let expected_canon = canonical_dir_string(expected_old);
+    if !marker_canon.is_empty() && eq_ignore_case_unicode(&marker_canon, &expected_canon) {
         return true;
     }
     #[cfg(windows)]
@@ -1309,7 +1342,13 @@ pub fn rewrite_moved_paths(
                             continue;
                         }
                         if let Some((_, existing_suffix)) = marker_key_suffix(&row.0, marker) {
-                            if same_dir_suffix(existing_suffix, &new_suffix) {
+                            // Canonical-aware: an existing row under the
+                            // physical (junction-resolved) spelling of the
+                            // new root must merge here too — lexical-only
+                            // matching missed it, so the INSERT OR REPLACE
+                            // below overwrote its value unmerged and the
+                            // variant key survived stranded.
+                            if same_dir_suffix_canonical(existing_suffix, &new_suffix) {
                                 rows.push(row);
                             }
                         }
@@ -1933,6 +1972,148 @@ mod tests {
             )
             .unwrap();
         assert_eq!(remaining, 1, "all spellings merge into the canonical key");
+    }
+
+    #[test]
+    fn canonical_head_variant_wins_owner_token_merge_in_reverse_order() {
+        // Same set as `canonical_head_variant_suffix_wins_owner_token_merge`
+        // but inserted in the opposite order (legacy row first, so it is the
+        // candidate processed first): rank precedence must be applied
+        // identically — the canonical-head variant still wins over legacy.
+        let conn = crate::state::test_db();
+        let old = r"C:\Users\me\AppData\Roaming\app";
+        let new = r"C:\Users\me\AppData\Local\app";
+        let dir_suffix = |root: &str| format!(r"{root}\wallpapers\w");
+        let token = |value: &str| serde_json::json!(value).to_string();
+        let rows: Vec<(String, String)> = vec![
+            (
+                format!("other:pending_delete_owner:{}", dir_suffix(new)),
+                token("stale-token"),
+            ),
+            (
+                format!(r"pending_delete_owner:\\?\{}", dir_suffix(new)),
+                token("authoritative-token"),
+            ),
+        ];
+        for (key, value) in &rows {
+            conn.execute(
+                "INSERT INTO settings (key, value_json) VALUES (?1, ?2)",
+                params![key, value],
+            )
+            .unwrap();
+        }
+        rewrite_moved_paths(&conn, Path::new(old), Path::new(new)).unwrap();
+        let canonical_key = format!("pending_delete_owner:{}", dir_suffix(new));
+        let merged: String = conn
+            .query_row(
+                "SELECT value_json FROM settings WHERE key = ?1",
+                [&canonical_key],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<String>(&merged).unwrap(),
+            "authoritative-token",
+            "canonical-head precedence must not depend on processing order"
+        );
+        let remaining: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM settings WHERE key LIKE '%pending_delete_owner%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 1, "all spellings merge into the canonical key");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn marker_merge_groups_physical_suffix_under_a_symlinked_new_root() {
+        // The existing canonical row sits under the *physical* new root
+        // while the supplied new root is a symlink to it. The candidate
+        // (renamed first, inserted first) renames to the supplied spelling;
+        // lexical-only suffix matching missed the physical row, so the
+        // INSERT OR REPLACE overwrote its token unmerged and the physical
+        // key survived stranded. Canonical suffix matching merges both.
+        let conn = crate::state::test_db();
+        let root = temp("junction-merge");
+        let real_old = root.join("real-old");
+        let real_new = root.join("real-new");
+        let link_new = root.join("link-new");
+        std::fs::create_dir_all(&real_old).unwrap();
+        std::fs::create_dir_all(&real_new).unwrap();
+        std::os::unix::fs::symlink(&real_new, &link_new).unwrap();
+        let token = |value: &str| serde_json::json!(value).to_string();
+        for (key, value) in [
+            (
+                format!(
+                    "legacy:pending_delete_owner:{}/wallpapers/w",
+                    real_old.display()
+                ),
+                token("stale-token"),
+            ),
+            (
+                format!("pending_delete_owner:{}/wallpapers/w", real_new.display()),
+                token("authoritative-token"),
+            ),
+        ] {
+            conn.execute(
+                "INSERT INTO settings (key, value_json) VALUES (?1, ?2)",
+                params![key, value],
+            )
+            .unwrap();
+        }
+        rewrite_moved_paths(&conn, &real_old, &link_new).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT key, value_json FROM settings WHERE key LIKE '%pending_delete_owner%'")
+            .unwrap();
+        let rows: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            rows.len(),
+            1,
+            "physical and supplied spellings merge into one row: {rows:?}"
+        );
+        let (key, value) = &rows[0];
+        assert_eq!(
+            serde_json::from_str::<String>(value).unwrap(),
+            "authoritative-token",
+            "the canonical-head physical row must win the merged token"
+        );
+        let normalized = key.replace('\\', "/");
+        assert!(
+            normalized.ends_with("/link-new/wallpapers/w"),
+            "merged marker lands under the supplied new root, got {key:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn marker_match_and_suffix_equality_canonicalize_a_symlinked_root() {
+        let root = temp("junction-match");
+        let real = root.join("real");
+        let link = root.join("link");
+        std::fs::create_dir_all(real.join("sub")).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        // Marker written under the physical spelling matches a supplied
+        // junction root (and the reverse).
+        assert!(marker_matches(&real, &link));
+        assert!(marker_matches(&link, &real));
+        assert!(!marker_matches(&real, &root.join("elsewhere")));
+        // Suffix equality groups junction and physical spellings.
+        assert!(same_dir_suffix_canonical(
+            &format!("{}/sub", link.display()),
+            &format!("{}/sub", real.display()),
+        ));
+        assert!(!same_dir_suffix_canonical(
+            &format!("{}/sub", link.display()),
+            &format!("{}/other", real.display()),
+        ));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[cfg(unix)]

@@ -86,11 +86,19 @@ fn parse_mdat_at(bytes: &[u8], start: usize) -> Option<Vec<PuppetAttachment>> {
     if count == 0 {
         // An empty candidate is only valid when the section ends
         // exactly where the count was read (a sane end offset, or the
-        // EOF fallback with the count at EOF): a false tag inside
-        // other bytes reads a zero count there and must fall through
-        // to the real section instead of shadowing it with an empty
-        // list.
-        return (section_end == pos).then(Vec::new);
+        // EOF fallback with the count at EOF) AND no later MDAT
+        // candidate exists: a false tag inside other bytes can carry
+        // a sane-looking end pointing right past its zero count, and
+        // accepting it would shadow the real section behind it. A
+        // genuine empty section at EOF (or before other sections)
+        // has no later MDAT candidate and still validates empty.
+        if section_end != pos {
+            return None;
+        }
+        let later_mdat = bytes[pos..]
+            .windows(8)
+            .any(|w| &w[..4] == b"MDAT" && w[4..8].iter().all(u8::is_ascii_digit));
+        return (!later_mdat).then(Vec::new);
     }
     // Candidate validation: the first entry must parse fully (bone,
     // a bounded name, a finite matrix); a false tag's random payload
@@ -317,6 +325,23 @@ mod tests {
         b.extend(0u32.to_le_bytes());
         b.extend(0u16.to_le_bytes());
         assert!(parse_attachments(&b).is_empty());
+    }
+
+    #[test]
+    fn round23_empty_candidate_with_sane_end_does_not_shadow_real() {
+        // False tag whose claimed end points exactly past its zero
+        // count, with the real section behind it: the empty candidate
+        // must not shadow the real one.
+        let mut b = b"junkMDAT0001\0".to_vec();
+        let start = 4usize;
+        b.extend(0u32.to_le_bytes());
+        b.extend(0u16.to_le_bytes());
+        let end = (start + 9 + 4 + 2) as u32;
+        b[start + 9..start + 13].copy_from_slice(&end.to_le_bytes());
+        b.extend(&mdat(&[(0, "head", [3.0, 4.0])]));
+        let a = parse_attachments(&b);
+        assert_eq!(a.len(), 1, "{a:?}");
+        assert_eq!(a[0].name, "head");
     }
 
     #[test]

@@ -1822,12 +1822,13 @@ pub async fn library_import_local(
     // after it (live-row marker / tombstone clear / re-read) keep the
     // swapped folder under its live row.
     let mut commit_upserted = false;
-    // Live-row marker failure after the upsert, surfaced separately at the
-    // end (after the aside cleanup and reapply): it must not abort the
-    // commit path before the tombstone clear below, or the useless aside
-    // cleanup — leaving a committed live row hidden by its pre-existing
-    // tombstone (no marker) until a sweep/retry, and the aside in place.
-    let mut marker_error: Option<String> = None;
+    // Post-commit failures (live-row marker, tombstone clear, re-read),
+    // surfaced separately at the end (after the aside cleanup and
+    // reapply): they must not abort the commit path before the tombstone
+    // clear / aside cleanup below, or the aside cleanup would be skipped —
+    // leaving a committed live row hidden by its pre-existing tombstone
+    // (no marker) until a sweep/retry, and the aside in place.
+    let mut post_commit_errors: Vec<String> = Vec::new();
     let outcome = {
         let conn = state.db.lock();
         (|| {
@@ -1908,15 +1909,47 @@ pub async fn library_import_local(
                     "import committed {} but could not record its live-row marker: {err}",
                     found.install_dir
                 );
-                marker_error = Some(err);
+                post_commit_errors
+                    .push(format!("its live-row marker could not be recorded: {err}"));
             }
             // Cleared regardless of the marker outcome above: the marker only
             // protects the row while the tombstone stands, and the error is
             // surfaced (logged above, returned at the end) without skipping
-            // this clear or the aside cleanup on the committed path.
-            clear_pending_delete_dir(&conn, &found.install_dir)?;
-            clear_live_row_overrides_canonical(&conn, &found.install_dir);
-            db::get_wallpaper(&conn, &found.wallpaper_id)
+            // this clear or the aside cleanup on the committed path. A clear
+            // failure is likewise captured (not `?`): the commit already
+            // landed, so the aside cleanup and reapply below must still run
+            // and the error is surfaced at the end. The marker is only
+            // cleared when the tombstone actually went away — while it
+            // stands, the marker is the live row's protection.
+            let tombstone_cleared = match clear_pending_delete_dir(&conn, &found.install_dir) {
+                Ok(()) => true,
+                Err(err) => {
+                    tracing::warn!(
+                        "import committed {} but could not clear its pending-delete \
+                             record: {err}",
+                        found.install_dir
+                    );
+                    post_commit_errors.push(format!(
+                        "its pending-delete record could not be cleared: {err}"
+                    ));
+                    false
+                }
+            };
+            if tombstone_cleared {
+                clear_live_row_overrides_canonical(&conn, &found.install_dir);
+            }
+            // A re-read failure after the upsert likewise defers to the end
+            // (captured, row treated as unreadable below) instead of
+            // skipping the aside cleanup on the committed path.
+            match db::get_wallpaper(&conn, &found.wallpaper_id) {
+                Ok(row) => Ok(row),
+                Err(err) => {
+                    post_commit_errors.push(format!(
+                        "the imported wallpaper could not be re-read: {err}"
+                    ));
+                    Ok(None)
+                }
+            }
         })()
     };
     let row = match outcome {
@@ -2091,12 +2124,11 @@ pub async fn library_import_local(
     reapply_wallpaper(&app, &state, &found.wallpaper_id, &showing).await;
     state.library.invalidate(Path::new(&found.install_dir));
     // The commit (row, tombstone clear, aside cleanup, reapply) all landed;
-    // only the protective live-row marker failed. Surface that separately
-    // now instead of aborting before the clear/cleanup above.
-    if let Some(err) = marker_error {
-        return Err(format!(
-            "Imported, but its live-row marker could not be recorded: {err}"
-        ));
+    // only post-commit bookkeeping (live-row marker / tombstone clear /
+    // re-read) failed. Surface that separately now instead of aborting
+    // before the clear/cleanup above.
+    if !post_commit_errors.is_empty() {
+        return Err(format!("Imported, but {}.", post_commit_errors.join("; ")));
     }
     row.and_then(|r| state.library.item(&r, fit))
         .ok_or_else(|| "The imported wallpaper could not be read".to_string())
@@ -2304,16 +2336,23 @@ pub async fn library_delete_wallpaper(
                 }
                 // This call won the row deletion, so it owns the tombstone from here:
                 // claim the token (overwriting a concurrent creator's) and re-assert the
-                // tombstone in case a loser's rollback cleared it. Best effort with a
-                // loud log: the row is already deleted, and a failed claim only leaves
-                // the tombstone for the startup sweep (its owner check then simply
-                // never matches a later success-path clear, which is the safe side).
-                if let Err(err) = set_pending_delete_owner_token(&conn, &pending_dir, &delete_token)
-                    .and_then(|()| db::add_pending_delete_dir(&conn, &pending_dir))
+                // tombstone in case a loser's rollback cleared it. Fail closed (bounded
+                // retry first) like the rebinds above: proceeding would run the
+                // non-rollback-able switch/scrub below and only stand down later at
+                // the removal guard's owner check — leaving monitors switched and
+                // playlists scrubbed for a removal that never happens. Aborting here
+                // keeps the preamble tombstone for the startup sweep with the folder
+                // (and its files) untouched.
+                if let Err(err) =
+                    claim_pending_delete_with_retry(&conn, &pending_dir, &delete_token)
                 {
                     tracing::error!(
                         "deleted {pending_dir} but could not claim its pending-delete ownership: {err}"
                     );
+                    return Err(format!(
+                        "Deleted {pending_dir} but could not claim its pending-delete \
+                         ownership: {err}; the folder was left in place for the startup sweep"
+                    ));
                 }
                 row
             }
@@ -3098,6 +3137,39 @@ where
     }
 }
 
+/// Whether a persisted source re-read under a monitor's apply lock shows a
+/// *different* wallpaper than the one being switched off. Only then is the
+/// switch skipped: the persisted source no longer describes what is on
+/// screen, so switching from it would clobber that newer choice. Every
+/// other shape switches *from the re-read source* — a same-wallpaper
+/// `Workshop` source, a `Playlist` source (the installed runtime already
+/// proved, under the same lock, that this playlist is showing the target;
+/// a playlist installed from a different source is a newer choice whose
+/// own apply is what the switch must replace), `PhotoApi`/`None` (which
+/// name no workshop wallpaper while the installed runtime proves the
+/// target is on screen), and no persisted source / a failed re-read
+/// (callers fall back to the direct workshop source). Skipping any of
+/// those would leave the target on screen with no captured baseline, so
+/// the caller's VFS unmount / file removal would run live under the
+/// still-mounted runtime and never restore it.
+fn re_read_source_shows_different_wallpaper(
+    current_source: Option<&crate::models::WallpaperSource>,
+    wallpaper_id: &str,
+    installed_source: &crate::models::WallpaperSource,
+    installed_wallpaper_id: Option<&str>,
+) -> bool {
+    use crate::models::WallpaperSource;
+    match current_source {
+        Some(WallpaperSource::Workshop {
+            wallpaper_id: other,
+        }) => other != wallpaper_id,
+        Some(WallpaperSource::Playlist { playlist_id }) if matches!(installed_source, WallpaperSource::Playlist { playlist_id: installed } if installed == playlist_id) => {
+            installed_wallpaper_id != Some(wallpaper_id)
+        }
+        _ => false,
+    }
+}
+
 /// Moves every monitor showing `wallpaper_id` so nothing holds its files open. Returns
 /// whether any monitor was switched, plus — per monitor this call actually switched,
 /// under its apply lock — the `(generation, ticket)` pair captured *at that moment*, right
@@ -3157,9 +3229,9 @@ async fn switch_monitors_off(
     for (monitor_id, _) in showing {
         let _apply = crate::commands::monitor::lock_monitor_apply(&monitor_id).await;
         // Re-check under the lock: a newer user apply may have moved this monitor already.
-        let still_showing = state
-            .host
-            .monitor(&monitor_id)
+        let installed = state.host.monitor(&monitor_id);
+        let still_showing = installed
+            .as_ref()
             .is_some_and(|rt| rt.wallpaper_id.as_deref() == Some(wallpaper_id));
         if !still_showing {
             // Already moved (by a newer user apply that landed while this
@@ -3202,12 +3274,15 @@ async fn switch_monitors_off(
                 None
             }
         };
-        if matches!(
-            &current_source,
-            Some(crate::models::WallpaperSource::Workshop { wallpaper_id: other })
-                if other != wallpaper_id
-        ) {
-            continue;
+        if let Some(installed) = &installed {
+            if re_read_source_shows_different_wallpaper(
+                current_source.as_ref(),
+                wallpaper_id,
+                &installed.source,
+                installed.wallpaper_id.as_deref(),
+            ) {
+                continue;
+            }
         }
         // Still showing the target under the apply lock: record the exact
         // source being replaced (the current source, or the direct
@@ -3358,6 +3433,74 @@ mod tests {
             serde_json::Value::Object(changed),
             json!({"clouds": true, "tint": "1 1 1", "speed": 2})
         );
+    }
+
+    #[test]
+    fn switch_off_skips_only_when_the_re_read_source_shows_a_different_wallpaper() {
+        use crate::models::WallpaperSource as Source;
+        let workshop = |id: &str| Source::Workshop {
+            wallpaper_id: id.to_string(),
+        };
+        let playlist = |id: &str| Source::Playlist {
+            playlist_id: id.to_string(),
+        };
+        // Same workshop wallpaper: switch from the re-read source.
+        assert!(!re_read_source_shows_different_wallpaper(
+            Some(&workshop("w1")),
+            "w1",
+            &workshop("w1"),
+            Some("w1"),
+        ));
+        // Different workshop wallpaper: the newer choice owns the display.
+        assert!(re_read_source_shows_different_wallpaper(
+            Some(&workshop("w2")),
+            "w1",
+            &workshop("w1"),
+            Some("w1"),
+        ));
+        // Playlist showing the target through the installed runtime: switch.
+        assert!(!re_read_source_shows_different_wallpaper(
+            Some(&playlist("p1")),
+            "w1",
+            &playlist("p1"),
+            Some("w1"),
+        ));
+        // Same playlist installed but now showing a different item: skip.
+        assert!(re_read_source_shows_different_wallpaper(
+            Some(&playlist("p1")),
+            "w1",
+            &playlist("p1"),
+            Some("w2"),
+        ));
+        // A re-read playlist that is not the installed source is a newer
+        // choice not yet shown: switching replaces the target it still shows.
+        assert!(!re_read_source_shows_different_wallpaper(
+            Some(&playlist("p2")),
+            "w1",
+            &workshop("w1"),
+            Some("w1"),
+        ));
+        // PhotoApi / None name no workshop wallpaper: switch (the installed
+        // runtime proved the target is on screen under the same lock).
+        assert!(!re_read_source_shows_different_wallpaper(
+            Some(&Source::PhotoApi),
+            "w1",
+            &workshop("w1"),
+            Some("w1"),
+        ));
+        assert!(!re_read_source_shows_different_wallpaper(
+            Some(&Source::None),
+            "w1",
+            &workshop("w1"),
+            Some("w1"),
+        ));
+        // No persisted source (or a failed re-read): switch from the fallback.
+        assert!(!re_read_source_shows_different_wallpaper(
+            None,
+            "w1",
+            &workshop("w1"),
+            Some("w1"),
+        ));
     }
 
     #[test]

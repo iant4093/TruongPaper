@@ -472,6 +472,72 @@ it('drag-off dismissal: pointerup outside the pressed item, pointercancel, windo
   } finally {
     Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
   }
+
+  // Legs 6-9 need REAL pointerId/button/clientX values: this jsdom's
+  // fireEvent.pointer* drops them (probed: the dispatched event carries
+  // none of the init props), which would silently bypass the very
+  // pointerId/button guards under test (the coord-based trigger-origin
+  // rect check silently took the "no coords → within rect" fallback).
+  // Dispatch plain bubbling events with the props assigned instead.
+  const dispatchPointer = (type: string, target: Element, init: { pointerId?: number; pointerType?: string; button?: number; clientX?: number; clientY?: number }) => {
+    const ev = new Event(type, { bubbles: true, cancelable: true });
+    Object.assign(ev, init);
+    act(() => { target.dispatchEvent(ev); });
+  };
+
+  // 6) TRIGGER-origin drag-off (round-23 #94): the press began on the
+  // trigger (inside the root, not on an item), released far outside the
+  // trigger's rect — no click will land, so the menu closes. Contrast:
+  // the same trigger-origin press released INSIDE the trigger rect
+  // (0,0 in jsdom) keeps the menu.
+  openMenu();
+  dispatchPointer('pointerdown', trigger, { pointerId: 16, pointerType: 'mouse', button: 0 });
+  dispatchPointer('pointerup', document.body, { pointerId: 16, pointerType: 'mouse', button: 0, clientX: 9999, clientY: 9999 });
+  closed();
+  openMenu();
+  dispatchPointer('pointerdown', trigger, { pointerId: 17, pointerType: 'mouse', button: 0 });
+  dispatchPointer('pointerup', trigger, { pointerId: 17, pointerType: 'mouse', button: 0, clientX: 0, clientY: 0 });
+  expect(screen.queryByRole('menu')).toBeTruthy();
+  expect(trigger.getAttribute('aria-expanded')).toBe('true');
+  fireEvent.click(trigger);
+  expect(screen.queryByRole('menu')).toBeNull();
+
+  // 7) MISMATCHED-pointer guards: a pointerup/pointercancel from a
+  // DIFFERENT pointer id must not close the tracked press; the matching
+  // id then closes it (item drag-off; the cancel guard shares the id gate).
+  items = openMenu();
+  dispatchPointer('pointerdown', items[1], { pointerId: 21, pointerType: 'mouse', button: 0 });
+  dispatchPointer('pointerup', document.body, { pointerId: 22, pointerType: 'mouse', button: 0, clientX: 9999, clientY: 9999 });
+  expect(screen.queryByRole('menu')).toBeTruthy();
+  dispatchPointer('pointercancel', document.body, { pointerId: 22, pointerType: 'mouse' });
+  expect(screen.queryByRole('menu')).toBeTruthy();
+  dispatchPointer('pointerup', document.body, { pointerId: 21, pointerType: 'mouse', button: 0, clientX: 9999, clientY: 9999 });
+  closed();
+
+  // 8) Mismatched pointerDOWN hijack: a second finger pressing another
+  // item mid-press is ignored (the tracked item/pointer stand), so its
+  // drag-off release does not close; the original pointer's release does.
+  items = openMenu();
+  dispatchPointer('pointerdown', items[1], { pointerId: 23, pointerType: 'mouse', button: 0 });
+  dispatchPointer('pointerdown', items[0], { pointerId: 24, pointerType: 'touch', button: 0 });
+  dispatchPointer('pointerup', document.body, { pointerId: 24, pointerType: 'touch', button: 0, clientX: 9999, clientY: 9999 });
+  expect(screen.queryByRole('menu')).toBeTruthy();
+  dispatchPointer('pointerup', document.body, { pointerId: 23, pointerType: 'mouse', button: 0, clientX: 9999, clientY: 9999 });
+  closed();
+
+  // 9) NON-PRIMARY guards: a right-button (button:2) press is never
+  // tracked (its primary release far outside keeps the menu), and a
+  // right-button RELEASE does not hijack a tracked left press — only
+  // the primary release drags off and closes.
+  items = openMenu();
+  dispatchPointer('pointerdown', items[1], { pointerId: 31, pointerType: 'mouse', button: 2 });
+  dispatchPointer('pointerup', document.body, { pointerId: 31, pointerType: 'mouse', button: 0, clientX: 9999, clientY: 9999 });
+  expect(screen.queryByRole('menu')).toBeTruthy();
+  dispatchPointer('pointerdown', items[1], { pointerId: 32, pointerType: 'mouse', button: 0 });
+  dispatchPointer('pointerup', document.body, { pointerId: 32, pointerType: 'mouse', button: 2, clientX: 9999, clientY: 9999 });
+  expect(screen.queryByRole('menu')).toBeTruthy();
+  dispatchPointer('pointerup', document.body, { pointerId: 32, pointerType: 'mouse', button: 0, clientX: 9999, clientY: 9999 });
+  closed();
 });
 
 it('does not steal focus on settle when the user moved to a real control during the import', async () => {
@@ -637,13 +703,18 @@ it('held Escape: auto-repeats are swallowed until keyup (the drawer beneath stay
   }
 });
 
-it('held-Escape failsafes: window blur and visibilitychange-to-hidden each clear the suppression so the next FRESH Escape passes', async () => {
+it('held-Escape failsafes: window blur and visibilitychange-to-hidden each clear the suppression so the next REPEAT (and fresh) Escape passes', async () => {
   // The keyup leg above covers the normal disarm. A MISSED keyup (key
   // released in another app, a native dialog/iframe swallowing it) would
   // leave the guard armed forever, swallowing the next fresh Escape —
   // unless blur/page-hide clear it (LocalImport mount effect). Each cycle
   // re-arms the guard with a genuine menu-closing Escape, proves repeats
-  // are swallowed, trips ONE failsafe, and proves a fresh Escape lands.
+  // are swallowed, trips ONE failsafe, and then probes with a REPEAT
+  // Escape FIRST (round-23 #94): a fresh Escape self-disarms even when
+  // the failsafe is deleted (the mount guard lets non-repeats through),
+  // so only a repeat distinguishes a failsafe that really cleared the
+  // guard from one that never fired. The fresh Escape is asserted too,
+  // after the repeat.
   render(<><LocalImport /><div data-testid="drawer-sentinel">Drawer</div></>);
   const sentinel = screen.getByTestId('drawer-sentinel');
   const drawerEscapes = vi.fn();
@@ -657,58 +728,85 @@ it('held-Escape failsafes: window blur and visibilitychange-to-hidden each clear
     await act(async () => { fireEvent.keyDown(sentinel, { key: 'Escape', repeat: true }); });
   };
   try {
-    // Cycle 1 — window blur clears the guard.
+    // Cycle 1 — window blur clears the guard. The REPEAT probe comes
+    // FIRST: still swallowed if the blur failsafe is deleted.
     await armGuardByClosingMenu();
     expect(drawerEscapes).not.toHaveBeenCalled();
     await act(async () => { window.dispatchEvent(new Event('blur')); });
-    await act(async () => { fireEvent.keyDown(sentinel, { key: 'Escape' }); });
+    await act(async () => { fireEvent.keyDown(sentinel, { key: 'Escape', repeat: true }); });
     expect(drawerEscapes).toHaveBeenCalledTimes(1);
+    await act(async () => { fireEvent.keyDown(sentinel, { key: 'Escape' }); });
+    expect(drawerEscapes).toHaveBeenCalledTimes(2);
     // Cycle 2 — visibilitychange to hidden clears the guard.
     await armGuardByClosingMenu();
-    expect(drawerEscapes).toHaveBeenCalledTimes(1);
+    expect(drawerEscapes).toHaveBeenCalledTimes(2);
     Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
     try {
       await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
     } finally {
       delete (document as unknown as Record<string, unknown>).visibilityState;
     }
+    // Repeat probe FIRST again (distinguishing), then fresh.
+    await act(async () => { fireEvent.keyDown(sentinel, { key: 'Escape', repeat: true }); });
+    expect(drawerEscapes).toHaveBeenCalledTimes(3);
     await act(async () => { fireEvent.keyDown(sentinel, { key: 'Escape' }); });
-    expect(drawerEscapes).toHaveBeenCalledTimes(2);
+    expect(drawerEscapes).toHaveBeenCalledTimes(4);
   } finally {
     sentinel.removeEventListener('keydown', drawerEscapes);
   }
 });
 
-it('held-Escape failsafe timeout: repeats still swallowed just before 5s; after the timeout (+keyup) a fresh Escape passes', async () => {
+it('held-Escape failsafe timeout: held repeats refresh the 5s bound, then a REPEAT after expiry (no keyup, no fresh) passes', async () => {
   // The last failsafe bounds a missed keyup even when neither blur nor
-  // page-hide fires: the choosing effect arms a 5000ms timer that clears
-  // the suppression. Fake timers are installed BEFORE render so the
-  // timer is the fake clock's; the guard must still swallow at 4999ms
-  // (not cleared early) and release at 5000ms.
+  // page-hide fires: arming sets a 5000ms timer that clears the
+  // suppression — and EVERY swallowed repeat re-arms it, so a physically
+  // held key stays suppressed well past the original 5s (round-23 #94).
+  // Fake timers are installed BEFORE render so the timer is the fake
+  // clock's. Timeline pinned here:
+  //  - repeats every 900ms of fake time for >5s of hold: all swallowed
+  //    (deleting the refresh lets the original timer fire mid-hold and a
+  //    repeat leaks through);
+  //  - repeats stop: 4999ms after the LAST repeat a repeat is STILL
+  //    swallowed (that repeat itself refreshes the bound again);
+  //  - 5000ms after that last repeat, with NO keyup and NO fresh press,
+  //    a REPEAT passes through — only the expired failsafe timer can
+  //    explain it (a fresh Escape would self-disarm and mask a deleted
+  //    timer; deleting the timeout arm leaves the repeat swallowed).
   vi.useFakeTimers();
   try {
     render(<><LocalImport /><div data-testid="drawer-sentinel">Drawer</div></>);
     const sentinel = screen.getByTestId('drawer-sentinel');
     const drawerEscapes = vi.fn();
     sentinel.addEventListener('keydown', drawerEscapes);
+    const repeatEscape = async () => { await act(async () => { fireEvent.keyDown(sentinel, { key: 'Escape', repeat: true }); }); };
     try {
       await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Import from computer/ })); });
       const firstItem = screen.getAllByRole('menuitem')[0];
       firstItem.focus();
       await act(async () => { fireEvent.keyDown(firstItem, { key: 'Escape' }); });
       expect(screen.queryByRole('menu')).toBeNull();
-      // Guard armed (repeat swallowed), and STILL armed 1ms before the
-      // 5000ms failsafe fires.
-      await act(async () => { fireEvent.keyDown(sentinel, { key: 'Escape', repeat: true }); });
+      // Hold the key: a repeat every 900ms of fake time. Cumulative hold
+      // 6*900=5400ms exceeds the original 5000ms arm — still swallowed
+      // only because each repeat refreshed the failsafe.
+      await repeatEscape();
+      for (let i = 0; i < 6; i += 1) {
+        await act(async () => { await vi.advanceTimersByTimeAsync(900); });
+        await repeatEscape();
+        expect(drawerEscapes).not.toHaveBeenCalled();
+      }
+      // Repeats stop. 4999ms after the last repeat the guard is still
+      // armed (repeat swallowed) — and THIS repeat refreshes the bound.
       await act(async () => { await vi.advanceTimersByTimeAsync(4999); });
-      await act(async () => { fireEvent.keyDown(sentinel, { key: 'Escape', repeat: true }); });
+      await repeatEscape();
       expect(drawerEscapes).not.toHaveBeenCalled();
-      // Cross the 5000ms bound: the failsafe timer clears the guard, and
-      // the (late) keyup is harmless. A FRESH Escape now reaches beneath.
-      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
-      await act(async () => { fireEvent.keyUp(document, { key: 'Escape' }); });
-      await act(async () => { fireEvent.keyDown(sentinel, { key: 'Escape' }); });
+      // 5000ms after that last repeat the failsafe fires. A REPEAT now
+      // (still no keyup, no fresh press) must pass through to beneath.
+      await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+      await repeatEscape();
       expect(drawerEscapes).toHaveBeenCalledTimes(1);
+      // And a fresh Escape passes too, unremarkably.
+      await act(async () => { fireEvent.keyDown(sentinel, { key: 'Escape' }); });
+      expect(drawerEscapes).toHaveBeenCalledTimes(2);
     } finally {
       sentinel.removeEventListener('keydown', drawerEscapes);
     }

@@ -480,7 +480,10 @@ describe('Library downloads', () => {
     // …then the retry settles back to an enabled Retry: focus stays where
     // the user put it (recovery reclaims only focus lost to <body>).
     await act(async () => { releaseRetry(); });
-    await vi.waitFor(() => expect(within(card).getByRole('button', { name: /^Retry download:/ })).toBeTruthy());
+    // Wait for the SETTLED "Retry" text (re-enabled), not mere existence:
+    // the button exists throughout the flight as "Retrying…", so an
+    // existence wait could pass pre-settle and assert nothing.
+    await vi.waitFor(() => expect(within(card).getByRole('button', { name: /^Retry download:/ }).textContent).toBe('Retry'));
     await act(async () => { await new Promise<void>((resolve) => { requestAnimationFrame(() => resolve()); }); });
     expect(document.activeElement).toBe(allFilter);
   });
@@ -544,6 +547,71 @@ describe('Library downloads', () => {
     } finally {
       outside.remove();
     }
+  });
+
+  it('away-flag reset AT INITIATION: a stale away from a PRIOR flight does not block a later focused flight reclaiming focus', async () => {
+    // retryDownload resets downloadAwayRef at initiation (AllWallpapersView:
+    // `downloadAwayRef.current = false` before the invoke). Flight 1 goes
+    // wheel-away mid-flight: its settle recovery is cancelled and the away
+    // flag STAYS set afterwards (nothing clears it at settle). Flight 2 —
+    // a fresh focused Retry initiation — must reset it, so ITS settle (the
+    // disable-drop to <body> replayed, no new away) reclaims focus to
+    // Search. Without the initiation reset, flight 1's stale away would
+    // block flight 2's recovery forever.
+    await openApp();
+    const seedFailed = () => useAppStore.setState({
+      downloadsById: { '123': { workshopId: '123', title: 'Aurora Peaks', progressPercent: 30, state: 'error', error: 'No space left' } },
+    });
+    const getCard = async () => (await screen.findByText('Aurora Peaks')).closest('article')!;
+    // Flight 1: focused initiation, wheel-away, settle stays on <body>.
+    let release1!: () => void;
+    const gate1 = new Promise<void>((resolve) => { release1 = resolve; });
+    useAppStore.setState({ downloadWorkshopItem: async () => { await gate1; } });
+    seedFailed();
+    const card1 = await getCard();
+    const retry1 = within(card1).getByRole('button', { name: /^Retry download:/ }) as HTMLButtonElement;
+    retry1.focus();
+    expect(document.activeElement).toBe(retry1);
+    await act(async () => { fireEvent.click(retry1); });
+    await vi.waitFor(() => expect(within(card1).getByRole('button', { name: /^Retry download:/ }).textContent).toBe('Retrying…'));
+    const searchBox = screen.getByRole('textbox', { name: 'Search library' });
+    searchBox.focus();
+    searchBox.blur();
+    expect(document.activeElement).toBe(document.body);
+    const outside = document.createElement('div');
+    outside.textContent = 'elsewhere';
+    document.body.appendChild(outside);
+    try {
+      await act(async () => { fireEvent.wheel(outside); });
+      await act(async () => { release1(); });
+      await vi.waitFor(() => expect(within(card1).getByRole('button', { name: /^Retry download:/ }).textContent).toBe('Retry'));
+      await act(async () => { await new Promise<void>((resolve) => { requestAnimationFrame(() => resolve()); }); });
+      // Flight 1's away cancelled its recovery (focus stranded on <body>)…
+      expect(document.activeElement).toBe(document.body);
+    } finally {
+      outside.remove();
+    }
+    // Flight 2: focused initiation again. The stale away flag from flight 1
+    // is still set at this point — initiation must clear it.
+    let release2!: () => void;
+    const gate2 = new Promise<void>((resolve) => { release2 = resolve; });
+    useAppStore.setState({ downloadWorkshopItem: async () => { await gate2; } });
+    seedFailed();
+    const card2 = await getCard();
+    const retry2 = within(card2).getByRole('button', { name: /^Retry download:/ }) as HTMLButtonElement;
+    retry2.focus();
+    expect(document.activeElement).toBe(retry2);
+    await act(async () => { fireEvent.click(retry2); });
+    await vi.waitFor(() => expect(within(card2).getByRole('button', { name: /^Retry download:/ }).textContent).toBe('Retrying…'));
+    // Disable-drop to <body> only (NO wheel/pointer/keyboard away this flight).
+    searchBox.focus();
+    searchBox.blur();
+    expect(document.activeElement).toBe(document.body);
+    await act(async () => { release2(); });
+    await vi.waitFor(() => expect(within(card2).getByRole('button', { name: /^Retry download:/ }).textContent).toBe('Retry'));
+    // …so flight 2's settle reclaims focus to Search (a stale away flag
+    // surviving initiation would leave it stranded on <body>).
+    await vi.waitFor(() => expect(document.activeElement).toBe(searchBox));
   });
 
   it('keyboard scroll-away (Arrow/Page/Home/End/Space on <body>) mid-retry-flight cancels settle recovery for every key', async () => {

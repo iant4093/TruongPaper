@@ -8,7 +8,6 @@ rust-version.workspace = true
 [dependencies]
 truongpaper-core = { path = "../truongpaper-core" }
 truongpaper-we-formats = { path = "../truongpaper-we-formats" }
-anyhow.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 serde.workspace = true
@@ -21,3 +20,4 @@ imagesize.workspace = true
 rand.workspace = true
 url.workspace = true
 tracing.workspace = true
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }

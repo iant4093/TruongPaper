@@ -534,9 +534,19 @@ fn cursor_events_dispatch_on_element_under_point() {
             .unwrap()
             .contains(&format!("new MouseEvent('{ty}'")));
     }
-    assert!(cursor_event_js(WebCursorEventKind::Down, 1.0, 2.0)
-        .unwrap()
-        .contains("buttons:1"));
+    // Round 19: `buttons` is tracked in the page across events —
+    // mousedown sets the bit, mouseup clears it, and a mousemove
+    // while held reports it (the old per-event constant reported 0
+    // for every move, breaking drag tracking).
+    let down = cursor_event_js(WebCursorEventKind::Down, 1.0, 2.0).unwrap();
+    assert!(down.contains("__truongpaper_cursor_buttons"), "{down}");
+    assert!(down.contains("'mousedown')b|=1"), "{down}");
+    assert!(down.contains("buttons:b"), "{down}");
+    let up = cursor_event_js(WebCursorEventKind::Up, 1.0, 2.0).unwrap();
+    assert!(up.contains("'mouseup')b&=~1"), "{up}");
+    let mv = cursor_event_js(WebCursorEventKind::Move, 3.0, 4.0).unwrap();
+    assert!(mv.contains("buttons:b"), "{mv}");
+    assert!(!mv.contains("buttons:0"), "{mv}");
 
     assert!(cursor_event_js(WebCursorEventKind::Move, f64::NAN, 1.0).is_err());
     assert!(cursor_event_js(WebCursorEventKind::Click, 1.0, f64::INFINITY).is_err());

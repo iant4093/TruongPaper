@@ -280,7 +280,7 @@ mod platform {
 
 #[cfg(target_os = "windows")]
 mod platform {
-    use super::{emit, record};
+    use super::{emit, record, CONSOLE_DISCONNECTED, SESSION_LOCKED};
     use std::ffi::c_void;
     use windows::core::{w, PCWSTR, PWSTR};
     use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
@@ -314,8 +314,13 @@ mod platform {
                 // `query_remote_active` may have latched the remote flag while
                 // this session was switched away (our session was not the
                 // console session then), and only this re-query clears it now
-                // that this session is the console session again.
-                seed_all_states();
+                // that this session is the console session again. The seeding
+                // itself is silent (`record` only), so re-announce the seeded
+                // remote/console/lock reasons afterwards: without the emit a
+                // seed-cleared remote flag stays in the frontend's reason set
+                // forever ("Auto-paused" while playing), and a seed-re-paused
+                // console/lock flag never reaches it at all.
+                seed_all_states_announced();
             }
             // A Remote Desktop client connecting hides the console desktop the same way;
             // disconnecting returns the session to the console. Own reason, as above.
@@ -328,10 +333,10 @@ mod platform {
                 // suspended), and the console may still be disconnected
                 // (fast-user-switching while remote). `seed_all_states`
                 // applies the fresh snapshot pause-first, so no transient
-                // all-clear/wake bump occurs; the emitted event then reflects
-                // the re-queried remote flag.
-                let remote = seed_all_states();
-                emit(if remote { "pause" } else { "resume" }, "remote_disconnect");
+                // all-clear/wake bump occurs; the emitted events then reflect
+                // the re-queried flags (remote first, as before, plus the
+                // console/lock flags the silent seed may also have moved).
+                seed_all_states_announced();
             }
             WM_POWERBROADCAST if wparam.0 as u32 == PBT_APMSUSPEND => emit("pause", "sleep"),
             WM_POWERBROADCAST if wparam.0 as u32 == PBT_APMRESUMEAUTOMATIC => {
@@ -420,6 +425,38 @@ mod platform {
             record("resume", "lock");
         }
         remote
+    }
+
+    /// [`seed_all_states`] plus a `system-power` emit of the seeded
+    /// remote/console/lock snapshot, for the session-change events that
+    /// re-seed: the seed applies through `record` only, so any flag it cleared
+    /// (a fallback-latched remote flag on console connect, a lock released
+    /// while switched away) would never reach the frontend's reason set, and
+    /// any flag it re-paused would leave the frontend showing the pre-seed
+    /// reasons indefinitely. Emitting the current snapshot is idempotent on
+    /// both sides (frontend reasons are a set, `record` re-storing the same
+    /// value cannot bump the wake generation twice), and corrects silent
+    /// latches from the registration-retry seeds as a side effect. Startup /
+    /// retry seeds keep using the silent [`seed_all_states`].
+    fn seed_all_states_announced() {
+        let remote = seed_all_states();
+        emit(if remote { "pause" } else { "resume" }, "remote_disconnect");
+        emit(
+            if CONSOLE_DISCONNECTED.load(std::sync::atomic::Ordering::Relaxed) {
+                "pause"
+            } else {
+                "resume"
+            },
+            "console_disconnect",
+        );
+        emit(
+            if SESSION_LOCKED.load(std::sync::atomic::Ordering::Relaxed) {
+                "pause"
+            } else {
+                "resume"
+            },
+            "lock",
+        );
     }
 
     /// Queries the console-disconnect flag from this session's WTS connect

@@ -303,9 +303,14 @@ impl CameraSettings {
     }
 }
 
-/// `NIKON` -> `Nikon`, `FUJIFILM` -> `Fujifilm`; mixed-case brands stay as they are.
+/// `NIKON` -> `Nikon`, `FUJIFILM` -> `Fujifilm`, `samsung` -> `Samsung`;
+/// mixed-case brands stay as they are, as do short all-uppercase acronyms
+/// (`LG`, `HTC`). All-lowercase brands are title-cased like all-uppercase
+/// ones: EXIF makes such as `samsung`/`motorola`/`nokia` are common.
 fn title_case_brand(brand: &str) -> String {
-    if brand.chars().any(|c| c.is_lowercase()) || brand.len() <= 3 {
+    let has_upper = brand.chars().any(|c| c.is_uppercase());
+    let has_lower = brand.chars().any(|c| c.is_lowercase());
+    if (has_upper && has_lower) || (has_upper && !has_lower && brand.len() <= 3) {
         return brand.to_string();
     }
     let lower = brand.to_lowercase();
@@ -442,24 +447,38 @@ pub fn parse_jpeg_exif(jpeg: &[u8]) -> Option<CameraSettings> {
         return None;
     }
     let mut pos = 2;
-    while pos + 4 <= jpeg.len() {
+    while pos + 1 < jpeg.len() {
         if jpeg[pos] != 0xFF {
             return None;
         }
-        let marker = jpeg[pos + 1];
+        // Skip any 0xFF fill bytes: padding FFs before the real marker code
+        // are spec-legal, and treating the byte after the first FF as the
+        // marker misreads the segment length that follows it.
+        let mut marker_at = pos + 1;
+        while marker_at < jpeg.len() && jpeg[marker_at] == 0xFF {
+            marker_at += 1;
+        }
+        let Some(&marker) = jpeg.get(marker_at) else {
+            return None;
+        };
         if marker == 0xD8 || (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
-            pos += 2;
+            pos = marker_at + 1;
             continue;
         }
         if marker == 0xDA || marker == 0xD9 {
             return None; // Image data starts: no EXIF before it.
         }
-        let len = u16::from_be_bytes([jpeg[pos + 2], jpeg[pos + 3]]) as usize;
-        let body = jpeg.get(pos + 4..pos + 2 + len)?;
+        let (Some(&lo), Some(&hi)) = (jpeg.get(marker_at + 1), jpeg.get(marker_at + 2)) else {
+            return None;
+        };
+        let len = u16::from_be_bytes([lo, hi]) as usize;
+        // Segment layout from the FF prefix at `marker_at - 1`: marker byte,
+        // two length bytes, then `len - 2` body bytes.
+        let body = jpeg.get(marker_at + 3..marker_at + 1 + len)?;
         if marker == 0xE1 && body.starts_with(b"Exif\0\0") {
             return parse_tiff(&body[6..]);
         }
-        pos += 2 + len;
+        pos = marker_at + 1 + len;
     }
     None
 }
@@ -672,6 +691,34 @@ pub(crate) mod tests {
         assert_eq!(
             s("SONY", "ILCE-7M4").line().as_deref(),
             Some("Sony ILCE-7M4")
+        );
+        // All-lowercase EXIF makes are title-cased too.
+        assert_eq!(
+            s("samsung", "SM-G998B").line().as_deref(),
+            Some("Samsung SM-G998B")
+        );
+        assert_eq!(
+            s("motorola", "Moto G").line().as_deref(),
+            Some("Motorola Moto G")
+        );
+        assert_eq!(s("nokia", "3310").line().as_deref(), Some("Nokia 3310"));
+        // Mixed-case brands stay as they are.
+        assert_eq!(
+            s("Casio", "EX-Z100").line().as_deref(),
+            Some("Casio EX-Z100")
+        );
+    }
+
+    #[test]
+    fn exif_app1_after_ff_fill_bytes_is_found() {
+        let sample = sample_exif();
+        // Spec-legal 0xFF fill padding before the APP1 marker code.
+        let mut filled = vec![0xFF, 0xD8, 0xFF, 0xFF, 0xFF];
+        filled.extend_from_slice(&sample[2..]);
+        let settings = parse_jpeg_exif(&filled).unwrap();
+        assert_eq!(
+            settings.line().as_deref(),
+            Some("Canon EOS R7 · 12mm · f/6.3 · 1/125s · ISO 100")
         );
     }
 

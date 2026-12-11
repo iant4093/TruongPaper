@@ -97,7 +97,15 @@ pub async fn playlist_delete(
             // hence the existence check), so fall back to photos for it exactly
             // as for the still-fallback case. The host runtime is checked too
             // (own and routed entries) in case the resurrecting apply installed
-            // its runtime without the DB source surviving the rewrite.
+            // its runtime without the DB source surviving the rewrite. The
+            // routed entry is the *installed* attribution
+            // (`routed_entry_id`: the entry this display actually draws
+            // from), not the apply-time `route_apply` decision, which
+            // ignores a pinned per-display Web/Video/Application runtime —
+            // a spanned secondary that gained such a pinned runtime after
+            // the delete would otherwise falsely resurrect via the span
+            // source's stale deleted-playlist entry and be overwritten
+            // with the Photo API.
             let deleted_source = WallpaperSource::Playlist {
                 playlist_id: playlist_id.clone(),
             };
@@ -109,7 +117,7 @@ pub async fn playlist_delete(
                             .monitor(&monitor_id)
                             .is_some_and(|rt| rt.source == deleted_source)
                         || {
-                            let routed = state.host.route_apply(&monitor_id, true);
+                            let routed = state.host.routed_entry_id(&monitor_id);
                             routed != monitor_id
                                 && state
                                     .host

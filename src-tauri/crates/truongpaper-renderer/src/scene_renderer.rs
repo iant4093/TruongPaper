@@ -57,9 +57,10 @@ use crate::scene_assets::{material_texture_path, shader_stage_paths, MaterialFil
 use crate::scene_graph::{CameraState, SceneGraph, SceneLayer, SceneLayerKind};
 use crate::scene_math::PassMatrices;
 use crate::shader_preprocessor::{
-    compile_we_shader_pair, parse_uniform_comment_metadata, preprocess_we_shader_pair,
-    sampler2d_declarator_names, we_extra_sampler_slots, ReflectedUniformField,
-    UniformCommentMetadata, WE_SAMPLER_BINDING_OFFSET,
+    compile_we_shader_pair, parse_matrix_dims, parse_uniform_comment_metadata,
+    preprocess_we_shader_pair, sampler2d_declarator_names, std140_scalar_align_and_size,
+    we_extra_sampler_slots, ReflectedUniformField, UniformCommentMetadata,
+    WE_SAMPLER_BINDING_OFFSET,
 };
 use crate::sprite::{sprite_atlas_count, AtlasPacker, SpriteSheet};
 use crate::text::{
@@ -658,24 +659,51 @@ fn put_bytes(buf: &mut [u8], at: usize, bytes: [u8; 4]) {
     }
 }
 
-fn put_scalar(buf: &mut [u8], at: usize, v: f32, is_int: bool) {
-    let bytes = if is_int {
-        (v.round() as i32).to_le_bytes()
-    } else {
-        v.to_le_bytes()
+#[derive(Clone, Copy, PartialEq)]
+enum ScalarKind {
+    Float,
+    Int,
+    Uint,
+}
+
+fn put_scalar(buf: &mut [u8], at: usize, v: f32, kind: ScalarKind) {
+    let bytes = match kind {
+        ScalarKind::Float => v.to_le_bytes(),
+        ScalarKind::Int => (v.round() as i32).to_le_bytes(),
+        ScalarKind::Uint => (v.round() as u32).to_le_bytes(),
     };
     put_bytes(buf, at, bytes);
 }
 
+/// Component count of one (non-array) value of `ty`, mirroring the
+/// preprocessor's type spellings: every scalar/vector family
+/// (float/int/uint/bool, GLSL and HLSL spellings) and every matrix
+/// (`cols × rows`, shared `parse_matrix_dims`). Unknown types keep the
+/// historical vec4-sized default.
 fn type_components(ty: &str) -> usize {
     match ty {
         "float" | "int" | "uint" | "bool" => 1,
-        "vec2" | "ivec2" | "float2" | "int2" => 2,
-        "vec3" | "ivec3" | "float3" | "int3" => 3,
-        "vec4" | "ivec4" | "float4" | "int4" => 4,
-        "mat3" => 9,
-        "mat4" => 16,
-        _ => 4,
+        "vec2" | "ivec2" | "uvec2" | "bvec2" | "float2" | "int2" | "uint2" | "bool2" => 2,
+        "vec3" | "ivec3" | "uvec3" | "bvec3" | "float3" | "int3" | "uint3" | "bool3" => 3,
+        "vec4" | "ivec4" | "uvec4" | "bvec4" | "float4" | "int4" | "uint4" | "bool4" => 4,
+        _ => parse_matrix_dims(ty).map_or(4, |(cols, rows)| cols * rows),
+    }
+}
+
+/// Scalar storage kind of a type spelling's family: integer/bool
+/// families (`int`/`ivec`/`bool`/`bvec`/`intN`…, `uint`/`uvec`/`uintN`…)
+/// pack as integers, everything else as floats.
+fn scalar_kind_of(ty: &str) -> ScalarKind {
+    if ty.starts_with("uint") || ty.starts_with("uvec") {
+        ScalarKind::Uint
+    } else if ty.starts_with("int")
+        || ty.starts_with("ivec")
+        || ty.starts_with("bool")
+        || ty.starts_with("bvec")
+    {
+        ScalarKind::Int
+    } else {
+        ScalarKind::Float
     }
 }
 
@@ -727,30 +755,70 @@ pub fn pack_uniform_block_into(
         };
         let ty = field.glsl_type.as_str();
         let comps = type_components(ty);
-        let is_int = matches!(ty, "int" | "uint" | "bool") || ty.starts_with("ivec");
+        let kind = scalar_kind_of(ty);
         let off = field.byte_offset;
-        if let Some(n) = array_len {
-            let per = comps.min(4);
-            for i in 0..n {
-                let Some(elem) = data.get(i * per..) else {
-                    break;
-                };
-                for (c, v) in elem.iter().take(per).enumerate() {
-                    put_scalar(buf, off + 16 * i + 4 * c, *v, is_int);
-                }
-            }
-        } else if ty == "mat3" {
-            let src_stride = if data.len() >= 16 { 4 } else { 3 };
-            for col in 0..3 {
-                for row in 0..3 {
-                    if let Some(v) = data.get(col * src_stride + row) {
-                        put_scalar(buf, off + 16 * col + 4 * row, *v, false);
+        // Mirror the preprocessor's std140 layout exactly (shared
+        // `std140_scalar_align_and_size`): array elements stride by the
+        // element size rounded up to 16, matrix columns pad to 16-byte
+        // strides, and every vector family sizes by its true component
+        // count — the previous flat `type_components` default-4 packing
+        // corrupted mat2/non-square matrices, matrix arrays, and
+        // uint/bool vectors. The element count comes from the reflected
+        // byte size (which already folds every bracket dimension,
+        // including `const int` lengths the name alone cannot resolve);
+        // a literal-dimension product is the fallback for hand-built
+        // fields whose size was not reflected.
+        let (_, elem_size) = std140_scalar_align_and_size(ty);
+        let elem_stride = elem_size.div_ceil(16).saturating_mul(16).max(16);
+        let matrix = parse_matrix_dims(ty);
+        let write_matrix = |buf: &mut [u8],
+                            at: usize,
+                            src: &[f32],
+                            cols: usize,
+                            rows: usize,
+                            src_stride: usize,
+                            kind: ScalarKind| {
+            for col in 0..cols {
+                for row in 0..rows {
+                    if let Some(v) = src.get(col * src_stride + row) {
+                        put_scalar(buf, at + 16 * col + 4 * row, *v, kind);
                     }
                 }
             }
+        };
+        let is_array = field.name.contains('[');
+        if is_array {
+            let n = match field.byte_size / elem_stride {
+                0 => array_len.unwrap_or(0),
+                n => n,
+            };
+            for i in 0..n {
+                let Some(elem) = data.get(i * comps..) else {
+                    break;
+                };
+                let elem_off = off + elem_stride * i;
+                match matrix {
+                    Some((cols, rows)) => write_matrix(buf, elem_off, elem, cols, rows, rows, kind),
+                    None => {
+                        for (c, v) in elem.iter().take(comps).enumerate() {
+                            put_scalar(buf, elem_off + 4 * c, *v, kind);
+                        }
+                    }
+                }
+            }
+        } else if let Some((cols, rows)) = matrix {
+            // Legacy source shape (mat3 from a 16-float source reads
+            // vec4-padded columns); a tight column-major source of
+            // exactly one value per component reads with `rows` stride.
+            let src_stride = if rows < 4 && data.len() >= cols * 4 {
+                4
+            } else {
+                rows
+            };
+            write_matrix(buf, off, data, cols, rows, src_stride, kind);
         } else {
             for (c, v) in data.iter().take(comps).enumerate() {
-                put_scalar(buf, off + 4 * c, *v, is_int);
+                put_scalar(buf, off + 4 * c, *v, kind);
             }
         }
     }
@@ -1429,6 +1497,11 @@ struct GpuRefract {
     /// Normal map, scene copy and strength; built once at load. `None` when the normal map is
     /// missing (nothing to draw).
     group: Option<wgpu::BindGroup>,
+    /// Refract-params uniform buffer (strength + per-draw destination
+    /// dims, rewritten each refract draw for the actual target).
+    params: Option<wgpu::Buffer>,
+    /// `REFRACT` amount (`rp.amount.x`).
+    amount: f32,
 }
 
 /// A solid layer: the quad is built at load and rewritten only if the layer size changes.
@@ -2160,18 +2233,21 @@ fn mp4_tkhd_at(buf: &[u8], box_start: usize, box_end: usize) -> Option<(i32, i32
     (w > 0 && h > 0).then_some((w, h))
 }
 
+/// Count-based cap on top-level boxes marched by the MP4 dimension
+/// walks: a buffer of minimum 8-byte boxes over a whole-file/head scan
+/// window otherwise iterates tens of millions of times in the
+/// estimator probe (on the render thread, ignoring cancellation).
+/// Hitting the cap is charged worst-case dims (the unseen remainder
+/// could contain any track size), not a partial best.
+const MP4_MAX_TOP_LEVEL_BOXES: usize = 100_000;
+
 /// Largest-area `tkhd` linked through a top-level `moov`/`trak` structure
 /// in `buf` (the structural walk `mp4_track_dims` applies to its head
 /// scan, parameterised over the buffer so whole-file and tail windows
 /// can run the same trust rule). `None` when no linked track dims exist.
 fn mp4_structural_dims(buf: &[u8]) -> Option<(i32, i32)> {
     const MAX_MOOV_RANGES: usize = 32;
-    // Count-based cap on top-level boxes marched: a buffer of minimum
-    // 8-byte boxes over the whole-file window (512 MiB) otherwise
-    // iterates tens of millions of times in the estimator probe.
-    // Hitting the cap is charged worst-case dims below (the unseen
-    // remainder could contain any track size), not the partial best.
-    const MAX_TOP_LEVEL_BOXES: usize = 100_000;
+    const MAX_TOP_LEVEL_BOXES: usize = MP4_MAX_TOP_LEVEL_BOXES;
     let mut moov_ranges: Vec<(usize, usize)> = Vec::new();
     let mut moov_overflow = false;
     let mut top_level_capped = false;
@@ -2422,7 +2498,16 @@ fn mp4_track_dims(data: &[u8]) -> (i32, i32) {
     let mut moov_overflow = false;
     {
         let mut pos = 0usize;
+        let mut boxes_seen = 0usize;
         while let Some((box_end, ty, payload)) = read_box(pos, scan.len()) {
+            boxes_seen += 1;
+            if boxes_seen > MP4_MAX_TOP_LEVEL_BOXES {
+                // Same cap as `mp4_structural_dims`: the unseen
+                // remainder could contain any track size, so charge
+                // worst-case dims instead of marching ~33M minimum-size
+                // boxes over the head window on the render thread.
+                return (16384, 16384);
+            }
             if &ty == b"moov" {
                 if moov_ranges.len() >= MAX_MOOV_RANGES {
                     moov_overflow = true;
@@ -4980,11 +5065,17 @@ impl SceneRenderer {
                                 self.ensure_texture(device, queue, vfs, p, &mut warnings);
                             }
                             self.ensure_refract_pipeline(device);
+                            // 32-byte `RefractParams` (amount vec4 +
+                            // dest_dims vec2 padded): dest dims are
+                            // written per draw for the actual target.
                             let params =
                                 device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                                     label: Some("scene_particle_refract_params"),
-                                    contents: bytemuck::cast_slice(&[amount, 0.0f32, 0.0, 0.0]),
-                                    usage: wgpu::BufferUsages::UNIFORM,
+                                    contents: bytemuck::cast_slice(&[
+                                        amount, 0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                                    ]),
+                                    usage: wgpu::BufferUsages::UNIFORM
+                                        | wgpu::BufferUsages::COPY_DST,
                                 });
                             let normal_view = normal_path
                                 .as_ref()
@@ -5017,7 +5108,11 @@ impl SceneRenderer {
                                 }
                                 _ => None,
                             };
-                            GpuRefract { group }
+                            GpuRefract {
+                                group,
+                                params: Some(params),
+                                amount,
+                            }
                         });
                         self.ensure_particle_pipeline(device, blending);
                         if let Some(p) = &tex_path {
@@ -5294,6 +5389,14 @@ impl SceneRenderer {
     /// those compositions a group target.
     fn build_groups(&mut self, device: &wgpu::Device, graph: &SceneGraph) {
         let n = graph.layers.len().min(self.layers.len());
+        // Ancestor walks hop through transform-only parent objects that
+        // are not layers, so the hop bound is the total scene-object
+        // count (every hop follows a parent pointer to a distinct
+        // object unless the graph cycles), not the layer count — a
+        // chain of empties longer than the layer count truncated the
+        // walk and mis-parented the child to top-level, bypassing its
+        // group effects/backdrop.
+        let max_hops = graph.scene.objects.len();
         let by_object: HashMap<usize, usize> = graph.layers[..n]
             .iter()
             .enumerate()
@@ -5313,7 +5416,7 @@ impl SceneRenderer {
         for (li, slot) in owner.iter_mut().enumerate() {
             let mut cur = graph.layers[li].parent_object;
             let mut hops = 0;
-            while let (Some(obj), true) = (cur, hops <= n) {
+            while let (Some(obj), true) = (cur, hops <= max_hops) {
                 hops += 1;
                 match by_object.get(&obj) {
                     Some(&pi) if is_group(pi) => {
@@ -5352,7 +5455,7 @@ impl SceneRenderer {
                 let mut ancestor: Option<usize> = None;
                 let mut cur = graph.layers[gi].parent_object;
                 let mut hops = 0;
-                while let (Some(obj), true) = (cur, hops <= n) {
+                while let (Some(obj), true) = (cur, hops <= max_hops) {
                     hops += 1;
                     match by_object.get(&obj) {
                         Some(&pi) if is_group(pi) && pi != gi && !failed_groups.contains(&pi) => {
@@ -6921,6 +7024,26 @@ impl SceneRenderer {
                             self.copy_target_to_full_frame(encoder, dest);
                         }
                         self.mark_drawn(dest);
+                        // Per-draw destination dims: the refraction
+                        // offset converts UV→destination pixels (not
+                        // backdrop pixels) so smaller group targets do
+                        // not over-bend by the backdrop/dest ratio.
+                        if let Some(params) = &refract.params {
+                            queue.write_buffer(
+                                params,
+                                0,
+                                bytemuck::cast_slice(&[
+                                    refract.amount,
+                                    0.0f32,
+                                    0.0,
+                                    0.0,
+                                    dest.width as f32,
+                                    dest.height as f32,
+                                    0.0,
+                                    0.0,
+                                ]),
+                            );
+                        }
                         run_pass(encoder, "scene_particles_refract", &dest.view, None, |rp| {
                             rp.set_pipeline(pipeline);
                             rp.set_bind_group(0, &set.draw.bind_group, &[]);
@@ -7784,6 +7907,19 @@ mod hostile_size_tests {
         data.extend(tkhd(640, 480));
         data.extend(tkhd(16000, 16000));
         assert_eq!(mp4_track_dims(&data), (640, 480));
+    }
+
+    #[test]
+    fn round19_mp4_track_dims_caps_top_level_box_walk() {
+        // >100k minimum-size top-level boxes: the head walk must stop
+        // at the shared cap (worst-case dims) instead of marching
+        // every 8-byte box over the whole scan window.
+        let mut data = Vec::with_capacity(8 * 100_001);
+        for _ in 0..100_001 {
+            data.extend_from_slice(&8u32.to_be_bytes());
+            data.extend_from_slice(b"free");
+        }
+        assert_eq!(mp4_track_dims(&data), (16384, 16384));
     }
 
     #[test]

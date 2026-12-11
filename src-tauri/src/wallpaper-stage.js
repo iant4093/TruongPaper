@@ -25,8 +25,17 @@
     // A covered desktop may have throttled animation callbacks.
     setTimeout(send, 200);
   };
+  // Once per document (like `__truongpaper_signal_ready`'s `scheduled`):
+  // the host has several reveal paths, and dispatching twice restarted
+  // the fade (a visible flash) and re-fired `truongpaper:revealed`. The
+  // guard is keyed to the document (and its root) identity, so a new
+  // document resets it and reveals again even if this closure somehow
+  // outlives the navigation that created it.
+  let revealedFor = null;
   window.__truongpaper_reveal = () => {
     const root = document.documentElement;
+    if (revealedFor && revealedFor.document === document && revealedFor.root === root) return;
+    revealedFor = { document, root };
     cover.remove();
     if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
       root.animate([{ opacity: 0 }, { opacity: getComputedStyle(root).opacity }], {

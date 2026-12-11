@@ -451,18 +451,41 @@ const trustIdentity = (p: PendingUntrustedApplication): string => {
   } catch { return 'invalid'; }
 };
 
-/** Identity without the fingerprint: same item re-parked / fingerprint-refreshed. */
-const trustCoreIdentity = (p: PendingUntrustedApplication): string =>
-  trustIdentity(p).replace(/\|[^|]*$/, '');
+/** The fingerprint's own core: the canonical executable path before its
+ *  `|lib:<companions>|sha256:<hex>` segments (the format `monitor.rs`
+ *  builds: `format!("{}|lib:{companions_segment}|sha256:{hex}", canon)` —
+ *  companion names are `%`-escaped, so no raw `|` lives inside the lib
+ *  segment). Stripping only the LAST `|`-segment left the lib segment in
+ *  the core, so a companion change made the cores differ and a stale held
+ *  prompt was never cleared (every retry dead-ended against it). */
+const fingerprintCore = (fingerprint: string): string =>
+  fingerprint.replace(/\|sha256:[^|]*$/, '').replace(/\|lib:[^|]*$/, '');
+
+/** Identity without the fingerprint's changeable segments: same item
+ *  re-parked / fingerprint-refreshed (exe path in the core; lib/sha gone). */
+const trustCoreIdentity = (p: PendingUntrustedApplication): string => {
+  try {
+    const source = (p?.source ?? {}) as { kind?: unknown; wallpaperId?: unknown; playlistId?: unknown };
+    const extra = 'wallpaperId' in source ? source.wallpaperId : 'playlistId' in source ? source.playlistId : '';
+    const fingerprint = String(p?.fingerprint ?? p?.expectedFingerprint ?? '');
+    return `${p?.wallpaperId ?? ''}|${p?.monitorId ?? ''}|${String(source.kind ?? '')}|${String(extra ?? '')}|${fingerprintCore(fingerprint)}`;
+  } catch { return 'invalid'; }
+};
 
 const UntrustedApplicationPromptContent: React.FC<{
   pending: PendingUntrustedApplication;
   externalConfirming: boolean;
   errorText: string | null;
+  /** Whether an attempt has SETTLED as failed for this prompt — tracked as a
+   *  boolean, not by error-text truthiness: `safeErrorText` can return ''
+   *  (an Error with an empty message), and `!errorText` read that settled
+   *  failure as still-busy, deadlocking a remounted prompt (external
+   *  confirming + no buttons) forever. */
+  errorSettled: boolean;
   onConfirmingChange: (pending: PendingUntrustedApplication | null) => void;
   onHeldClear: () => void;
   onError: (identity: string, message: string) => void;
-}> = ({ pending, externalConfirming, errorText, onConfirmingChange, onHeldClear, onError }) => {
+}> = ({ pending, externalConfirming, errorText, errorSettled, onConfirmingChange, onHeldClear, onError }) => {
   // Guarded selector: a throwing `wallpapers` slot getter degrades to no
   // title instead of crashing render. Dispatches (confirm/apply/dismiss)
   // are read fresh through guarded getState() at call time below.
@@ -473,7 +496,7 @@ const UntrustedApplicationPromptContent: React.FC<{
   // retried; that retained state is not "busy" — the error text is how a remount after a
   // generic-confirm interruption knows the attempt already settled as failed.
   const [failed, setFailed] = useState(false);
-  const busy = confirming || (externalConfirming && !failed && !errorText);
+  const busy = confirming || (externalConfirming && !failed && !errorSettled);
   const dialogRef = useRef<HTMLDivElement>(null);
   const cancelRef = useRef<HTMLButtonElement>(null);
   // Initial focus must never target the disabled Cancel button (busy prompts have both
@@ -670,6 +693,7 @@ export const UntrustedApplicationPrompt: React.FC = () => {
       pending={displayed}
       externalConfirming={!!confirmingPending && trustIdentity(confirmingPending) === identity}
       errorText={error?.identity === identity ? error.message : null}
+      errorSettled={error?.identity === identity}
       onConfirmingChange={(next) => { setConfirmingPending(next); if (next) setError(null); }}
       onHeldClear={() => { setConfirmingPending(null); setError(null); }}
       onError={(id, message) => setError({ identity: id, message })}

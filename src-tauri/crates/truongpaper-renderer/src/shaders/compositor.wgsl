@@ -106,7 +106,11 @@ fn sample_fitted_layer(
         // Sample cover-scaled Kawase-blurred backdrop in pillarbox/letterbox bars (dimmed to 78% for depth)
         var cover_scale = vec2<f32>(1.0, 1.0);
         if (ratio > 1.0) { cover_scale.y = 1.0 / ratio; } else { cover_scale.x = ratio; }
-        let uv_cover = clamp((screen_uv - 0.5) * cover_scale + 0.5, vec2<f32>(0.0), vec2<f32>(1.0));
+        // Derive the backdrop UV from `centered` (zoom/offset already
+        // applied), exactly like the Fill-mode mapping above: from raw
+        // screen_uv the backdrop did not follow zoom/offset and seamed
+        // against the fitted image edge.
+        let uv_cover = clamp(centered * cover_scale + 0.5, vec2<f32>(0.0), vec2<f32>(1.0));
         return textureSampleLevel(t_blur, s_linear, uv_cover, 0.0).rgb * 0.78;
     } else {
         return vec3<f32>(0.0, 0.0, 0.0);
@@ -159,9 +163,12 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     } else if (u.transition_mode == 1u) {
         // Mode 1: Blur-Dissolve (sharp -> blurred midpoint -> sharp)
         let col_from_sharp = sample_fitted_layer(in.uv, u.from_image_aspect, u.from_fit_mode, t_from, t_from_blurred);
-        let col_from_blur = textureSampleLevel(t_from_blurred, s_linear, canvas_uv(in.uv), 0.0).rgb;
+        // Blurred samples go through the same fitted transform as the
+        // sharp ones (cover/pillarbox/zoom/offset): sampling the raw
+        // canvas UV made the geometry pulse as the blur crossfaded in.
+        let col_from_blur = sample_fitted_layer(in.uv, u.from_image_aspect, u.from_fit_mode, t_from_blurred, t_from_blurred);
         let col_to_sharp = sample_fitted_layer(in.uv, u.to_image_aspect, u.to_fit_mode, t_to, t_to_blurred);
-        let col_to_blur = textureSampleLevel(t_to_blurred, s_linear, canvas_uv(in.uv), 0.0).rgb;
+        let col_to_blur = sample_fitted_layer(in.uv, u.to_image_aspect, u.to_fit_mode, t_to_blurred, t_to_blurred);
 
         let from_mixed = mix(col_from_sharp, col_from_blur, smoothstep(0.0, 0.7, t));
         let to_mixed = mix(col_to_blur, col_to_sharp, smoothstep(0.3, 1.0, t));
@@ -177,18 +184,25 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let n2 = gradient_noise(scaled_uv * 2.1 - vec2<f32>(t * 1.1, t * 1.6));
         let displacement = vec2<f32>(n1, n2) * 0.045 * envelope;
 
-        // Chromatic dispersion offsets for R, G, B channels
-        let dispersion = 0.0045 * envelope;
-        let uv_from = in.uv + displacement * t;
-        let uv_to = in.uv - displacement * (1.0 - t);
+        // Chromatic dispersion offsets for R, G, B channels. The
+        // displacement (and dispersion) are canvas-space amounts, but
+        // `sample_fitted_layer` takes monitor-local UV and maps it
+        // through `canvas_uv` (offset + uv * span_scale) internally —
+        // so divide by span_scale here: after that mapping the
+        // displacement is exactly the canvas-space amount on every
+        // span segment instead of jumping span_scale× at boundaries.
+        let span_scale = max(vec2<f32>(u.span_scale_x, u.span_scale_y), vec2<f32>(0.0001));
+        let dispersion = vec2<f32>(0.0045 * envelope, 0.0) / span_scale;
+        let uv_from = in.uv + displacement * t / span_scale;
+        let uv_to = in.uv - displacement * (1.0 - t) / span_scale;
 
-        let from_r = sample_fitted_layer(uv_from + vec2<f32>(dispersion, 0.0), u.from_image_aspect, u.from_fit_mode, t_from, t_from_blurred).r;
+        let from_r = sample_fitted_layer(uv_from + dispersion, u.from_image_aspect, u.from_fit_mode, t_from, t_from_blurred).r;
         let from_g = sample_fitted_layer(uv_from, u.from_image_aspect, u.from_fit_mode, t_from, t_from_blurred).g;
-        let from_b = sample_fitted_layer(uv_from - vec2<f32>(dispersion, 0.0), u.from_image_aspect, u.from_fit_mode, t_from, t_from_blurred).b;
+        let from_b = sample_fitted_layer(uv_from - dispersion, u.from_image_aspect, u.from_fit_mode, t_from, t_from_blurred).b;
 
-        let to_r = sample_fitted_layer(uv_to + vec2<f32>(dispersion, 0.0), u.to_image_aspect, u.to_fit_mode, t_to, t_to_blurred).r;
+        let to_r = sample_fitted_layer(uv_to + dispersion, u.to_image_aspect, u.to_fit_mode, t_to, t_to_blurred).r;
         let to_g = sample_fitted_layer(uv_to, u.to_image_aspect, u.to_fit_mode, t_to, t_to_blurred).g;
-        let to_b = sample_fitted_layer(uv_to - vec2<f32>(dispersion, 0.0), u.to_image_aspect, u.to_fit_mode, t_to, t_to_blurred).b;
+        let to_b = sample_fitted_layer(uv_to - dispersion, u.to_image_aspect, u.to_fit_mode, t_to, t_to_blurred).b;
 
         let refracted_mix = mix(vec3<f32>(from_r, from_g, from_b), vec3<f32>(to_r, to_g, to_b), t);
 

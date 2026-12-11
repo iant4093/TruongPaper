@@ -2,7 +2,24 @@
   // Inject before the project can capture the browser's frame functions.
   const requestFrame = window.requestAnimationFrame.bind(window);
   const cancelFrame = window.cancelAnimationFrame.bind(window);
+  // Native idle-callback pair, captured before page code can replace them
+  // (looked up on `window` first, then the global object, for harnesses
+  // that expose only one). `null` where the platform has no
+  // `requestIdleCallback`: the wrap below then flushes queued callbacks
+  // through the captured native rAF instead.
+  const nativeRequestIdle = (typeof window.requestIdleCallback === 'function'
+    ? window.requestIdleCallback.bind(window)
+    : (typeof globalThis.requestIdleCallback === 'function'
+        ? globalThis.requestIdleCallback.bind(globalThis) : null));
+  const nativeCancelIdle = (typeof window.cancelIdleCallback === 'function'
+    ? window.cancelIdleCallback.bind(window)
+    : (typeof globalThis.cancelIdleCallback === 'function'
+        ? globalThis.cancelIdleCallback.bind(globalThis) : null));
   const frames = new Map();
+  // Pending `requestIdleCallback` entries (our id -> entry), mirroring
+  // `frames` for rAF: scheduled natively while playing, cancelled and
+  // kept queued while host-paused, rescheduled at thaw.
+  const idleCallbacks = new Map();
   const playingMedia = new Set();
   const runningAnimations = new Set();
   const activeMedia = new Set();
@@ -174,6 +191,7 @@
   let lastAdjustments = null;
   const syncedSubframes = new WeakSet();
   let nextId = 0;
+  let nextIdleId = 0;
   let paused = false;
   // Host controls below are token-gated: the token lives only in this closure and is handed
   // over by the backend so wallpaper script naming `__truongpaper_set_paused(false)` etc.
@@ -250,6 +268,47 @@
     }
     activeMedia.add(element);
     syncMedia(element);
+  }
+  // Removal of the media element itself (not just a `<source>` child):
+  // a tracked element removed from the document while host-paused must
+  // leave both resume sets, or the thaw replays a detached ghost (audio
+  // keeps looping from an element that is no longer in the page).
+  // `dropRemovedMediaNodes` walks each removed subtree (the element
+  // itself, descendants, and shadow-tree content) for tracked media;
+  // `pruneDetachedMedia` drops any tracked element whose `isConnected`
+  // has gone false by sweep/thaw time. Elements merely being moved
+  // re-enter through a fresh `play()`/`trackMedia` if the page plays
+  // them again while paused.
+  function dropRemovedMediaNodes(nodes) {
+    if (!nodes) return;
+    const seen = new Set();
+    const stack = [];
+    try { for (const node of nodes) stack.push(node); } catch { return; }
+    while (stack.length) {
+      const cur = stack.pop();
+      if (!cur || (typeof cur !== 'object' && typeof cur !== 'function') || seen.has(cur)) continue;
+      seen.add(cur);
+      try {
+        const isMedia = (typeof HTMLMediaElement !== 'undefined' && cur instanceof HTMLMediaElement)
+          || playingMedia.has(cur) || activeMedia.has(cur);
+        if (isMedia) {
+          playingMedia.delete(cur);
+          activeMedia.delete(cur);
+        }
+      } catch {}
+      try { if (cur.shadowRoot) stack.push(cur.shadowRoot); } catch {}
+      try {
+        const kids = cur.children ?? cur.childNodes;
+        if (kids) for (const kid of kids) stack.push(kid);
+      } catch {}
+    }
+  }
+  function pruneDetachedMedia() {
+    for (const set of [playingMedia, activeMedia]) {
+      for (const element of [...set]) {
+        try { if (element && element.isConnected === false) set.delete(element); } catch {}
+      }
+    }
   }
   const { play, pause } = media;
   media.pause = function () {
@@ -606,6 +665,90 @@
     frames.delete(key);
   };
 
+  // Idle callbacks freeze with the page clock like rAF/timers: an
+  // unwrapped `requestIdleCallback` kept firing at the real rate while
+  // host-paused (the browser still considers a covered page idle).
+  // While paused the callback is only queued here (its native `timeout`
+  // option is not even handed to the platform yet, so the paused
+  // stretch does not consume the timeout budget — delivery timestamps
+  // stay on the frozen page clock); the thaw reschedules every queued
+  // entry natively, which supplies a genuine `IdleDeadline`. Cancelling
+  // removes the queued entry (and its native handle, when scheduled).
+  // Without a native pair, queued entries flush through the captured
+  // native rAF with a synthetic deadline.
+  function makeIdleDeadline() {
+    return {
+      didTimeout: false,
+      timeRemaining() { return 50; },
+    };
+  }
+  function scheduleIdleViaFrame(id, entry) {
+    if (entry.scheduled || paused) return;
+    entry.scheduled = true;
+    entry.viaFrame = true;
+    entry.handle = requestFrame(() => {
+      entry.scheduled = false;
+      entry.handle = null;
+      if (paused) return; // stale delivery: stay queued for the thaw
+      if (!idleCallbacks.delete(id)) return;
+      entry.callback.call(window, makeIdleDeadline());
+    });
+  }
+  function scheduleIdle(id, entry) {
+    if (entry.scheduled || paused) return;
+    if (!nativeRequestIdle) {
+      scheduleIdleViaFrame(id, entry);
+      return;
+    }
+    entry.scheduled = true;
+    entry.viaFrame = false;
+    try {
+      entry.handle = nativeRequestIdle((deadline) => {
+        entry.scheduled = false;
+        entry.handle = null;
+        if (paused) return; // stale delivery: stay queued for the thaw
+        if (!idleCallbacks.delete(id)) return;
+        entry.callback.call(window, deadline);
+      }, entry.options);
+    } catch {
+      entry.scheduled = false;
+      entry.handle = null;
+      scheduleIdleViaFrame(id, entry);
+    }
+  }
+  function unscheduleIdle(entry) {
+    if (!entry.scheduled) return;
+    entry.scheduled = false;
+    const handle = entry.handle;
+    entry.handle = null;
+    try {
+      if (entry.viaFrame) {
+        if (handle !== null && handle !== undefined) cancelFrame(handle);
+      } else if (nativeCancelIdle && handle !== null && handle !== undefined) {
+        nativeCancelIdle(handle);
+      }
+    } catch {}
+  }
+  window.requestIdleCallback = (callback, options) => {
+    if (typeof callback !== 'function') {
+      // Mirror the rAF delegate: the native pair throws its own TypeError.
+      if (nativeRequestIdle) return nativeRequestIdle(callback, options);
+      throw new TypeError("Failed to execute 'requestIdleCallback' on 'Window': parameter 1 is not of type 'Function'.");
+    }
+    const id = ++nextIdleId;
+    const entry = { callback, options, handle: null, scheduled: false, viaFrame: false };
+    idleCallbacks.set(id, entry);
+    if (!paused) scheduleIdle(id, entry);
+    return id;
+  };
+  window.cancelIdleCallback = (id) => {
+    const key = Number(id);
+    const entry = idleCallbacks.get(key);
+    if (!entry) return;
+    idleCallbacks.delete(key);
+    unscheduleIdle(entry);
+  };
+
   function pauseMedia(element) {
     if (element.paused || element.ended) return;
     playingMedia.add(element);
@@ -628,6 +771,9 @@
     // for as long as the page stays paused (strong refs): drop them on
     // every sweep — this prune runs from the observer and animation sweeps.
     liveSuspendedContexts();
+    // Tracked media whose element left the document drops out of the
+    // resume/volume sets on every sweep (see `dropRemovedMediaNodes`).
+    try { pruneDetachedMedia(); } catch {}
     for (const root of [...wiredShadowRoots]) {
       let host = null;
       try { host = wiredShadowHosts.get(root) ?? root.host ?? null; } catch {}
@@ -682,6 +828,10 @@
         const drainQueued = new Set();
         const drainSeen = new Set();
         for (const record of queued) {
+          // A media element removed *itself* (or inside a removed
+          // subtree) leaves the resume sets here too, not only in the
+          // observer callback below.
+          try { dropRemovedMediaNodes(record.removedNodes); } catch {}
           // Drained records run the observer callback's other per-record
           // work too, or takes through this prune would lose it: a
           // `<source>` add/remove under a media element resets that
@@ -750,14 +900,16 @@
     let installed = false;
     try { installed = animation.pause === wrapper; } catch {}
     if (!installed) return;
-    // `timeline`/`startTime` assignment traps: writing either while
-    // host-paused can restart the animation immediately (a fresh
-    // startTime on a paused/idle animation plays it) at the wrong rate.
-    // Trap the setters on the instance: delegate natively, then
-    // re-pause + rate-sync while paused (the thaw replays via
-    // `runningAnimations`). Removed again at thaw below.
+    // `timeline`/`startTime`/`currentTime` assignment traps: writing
+    // any of them while host-paused can restart the animation
+    // immediately (a fresh startTime/currentTime on a paused/idle
+    // animation plays it) at the wrong rate, and WAAPI seeks fire no
+    // `animationstart` for the sweep to catch. Trap the setters on the
+    // instance: delegate natively, then re-pause + rate-sync while
+    // paused (the thaw replays via `runningAnimations`). Removed
+    // again at thaw below.
     const timingTraps = {};
-    for (const prop of ['timeline', 'startTime']) {
+    for (const prop of ['timeline', 'startTime', 'currentTime']) {
       try {
         let desc = null;
         let obj = animation;
@@ -843,7 +995,23 @@
   }
   function pauseSmilAnimations() {
     for (const svg of collectSmilSvgs()) {
-      if (hostPausedSmil.has(svg)) continue;
+      if (hostPausedSmil.has(svg)) {
+        // Already recorded as host-paused — but if the timeline is in
+        // fact running (the page unpaused it through a path the
+        // prototype wrap could not see), re-pause it here so a sweep
+        // still catches the escape instead of skipping it forever.
+        try {
+          const isPaused = typeof svg.animationsPaused === 'function' ? svg.animationsPaused() : true;
+          if (!isPaused) {
+            try {
+              const cur = typeof svg.getCurrentTime === 'function' ? svg.getCurrentTime() : undefined;
+              if (typeof cur === 'number' && Number.isFinite(cur)) hostPausedSmil.set(svg, cur);
+            } catch {}
+            svg.pauseAnimations();
+          }
+        } catch {}
+        continue;
+      }
       try {
         if (typeof svg.animationsPaused === 'function' && svg.animationsPaused()) continue;
         let svgTime = 0;
@@ -857,12 +1025,75 @@
     for (const [svg, svgTime] of [...hostPausedSmil]) {
       hostPausedSmil.delete(svg);
       try {
-        if (typeof svg.setCurrentTime === 'function') svg.setCurrentTime(svgTime);
+        // Respect a page seek made while paused: the timeline's current
+        // time is authoritative (the recorded pre-pause time is only the
+        // fallback for engines/fakes that cannot report it), so a
+        // `setCurrentTime` seek during the pause survives the thaw
+        // instead of being overwritten by the frozen snapshot.
+        let targetTime = svgTime;
+        try {
+          if (typeof svg.getCurrentTime === 'function') {
+            const currentTime = svg.getCurrentTime();
+            if (typeof currentTime === 'number' && Number.isFinite(currentTime)) targetTime = currentTime;
+          }
+        } catch {}
+        if (typeof svg.setCurrentTime === 'function') svg.setCurrentTime(targetTime);
         if (typeof svg.unpauseAnimations === 'function') svg.unpauseAnimations();
       } catch {}
     }
     try { syncSmilRateStepper(); } catch {}
   }
+  // A page `unpauseAnimations()` while host-paused must not resume SMIL:
+  // delegate natively, then immediately re-pause and keep the timeline
+  // recorded for the thaw (at its current, possibly page-seeked, time).
+  // The thaw's own `unpauseAnimations()` runs with `paused` already
+  // cleared and its record already dropped, so it passes through.
+  // `setCurrentTime` seeks while paused update the record in step, so
+  // the thaw resumes from the seeked time (see `resumeSmilAnimations`).
+  try {
+    const SvgElementCtor = typeof SVGSVGElement !== 'undefined' ? SVGSVGElement : window.SVGSVGElement;
+    if (SvgElementCtor && SvgElementCtor.prototype
+        && typeof SvgElementCtor.prototype.unpauseAnimations === 'function'
+        && !SvgElementCtor.prototype.unpauseAnimations.__truongpaperWrapped) {
+      const nativePauseAnimations = SvgElementCtor.prototype.pauseAnimations;
+      const nativeUnpauseAnimations = SvgElementCtor.prototype.unpauseAnimations;
+      const wrappedUnpauseAnimations = function (...args) {
+        const result = nativeUnpauseAnimations.apply(this, args);
+        if (paused) {
+          try {
+            let currentTime;
+            try {
+              currentTime = typeof this.getCurrentTime === 'function' ? this.getCurrentTime() : undefined;
+            } catch {}
+            if (typeof nativePauseAnimations === 'function') nativePauseAnimations.apply(this);
+            else if (typeof this.pauseAnimations === 'function') this.pauseAnimations();
+            if (typeof currentTime === 'number' && Number.isFinite(currentTime)) {
+              hostPausedSmil.set(this, currentTime);
+            } else if (!hostPausedSmil.has(this)) {
+              hostPausedSmil.set(this, 0);
+            }
+          } catch {}
+        }
+        return result;
+      };
+      wrappedUnpauseAnimations.__truongpaperWrapped = true;
+      SvgElementCtor.prototype.unpauseAnimations = wrappedUnpauseAnimations;
+      if (typeof SvgElementCtor.prototype.setCurrentTime === 'function'
+          && !SvgElementCtor.prototype.setCurrentTime.__truongpaperWrapped) {
+        const nativeSetCurrentTime = SvgElementCtor.prototype.setCurrentTime;
+        const wrappedSetCurrentTime = function (...args) {
+          const result = nativeSetCurrentTime.apply(this, args);
+          if (paused && hostPausedSmil.has(this)
+              && typeof args[0] === 'number' && Number.isFinite(args[0])) {
+            hostPausedSmil.set(this, args[0]);
+          }
+          return result;
+        };
+        wrappedSetCurrentTime.__truongpaperWrapped = true;
+        SvgElementCtor.prototype.setCurrentTime = wrappedSetCurrentTime;
+      }
+    }
+  } catch {}
   // Rate-stepping loop for SMIL (see above): driven by the captured native
   // rAF (not the wrapped page clock, which freezes/scales page callbacks —
   // the step must measure wall time), self-terminating while paused, at
@@ -907,9 +1138,20 @@
     try { pauseSmilAnimations(); } catch {}
     for (const animation of collectAnimations()) {
       // The host's reveal must still finish when applying a paused wallpaper.
-      if (animation.playState !== 'running' || animation.id === 'truongpaper-reveal') continue;
+      if (animation.id === 'truongpaper-reveal') continue;
       try {
-        hostPauseAnimation(animation);
+        if (animation.playState === 'running') {
+          hostPauseAnimation(animation);
+        } else {
+          // Idle/finished (and page-paused) animations are not tracked
+          // for replay, but they still need their seek traps: a
+          // `currentTime`/`startTime`/`timeline` assignment while
+          // paused restarts one natively with no sweep to catch it.
+          // Wrapping installs those traps (and the page-pause
+          // interceptor); a seek-restart then host-pauses + tracks it
+          // through the trap, and the thaw unwraps it again.
+          wrapAnimationPause(animation);
+        }
       } catch {}
     }
   }
@@ -931,6 +1173,10 @@
           try {
             hostPauseAnimation(animation);
           } catch {}
+        } else if (paused) {
+          // Created idle/finished while paused: no replay tracking, but
+          // a later seek assignment must still be trapped.
+          try { wrapAnimationPause(animation); } catch {}
         }
       }
       return animation;
@@ -968,6 +1214,8 @@
           }
           if (paused && this.playState === 'running') {
             try { hostPauseAnimation(this); } catch {}
+          } else if (paused) {
+            try { wrapAnimationPause(this); } catch {}
           }
         }
         return result;
@@ -986,6 +1234,8 @@
         if (rate !== 1) syncAnimationRate(animation);
         if (paused && animation.playState === 'running') {
           try { hostPauseAnimation(animation); } catch {}
+        } else if (paused) {
+          try { wrapAnimationPause(animation); } catch {}
         }
       }
       return animation;
@@ -1077,6 +1327,46 @@
             nativeAnimRateSet.call(this, value);
             if (!syncingAnimationRate && (paused || rate !== 1) && this.id !== 'truongpaper-reveal') {
               try { syncAnimationRate(this); } catch {}
+            }
+          },
+        });
+      }
+    }
+  } catch {}
+  // Prototype-level seek traps for `currentTime`/`startTime`/`timeline`:
+  // the per-instance traps in `wrapAnimationPause` only exist on
+  // animations the sweeps/creation wraps have seen, so an idle/finished
+  // animation that was never swept (created before the preload, obtained
+  // without the wraps) could still be seek-restarted while paused.
+  // Trapping the prototype setters delegates natively, then re-pauses +
+  // rate-syncs while paused (the reveal is exempt, like the rate trap);
+  // on a wrapped instance this composes idempotently with its own trap
+  // (the second check sees an already-paused animation). Unpaused
+  // assignments pass through untouched, so the thaw still deletes only
+  // the per-instance traps.
+  try {
+    if (typeof Animation !== 'undefined' && Animation.prototype) {
+      for (const prop of ['currentTime', 'startTime', 'timeline']) {
+        let desc = null;
+        let obj = Animation.prototype;
+        while (obj && !desc) {
+          desc = Object.getOwnPropertyDescriptor(obj, prop);
+          obj = Object.getPrototypeOf(obj);
+        }
+        if (!desc || typeof desc.set !== 'function' || !desc.configurable) continue;
+        const nativeAnimTimingGet = desc.get;
+        const nativeAnimTimingSet = desc.set;
+        Object.defineProperty(Animation.prototype, prop, {
+          configurable: true,
+          enumerable: desc.enumerable,
+          get() { return nativeAnimTimingGet ? nativeAnimTimingGet.call(this) : undefined; },
+          set(value) {
+            nativeAnimTimingSet.call(this, value);
+            if (paused && this.id !== 'truongpaper-reveal') {
+              try { syncAnimationRate(this); } catch {}
+              try {
+                if (this.playState === 'running') hostPauseAnimation(this);
+              } catch {}
             }
           },
         });
@@ -1229,6 +1519,13 @@
     scanForShadowRootsFn = scanForShadowRoots;
     shadowObserver = new MutationObserver((records) => {
       pruneDisconnectedShadowRoots();
+      try { pruneDetachedMedia(); } catch {}
+      // The media element itself removed (or inside a removed subtree):
+      // drop it from the resume/volume sets so the thaw cannot replay a
+      // detached ghost element.
+      for (const record of records) {
+        try { dropRemovedMediaNodes(record.removedNodes); } catch {}
+      }
       // A `<source>` child added/removed under a media element resets its
       // resource (like a `src` swap): clear any deferred play intent.
       if (paused && typeof HTMLSourceElement !== 'undefined') {
@@ -1624,6 +1921,9 @@
         if (frame.handle !== null) cancelFrame(frame.handle);
         frame.handle = null;
       }
+      // Pending idle callbacks stay queued (native handles cancelled)
+      // until the thaw reschedules them.
+      for (const entry of idleCallbacks.values()) unscheduleIdle(entry);
       for (const element of activeMedia) pauseMedia(element);
       document.querySelectorAll('video, audio').forEach(pauseMedia);
       pauseAnimations();
@@ -1646,18 +1946,44 @@
         if (!live || live.state === 'closed') pageSuspendedContexts.delete(ref);
       }
       for (const [id, frame] of frames) schedule(id, frame);
-      for (const element of playingMedia) {
-        if (!element.ended) element.play()?.catch(() => {});
+      // Flush queued idle callbacks: reschedule each pending entry
+      // natively (their timeout budget starts now, on the thawed page
+      // clock, not at the real time they were requested).
+      for (const [id, entry] of idleCallbacks) {
+        try { scheduleIdle(id, entry); } catch {}
+      }
+      // Media removed while paused must not be replayed as a detached
+      // ghost; drop it (and any stale synchronous `play()` failure)
+      // instead of aborting the rest of the thaw. Draining queued
+      // observer records first catches a removal whose record was
+      // still queued (not yet delivered) at thaw time.
+      try { pruneDisconnectedShadowRoots(); } catch {}
+      try { pruneDetachedMedia(); } catch {}
+      for (const element of [...playingMedia]) {
+        try {
+          if (!element.ended) element.play()?.catch(() => {});
+        } catch {
+          playingMedia.delete(element);
+        }
       }
       playingMedia.clear();
-      for (const animation of runningAnimations) {
-        if (animation.playState === 'paused') animation.play();
+      // Per-animation guard: a stale entry whose `play()` throws (e.g.
+      // `timeline === null` while paused, permitted by the seek traps)
+      // must not abort the loop — remaining animations, SMIL resume and
+      // trap unwrapping below still have to run, and the stale entry is
+      // dropped so every later thaw does not re-throw it.
+      for (const animation of [...runningAnimations]) {
+        try {
+          if (animation.playState === 'paused') animation.play();
+        } catch {
+          runningAnimations.delete(animation);
+        }
       }
       runningAnimations.clear();
       // SMIL timelines the host paused (not WAAPI `Animation`s): restore
       // each timeline's frozen clock, unpause, and re-arm rate-stepping.
       try { resumeSmilAnimations(); } catch {}
-      unwrapAnimationPauses();
+      try { unwrapAnimationPauses(); } catch {}
     }
   });
 })();

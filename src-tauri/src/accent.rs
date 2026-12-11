@@ -719,13 +719,24 @@ mod imp {
         };
         let row = crate::db::get_wallpaper(&state.db.lock(), &wallpaper_id);
         let fit = crate::models::IpcFitMode::from_setting(&state.settings.lock().default_fit_mode);
-        if let Some(rgb) = row
-            .ok()
-            .flatten()
-            .and_then(|row| row.to_item(fit))
-            .as_ref()
-            .and_then(scheme_color)
-        {
+        let Some(item) = row.ok().flatten().map(|row| row.to_item(fit)) else {
+            supersede_queued_broadcasts_gated(Some(seq));
+            return;
+        };
+        // The stable snapshot can pair the drawn runtime with an incoming
+        // wallpaper id: a paired apply's `set_source` writes the incoming id
+        // onto the span-source entry *before* its runtime lands, so the
+        // snapshot's `wallpaper_id` alone does not prove the drawn runtime is
+        // that wallpaper. Verify the drawn entry actually holds this item
+        // (id + runtime kind) before broadcasting its scheme and recording it
+        // as the on-screen color in `LAST` — otherwise the wrong scheme is
+        // broadcast, recorded, and stranded there when the real apply's
+        // early-return path declines to supersede it.
+        if !drawn_entry_holds_wallpaper(&state, &primary.id, &item) {
+            supersede_queued_broadcasts_gated(Some(seq));
+            return;
+        }
+        if let Some(rgb) = scheme_color(&item) {
             // Revalidate enabled + runtime under the fresh checks before applying: the
             // reads above are this refresh's, but a settings/runtime change landing
             // meanwhile is superseded via the tracked photo sequence at the tail.

@@ -103,10 +103,23 @@ export function checkForUpdate(): Promise<AvailableUpdate | null> {
 /** Single in-flight: overlapping calls share the first install (and its progress callback). */
 export function installUpdate(onProgress: (downloaded: number, total: number | null) => void): Promise<void> {
   if (installing) return installing;
-  const run = installSnapshot(onProgress);
+  // Reserve the single-flight slot SYNCHRONOUSLY at function entry, before
+  // `installSnapshot` runs at all: `installSnapshot` synchronously enters
+  // `update.download(...)`, whose progress callback can fire (and re-enter
+  // `installUpdate`) before an `installing = run` placed after the call would
+  // have landed — the reentrant call would see `null` and start a duplicate
+  // download. The deferred promise is installed first; the snapshot's
+  // outcome is wired into it afterwards.
+  let resolveRun!: () => void;
+  let rejectRun!: (error: unknown) => void;
+  const run = new Promise<void>((resolve, reject) => {
+    resolveRun = resolve;
+    rejectRun = reject;
+  });
   installing = run;
   const clear = () => { if (installing === run) installing = null; };
   run.then(clear, clear);
+  installSnapshot(onProgress).then(resolveRun, rejectRun);
   return run;
 }
 
@@ -127,7 +140,13 @@ async function installSnapshot(onProgress: (downloaded: number, total: number | 
   await update.download((event) => {
     if (event.event === 'Started') total = event.data.contentLength ?? null;
     else if (event.event === 'Progress') downloaded += event.data.chunkLength;
-    onProgress(downloaded, total);
+    // Guard like `notify()`: a throwing progress callback must never escape
+    // into the plugin Channel (which would abort/reject every remaining chunk).
+    try {
+      onProgress(downloaded, total);
+    } catch {
+      // Isolated: progress reporting is best-effort, the install continues.
+    }
   }, { timeout: 30 * 60 * 1000 });
   // Detach the desktop wallpaper hosts before the installer replaces the executable.
   await invoke('runtime_shutdown_for_update').catch(() => {});

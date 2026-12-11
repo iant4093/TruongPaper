@@ -769,11 +769,13 @@ export function createMockBackend(
     const monitor = monitors.find((m) => m.monitorId === monitorId);
     if (!monitor && !allowUnconnected) throw new Error(`Monitor '${monitorId}' is not connected`);
     const isPortrait = monitor?.isPortrait ?? false;
-    if (monitor?.activeSource.kind === 'workshop') {
-      throw new Error('This display shows a single wallpaper: nothing to advance');
-    }
-    if (monitor?.activeSource.kind === 'none') {
-      throw new Error('This display has no wallpaper: nothing to advance');
+    // The Rust rotation path FILTERS Workshop/None targets out
+    // (`photo_rotation_allowed`), so an explicit `photo_rotate_next` on such a
+    // display surfaces the empty-target error from `rotate_photo_targets` —
+    // never the `playback_next` single/no-wallpaper texts (those belong only
+    // to the `playback_next` handler below, which checks before calling here).
+    if (monitor?.activeSource.kind === 'workshop' || monitor?.activeSource.kind === 'none') {
+      throw new Error('No monitor is showing the Photos API source');
     }
     if (monitor && monitor.activeSource.kind === 'playlist' && !fromPlaylistAdvance) {
       // Backend `photo_rotation_allowed`: explicit + Photo runtime (path Some
@@ -952,7 +954,7 @@ export function createMockBackend(
 
   const findWallpaper = (wallpaperId: unknown) => {
     const w = wallpapers.find((x) => x.wallpaperId === wallpaperId);
-    if (!w) throw new Error(`Unknown wallpaper: ${String(wallpaperId)}`);
+    if (!w) throw new Error(`Wallpaper '${String(wallpaperId)}' is not in the library`);
     return w;
   };
 
@@ -1027,7 +1029,9 @@ export function createMockBackend(
       currentByMonitor = { ...currentByMonitor, [monitorId]: null };
       monitors = monitors.map((m) => (m.monitorId === monitorId
         ? { ...m, activeSource: source, activeWallpaperId: item.wallpaperId } : m));
-      emitEvent('wallpaper://changed', { monitorId, source, currentItem: wallpaper, transitionUsed: settings.transitionType });
+      // Rust `show_library_wallpaper` uses `transition_for`, which prefers the
+      // playlist's OWN transition when it has one over the global setting.
+      emitEvent('wallpaper://changed', { monitorId, source, currentItem: wallpaper, transitionUsed: playlist.transition?.type ?? settings.transitionType });
       emitEvent('wallpaper://loaded', { monitorId, wallpaperId: item.wallpaperId });
       return wallpaper;
     }
@@ -1376,8 +1380,10 @@ export function createMockBackend(
       };
       // Backend upsert `ON CONFLICT(album_slug) DO UPDATE` never touches
       // `added_at`: the stored row keeps its original time (and therefore
-      // its position in the added_at-ordered list) on re-add; only the
-      // immediate return value carries the fresh time above.
+      // its position in the added_at-ordered list) on re-add. Rust also
+      // RETURNS that stored `added_at` (it re-reads the stored row before
+      // returning), so the caller never sees the fresh timestamp `created`
+      // carries — mirror it by returning `stored`, not `created`.
       const existingAlbum = savedAlbums.find((a) => a.albumSlug === slug);
       const stored: SavedAlbum = existingAlbum ? { ...created, addedAt: existingAlbum.addedAt } : created;
       savedAlbums = existingAlbum
@@ -1385,7 +1391,7 @@ export function createMockBackend(
         : [...savedAlbums, stored];
       // Backend `photo_add_album` ends with `emit_status` (album titles ride along).
       emitEvent('photo-queue://updated', photoStatus());
-      return created;
+      return stored;
     },
     photo_list_albums: () => savedAlbums,
     photo_toggle_album: (args) => {
@@ -2079,6 +2085,12 @@ export function createMockBackend(
       } else {
         throw new Error('Invalid wallpaper source');
       }
+      // Rust `monitor_apply_wallpaper` runs `validate_monitor_id` BEFORE the
+      // liveness check: a blank/>256-byte id is `Invalid monitor id`, never
+      // "not connected" (the liveness lookup would miss it either way).
+      if (!rustTrim(monitorId) || new TextEncoder().encode(monitorId).length > 256) {
+        throw new Error('Invalid monitor id');
+      }
       if (!monitors.some((m) => m.monitorId === monitorId)) {
         throw new Error(`Monitor '${monitorId}' is not connected`);
       }
@@ -2149,7 +2161,10 @@ export function createMockBackend(
         } catch { /* no photo available yet: fall through to the empty change */ }
       }
       const item = source.kind === 'photo_api' ? currentByMonitor[monitorId] ?? null : null;
-      emitEvent('wallpaper://changed', { monitorId, source, currentItem: item, transitionUsed: settings.transitionType });
+      // Rust `show_no_wallpaper` always reports `crossfade` as the transition
+      // used (it hands the display back to the system wallpaper); only the
+      // photo_api fall-through uses the global setting.
+      emitEvent('wallpaper://changed', { monitorId, source, currentItem: item, transitionUsed: source.kind === 'none' ? 'crossfade' : settings.transitionType });
       emitEvent('wallpaper://loaded', { monitorId, wallpaperId: null });
       return null;
     },
@@ -2311,6 +2326,12 @@ export function createMockBackend(
     monitor_set_volume: (args) => {
       if (typeof args.monitorId !== 'string') throw new Error('monitor_set_volume: monitorId must be a string');
       const monitorId = args.monitorId;
+      // Rust `monitor_set_volume` runs `validate_monitor_id` FIRST in the body
+      // (blank/>256 bytes → `Invalid monitor id`), before the volume bounds
+      // check and before the liveness lookup.
+      if (!rustTrim(monitorId) || new TextEncoder().encode(monitorId).length > 256) {
+        throw new Error('Invalid monitor id');
+      }
       // Serde parity: `volume: f32` — a string/null/bool/missing value fails
       // deserialization outright; no Number() coercion rescue.
       if (typeof args.volume !== 'number') throw new Error('monitor_set_volume: volume must be a number');

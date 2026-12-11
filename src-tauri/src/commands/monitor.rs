@@ -848,14 +848,19 @@ fn open_exe_no_follow(path: &Path) -> Result<std::fs::File, String> {
 /// up to 512 MiB several times per apply is wasteful. Keyed by (canonical
 /// path, exe identity incl. Unix ctime, companion listing hash of rel-path +
 /// per-file size/mtime/inode) and expiring after [`FINGERPRINT_CACHE_TTL`].
-/// Honest residual: the key is metadata, not content proof — a same-size
-/// in-place rewrite that also restores mtime *and* (on platforms without a
-/// ctime in the key) cannot be distinguished inside the TTL. That is why the
-/// memo is never consulted on the spawn path: spawning always re-hashes the
-/// executable and companions from content (`allow_memo = false` in
-/// `start_wallpaper_runtime`), so a stale memo hit can at worst store a
-/// fingerprint the spawn recheck then refuses — it can never authorize
-/// launching different bytes than the one that was trusted.
+/// Honest residual: the key is metadata, not content proof — on Unix a
+/// same-size in-place rewrite that also restores mtime still moves ctime, so
+/// the key changes; on Windows there is no ctime in the identity (len +
+/// mtime + volume/file index only) and a metadata-preserving rewrite cannot
+/// be distinguished by the key at all. The memo is therefore never consulted
+/// or populated on Windows (`allow_memo` is forced off there in
+/// `hash_open_exe_inner`), and it is never consulted on the spawn path on
+/// any platform: spawning always re-hashes the executable and companions
+/// from content (`allow_memo = false` in `start_wallpaper_runtime`). On
+/// Windows every fingerprint additionally re-hashes exe + companions after
+/// the first pass and requires the two content fingerprints to agree (see
+/// the Windows verify pass in `hash_open_exe_inner`), so no metadata-only
+/// check can authorize launching different bytes than the ones hashed.
 const FINGERPRINT_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 static FINGERPRINT_CACHE: LazyLock<
     parking_lot::Mutex<HashMap<PathBuf, (std::time::Instant, String, String)>>,
@@ -903,6 +908,15 @@ fn hash_open_exe_inner(
     install_root: Option<&Path>,
     allow_memo: bool,
 ) -> Result<(String, FileIdentity), String> {
+    // Windows has no ctime to bind the memo key to content changes: a
+    // same-size in-place rewrite with restored mtime keeps the metadata key
+    // (len + mtime + volume/file index) identical, so a memo hit could
+    // return a stale fingerprint for different bytes. Never consult or
+    // populate the memo on Windows — hash from content regardless (the
+    // Windows verify pass below then binds the result to a second content
+    // pass). Runtime `cfg!` (not `#[cfg]`) so the block below type-checks
+    // on every platform.
+    let allow_memo = allow_memo && !cfg!(windows);
     // Bind the fingerprint to the *canonical* executable path (symlinks and
     // swapped path components resolved), never the caller's spelling: two
     // spellings of different files must not share a fingerprint, and the
@@ -977,6 +991,41 @@ fn hash_open_exe_inner(
         if key_now != cache_key {
             continue;
         }
+        if cfg!(windows) {
+            // Windows identity is metadata-only (len + mtime + volume/file
+            // index — no ctime an in-place rewrite would move), so the
+            // metadata rechecks above cannot detect a same-size,
+            // mtime-restored rewrite landing after the exe hash but
+            // before/during the companion hashes, or a companion rewrite
+            // landing after its own hash. Bind the identity to content:
+            // re-enumerate, re-hash every companion, then re-hash the exe
+            // from a fresh handle (exe last, so a rewrite during the
+            // companion pass is caught by the exe comparison), and require
+            // the recomputed fingerprint to equal the first pass. The
+            // content fingerprint is the identity key here, not metadata.
+            // A mismatch retries once from a fresh enumeration, then the
+            // loop exhausts and refuses closed. Residual: a rewrite landing
+            // after the final exe read but before the OS spawn (which takes
+            // a path, not the handle) is the documented stat-to-exec gap;
+            // the spawn site re-hashes once more immediately before spawn.
+            let verify_candidates = companion_candidates(&canon, install_root)?;
+            let verify_companions =
+                companion_library_fingerprints(&canon, &verify_candidates, identity.len)?;
+            let verify_segment = verify_companions
+                .iter()
+                .map(|(name, hash)| format!("{}={hash}", escape_fingerprint_name(name)))
+                .collect::<Vec<_>>()
+                .join(",");
+            let mut verify_file = open_exe_no_follow(&canon)?;
+            let verify_hex = sha256_reader(&mut verify_file)?;
+            let verify_fingerprint = format!(
+                "{}|lib:{verify_segment}|sha256:{verify_hex}",
+                canon.display()
+            );
+            if verify_fingerprint != fingerprint {
+                continue;
+            }
+        }
         if allow_memo {
             fingerprint_cache_put(&canon, &cache_key, &fingerprint);
         }
@@ -1020,13 +1069,26 @@ fn is_loadable_companion_name(name: &str) -> bool {
 }
 
 /// Whether `name` names a sibling executable by extension (Windows
-/// .exe/.com helpers and .bat/.cmd scripts a main process can launch).
+/// .exe/.com helpers and the script extensions a main process can hand to a
+/// script host: .bat/.cmd batch, .ps1 PowerShell, .vbs/.vbe and .js/.jse
+/// Windows Script Host, .wsf/.wsh WSH files, and .hta HTML applications).
+/// Every name classified here is both hashed into the fingerprint by the
+/// companion walk and fail-closed when found under a skipped folder by the
+/// skipped-dir probe — the two call sites share this one classification.
 fn is_executable_companion_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.ends_with(".exe")
         || lower.ends_with(".com")
         || lower.ends_with(".bat")
         || lower.ends_with(".cmd")
+        || lower.ends_with(".ps1")
+        || lower.ends_with(".vbs")
+        || lower.ends_with(".vbe")
+        || lower.ends_with(".js")
+        || lower.ends_with(".jse")
+        || lower.ends_with(".wsf")
+        || lower.ends_with(".wsh")
+        || lower.ends_with(".hta")
 }
 
 /// Whether leading `bytes` identify loadable code by magic, regardless of
@@ -2804,6 +2866,20 @@ async fn start_wallpaper_runtime(
                             .to_string(),
                     );
                 }
+                // Windows content-bound spawn recheck (this arm is
+                // Windows-only): the identity recheck above is metadata-only
+                // there (len + mtime + volume/file index, no ctime), so
+                // re-hash exe + companions from content one final time —
+                // never the memo — and compare against the trusted
+                // fingerprint immediately before spawning. The remaining
+                // window is the spawn call itself.
+                let (final_current, _final_identity) =
+                    hash_open_exe_inner(&spawn_exe, Some(&spawn_root), false)?;
+                if final_current != trusted {
+                    return Err(
+                        "Application wallpaper executable changed since it was trusted".to_string(),
+                    );
+                }
                 truongpaper_platform::application::ApplicationWallpaperProcess::spawn(
                     &spawn_exe, rect,
                 )
@@ -3568,7 +3644,10 @@ pub async fn monitors_list(
         // volume is stale/unheard. Resolve the routed entry the same way
         // `monitor_set_volume` does and report its volume (host value for an
         // installed entry, persisted value for a generation-0/missing one in
-        // the snapshot), falling back to this monitor's own persisted value.
+        // the snapshot), falling back to the *source's* default (1.0) when
+        // the routed source has no persisted volume — never to this
+        // secondary's own persisted value, which would attribute the wrong
+        // display's volume to a source that moved mid-list.
         let routed_id = state.host.routed_entry_id(&m.id);
         let routed_volume = if routed_id != m.id {
             let routed_persisted = persisted_volumes
@@ -3577,7 +3656,7 @@ pub async fn monitors_list(
                 .filter(|v| v.is_finite() && (0.0..=1.0).contains(v));
             match host_snapshot.get(&routed_id) {
                 Some(rt) if rt.generation != 0 => Some(rt.monitor_volume),
-                _ => routed_persisted.or(persisted_volume),
+                _ => Some(routed_persisted.unwrap_or(1.0)),
             }
         } else {
             None
@@ -4247,6 +4326,35 @@ mod tests {
         );
         std::fs::write(root.join("helper.bat"), b"bat-v2").unwrap();
         assert_ne!(application_fingerprint_for_exe(&file).unwrap(), before);
+        std::fs::write(root.join("helper.bat"), b"bat-v1").unwrap();
+        // Script-host companions (launchable via powershell/wscript/cscript/
+        // mshta by the main process) are bound the same way.
+        for ext in ["ps1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta"] {
+            std::fs::write(root.join(format!("script.{ext}")), b"script-v1").unwrap();
+        }
+        let with_scripts = application_fingerprint_for_exe(&file).unwrap();
+        for ext in ["ps1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta"] {
+            assert!(
+                with_scripts.contains(&format!("script.{ext}=")),
+                "script-host companion .{ext} bound: {with_scripts}"
+            );
+        }
+        std::fs::write(root.join("script.ps1"), b"script-v2").unwrap();
+        assert_ne!(
+            application_fingerprint_for_exe(&file).unwrap(),
+            with_scripts
+        );
+        std::fs::remove_file(root.join("script.ps1")).unwrap();
+        // A script-host companion under a skipped dot-directory fails closed
+        // exactly like a loadable library there.
+        let hidden = root.join(".hidden");
+        std::fs::create_dir_all(&hidden).unwrap();
+        std::fs::write(hidden.join("hidden.ps1"), b"hidden").unwrap();
+        assert!(
+            application_fingerprint_for_exe(&file).is_err(),
+            "script-host companions in a skipped dot-directory must fail closed"
+        );
+        std::fs::remove_dir_all(&hidden).unwrap();
         std::fs::remove_dir_all(&root).unwrap();
     }
 

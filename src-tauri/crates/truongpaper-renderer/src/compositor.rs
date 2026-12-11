@@ -701,16 +701,30 @@ pub fn downscale_for_display(
     {
         return img;
     }
-    let (sw, sh, pixels) = match std::sync::Arc::try_unwrap(img) {
-        Ok(d) => (d.width, d.height, d.pixels),
-        Err(shared) => (shared.width, shared.height, shared.pixels.clone()),
+    // Single-copy ownership: an unshared Arc moves its pixels straight
+    // into the ImageBuffer; a shared Arc clones exactly once into it
+    // (the previous shape cloned the pixels out of the Arc and then
+    // cloned them again into `from_raw`, two extra full allocations
+    // while the original stayed live in other owners).
+    let (sw, sh, buf) = match std::sync::Arc::try_unwrap(img) {
+        Ok(d) => {
+            let (sw, sh, pixels) = (d.width, d.height, d.pixels);
+            let buf = image::RgbaImage::from_raw(sw, sh, pixels);
+            (sw, sh, buf)
+        }
+        Err(shared) => {
+            let buf =
+                image::RgbaImage::from_raw(shared.width, shared.height, shared.pixels.clone());
+            (shared.width, shared.height, buf)
+        }
     };
-    let Some(buf) = image::RgbaImage::from_raw(sw, sh, pixels.clone()) else {
-        // Length was validated above, but never panic on the photo path.
+    let Some(buf) = buf else {
+        // Length was validated above, so `from_raw` cannot refuse here;
+        // never panic on the photo path regardless.
         return std::sync::Arc::new(RgbaImageData {
             width: sw,
             height: sh,
-            pixels,
+            pixels: vec![0; sw as usize * sh as usize * 4],
         });
     };
     let resized = image::imageops::resize(&buf, w, h, image::imageops::FilterType::Triangle);
@@ -778,11 +792,16 @@ pub fn load_rgba_image(
     let px = u64::from(w).saturating_mul(u64::from(h));
     let rgba_bytes = px.saturating_mul(4);
     let native_bytes = px.saturating_mul(native_bpp);
-    let mut peak_bytes = if decoder.color_type() == image::ColorType::Rgba8 {
-        rgba_bytes
-    } else {
-        native_bytes.saturating_add(rgba_bytes)
-    };
+    // The carrier `bytes` (up to the 512 MiB read cap above) stay alive
+    // for the whole decode below, alongside every buffer charged here:
+    // a crafted large ancillary payload plus a just-under-the-cap
+    // decode otherwise peaks at ~1 GiB while the charge reads ~512 MiB.
+    let mut peak_bytes =
+        (bytes.len() as u64).saturating_add(if decoder.color_type() == image::ColorType::Rgba8 {
+            rgba_bytes
+        } else {
+            native_bytes.saturating_add(rgba_bytes)
+        });
     if needs_resize {
         // `resize` allocates its output while the decoded image lives.
         peak_bytes = peak_bytes.saturating_add(native_bytes);
@@ -792,7 +811,7 @@ pub fn load_rgba_image(
     peak_bytes = peak_bytes.saturating_add(webp_retained);
     if peak_bytes > MAX_PHOTO_DECODE_ALLOC {
         anyhow::bail!(
-            "photo {w}x{h} would peak at {peak_bytes} bytes (native {native_bpp}bpp + RGBA + WebP retained), over the {MAX_PHOTO_DECODE_ALLOC} byte cap"
+            "photo {w}x{h} would peak at {peak_bytes} bytes (carrier + native {native_bpp}bpp + RGBA + WebP retained), over the {MAX_PHOTO_DECODE_ALLOC} byte cap"
         );
     }
     let img = make_reader()?.decode()?;

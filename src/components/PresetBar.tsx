@@ -252,7 +252,7 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
           disabled={controlsDisabled}
           onFocus={() => { focusedControlRef.current = 'name'; }}
           onBlur={controlBlur}
-          onChange={(e) => setName([...e.target.value].slice(0, 128).join(''))}
+          onChange={(e) => setName([...rustTrim(e.target.value)].slice(0, 128).join(''))}
           placeholder="Save current as preset…"
           aria-label="Preset name"
           className="button"

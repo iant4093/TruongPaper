@@ -78,7 +78,13 @@ function realisticClipboardData(text: string) {
   const files = [] as unknown as unknown[] & { item: (index: number) => unknown };
   files.item = (index: number) => files[index] ?? null;
   return {
-    getData: (_format?: string) => text,
+    // Browser getData(format) semantics: only AVAILABLE formats return the
+    // text ('text/plain', plus the legacy 'text' alias — format matching is
+    // ASCII case-insensitive); any unavailable format returns ''.
+    getData: (format?: string) => {
+      const normalized = (format ?? '').toLowerCase();
+      return normalized === 'text/plain' || normalized === 'text' ? text : '';
+    },
     setData: () => {},
     types: ['text/plain'],
     files,
@@ -90,6 +96,13 @@ describe('realisticClipboardData shape', () => {
   it('exposes FileList.item() and DataTransferItem.getAsFile()/item() like a browser DataTransfer', () => {
     const data = realisticClipboardData('hello');
     expect(data.getData('text/plain')).toBe('hello');
+    // Unavailable formats return '' (a browser never invents HTML/JSON data
+    // for a plain-text paste); the 'text' alias and case variants resolve.
+    expect(data.getData('text/html')).toBe('');
+    expect(data.getData('application/json')).toBe('');
+    expect(data.getData('')).toBe('');
+    expect(data.getData('text')).toBe('hello');
+    expect(data.getData('TEXT/PLAIN')).toBe('hello');
     expect(data.types).toEqual(['text/plain']);
     // FileList: empty for a text paste, via BOTH access forms.
     expect(data.files).toHaveLength(0);

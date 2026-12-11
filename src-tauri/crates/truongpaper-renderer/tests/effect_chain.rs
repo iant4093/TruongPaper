@@ -798,6 +798,52 @@ fn round12_gated_fbo_texture_rolls_back_not_asset() {
 }
 
 #[test]
+fn round19_gated_fbo_referenced_only_by_shader_default_allocates() {
+    // The FBO-activity scan caches each pass's material parse and shader
+    // defaults across the (FBO × pass) pairs; a gated FBO referenced
+    // only by a shader-default texture must still allocate under the
+    // referencing pass's merged combos, an unreferenced gated FBO must
+    // not, and the defaults binding resolves to the allocated target.
+    let t = TempDir::new("fx-gated19");
+    let (vfs, g) = load(&t, r#"[ { "file": "effects/gated19/effect.json" } ]"#, None);
+    t.write(
+        "materials/fx/gated19.json",
+        r#"{ "passes": [ { "shader": "effects/gated19", "combos": { "GG": 1 },
+            "textures": [null] } ] }"#,
+    );
+    t.write(
+        "shaders/effects/gated19.frag",
+        "uniform sampler2D g_Texture1; // {\"default\":\"_rt_Gated\"}\nvoid main() {}\n",
+    );
+    t.write(
+        "effects/gated19/effect.json",
+        r#"{ "fbos": [ { "name": "_rt_Gated", "conditions": [ { "GG": 1 } ] },
+                         { "name": "_rt_Other", "conditions": [ { "GG": 1 } ] } ],
+             "passes": [ { "material": "materials/fx/gated19.json" } ] }"#,
+    );
+    let p = EffectChainPlan::build(&vfs, &g.layers[0], &g.user_props);
+    assert_eq!(p.passes().count(), 1, "{:?}", p.diagnostics);
+    assert!(
+        p.fbos.iter().any(|f| f.id
+            == RenderTargetId::Named {
+                effect: 0,
+                name: "_rt_Gated".into(),
+            }),
+        "{:?}",
+        p.fbos.iter().map(|f| &f.id).collect::<Vec<_>>()
+    );
+    assert!(
+        !p.fbos.iter().any(|f| f.id
+            == RenderTargetId::Named {
+                effect: 0,
+                name: "_rt_Other".into(),
+            }),
+        "{:?}",
+        p.fbos.iter().map(|f| &f.id).collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn round12_non_swapping_copy_to_previous_updates_last_written() {
     let t = TempDir::new("fx-copy12");
     let (vfs, g) = load(&t, r#"[ { "file": "effects/copy12/effect.json" } ]"#, None);

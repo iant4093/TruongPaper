@@ -873,6 +873,28 @@ pub struct SceneLayer {
     pub dup_key: Option<String>,
 }
 
+/// Whether `text` is the canonical decimal spelling of `value`,
+/// compared digit-by-digit without allocating (the per-frame script
+/// lookup path scans layers with this on every call).
+fn decimal_eq(text: &str, value: i128) -> bool {
+    let mut buf = [0u8; 40];
+    let mut pos = buf.len();
+    let mut mag = value.unsigned_abs();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (mag % 10) as u8;
+        mag /= 10;
+        if mag == 0 {
+            break;
+        }
+    }
+    if value < 0 {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    &buf[pos..] == text.as_bytes()
+}
+
 impl SceneLayer {
     /// `"<name>"`, or the id when the name is empty, or `"#<object index>"`.
     pub fn key(&self) -> String {
@@ -884,6 +906,24 @@ impl SceneLayer {
             id.to_string()
         } else {
             format!("#{}", self.object_index)
+        }
+    }
+
+    /// Whether `key()` would equal `query`, compared in place: the
+    /// name/dup-key arms are `&str` compares and the id/object-index
+    /// arms compare canonical decimal digits without allocating a
+    /// fresh `key()` string per layer scanned.
+    pub fn key_matches(&self, query: &str) -> bool {
+        if let Some(k) = &self.dup_key {
+            k == query
+        } else if !self.name.is_empty() {
+            self.name == query
+        } else if let Some(id) = self.id {
+            decimal_eq(query, id as i128)
+        } else {
+            query
+                .strip_prefix('#')
+                .is_some_and(|rest| decimal_eq(rest, self.object_index as i128))
         }
     }
 }
@@ -1014,6 +1054,10 @@ pub struct SceneGraph {
     /// `resolve_layer_values`, like every other bound layer field.
     raw_object_bounds:
         HashMap<usize, (Option<UserBoundValue<String>>, Option<UserBoundValue<i32>>)>,
+    /// Whether any scene object carries a script (precomputed once at
+    /// load): `layer_tint_may_change` reads this instead of rescanning
+    /// every object (including every effect/pass) on each call.
+    any_object_has_script: bool,
 }
 
 impl std::fmt::Debug for SceneGraph {
@@ -1544,6 +1588,7 @@ impl SceneGraph {
             })
             .unwrap_or_default();
 
+        let any_object_has_script = scene.objects.iter().any(object_has_script);
         let mut graph = SceneGraph {
             scene_path: scene_path.to_string(),
             scene,
@@ -1567,6 +1612,7 @@ impl SceneGraph {
             camera_objects: raw.as_ref().map(collect_camera_objects).unwrap_or_default(),
             animated_objects,
             raw_object_bounds,
+            any_object_has_script,
         };
         let perspective = raw.is_some()
             && graph
@@ -2208,11 +2254,14 @@ impl SceneGraph {
             .flatten()
             .filter(|p| !p.starts_with("_rt_"));
         let mut size = model_size;
-        if let Some(tex_path) = &base_tex {
-            let bytes = vfs
-                .read_bytes(tex_path)
-                .map_err(|e| format!("cannot read texture {tex_path}: {e}"))?;
-            if size.is_none() {
+        // The base texture bytes are only consulted for the fallback
+        // size: when the model declares width/height the whole-file
+        // read (repeated for every layer using this model) is skipped.
+        if size.is_none() {
+            if let Some(tex_path) = &base_tex {
+                let bytes = vfs
+                    .read_bytes(tex_path)
+                    .map_err(|e| format!("cannot read texture {tex_path}: {e}"))?;
                 match parse_tex(&bytes) {
                     Ok(tex) if tex.header.image_width > 0 && tex.header.image_height > 0 => {
                         size = Some(Vec2::new(
@@ -2569,7 +2618,7 @@ impl SceneGraph {
         }) {
             return true;
         }
-        self.scene.objects.iter().any(object_has_script)
+        self.any_object_has_script
     }
 
     /// Current per-object local TRS + own visibility from the live nodes
@@ -2621,12 +2670,12 @@ impl SceneGraph {
     pub fn find_layer(&self, key: &str) -> Option<usize> {
         self.layers
             .iter()
-            .position(|l| l.key() == key)
+            .position(|l| l.key_matches(key))
             .or_else(|| self.layers.iter().position(|l| l.name == key))
             .or_else(|| {
                 self.layers
                     .iter()
-                    .position(|l| l.id.map(|i| i.to_string()).as_deref() == Some(key))
+                    .position(|l| l.id.is_some_and(|i| decimal_eq(key, i as i128)))
             })
     }
 
@@ -2636,7 +2685,7 @@ impl SceneGraph {
     pub fn find_text_layer(&self, key: &str) -> Option<usize> {
         self.layers
             .iter()
-            .position(|l| matches!(l.kind, SceneLayerKind::Text { .. }) && l.key() == key)
+            .position(|l| matches!(l.kind, SceneLayerKind::Text { .. }) && l.key_matches(key))
             // Class-aware by name too: a text layer sharing its name with an
             // earlier non-text layer carries a cross-class dup key, so the
             // plain name no longer equals its `key()` — a plain
@@ -3461,5 +3510,47 @@ mod round2_tests {
         assert_eq!(applied, Vec3::new(960.0, 2.0, 0.0));
         let comps = parse_script_components("1 inf 3");
         assert!(comps[1].is_nan());
+    }
+
+    #[test]
+    fn round19_key_matches_without_allocating() {
+        fn layer(name: &str, id: Option<i32>, object_index: usize) -> SceneLayer {
+            SceneLayer {
+                object_index,
+                id,
+                name: name.to_string(),
+                kind: SceneLayerKind::Group,
+                visible: true,
+                alpha: 1.0,
+                brightness: 1.0,
+                color: Vec3::ONE,
+                transform: LayerTransform::default(),
+                world_matrix: Mat4::IDENTITY,
+                parent_object: None,
+                parallax_depth: Vec2::ZERO,
+                color_blend_mode: 0,
+                effects: Vec::new(),
+                fallback_size: Vec2::ZERO,
+                dup_key: None,
+            }
+        }
+        let named = layer("Clock", Some(7), 3);
+        assert!(named.key_matches("Clock"));
+        assert!(!named.key_matches("7"));
+        assert_eq!(named.key(), "Clock");
+        let by_id = layer("", Some(-42), 3);
+        assert!(by_id.key_matches("-42"));
+        assert!(!by_id.key_matches("42"));
+        assert!(!by_id.key_matches("#3"));
+        assert_eq!(by_id.key(), "-42");
+        let by_index = layer("", None, 12);
+        assert!(by_index.key_matches("#12"));
+        assert!(!by_index.key_matches("#012"));
+        assert!(!by_index.key_matches("12"));
+        assert_eq!(by_index.key(), "#12");
+        let mut dup = layer("Clock", Some(7), 3);
+        dup.dup_key = Some("Clock #2".into());
+        assert!(dup.key_matches("Clock #2"));
+        assert!(!dup.key_matches("Clock"));
     }
 }

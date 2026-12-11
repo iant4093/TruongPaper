@@ -223,6 +223,70 @@ it('keeps a GGNetwork availability error in the preview', async () => {
   expect((screen.getByRole('button', { name: 'Download via GGNetwork' }) as HTMLButtonElement).disabled).toBe(false);
   expect((screen.getByRole('button', { name: 'Download with Steam' }) as HTMLButtonElement).disabled).toBe(false);
 });
+it('stale-completed leg: a completed-but-NOT-installed progress entry leaves BOTH download buttons enabled (not installed, not downloading)', async () => {
+  // downloadsById holds a stale 'completed' entry (e.g. from a previous
+  // install that was later deleted) while the item is absent from the
+  // library: the modal must offer fresh downloads — the completed state
+  // alone must neither hide the actions (installed branch) nor disable
+  // them (starting branch).
+  useAppStore.setState({
+    inspectedWorkshop: item,
+    wallpapers: [],
+    guestAvailability: { '1234567890': 'available' },
+    downloadsById: { '1234567890': { workshopId: '1234567890', title: item.title, progressPercent: 100, state: 'completed' } },
+  });
+  invokeMock.mockImplementation(async (cmd: string) => cmd === 'steam_guest_availability' ? { '1234567890': 'available' } : {});
+  render(<WorkshopPreviewModal />);
+  const ggButton = await screen.findByRole('button', { name: 'Download via GGNetwork' });
+  expect((ggButton as HTMLButtonElement).disabled).toBe(false);
+  const steamButton = screen.getByRole('button', { name: 'Download with Steam' }) as HTMLButtonElement;
+  expect(steamButton.disabled).toBe(false);
+  // Not masquerading as installed either: no Apply/install branch, no Cancel.
+  expect(screen.queryByText('Added to your library')).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Apply Now' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Cancel' })).toBeNull();
+  expect(screen.queryByRole('button', { name: /Starting download/ })).toBeNull();
+});
+
+it('external-retry source labelling: after a modal GG start, a pre-progress EXTERNAL retry (retrying registry) labels by the GG source, not Steam', async () => {
+  // The modal's GGNetwork start records lastStartSource='ggnetwork' and
+  // marks the shared retrying registry. Once that starter settles, a
+  // pre-progress external retry (Library card: registry mark only, no
+  // progress entry/source) must be LABELED by that last GG source:
+  // the GG button reads Checking… (starting via ggnetwork) and the Steam
+  // button stays "Download with Steam" (disabled) — never "Starting
+  // download…" as a steam-sourced retry would.
+  const { markDownloadRetrying, clearDownloadRetrying } = await import('../src/components/WallpaperCard');
+  useAppStore.setState({ inspectedWorkshop: item, wallpapers: [], guestAvailability: { '1234567890': 'available' }, downloadsById: {} });
+  invokeMock.mockImplementation(async (cmd: string) => {
+    if (cmd === 'steam_guest_availability') return { '1234567890': 'available' };
+    if (cmd === 'steam_download_workshop_item') throw new Error('GGNetwork requires its own account for this wallpaper.');
+    return {};
+  });
+  render(<WorkshopPreviewModal />);
+  const ggButton = await screen.findByRole('button', { name: 'Download via GGNetwork' });
+  await act(async () => { fireEvent.click(ggButton); });
+  expect(invokeMock).toHaveBeenCalledWith('steam_download_workshop_item', { urlOrId: item.workshopId, source: 'ggnetwork' });
+  // Starter settled (failed): buttons usable again, error recorded.
+  await vi.waitFor(() => expect((screen.getByRole('button', { name: 'Download via GGNetwork' }) as HTMLButtonElement).disabled).toBe(false));
+  expect(screen.getByRole('alert').textContent).toContain('GGNetwork requires its own account');
+  try {
+    // External pre-progress retry: registry mark only (Library-card path).
+    await act(async () => { markDownloadRetrying(item.workshopId); });
+    const ggChecking = screen.getByRole('button', { name: 'Checking GGNetwork…' }) as HTMLButtonElement;
+    expect(ggChecking.disabled).toBe(true);
+    const steamButton = screen.getByRole('button', { name: 'Download with Steam' }) as HTMLButtonElement;
+    expect(steamButton.disabled).toBe(true);
+    expect(screen.queryByRole('button', { name: 'Starting download…' })).toBeNull();
+    // While the external attempt is in flight the stale error is suppressed.
+    expect(screen.queryByRole('alert')).toBeNull();
+  } finally {
+    await act(async () => { clearDownloadRetrying(item.workshopId); });
+  }
+  // Registry cleared: the modal's own controls come back.
+  await vi.waitFor(() => expect((screen.getByRole('button', { name: 'Download via GGNetwork' }) as HTMLButtonElement).disabled).toBe(false));
+});
+
 it('modal cancel: a found-running ack (true) keeps Cancelling… until the download finishes; false/reject clear it', async () => {
   // The modal's requestCancel mirrors the Library card semantics: the ack
   // resolving `found=true` must NOT clear the mark (the download is still
@@ -889,5 +953,23 @@ it('Next/Prev step from the FLUSHED typed page draft, not the stale displayed pa
   fireEvent.change(box, { target: { value: '2' } });
   await act(async () => { fireEvent.click(screen.getByLabelText('Previous Workshop page')); });
   expectLastBrowse({ query: expect.objectContaining({ page: 1 }) });
+  expect(browseCount()).toBe(3);
+  // Pagination BOUNDARY disabled states, driven by the FLUSHED draft (the
+  // same paginationBasePage the steppers use), not the displayed page:
+  // on page 1, typing the LAST page (3, uncommitted) disables Next and
+  // enables Prev; typing 1 again disables Prev and enables Next — all
+  // without any browse firing.
+  const prevBtn = () => screen.getByLabelText('Previous Workshop page') as HTMLButtonElement;
+  const nextBtn = () => screen.getByLabelText('Next Workshop page') as HTMLButtonElement;
+  expect(box.value).toBe('1');
+  expect(prevBtn().disabled).toBe(true);
+  expect(nextBtn().disabled).toBe(false);
+  fireEvent.change(box, { target: { value: '3' } });
+  expect(nextBtn().disabled).toBe(true);
+  expect(prevBtn().disabled).toBe(false);
+  expect(browseCount()).toBe(3);
+  fireEvent.change(box, { target: { value: '1' } });
+  expect(prevBtn().disabled).toBe(true);
+  expect(nextBtn().disabled).toBe(false);
   expect(browseCount()).toBe(3);
 });

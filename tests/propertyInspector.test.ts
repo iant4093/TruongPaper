@@ -148,7 +148,6 @@ describe('Safe Tokenized Condition Evaluator (evaluatePropertyCondition)', () =>
     // or always-first-part implementation would wrongly pass these).
     expect(evaluatePropertyCondition("preset_name.value.split('b')[0] == 'erpunk'", vals)).toBe(false);
     expect(evaluatePropertyCondition("preset_name.value.split('b')[1] == 'cy'", vals)).toBe(false);
-    expect(evaluatePropertyCondition("preset_name.value.split('b')[1] == 'cy'", vals)).toBe(false);
     expect(evaluatePropertyCondition("tags.value.split(',')[0] == 'c'", vals)).toBe(false);
     expect(evaluatePropertyCondition("tags.value.split(',').length == 2", vals)).toBe(false);
     // Out-of-range index is undefined: never equal to a present part.
@@ -205,7 +204,7 @@ describe('Safe Tokenized Condition Evaluator (evaluatePropertyCondition)', () =>
   });
 
   it('numeric-named properties resolve via .value (a bare number is still a literal)', () => {
-    const vals = { '42': 'hello', '7': true };
+    const vals = { '42': 'hello', '7': true, '1_0': 'ten' };
     // `42.value` is the property NAMED "42", not the number 42 followed by
     // a member access: equality against its string value proves resolution.
     expect(evaluatePropertyCondition("42.value == 'hello'", vals)).toBe(true);
@@ -219,6 +218,22 @@ describe('Safe Tokenized Condition Evaluator (evaluatePropertyCondition)', () =>
     // Without the .value suffix the same digits remain a number literal.
     expect(evaluatePropertyCondition('42 == 42', vals)).toBe(true);
     expect(evaluatePropertyCondition('42.value == 42', {})).toBe(false);
+    // SPACED-DOT forms: whitespace after the dot must not break resolution
+    // (`42. value` is still prop "42".value, `1_0. value` is prop "1_0" —
+    // the underscore is part of the NAME here, not a numeric separator).
+    expect(evaluatePropertyCondition("42. value == 'hello'", vals)).toBe(true);
+    expect(evaluatePropertyCondition("42. value == 42", vals)).toBe(false);
+    expect(evaluatePropertyCondition("1_0. value == 'ten'", vals)).toBe(true);
+    expect(evaluatePropertyCondition('1_0. value == 10', vals)).toBe(false);
+    // `42. length` does NOT resolve the property the way `.value` does:
+    // verified behavior is the number literal 42. with a `.length` member
+    // (String(42).length === 2) — spaced and unspaced agree (both 2, never
+    // the string 'hello'.length === 5). Only `.value` is special-cased to
+    // numeric-name resolution.
+    expect(evaluatePropertyCondition('42. length == 2', vals)).toBe(true);
+    expect(evaluatePropertyCondition('42. length == 5', vals)).toBe(false);
+    expect(evaluatePropertyCondition('42.length == 2', vals)).toBe(true);
+    expect(evaluatePropertyCondition('42.length == 5', vals)).toBe(false);
   });
 });
 

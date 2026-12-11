@@ -152,9 +152,69 @@ pub fn write_core_assets_filelist(dir: &Path) -> std::io::Result<std::path::Path
     Ok(path)
 }
 
-/// True when a previous bootstrap already produced `<dir>/assets/shaders`.
+/// Subdirectories of `<dir>/assets` the bootstrap filelist downloads
+/// ([`CORE_ASSETS_FILELIST_CONTENT`]).
+const CORE_ASSETS_SUBDIRS: [&str; 4] = ["shaders", "materials", "effects", "models"];
+
+/// Completion marker for the core-assets bootstrap. A caller that runs the
+/// bootstrap sidecar to a successful finish may write it via
+/// [`mark_core_assets_bootstrapped`]; when present, [`core_assets_bootstrapped`]
+/// trusts it immediately.
+pub const CORE_ASSETS_COMPLETE_MARKER: &str = ".core-assets-bootstrap-complete";
+
+/// Writes the bootstrap completion marker into `dir` (created if missing).
+/// Callers must invoke this only after a bootstrap run has finished
+/// successfully — never before or during one.
+pub fn mark_core_assets_bootstrapped(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(dir.join(CORE_ASSETS_COMPLETE_MARKER), b"complete")
+}
+
+/// Whether `sub` contains at least one regular file with a nonzero length
+/// anywhere beneath it (bounded walk; symlinks are not followed).
+fn has_nonempty_regular_file(sub: &Path) -> bool {
+    // Bounded so a huge or self-referential tree cannot spin the check:
+    // past the budget, whatever was (or was not) found decides.
+    const MAX_WALK_ENTRIES: usize = 65_536;
+    let mut stack = vec![sub.to_path_buf()];
+    let mut entries = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(read_dir) = std::fs::read_dir(&dir) else {
+            return false;
+        };
+        for entry in read_dir.flatten() {
+            entries += 1;
+            if entries > MAX_WALK_ENTRIES {
+                return false;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_dir() && !entry.file_type().is_ok_and(|t| t.is_symlink()) {
+                stack.push(entry.path());
+            } else if meta.is_file() && meta.len() > 0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// True when a previous bootstrap COMPLETED: either the completion marker
+/// written after a successful run is present, or every expected `assets/`
+/// subdirectory holds at least one nonempty regular file. Directory
+/// existence alone is not enough — DepotDownloader pre-creates the filtered
+/// directories before downloading file chunks, so an interrupted bootstrap
+/// would otherwise leave empty dirs that look like a finished sentinel and
+/// the missing assets would never be retried.
 pub fn core_assets_bootstrapped(dir: &Path) -> bool {
-    dir.join("assets").join("shaders").is_dir()
+    if dir.join(CORE_ASSETS_COMPLETE_MARKER).is_file() {
+        return true;
+    }
+    let assets = dir.join("assets");
+    CORE_ASSETS_SUBDIRS
+        .iter()
+        .all(|sub| has_nonempty_regular_file(&assets.join(sub)))
 }
 
 #[cfg(test)]
@@ -266,8 +326,29 @@ mod tests {
             std::fs::read_to_string(&p).unwrap(),
             "regex:^assets/(shaders|materials|effects|models)/.*"
         );
-        std::fs::create_dir_all(dir.join("assets").join("shaders")).unwrap();
+        // Pre-created but EMPTY directories (DepotDownloader creates these
+        // before downloading chunks) must not count as bootstrapped: an
+        // interrupted first run has to be retried.
+        for sub in ["shaders", "materials", "effects", "models"] {
+            std::fs::create_dir_all(dir.join("assets").join(sub)).unwrap();
+        }
+        assert!(!core_assets_bootstrapped(&dir));
+        // A zero-length file is a truncated download, not completion.
+        std::fs::write(dir.join("assets/shaders/empty.frag"), b"").unwrap();
+        assert!(!core_assets_bootstrapped(&dir));
+        // One nonempty file in every expected subdirectory counts.
+        for sub in ["shaders", "materials", "effects", "models"] {
+            std::fs::write(dir.join(format!("assets/{sub}/sample.bin")), b"x").unwrap();
+        }
         assert!(core_assets_bootstrapped(&dir));
         let _ = std::fs::remove_dir_all(&dir);
+        // The completion marker alone also counts (written only after a
+        // successful bootstrap run).
+        let dir2 =
+            std::env::temp_dir().join(format!("truongpaper-steam-test2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir2);
+        mark_core_assets_bootstrapped(&dir2).unwrap();
+        assert!(core_assets_bootstrapped(&dir2));
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 }

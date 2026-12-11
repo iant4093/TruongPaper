@@ -206,6 +206,10 @@ export const PlaylistsView: React.FC<{
 }> = ({ draftState = null, onDraftStateChange }) => {
   const loaded = useAppStore((s) => s.loaded);
   const loadFailed = useAppStore((s) => s.loadFailed);
+  // The playlist slice's own load flag: a SOFT playlist failure (loaded, not
+  // loadFailed, playlistsLoaded false) must not present the stale/empty
+  // list as authoritative — gate the failure/empty UI on it (below).
+  const playlistsLoaded = useAppStore((s) => s.playlistsLoaded);
   const monitors = useAppStore((s) => s.monitors);
   const playlists = useAppStore((s) => s.playlists);
   const settings = useAppStore((s) => s.settings);
@@ -263,15 +267,23 @@ export const PlaylistsView: React.FC<{
     const hadPanel = draftPanelHadFocusRef.current;
     draftSaveHadFocusRef.current = false;
     draftPanelHadFocusRef.current = false;
-    if ((!hadSave && !hadPanel) || document.activeElement !== document.body) return;
+    // Heading fallback for ALL busy-settle restores: invokers outside the
+    // draft card (Import in the header, a row's Delete) have no Save/panel
+    // record, and their disabling drops focus to <body> too — landing on
+    // the view heading beats stranding focus there. (Only when focus was
+    // actually lost to <body>; a real focus placement always wins.)
+    if (document.activeElement !== document.body) return;
     if (hadSave) {
       const btn = draftSaveBtnRef.current;
       if (btn && !btn.disabled) { btn.focus(); return; }
     }
-    const nameInput = draftCardRef.current?.querySelector<HTMLElement>('input[aria-label="Playlist name"]:not(:disabled)');
-    if (nameInput) { nameInput.focus(); return; }
-    // The draft card unmounted with the settle (closeDraft on save/delete):
-    // land on the view heading instead of stranding focus on <body>.
+    if (hadPanel) {
+      const nameInput = draftCardRef.current?.querySelector<HTMLElement>('input[aria-label="Playlist name"]:not(:disabled)');
+      if (nameInput) { nameInput.focus(); return; }
+    }
+    // Heading fallback (draft card unmounted with the settle, or the invoker
+    // was outside the draft card entirely): land on the view heading instead
+    // of stranding focus on <body>.
     document.querySelector<HTMLElement>('.view-content h2[tabindex="-1"]')?.focus();
   }, [savingDraft, importingPlaylists, deletingPlaylist]);
   // Latest-value mirrors for async completions (save/import/remove) that must not
@@ -737,9 +749,14 @@ export const PlaylistsView: React.FC<{
     } catch (err) {
       if ((err as { presetRestoreSkipped?: unknown } | null)?.presetRestoreSkipped) {
         if (!(await rollback())) {
-          throw new Error(`A preset named “${preset.name}” was saved while this one was being restored, so this preset was skipped — and the wallpaper could not be put back to how it was`);
+          const failed = new Error(`A preset named “${preset.name}” was saved while this one was being restored, so this preset was skipped — and the wallpaper could not be put back to how it was`);
+          (failed as Error & { missingKeys?: number }).missingKeys = rollbackMissingKeys;
+          throw failed;
         }
-        return { outcome: 'skipped', missingKeys: 0 };
+        // The rollback landed except keys with no prior value/default: those
+        // imported values remain live, so report them (not a bare 0) — the
+        // caller counts them and refreshes the store to match.
+        return { outcome: 'skipped', missingKeys: rollbackMissingKeys };
       }
       // Surface a failed pre-save rollback distinctly instead of discarding it:
       // the wallpaper may now be showing the imported values.
@@ -826,6 +843,7 @@ export const PlaylistsView: React.FC<{
       let partialPresets = 0;
       let partialMissingKeys = 0;
       let skippedPresets = 0;
+      let skippedMissingKeys = 0;
       let rollbackFailedPresets = 0;
       let presetThrew = false;
       let skippedPlaylistsImport = 0;
@@ -852,7 +870,7 @@ export const PlaylistsView: React.FC<{
           if (result.outcome === 'restored') restoredPresets += 1;
           else if (result.outcome === 'restored-except') { partialPresets += 1; partialMissingKeys += result.missingKeys; }
           else if (result.outcome === 'rollback-failed') rollbackFailedPresets += 1;
-          else skippedPresets += 1;
+          else { skippedPresets += 1; skippedMissingKeys += result.missingKeys; }
         } catch (err) {
           presetThrew = true;
           failures.push(err);
@@ -889,7 +907,7 @@ export const PlaylistsView: React.FC<{
       // A failed refresh must surface, not be swallowed: the disclosed
       // leftovers above may not be what the store now shows.
       let refreshError: unknown = null;
-      if (restoredPresets > 0 || partialPresets > 0 || rollbackFailedPresets > 0 || presetThrew) {
+      if (restoredPresets > 0 || partialPresets > 0 || rollbackFailedPresets > 0 || presetThrew || skippedMissingKeys > 0) {
         try { await refreshAll(); } catch (err) { refreshError = err; }
       }
       const problems: string[] = [];
@@ -900,13 +918,15 @@ export const PlaylistsView: React.FC<{
       if (rollbackFailedPresets > 0) problems.push(`${plural(rollbackFailedPresets, 'preset')} saved, but the live wallpaper still shows the imported values (it could not be put back)`);
       if (skippedPlaylistsImport > 0) problems.push(`${plural(skippedPlaylistsImport, 'playlist')} skipped because it changed or was deleted while the import was waiting`);
       if (threwExceptKeys > 0) problems.push(`${plural(threwExceptKeys, 'imported key')} with no prior value or default remain live on the wallpaper (its preset was not saved)`);
+      if (skippedMissingKeys > 0) problems.push(`${plural(skippedMissingKeys, 'imported key')} with no prior value or default remain live on the wallpaper (its preset was skipped)`);
       if (refreshError !== null) problems.push(`the library could not be refreshed after the restore (${refreshError instanceof Error ? refreshError.message : String(refreshError)})`);
       if (problems.length > 0) toast.error(new Error(problems.join('; ')), 'Some entries were skipped');
       if (failures.length > 0) {
         toast.error(failures[0], `Could not load ${plural(failures.length, 'entry')} from the file`);
       }
-      if (savedCount > 0 || savedAlbumsCount > 0 || restoredPresets > 0) {
-        const presetPart = restoredPresets > 0 ? ` and restored ${plural(restoredPresets, 'preset')}` : '';
+      const savedPresets = restoredPresets + partialPresets + rollbackFailedPresets;
+      if (savedCount > 0 || savedAlbumsCount > 0 || savedPresets > 0) {
+        const presetPart = savedPresets > 0 ? ` and restored ${plural(savedPresets, 'preset')}` : '';
         toast.success(`Loaded ${plural(savedCount, 'playlist')} and ${plural(savedAlbumsCount, 'album')}${presetPart}`);
       } else if (failures.length === 0 && problems.length === 0) {
         toast.info('Nothing to load — the file has no playlists.');
@@ -982,7 +1002,14 @@ export const PlaylistsView: React.FC<{
             )}
           </div>
         )}
-        {playlists.length === 0 && !draft && loaded && (
+        {loaded && !loadFailed && !playlistsLoaded && !draft && (
+          <div className="view-loading" role="alert">
+            Could not load your playlists.
+            <button type="button" className="button" style={{ marginLeft: 10 }}
+              onClick={() => void refreshAll().catch(() => {})}>Retry</button>
+          </div>
+        )}
+        {playlists.length === 0 && !draft && loaded && playlistsLoaded && (
           <div className="empty-state" role="status">
             No playlists yet.
             <div className="empty-actions">

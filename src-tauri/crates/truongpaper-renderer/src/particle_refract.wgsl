@@ -7,6 +7,12 @@ struct SimpleUniforms {
 };
 struct RefractParams {
     amount: vec4<f32>,
+    // Destination render-target size in pixels, written per draw: the
+    // refraction offset is a UV fraction, and converting it with the
+    // backdrop texture's dims (scene-sized) while adding it to
+    // destination pixels over-bends whenever the destination is a
+    // smaller group target (offset × backdrop/dest too large).
+    dest_dims: vec2<f32>,
 };
 @group(0) @binding(0) var<uniform> u: SimpleUniforms;
 @group(0) @binding(1) var src_tex: texture_2d<f32>;
@@ -84,7 +90,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let nw = vec2<f32>(n.x * in.rot.x - n.y * in.rot.y, -(n.x * in.rot.y + n.y * in.rot.x));
     let dims = vec2<f32>(textureDimensions(scene_backdrop));
     let off = refract_offset(nw, rp.amount.x, strength);
-    let pix = clamp(in.position.xy + off * dims, vec2<f32>(0.0), dims - vec2<f32>(1.0));
+    // `off` is a UV-space offset: in destination pixels it is
+    // `off * backdrop_dims * (dest_dims / backdrop_dims)`, i.e.
+    // `off * dest_dims`. The backdrop copy is made at the destination's
+    // own texel scale (origin-aligned), so destination pixel
+    // coordinates index it directly; only the offset magnitude needs
+    // the dest/backdrop ratio.
+    let dest_dims = max(rp.dest_dims, vec2<f32>(1.0));
+    let pix = clamp(in.position.xy + off * dest_dims, vec2<f32>(0.0), dims - vec2<f32>(1.0));
     let scene = textureLoad(scene_backdrop, vec2<i32>(pix), 0);
     // Sanitise the backdrop: a non-finite HDR pixel (inf/NaN in the
     // half-float scene copy) must not pass through as the refracted

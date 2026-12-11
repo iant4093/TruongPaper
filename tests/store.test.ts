@@ -1004,6 +1004,37 @@ describe('store → invoke() contract', () => {
     expect(legacyAlbumsToMigrate([a, b], [a])).toEqual([b]);
   });
 
+  it('legacyAlbumsToMigrate: distinct objects with the SAME slug are both migrated (slug-set membership, not identity)', () => {
+    const first = { albumSlug: 'cape-horn', displayName: 'First copy' } as never;
+    const second = { albumSlug: 'cape-horn', displayName: 'Second distinct object' } as never;
+    expect(first).not.toBe(second);
+    const migrated = legacyAlbumsToMigrate([first, second], []);
+    expect(migrated).toEqual([first, second]);
+    expect(migrated[0]).toBe(first);
+    expect(migrated[1]).toBe(second);
+    // With the slug known to the backend, BOTH distinct objects are skipped.
+    expect(legacyAlbumsToMigrate([first, second], [{ albumSlug: 'cape-horn' } as never])).toEqual([]);
+  });
+
+  it('legacyAlbumsToMigrate: malformed entries (null / non-string slug) are dropped, valid ones kept', () => {
+    const valid = { albumSlug: 'valid' } as never;
+    const malformed = [
+      null,
+      undefined,
+      {},
+      { albumSlug: 42 },
+      { albumSlug: null },
+      { albumSlug: true },
+      'a-plain-string',
+      { displayName: 'no slug at all' },
+    ] as never[];
+    const migrated = legacyAlbumsToMigrate([valid, ...malformed], []);
+    expect(migrated).toEqual([valid]);
+    expect(migrated[0]).toBe(valid);
+    // Malformed entries also cannot resurrect a backend-known slug.
+    expect(legacyAlbumsToMigrate([...malformed, { albumSlug: 'known' } as never], [{ albumSlug: 'known' } as never])).toEqual([]);
+  });
+
   it('steamLogout clears the account and the sign-in surface, and drops late auth events', async () => {
     await useAppStore.getState().initAppListeners();
     useAppStore.setState({
@@ -1124,6 +1155,43 @@ describe('store → invoke() contract', () => {
 });
 
 describe('store → listen() event wiring', () => {
+  it('init with a STALE restored selectedMonitorId: the fallback repair is NOT broadcast (init-emit suppression branch)', async () => {
+    const { emit } = await import('@tauri-apps/api/event');
+    const emitMock = vi.mocked(emit);
+    emitMock.mockClear();
+    // Seed a restored (localStorage) selection the backend does not know
+    // (a stale pre-migration GDI name; monitors_list serves only M1)
+    // BEFORE initAppListeners captures its pre-repair restored id.
+    useAppStore.setState({ selectedMonitorId: 'STALE-GDI-name' });
+    const unlisten = await useAppStore.getState().initAppListeners();
+    try {
+      // The load repairs the selection to the monitors[0] fallback…
+      expect(useAppStore.getState().selectedMonitorId).toBe('M1');
+      // …but NO ui://selected-monitor broadcast of that fallback (or of the
+      // stale id) may fire: broadcasting the fallback as a restored
+      // selection would overwrite the backend's own migrated selection
+      // (useAppStore init-emit guard: only a KEPT restored id emits).
+      const broadcasts = emitMock.mock.calls.filter(([event]) => event === 'ui://selected-monitor');
+      expect(broadcasts).toEqual([]);
+      expect(localStorage.getItem('truongpaper.selectedMonitor') ?? '').not.toContain('M1');
+    } finally {
+      unlisten();
+    }
+    // Positive contrast: a restored id the landing KEEPS (known monitor)
+    // DOES emit exactly once at init — so the suppression above is the
+    // branch, not a dead emit path.
+    emitMock.mockClear();
+    useAppStore.setState({ selectedMonitorId: 'M1' });
+    const unlisten2 = await useAppStore.getState().initAppListeners();
+    try {
+      const broadcasts = emitMock.mock.calls.filter(([event]) => event === 'ui://selected-monitor');
+      expect(broadcasts).toHaveLength(1);
+      expect(broadcasts[0][1]).toMatchObject({ monitorId: 'M1' });
+    } finally {
+      unlisten2();
+    }
+  });
+
   it('subscribes to all IPC events and applies payloads', async () => {
     const unlisten = await useAppStore.getState().initAppListeners();
     expect([...listeners.keys()].sort()).toEqual(

@@ -238,6 +238,42 @@ describe('GpuPicker', () => {
     }
   });
 
+  it('post-success 2500ms reload FAILURE with a landed MISSING saved value stays "(not found)", never "(couldn\'t load list)" (hasListRef guard)', async () => {
+    // The hasListRef twin of the reload-failure pin above: the saved name
+    // is missing from a LANDED list, so it honestly reads "(not found)".
+    // When the post-change reload then REJECTS, loadFailed must NOT be set
+    // (a good list is retained for this value) — branding it "couldn't
+    // load list" would retroactively claim the landed list was a failure.
+    vi.useFakeTimers();
+    try {
+      invokeMock
+        .mockResolvedValueOnce(twoGpus)
+        .mockRejectedValueOnce(new Error('reload enumeration down'))
+        .mockResolvedValue(twoGpus);
+      await act(async () => { render(<GpuPicker value="adapter:Old GPU" onChange={vi.fn()} />); });
+      await act(async () => {});
+      const combo = screen.getByRole('combobox', { name: 'Graphics card' });
+      expect(combo.textContent).toContain('Old GPU (not found)');
+      expect(combo.textContent).not.toContain("couldn't load list");
+      expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'gpu_list_adapters')).toHaveLength(1);
+      await act(async () => { await vi.advanceTimersByTimeAsync(2500); });
+      await act(async () => {});
+      expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'gpu_list_adapters')).toHaveLength(2);
+      // Reload failed, but the landed list is retained: STILL "(not found)".
+      expect(combo.textContent).toContain('Old GPU (not found)');
+      expect(combo.textContent).not.toContain("couldn't load list");
+      expect(combo.textContent).not.toContain('(loading…)');
+      // The backoff retry succeeds with the same list: verdict unchanged.
+      await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+      await act(async () => {});
+      expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'gpu_list_adapters')).toHaveLength(3);
+      expect(combo.textContent).toContain('Old GPU (not found)');
+      expect(combo.textContent).not.toContain("couldn't load list");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('rerendering the MOUNTED picker with a new adapter value reloads for that value (loading placeholder, no remount)', async () => {
     // Not cleanup+render (a remount): the same mounted instance receives a
     // new `value` prop. The effect must restart the load from the loading
@@ -803,6 +839,10 @@ describe('GpuPicker', () => {
     await act(async () => { await new Promise<void>((resolve) => { requestAnimationFrame(() => resolve()); }); });
     expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
     expect(combo.getAttribute('aria-expanded')).toBe('true');
+    // Onscreen placement is BELOW: top = trigger bottom (42) + gap (5),
+    // no bottom anchoring.
+    await vi.waitFor(() => expect((screen.getByRole('listbox', { name: 'Test' }) as HTMLElement).style.top).toBe('47px'));
+    expect((screen.getByRole('listbox', { name: 'Test' }) as HTMLElement).style.bottom).toBe('');
     // PARTIALLY offscreen (bottom past the viewport edge, top still inside):
     // the trigger is still reachable, so the menu must NOT close — only a
     // FULLY offscreen trigger detaches it.
@@ -811,6 +851,12 @@ describe('GpuPicker', () => {
     await act(async () => { await new Promise<void>((resolve) => { requestAnimationFrame(() => resolve()); }); });
     expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
     expect(combo.getAttribute('aria-expanded')).toBe('true');
+    // …and placement FLIPS UP: with only 22px of trigger visible at the
+    // bottom edge there is no room below, so the list anchors by bottom
+    // (innerHeight - triggerTop + gap = 10 + 5) with NO top — staying open
+    // at the old below-position would hang the list off-screen.
+    await vi.waitFor(() => expect((screen.getByRole('listbox', { name: 'Test' }) as HTMLElement).style.bottom).toBe('15px'));
+    expect((screen.getByRole('listbox', { name: 'Test' }) as HTMLElement).style.top).toBe('');
     // PARTIALLY offscreen horizontally at the RIGHT edge (left inside the
     // viewport, right past it): still reachable — must NOT close.
     combo.getBoundingClientRect = () => rect(10, window.innerWidth - 10);
@@ -1270,6 +1316,61 @@ describe('GpuPicker', () => {
     await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowUp' }); });
     expect(highlighted()).toBe(0);
     expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it('keyboard-open with selected<0 (value absent from options): ArrowDown seeds FIRST, ArrowUp seeds LAST, Enter chooses the seeded row', async () => {
+    // The Dropdown-level selected<0 seeding branch (a legacy/sentinel
+    // value with no matching option key): Down opens at index 0, Up at
+    // the last index — neither seeds at 0 unconditionally nor at a
+    // clamped stale active. Enter then chooses the SEEDED row.
+    const onChange = vi.fn();
+    const three: Array<readonly [string, string]> = [['a', 'Alpha'], ['b', 'Beta'], ['c', 'Gamma']];
+    await act(async () => { render(<Dropdown label="Test" value="integrated" options={three} onChange={onChange} />); });
+    const combo = screen.getByRole('combobox', { name: 'Test' });
+    combo.focus();
+    const highlighted = () => screen.getAllByRole('option').findIndex((o) => o.className.includes('is-highlighted'));
+    await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
+    expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
+    expect(highlighted()).toBe(0);
+    expect(combo.getAttribute('aria-activedescendant')).toBe(screen.getAllByRole('option')[0].id);
+    await act(async () => { fireEvent.keyDown(combo, { key: 'Enter' }); });
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(onChange).toHaveBeenCalledWith('a');
+    onChange.mockClear();
+    await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowUp' }); });
+    expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
+    expect(highlighted()).toBe(2);
+    expect(combo.getAttribute('aria-activedescendant')).toBe(screen.getAllByRole('option')[2].id);
+    await act(async () => { fireEvent.keyDown(combo, { key: 'Enter' }); });
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(onChange).toHaveBeenCalledWith('c');
+  });
+
+  it('GpuPicker keyboard-open on the LOADING sentinel / legacy value: seeded on the sentinel row, Enter is a no-op choice (no spurious change)', async () => {
+    // While the adapter list has not landed, GpuPicker pushes a sentinel
+    // option for the saved value ('adapter:Old GPU (loading…)' or the
+    // legacy 'integrated (loading…)'). Keyboard-open seeds on that
+    // sentinel (the Dropdown value), and Enter choosing it emits NO
+    // change — the picker already holds that (unconfirmed) value.
+    invokeMock.mockImplementation(() => new Promise(() => {}));
+    for (const [value, label] of [
+      ['adapter:Old GPU', 'Old GPU (loading…)'],
+      ['integrated', 'integrated (loading…)'],
+    ] as const) {
+      const onChange = vi.fn();
+      await act(async () => { render(<GpuPicker value={value} onChange={onChange} />); });
+      const combo = screen.getByRole('combobox', { name: 'Graphics card' });
+      expect(combo.textContent, value).toContain(label);
+      combo.focus();
+      await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
+      const sentinel = screen.getByRole('option', { name: label });
+      expect(sentinel.className, value).toContain('is-highlighted');
+      expect(combo.getAttribute('aria-activedescendant'), value).toBe(sentinel.id);
+      await act(async () => { fireEvent.keyDown(combo, { key: 'Enter' }); });
+      expect(onChange, value).not.toHaveBeenCalled();
+      expect(screen.queryByRole('listbox')).toBeNull();
+      cleanup();
+    }
   });
 
   it('ArrowUp opens at the selected GPU and moves up; Home/End jump to the ends', async () => {

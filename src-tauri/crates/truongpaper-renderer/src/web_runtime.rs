@@ -446,14 +446,6 @@ impl WebCursorEventKind {
             WebCursorEventKind::Click => "click",
         }
     }
-
-    /// `MouseEvent.buttons` while the event is dispatched (primary button held for `mousedown`).
-    fn buttons(self) -> u8 {
-        match self {
-            WebCursorEventKind::Down => 1,
-            _ => 0,
-        }
-    }
 }
 
 /// Dispatches a synthetic bubbling `MouseEvent` at `(x_px, y_px)` (CSS pixels, top-left origin)
@@ -465,6 +457,14 @@ impl WebCursorEventKind {
 /// unreachable from here (`shadowRoot` is null) and keep the host dispatch.
 /// Rejects non-finite coordinates.
 ///
+/// `MouseEvent.buttons` is tracked in the page (`window.__truongpaper_cursor_buttons`):
+/// `mousedown` sets the primary-button bit, `mouseup` clears it, and every
+/// other event (notably `mousemove` while held) reports the held state —
+/// a per-event constant reported 0 for moves mid-drag and broke drag
+/// tracking (`event.buttons` checks) in wallpaper content. The state
+/// lives in the target webview because this builder is stateless and
+/// each webview's page is the consumer of the bitmask.
+///
 /// (Web playback frame pumping itself does not live in this crate: it is the
 /// injected preload `web-wallpaper-playback.js` in the app crate, which
 /// already walks shadow roots for subframe/media sync.)
@@ -472,15 +472,18 @@ pub fn cursor_event_js(kind: WebCursorEventKind, x_px: f64, y_px: f64) -> Result
     if !x_px.is_finite() || !y_px.is_finite() {
         return Err(format!("non-finite cursor position ({x_px}, {y_px})"));
     }
+    let ty = kind.dom_event_type();
     Ok(format!(
-        "(function(){{var x={x:.2},y={y:.2};var t=document.elementFromPoint(x,y)||document;\
+        "(function(){{var x={x:.2},y={y:.2};var b=window.__truongpaper_cursor_buttons|0;\
+if('{ty}'==='mousedown')b|=1;else if('{ty}'==='mouseup')b&=~1;\
+window.__truongpaper_cursor_buttons=b;\
+var t=document.elementFromPoint(x,y)||document;\
 try{{while(t&&t.shadowRoot){{var inner=t.shadowRoot.elementFromPoint(x,y);if(!inner)break;t=inner;}}}}catch(e){{}}\
 t.dispatchEvent(new MouseEvent('{ty}',{{clientX:x,clientY:y,screenX:x,screenY:y,\
-button:0,buttons:{buttons},bubbles:true,composed:true,cancelable:true,view:window}}));}})();",
+button:0,buttons:b,bubbles:true,composed:true,cancelable:true,view:window}}));}})();",
         x = x_px,
         y = y_px,
-        ty = kind.dom_event_type(),
-        buttons = kind.buttons(),
+        ty = ty,
     ))
 }
 
@@ -518,6 +521,31 @@ pub fn encode_uri_component(s: &str) -> String {
     out
 }
 
+/// VFS-identical segment fold for project-path judgments (mirrors
+/// `sanitize_virtual_path`'s `fold_str`): the local supplement applies
+/// to every character *except* the multi-dot leaders, whose
+/// reserved-name single-dot fold (`compat_fold_str`) must not leak
+/// into path validation — the shared fold expands/handles them as the
+/// VFS does (`‥`→`..`, `…`/`ﹳ`→`...`, `︰`→`:`, `⋯` unchanged), so a
+/// `…` segment rejects exactly like downstream, a `︰` rejects as an
+/// ADS colon, and `a⋯` serves like downstream.
+fn vfs_segment_fold(s: &str) -> String {
+    let supplemented: String = s
+        .chars()
+        .map(|c| {
+            if matches!(
+                c,
+                '\u{2025}' | '\u{2026}' | '\u{FE19}' | '\u{FE30}' | '\u{22EF}'
+            ) {
+                c
+            } else {
+                fold_supplement_char(c).unwrap_or(c)
+            }
+        })
+        .collect();
+    truongpaper_we_formats::fold_case(&supplemented)
+}
+
 /// Splits a project-relative file path into segments: `\` is treated as `/`, empty and `.`
 /// segments are dropped, and any `..` segment rejects the whole path.
 ///
@@ -534,14 +562,17 @@ fn project_path_segments(project_file: &str) -> Option<Vec<&str>> {
             "" | "." => continue,
             ".." => return None,
             s => {
-                // Traversal must use the shared fold's semantics: U+2025
-                // expands to `..` there (a lone `‥` segment is a parent
-                // hop), while the reserved-name supplement in
-                // `compat_fold_str` deliberately folds it to a single `.`
-                // for `__video_host__‥html` matching. Expand it to `..`
-                // BEFORE the supplement so the check below sees it.
-                let expanded = s.replace('\u{2025}', "..");
-                let folded = compat_fold_str(&expanded);
+                // Traversal must use the VFS `sanitize_virtual_path`
+                // fold (`vfs_segment_fold`), not the reserved-name
+                // supplement fold: the shared fold expands the dot
+                // leaders the way the VFS judges them (`‥` is a parent
+                // hop, `…` segment-final dots reject, `︰` is a colon),
+                // while `compat_fold_str` deliberately folds every
+                // leader to a single `.` for reserved-name matching —
+                // reusing it here accepted `…/index.html` and
+                // `︰index.html` (both rejected downstream) and rejected
+                // `a⋯/index.html` (served downstream).
+                let folded = vfs_segment_fold(s);
                 // NUL (mirroring `sanitize_virtual_path`): embedded NUL can
                 // never appear in a real entry name and truncates at C APIs.
                 if folded == ".."
@@ -708,6 +739,25 @@ mod tests {
         // A longer extension after the collapsed dot is not the page.
         assert!(!is_reserved_video_host_path("__video_host__..htmll"));
         assert!(!is_reserved_video_host_path("__video_host__..png"));
+    }
+
+    #[test]
+    fn round19_project_paths_use_vfs_dot_leader_folding() {
+        // `…` (U+2026) folds to `...` downstream: a lone segment is
+        // trailing-dot junk and rejects; `︰` (U+FE30) folds to `:`
+        // downstream and rejects as an ADS colon. Both were accepted
+        // by the reserved-name single-dot supplement.
+        assert_eq!(web_wallpaper_url("\u{2026}/index.html"), None);
+        assert_eq!(web_wallpaper_url("\u{FE30}index.html"), None);
+        assert_eq!(web_wallpaper_url("a\u{FE30}b/index.html"), None);
+        // `⋯` (U+22EF) is unfolded downstream and serves: a segment
+        // carrying it must not reject here.
+        assert!(web_wallpaper_url("a\u{22EF}/index.html").is_some());
+        // A mid-segment ellipsis is ordinary name text downstream.
+        assert!(web_wallpaper_url("a\u{2026}b/index.html").is_some());
+        // The two-dot leader stays a traversal segment.
+        assert_eq!(web_wallpaper_url("\u{2025}/index.html"), None);
+        assert_eq!(web_wallpaper_url("\u{FE19}/index.html"), None);
     }
 
     #[test]

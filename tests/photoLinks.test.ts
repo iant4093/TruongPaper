@@ -137,14 +137,20 @@ describe('photo album helpers', () => {
     expect(shellOpen.test(emptyFallback), `empty fallback -> ${emptyFallback}`).toBe(true);
     const emptyAsIs = safeAlbumUrl({ albumSlug: '', albumUrl: 'https://iantruongphotography.com/album/' });
     expect(shellOpen.test(emptyAsIs), `empty as-is -> ${emptyAsIs}`).toBe(true);
-    // Dot-segment slugs: '.'/'..' survive encodeURIComponent unchanged, so
-    // the fallback emits them verbatim as the final segment — the conf
-    // charset must accept the dots (a charset without '.' would silently
-    // break "visit album" for these slugs).
-    for (const albumSlug of ['.', '..']) {
+    // Dot-segment slugs: '.'/'..' must be emitted ENCODED (%2E form), not
+    // verbatim — a bare `/album/.` or `/album/..` final segment is resolved
+    // away by URL normalization when opened (to `/album/` resp. `/`), i.e.
+    // it opens the WRONG album. The %-escaped dots also satisfy the conf
+    // charset. (encodeURIComponent alone leaves '.' unescaped, so the
+    // encoder special-cases pure dot slugs.)
+    for (const [albumSlug, encoded] of [['.', '%2E'], ['..', '%2E%2E']] as const) {
       const url = safeAlbumUrl({ albumSlug, albumUrl: 'not a url' });
-      expect(url, albumSlug).toBe(`https://iantruongphotography.com/album/${albumSlug}`);
+      expect(url, albumSlug).toBe(`https://iantruongphotography.com/album/${encoded}`);
       expect(shellOpen.test(url), `${albumSlug} -> ${url}`).toBe(true);
+      // Stored verbatim-dot and stored encoded forms both fall back to the
+      // same encoded canonical link (neither is returned as-is).
+      expect(safeAlbumUrl({ albumSlug, albumUrl: `https://iantruongphotography.com/album/${albumSlug}` })).toBe(url);
+      expect(safeAlbumUrl({ albumSlug, albumUrl: `https://iantruongphotography.com/album/${encoded}` })).toBe(url);
     }
     // Lone trailing '?'/'#': whatever safeAlbumUrl emits for those stored
     // forms must match the shell-open regex (a returned delimiter form
@@ -157,6 +163,33 @@ describe('photo album helpers', () => {
       expect(url, albumUrl).toBe('https://iantruongphotography.com/album/a');
       expect(shellOpen.test(url), `${albumUrl} -> ${url}`).toBe(true);
     }
+  });
+
+  it('lone-surrogate slugs never throw: unpaired surrogates are replaced (U+FFFD) before encoding', () => {
+    // encodeURIComponent throws URIError on unpaired surrogates; the
+    // fallback encoder must sanitize first so a crafted slug cannot crash
+    // the caller (the pre-fix fallback escaped safeAlbumUrl's try/catch).
+    // NOTE (round-19): the production fix in format.ts
+    // (sanitizeLoneSurrogates/encodeAlbumSlug) landed alongside these pins —
+    // unpaired halves become U+FFFD, percent-encoded %EF%BF%BD.
+    for (const [albumSlug, encoded] of [
+      ['\uD800', '%EF%BF%BD'],
+      ['a\uDC00b', 'a%EF%BF%BDb'],
+      ['\uD800\uD800x', '%EF%BF%BD%EF%BF%BDx'],
+      ['x\uDC00', 'x%EF%BF%BD'],
+    ] as const) {
+      let url = '';
+      expect(() => { url = safeAlbumUrl({ albumSlug, albumUrl: 'not a url' }); }, JSON.stringify(albumSlug)).not.toThrow();
+      expect(url, JSON.stringify(albumSlug)).toBe(`https://iantruongphotography.com/album/${encoded}`);
+      // Stored-form path likewise: no throw, same canonical fallback.
+      expect(() => safeAlbumUrl({ albumSlug, albumUrl: `https://iantruongphotography.com/album/${albumSlug}` })).not.toThrow();
+      expect(safeAlbumUrl({ albumSlug, albumUrl: `https://iantruongphotography.com/album/${albumSlug}` }))
+        .toBe(`https://iantruongphotography.com/album/${encoded}`);
+    }
+    // Contrast: a VALID surrogate pair (astral character) is NOT replaced —
+    // it encodes as its normal UTF-8 percent form.
+    expect(safeAlbumUrl({ albumSlug: '\uD83D\uDE00', albumUrl: 'not a url' }))
+      .toBe('https://iantruongphotography.com/album/%F0%9F%98%80');
   });
 
   it('does not report a declined confirmation as an error', () => {

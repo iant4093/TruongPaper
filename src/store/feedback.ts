@@ -280,7 +280,22 @@ export const useFeedback = create<FeedbackState>((set, get) => {
    *  publish) recomputes if a reentrant change landed mid-computation instead
    *  of publishing a stale queue over it. Settling via the token map happens
    *  BEFORE the publish, so a throwing subscriber cannot hang the caller. */
-  const settlePublishedConfirm = (token: object | undefined, id: number, ok: boolean): void => {
+  const settlePublishedConfirm = (
+    token: object | undefined,
+    id: number,
+    ok: boolean,
+    // `answer()`-only strict mode: `token` is already the WeakMap-identity
+    // token (or undefined for a foreign entry). The bare-id fallback must
+    // NEVER be consulted here — a foreign seeded entry squatting on a QUEUED
+    // ask's id would otherwise borrow that ask's tokenByConfirmId registration
+    // and answering it would settle (and discard) the still-queued real ask.
+    // In strict mode a token-less entry matches ONLY by exact object identity
+    // (the captured foreign entry), so it is evicted/promoted past without
+    // settling anything; a token-carrying entry matches by that token only.
+    // All other callers (a published entry's own `resolve`) keep the legacy
+    // token-less id branch below.
+    strictInfo?: { foreignEntry: object },
+  ): void => {
     try {
       // Strictly identity/token-based matching: when the caller carries a
       // token (every real ask's resolver does), an entry matches ONLY when
@@ -290,8 +305,14 @@ export const useFeedback = create<FeedbackState>((set, get) => {
       // different ask's token). The token-less branch exists solely for
       // answering foreign seeded entries (the UI eviction path), where the
       // id is the only identity available and no promise is registered.
-      const matches = (snapId: number, snapToken: object | undefined): boolean =>
-        token === undefined ? snapId === id : (snapId === id && snapToken === token);
+      const matches = (snapId: number, snapToken: object | undefined, snapEntry?: object): boolean => {
+        if (strictInfo) {
+          return token !== undefined
+            ? (snapId === id && snapToken === token)
+            : snapEntry === strictInfo.foreignEntry;
+        }
+        return token === undefined ? snapId === id : (snapId === id && snapToken === token);
+      };
       for (let attempt = 0; attempt < 10; attempt += 1) {
         const versionAtCompute = confirmStateVersion;
         const state = get();
@@ -300,10 +321,18 @@ export const useFeedback = create<FeedbackState>((set, get) => {
         if (confirmStateVersion !== versionAtCompute) continue;
         // Derive a token only from the visible entry THIS call targets
         // (same snapshotted id): a token borrowed from a different visible
-        // entry would settle the wrong ask out of order.
-        const effectiveToken = token
-          ?? (visibleSnap && visibleSnap.id === id ? tokenForConfirmEntry(visibleSnap.entry, visibleSnap.id) : undefined);
-        if (!settleConfirmByToken(effectiveToken, ok) && effectiveToken === undefined) settleConfirmById(id, ok);
+        // entry would settle the wrong ask out of order. In `answer()` strict
+        // mode the token is used EXACTLY as passed (WeakMap identity or
+        // undefined): no `tokenForConfirmEntry` re-derivation and no
+        // `settleConfirmById` fallback — either would let a foreign entry
+        // borrow the token of a queued ask sharing its id and settle it.
+        if (strictInfo) {
+          if (token !== undefined) settleConfirmByToken(token, ok);
+        } else {
+          const effectiveToken = token
+            ?? (visibleSnap && visibleSnap.id === id ? tokenForConfirmEntry(visibleSnap.entry, visibleSnap.id) : undefined);
+          if (!settleConfirmByToken(effectiveToken, ok) && effectiveToken === undefined) settleConfirmById(id, ok);
+        }
         safeSet(() => set((latest) => {
           // Version recheck INSIDE the updater (the pre-set check above only
           // covers the probe reads): a nested ask()/seed during the snapshot
@@ -315,23 +344,27 @@ export const useFeedback = create<FeedbackState>((set, get) => {
           const versionAtUpdater = confirmStateVersion;
           const latestVisible = (() => { try { return safeEntryWithId<ConfirmRequest>(latest.confirm); } catch { return null; } })();
           const latestVisibleToken = latestVisible
-            ? tokenForConfirmEntry(latestVisible.entry, latestVisible.id) : undefined;
-          if (latestVisible && matches(latestVisible.id, latestVisibleToken)) {
+            ? (strictInfo
+              ? tokenForConfirmEntryStrict(latestVisible.entry)
+              : tokenForConfirmEntry(latestVisible.entry, latestVisible.id)) : undefined;
+          if (latestVisible && matches(latestVisible.id, latestVisibleToken, latestVisible.entry)) {
             const live = liveQueueOf(safeQueueOf(latest));
             if (confirmStateVersion !== versionAtUpdater) return {};
             return { confirm: live[0] ?? null, confirmQueue: live.slice(1) };
           }
-          const snaps = queueSnapshotsOf(safeQueueOf(latest));
+          const snaps = queueSnapshotsOf(safeQueueOf(latest), !!strictInfo);
           if (confirmStateVersion !== versionAtUpdater) return {};
-          if (!snaps.some((snap) => matches(snap.id, snap.token))) return {};
-          return { confirmQueue: snaps.filter((snap) => !matches(snap.id, snap.token)).map((snap) => snap.entry) };
+          if (!snaps.some((snap) => matches(snap.id, snap.token, snap.entry))) return {};
+          return { confirmQueue: snaps.filter((snap) => !matches(snap.id, snap.token, snap.entry)).map((snap) => snap.entry) };
         }));
         const after = get();
         const afterVisible = (() => { try { return safeEntryWithId<ConfirmRequest>(after.confirm); } catch { return null; } })();
         const afterVisibleToken = afterVisible
-          ? tokenForConfirmEntry(afterVisible.entry, afterVisible.id) : undefined;
-        const stillVisible = !!afterVisible && matches(afterVisible.id, afterVisibleToken);
-        const stillQueued = queueSnapshotsOf(safeQueueOf(after)).some((snap) => matches(snap.id, snap.token));
+          ? (strictInfo
+            ? tokenForConfirmEntryStrict(afterVisible.entry)
+            : tokenForConfirmEntry(afterVisible.entry, afterVisible.id)) : undefined;
+        const stillVisible = !!afterVisible && matches(afterVisible.id, afterVisibleToken, afterVisible.entry);
+        const stillQueued = queueSnapshotsOf(safeQueueOf(after), !!strictInfo).some((snap) => matches(snap.id, snap.token, snap.entry));
         if (!stillVisible && !stillQueued) return;
       }
     } catch { /* a published resolve / answer never throws to its caller */ }
@@ -465,6 +498,7 @@ export const useFeedback = create<FeedbackState>((set, get) => {
       // reentrant getter seeding a toast during that snapshot bumps the
       // version, and the retry picks the seeded id up instead of missing it.
       const occupiedIds = new Set<number>();
+      let snapshotStable = false;
       try {
         for (let attempt = 0; attempt < 10; attempt += 1) {
           occupiedIds.clear();
@@ -474,9 +508,16 @@ export const useFeedback = create<FeedbackState>((set, get) => {
             const occupiedId = safeEntryId(candidate);
             if (occupiedId !== null) occupiedIds.add(occupiedId);
           }
-          if (confirmStateVersion === versionAtAlloc) break;
+          if (confirmStateVersion === versionAtAlloc) { snapshotStable = true; break; }
         }
-      } catch { /* allocation below still proceeds with the next free counter */ }
+      } catch { snapshotStable = false; /* never allocate from a snapshot that could not be read */ }
+      // Retries exhausted on an unstable snapshot (a reentrant getter kept
+      // seeding entries mid-read): the occupied set is STALE and may miss the
+      // very id a seeded entry occupies — allocating the next counter could
+      // duplicate it (dismiss would then remove both). Fail the allocation
+      // safely: publish nothing and report no toast landed (0), exactly like
+      // the malformed-input bail above, instead of proceeding on stale state.
+      if (!snapshotStable) return 0;
       while (occupiedIds.has(nextId)) nextId += 1;
       id = nextId++;
       entry = { ...snapshot, tone, id };
@@ -548,6 +589,7 @@ export const useFeedback = create<FeedbackState>((set, get) => {
         // confirm (with id == nextId) during these reads bumps the version
         // (via the reset subscription) — without the recheck that seeded id
         // is missed and this ask collides with it.
+        let snapshotStable = false;
         for (let attempt = 0; attempt < 10; attempt += 1) {
           occupiedIds.clear();
           const versionAtAlloc = confirmStateVersion;
@@ -555,10 +597,18 @@ export const useFeedback = create<FeedbackState>((set, get) => {
           const visibleAtAlloc = (() => { try { return safeEntryWithId<ConfirmRequest>(currentState.confirm); } catch { return null; } })();
           if (visibleAtAlloc) occupiedIds.add(visibleAtAlloc.id);
           for (const snap of queueSnapshotsOf(safeQueueOf(currentState))) occupiedIds.add(snap.id);
-          if (confirmStateVersion === versionAtAlloc) break;
+          if (confirmStateVersion === versionAtAlloc) { snapshotStable = true; break; }
         }
+        // Retries exhausted on an unstable snapshot: the occupied set is
+        // stale and may miss an id seeded mid-read — allocating the next
+        // counter could collide with it and let one prompt impersonate
+        // another. Fail safely: publish nothing and resolve false (the safe
+        // default for a destructive confirmation) rather than proceeding
+        // with a potentially colliding id. Nothing is registered yet, so
+        // there is nothing to clean up.
+        if (!snapshotStable) { rawResolve(false); return; }
         while (occupiedIds.has(nextId)) nextId += 1;
-      } catch { /* allocation below still proceeds with the next free counter */ }
+      } catch { rawResolve(false); return; }
       id = nextId++;
       const entryId = id;
       // Settlement is keyed by this per-ask token object, not the bare id.
@@ -634,10 +684,18 @@ export const useFeedback = create<FeedbackState>((set, get) => {
         // reset-detection subscription below (which sees the token already
         // settled) cannot resolve this one `false` first. Settled heads a
         // reset left queued are dropped by `liveQueueOf`, never promoted.
+        // Token-strict ONLY here in `answer()`: derive the visible entry's
+        // token by WeakMap identity, NEVER via the `tokenByConfirmId` fallback.
+        // A foreign entry seeded with a queued ask's id would otherwise borrow
+        // that ask's registration and clicking it would settle (and discard)
+        // the still-queued real ask. With no WeakMap token the entry is
+        // foreign: strict mode evicts exactly that entry object (promoting
+        // the queue behind it) and settles nothing.
         settlePublishedConfirm(
-          tokenForConfirmEntry(currentSnap.entry, currentSnap.id),
+          tokenForConfirmEntryStrict(currentSnap.entry),
           currentSnap.id,
           ok,
+          { foreignEntry: currentSnap.entry },
         );
         return;
       }

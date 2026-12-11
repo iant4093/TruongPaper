@@ -633,7 +633,15 @@ impl EffectChainPlan {
                 .iter()
                 .flat_map(|p| p.combos.iter().map(|(k, v)| (k.clone(), *v)))
                 .collect();
-            let fbo_active = |fbo: &EffectFboSpec| -> bool {
+            // Per-effect caches for the FBO-activity scan below: with up
+            // to 32 FBOs × 64 passes, re-reading and re-parsing each
+            // pass's material and both its shader stages per (FBO × pass)
+            // pair cost thousands of VFS reads per effect plan. Each
+            // pass's material parses once, and each shader's default
+            // textures are read once, for the whole scan.
+            let mut material_cache: HashMap<usize, Option<MaterialPassSpec>> = HashMap::new();
+            let mut shader_defaults_cache: HashMap<String, Vec<(u32, String)>> = HashMap::new();
+            let mut fbo_active = |fbo: &EffectFboSpec| -> bool {
                 if fbo.conditions.is_empty() {
                     return true;
                 }
@@ -666,20 +674,29 @@ impl EffectChainPlan {
                     // any of those sources let the union-context fallback
                     // (or a gated-out allocation) judge an FBO this pass
                     // actually samples.
-                    let material_first: Option<MaterialPassSpec> = pass
-                        .material
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|m| !m.is_empty())
-                        .and_then(|material_path| {
-                            vfs.read_string(material_path)
-                                .map_err(|e| e.to_string())
-                                .and_then(|s| {
-                                    MaterialFile::from_json_str(&s).map_err(|e| e.to_string())
-                                })
-                                .ok()
-                        })
-                        .and_then(|material| material.passes.into_iter().next());
+                    let material_first: Option<MaterialPassSpec> =
+                        match material_cache.get(&pass_index) {
+                            Some(cached) => cached.clone(),
+                            None => {
+                                let loaded: Option<MaterialPassSpec> = pass
+                                    .material
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|m| !m.is_empty())
+                                    .and_then(|material_path| {
+                                        vfs.read_string(material_path)
+                                            .map_err(|e| e.to_string())
+                                            .and_then(|s| {
+                                                MaterialFile::from_json_str(&s)
+                                                    .map_err(|e| e.to_string())
+                                            })
+                                            .ok()
+                                    })
+                                    .and_then(|material| material.passes.into_iter().next());
+                                material_cache.insert(pass_index, loaded.clone());
+                                loaded
+                            }
+                        };
                     let merged = match &material_first {
                         Some(first) => merge_combos(&first.combos, over),
                         None => over.map(|o| o.combos.clone()).unwrap_or_default(),
@@ -707,6 +724,15 @@ impl EffectChainPlan {
                         &merged
                     };
                     let pass_active = conditions_met(&pass.conditions, pass_ctx, user_props);
+                    let material_ref = material_first.as_ref().is_some_and(|first| {
+                        if first.textures.iter().flatten().any(|s| references(s)) {
+                            return true;
+                        }
+                        let defaults = shader_defaults_cache
+                            .entry(first.shader.clone())
+                            .or_insert_with(|| shader_default_textures(vfs, &first.shader));
+                        defaults.iter().any(|(_, s)| references(s))
+                    });
                     let referenced = pass_active
                         && (pass.target.as_deref().is_some_and(|s| references(s))
                             || pass.source.as_deref().is_some_and(|s| references(s))
@@ -717,12 +743,7 @@ impl EffectChainPlan {
                             || over.is_some_and(|o| {
                                 o.textures.iter().flatten().any(|s| references(s))
                             })
-                            || material_first.as_ref().is_some_and(|first| {
-                                first.textures.iter().flatten().any(|s| references(s))
-                                    || shader_default_textures(vfs, &first.shader)
-                                        .iter()
-                                        .any(|(_, s)| references(s))
-                            }));
+                            || material_ref);
                     if !referenced {
                         continue;
                     }

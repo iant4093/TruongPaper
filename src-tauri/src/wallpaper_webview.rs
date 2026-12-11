@@ -587,8 +587,18 @@ fn sync_suspend_outcomes() -> bool {
     let mut dirty = false;
     for (label, outcome, suspend, seq) in snapshot {
         let result = outcome.load(Ordering::Acquire);
+        // Same currency check as the consume branch below: this snapshot may
+        // predate a load-finish reset (or a newer request) that advanced the
+        // sequence and replaced the outcome atomic. Applying its OK by label
+        // alone would clear `os_suspended` on the fresh page after a newer
+        // suspend already confirmed, delaying the re-suspend to the reassert
+        // interval.
+        let current = SUSPEND_GATE
+            .lock()
+            .get(&label)
+            .is_some_and(|entry| entry.0 == seq && Arc::ptr_eq(&entry.2, &outcome));
         match result {
-            SUSPEND_OK if !suspend => {
+            SUSPEND_OK if !suspend && current => {
                 if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == label) {
                     w.os_suspended = false;
                 }
@@ -2380,6 +2390,29 @@ fn dispatch_payload(js: &str) -> Option<(serde_json::Map<String, serde_json::Val
     Some((obj, general))
 }
 
+/// Whether `js` is an actual `__truongpaper_files_by_prop` assignment script
+/// (the only shape its builder emits: `window.__truongpaper_files_by_prop =
+/// {...};`), parsed structurally. A mere mention of the token — e.g. inside a
+/// property-dispatch JSON payload — is not a files snapshot and must never
+/// supersede (or be pinned as) one.
+fn is_files_by_prop_script(js: &str) -> bool {
+    let Some(rest) = js.trim().strip_prefix("window.__truongpaper_files_by_prop") else {
+        return false;
+    };
+    let Some(rest) = rest.trim_start().strip_prefix('=') else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    let mut stream = serde_json::Deserializer::from_str(rest).into_iter::<serde_json::Value>();
+    let Some(value) = stream.next() else {
+        return false;
+    };
+    let Ok(value) = value else {
+        return false;
+    };
+    value.is_object() && rest[stream.byte_offset()..].trim() == ";"
+}
+
 /// Rewrites a dispatch script carrying only `payload` (used when earlier
 /// forwards are shrunk by a newer one, see [`record_on_load_script`]).
 fn dispatch_script(payload: &serde_json::Map<String, serde_json::Value>, general: &str) -> String {
@@ -2399,9 +2432,12 @@ fn dispatch_script(payload: &serde_json::Map<String, serde_json::Value>, general
 /// [`MAX_ON_LOAD_HISTORY`].
 fn record_on_load_script(scripts: &mut Vec<String>, js: &str) {
     scripts.retain(|existing| existing != js);
-    if js.contains("__truongpaper_files_by_prop") {
-        scripts.retain(|existing| !existing.contains("__truongpaper_files_by_prop"));
-    } else if let Some((new_payload, _)) = dispatch_payload(js) {
+    // Classify structurally, dispatch first: a property dispatch whose JSON
+    // payload merely mentions the files token is a dispatch (its keys strip
+    // earlier dispatches), never a files snapshot superseding earlier files
+    // assignments — classifying by substring first stripped the real files
+    // assignment from history and lost it on recovery replay.
+    if let Some((new_payload, _)) = dispatch_payload(js) {
         let new_keys: Vec<String> = new_payload.keys().cloned().collect();
         let mut rewritten: Vec<String> = Vec::new();
         for existing in scripts.iter_mut() {
@@ -2420,6 +2456,8 @@ fn record_on_load_script(scripts: &mut Vec<String>, js: &str) {
             }
         }
         scripts.retain(|existing| !rewritten.contains(existing));
+    } else if is_files_by_prop_script(js) {
+        scripts.retain(|existing| !is_files_by_prop_script(existing));
     }
     scripts.push(js.to_string());
     while scripts.len() > MAX_ON_LOAD_HISTORY {
@@ -2430,13 +2468,11 @@ fn record_on_load_script(scripts: &mut Vec<String>, js: &str) {
         // scripts shed first (per-key merging keeps their replay
         // convergent), then the oldest entry that is not the pinned
         // snapshot.
-        let pinned = scripts
-            .iter()
-            .rposition(|s| s.contains("__truongpaper_files_by_prop"));
+        let pinned = scripts.iter().rposition(|s| is_files_by_prop_script(s));
         let dispatch_positions: Vec<usize> = scripts
             .iter()
             .enumerate()
-            .filter(|(_, s)| s.contains("__truongpaper_dispatch_properties"))
+            .filter(|(_, s)| dispatch_payload(s).is_some())
             .map(|(i, _)| i)
             .collect();
         // Shed a dispatch script only when another dispatch remains to
@@ -3274,6 +3310,45 @@ mod tests {
             record_on_load_script(&mut scripts, &format!("forward({i});"));
         }
         assert!(scripts.len() <= MAX_ON_LOAD_HISTORY);
+    }
+
+    #[test]
+    fn dispatch_mentioning_files_token_is_not_a_files_snapshot() {
+        let files = "window.__truongpaper_files_by_prop = {\"d\":[\"x\"]};";
+        let mut scripts = vec![files.to_string()];
+        // A property dispatch whose JSON payload mentions the files token:
+        // it strips earlier dispatch keys, but must not supersede the real
+        // files assignment recorded before it.
+        record_on_load_script(
+            &mut scripts,
+            r#"window.__truongpaper_dispatch_properties({"note":{"value":"__truongpaper_files_by_prop"}, "a":{"value":1}}, null);"#,
+        );
+        assert!(
+            scripts.iter().any(|s| s == files),
+            "real files assignment survives a token-mentioning dispatch: {scripts:?}"
+        );
+        assert!(is_files_by_prop_script(files));
+        assert!(!is_files_by_prop_script(
+            r#"window.__truongpaper_dispatch_properties({"note":"window.__truongpaper_files_by_prop = {};"}, null);"#
+        ));
+        assert!(!is_files_by_prop_script(
+            "window.__truongpaper_files_by_prop;"
+        ));
+        // A later genuine files snapshot still supersedes the earlier one only.
+        record_on_load_script(
+            &mut scripts,
+            "window.__truongpaper_files_by_prop = {\"d\":[\"y\"]};",
+        );
+        assert_eq!(
+            scripts
+                .iter()
+                .filter(|s| is_files_by_prop_script(s))
+                .count(),
+            1
+        );
+        assert!(scripts
+            .iter()
+            .any(|s| s.contains("__truongpaper_dispatch_properties")));
     }
 
     #[test]

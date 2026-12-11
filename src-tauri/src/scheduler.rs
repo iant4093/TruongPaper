@@ -1110,7 +1110,15 @@ impl RotationScheduler {
             }
 
             if launch || is_new || s.restore_pending {
-                let restore = if s.restore_pending || seeded {
+                // Seed every restore from this tick's playlist/playable snapshot
+                // (`restored_playlist_action` on the just-seeded index), including
+                // an unseeded new monitor whose index came from `first_index`
+                // above using that same snapshot's playable set. Delegating to the
+                // generic Restore would recompute the first playable item fresh at
+                // execute time, where an Application verdict cached from the tick
+                // may have changed — displayed item and persisted index would
+                // diverge and the next advance would skip the shown item.
+                let restore = if s.restore_pending || seeded || is_new {
                     restored_playlist_action(s, m, playable_ids).unwrap_or(RotationAction::Restore)
                 } else {
                     RotationAction::Restore
@@ -2863,12 +2871,7 @@ async fn run_tick(
         // queued change wholesale, losing the confirmed advance from the
         // database while its item is on screen.
         let manual_current = manual_generation_current_routed(&plan, None);
-        let executed_success = !outcome.failed
-            && !outcome.still_running
-            && !outcome.revision_dropped
-            && !outcome.superseded
-            && !scheduler.is_stale(&plan)
-            && manual_current;
+        let executed_success = executed_success(&scheduler, &plan, &outcome, manual_current);
         let monitor_id = plan.monitor_id.clone();
         note_outcome(scheduler, plan, outcome, Instant::now(), manual_current);
         if executed_success {
@@ -2923,12 +2926,7 @@ async fn run_tick(
     }
     for (plan, outcome) in execute(app, plans, clone_photos).await {
         let manual_current = manual_generation_current_routed(&plan, None);
-        let executed_success = !outcome.failed
-            && !outcome.still_running
-            && !outcome.revision_dropped
-            && !outcome.superseded
-            && !scheduler.is_stale(&plan)
-            && manual_current;
+        let executed_success = executed_success(&scheduler, &plan, &outcome, manual_current);
         let monitor_id = plan.monitor_id.clone();
         note_outcome(scheduler, plan, outcome, Instant::now(), manual_current);
         if executed_success {
@@ -2986,6 +2984,29 @@ fn persist_position_changes_with_origins(
     }
 }
 
+/// Whether an executed plan may be confirmed as a success at outcome time:
+/// it ran to completion, was not superseded/revision-dropped/stale, no manual
+/// generation moved since it was planned, AND its playlist revision is still
+/// current. The revision is rechecked here (not only at execute's post-install
+/// check) because an edit landing after that check but before this
+/// confirmation must not confirm the advance (clear `position_prev`, release
+/// the deferred index for persistence into the edited playlist's slot);
+/// `note_outcome` replan-handles that mismatch instead.
+fn executed_success(
+    scheduler: &RotationScheduler,
+    plan: &PlannedRotation,
+    outcome: &PlanOutcome,
+    manual_current: bool,
+) -> bool {
+    !outcome.failed
+        && !outcome.still_running
+        && !outcome.revision_dropped
+        && !outcome.superseded
+        && !scheduler.is_stale(plan)
+        && manual_current
+        && playlist_revision_current(plan)
+}
+
 /// Feeds one plan's outcome back to the scheduler. A rotation that is still running after its
 /// time limit is neither a failure nor a success yet: it is not retried now (the retry would
 /// rotate again as soon as the first one finishes), but its detached task reports the real
@@ -3026,6 +3047,14 @@ fn note_outcome(
         scheduler.discard_superseded_advance(&plan);
     } else if outcome.failed {
         scheduler.note_failed(plan, now);
+    } else if !playlist_revision_current(&plan) {
+        // The playlist was edited after execute's post-install revision check
+        // but before this outcome was confirmed: confirming as success would
+        // clear `position_prev` and persist the deferred index into whatever
+        // the edited playlist now holds in that slot. Take the
+        // revision-dropped path instead (immediate retry replans from the
+        // edited playlist with the rollback base kept).
+        scheduler.note_failed_with_delay(plan, now, Duration::ZERO);
     } else {
         scheduler.note_succeeded(&plan);
     }
@@ -5535,10 +5564,22 @@ mod tests {
         let mut s = RotationScheduler::new(0);
         let plans = s.plan(t0, &[tick], 0, false);
         assert_eq!(plans.len(), 1);
-        assert_eq!(plans[0].action, RotationAction::Restore, "{plans:?}");
+        // An unseeded new monitor's restore is seeded from the tick snapshot
+        // (first playable index) instead of delegating to a generic Restore
+        // that would recompute playability fresh at execute time.
+        assert_eq!(
+            plans[0].action,
+            RotationAction::ShowPlaylistItem {
+                playlist_id: "p1".into(),
+                index: 0,
+                item: ws("a"),
+            },
+            "{plans:?}"
+        );
+        assert_eq!(s.playlist_index("REV-RESTORE-MON"), Some(0));
         assert_ne!(
             plans[0].playlist_revision, 0,
-            "a playlist-source Restore carries the tick revision"
+            "a playlist-source restore carries the tick revision"
         );
         assert!(playlist_revision_current(&plans[0]));
         invalidate_playlist_cache();
@@ -5573,6 +5614,52 @@ mod tests {
             "revision-dropped replacement is due immediately, not after RETRY_DELAY"
         );
         assert!(sch.failures.contains_key("A"));
+    }
+
+    #[test]
+    fn confirmation_after_playlist_edit_does_not_confirm_success() {
+        let _guard = MANUAL_NOTES_TEST_LOCK.lock();
+        let t0 = Instant::now();
+        let p = playlist(PlaylistMode::Mixed, vec![ws("a"), ws("b"), ws("c")]);
+        let ticks = [playlist_tick("CONFIRM-MON", &p)];
+        let mut sch = RotationScheduler::new(0);
+        sch.plan(t0, &ticks, 0, false); // launch advance 0 -> 1
+        sch.take_position_changes();
+        sch.note_force_next("CONFIRM-MON");
+        let plans = sch.plan(secs(t0, 1), &ticks, 0, false); // advance 1 -> 2
+        assert_eq!(
+            sch.position_prev.get("CONFIRM-MON"),
+            Some(&("p1".to_string(), 1))
+        );
+        assert!(sch.take_persistable_position_changes(&plans).is_empty());
+        assert!(sch.revision_deferred_positions.contains("CONFIRM-MON"));
+        // The playlist is edited after execute's post-install revision check,
+        // before the outcome is confirmed in the tick.
+        invalidate_playlist_cache();
+        assert!(
+            !executed_success(&sch, &plans[0], &PlanOutcome::default(), true),
+            "a stale-revision outcome must not confirm (deferred index stays held)"
+        );
+        note_outcome(
+            &mut sch,
+            plans[0].clone(),
+            PlanOutcome::default(),
+            secs(t0, 2),
+            true,
+        );
+        assert_eq!(
+            sch.position_prev.get("CONFIRM-MON"),
+            Some(&("p1".to_string(), 1)),
+            "position_prev is kept for the replan, not cleared as shown"
+        );
+        assert!(sch.revision_deferred_positions.contains("CONFIRM-MON"));
+        assert_eq!(
+            sch.position_changes,
+            vec![("CONFIRM-MON".to_string(), "p1".to_string(), 2)],
+            "the held advance was not released by the stale confirmation"
+        );
+        assert_eq!(sch.retries.len(), 1, "the stale plan replans immediately");
+        assert_eq!(sch.retries[0].1, secs(t0, 2));
     }
 
     #[test]

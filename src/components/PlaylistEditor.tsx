@@ -251,7 +251,7 @@ export const PlaylistEditor: React.FC<{
             backend) counts code points — slicing in onChange enforces the real cap. */}
         <input type="text" className="text-input" aria-label="Playlist name" value={draft.name}
           disabled={disabled}
-          onChange={(e) => onChange({ ...draft, name: [...e.target.value].slice(0, MAX_PLAYLIST_NAME_LENGTH).join('') })} />
+          onChange={(e) => onChange({ ...draft, name: [...rustTrim(e.target.value)].slice(0, MAX_PLAYLIST_NAME_LENGTH).join('') })} />
       </label>
 
       <div className="settings-field">

@@ -566,6 +566,42 @@ describe('createMockBackend (browser preview)', () => {
       '3800000001': 'available',
       '3800000002': 'unavailable',
     });
+    // INVALID-id branch: non-digits, too few/many significant digits, and
+    // the empty string are never probed — each is 'unknown' under the
+    // CALLER'S OWN spelling (the exact key passed in, leading zeros and
+    // all), never a definitive verdict and never a normalized key.
+    expect(availability(['not-an-id', '12345', '', '1234567890123', '3800000001x'])).toEqual({
+      'not-an-id': 'unknown',
+      '12345': 'unknown',
+      '': 'unknown',
+      '1234567890123': 'unknown',
+      '3800000001x': 'unknown',
+    });
+    // Leading zeros: significant-digit count strips them for VALIDITY, but
+    // the result key keeps the caller's spelling.
+    expect(availability(['0003800000001'])).toEqual({ '0003800000001': 'available' });
+    expect(availability(['0000001'])).toEqual({ '0000001': 'unknown' });
+    // >30 cap: 31 ids reject wholesale; exactly 30 are accepted.
+    const thirty = Array.from({ length: 30 }, (_v, i) => `38000000${String(i).padStart(2, '0')}`);
+    expect(Object.keys(availability(thirty) as Record<string, string>)).toHaveLength(30);
+    expect(() => availability([...thirty, '3800000099'])).toThrow(/at most 30/);
+    // Non-string entries reject deserialization (serde Vec<String> parity):
+    // numbers, null, objects, a sparse HOLE (serializes as null — an
+    // index-skipping .some would miss it), and non-array/missing shapes.
+    for (const bad of [
+      { workshopIds: [123] },
+      { workshopIds: ['3800000001', null] },
+      { workshopIds: [{}] },
+      { workshopIds: [true] },
+      { workshopIds: '3800000001' },
+      { workshopIds: null },
+      {},
+    ]) {
+      expect(() => backend.handle('steam_guest_availability', bad), JSON.stringify(bad)).toThrow(/array of strings/);
+    }
+    const sparse: string[] = new Array(2);
+    sparse[1] = '3800000001';
+    expect(() => backend.handle('steam_guest_availability', { workshopIds: sparse })).toThrow(/array of strings/);
   });
 
   it('applies a saved preset and rejects missing or foreign preset ids (Rust errors)', () => {
@@ -1688,16 +1724,39 @@ describe('createMockBackend (browser preview)', () => {
     expect(backend.handle('steam_submit_2fa_code', { code: 'AB12C' })).toBeNull();
   });
 
-  it('rejects a valid Steam Guard code after the waiting sign-in is cancelled', () => {
+  it('rejects a valid Steam Guard code after the waiting sign-in is cancelled', async () => {
     const backend = createMockBackend(() => {}, () => {});
     const login = backend.handle('steam_login_credentials', { username: 'ian', password: 'secret' }) as Promise<unknown>;
     // The caller awaits the login promise; attach its rejection handler up
     // front so cancelling it below is an observed outcome, not unhandled.
-    void login.catch(() => {});
+    let credentialOutcome: string | null = null;
+    void login.then(
+      () => { credentialOutcome = 'resolved'; },
+      (err: Error) => { credentialOutcome = `rejected:${err.message}`; },
+    );
     // Cancelling the sign-in clears the waiting finish callback, so a
     // afterwards-submitted valid code has nothing waiting for it.
     backend.handle('steam_cancel_login');
     expect(() => backend.handle('steam_submit_2fa_code', { code: 'AB12C' })).toThrow(/No Steam sign-in is waiting/);
+    // …and the pending CREDENTIALS promise itself SETTLES AS REJECTED
+    // (cancelled), not left pending forever behind the closed window.
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(credentialOutcome).toBe('rejected:Steam sign-in was cancelled.');
+    // QR leg (separate backend): a pending QR login likewise REJECTS on
+    // steam_cancel_login rather than pending forever.
+    const qrBackend = createMockBackend(() => {}, () => {});
+    const qrLogin = qrBackend.handle('steam_login_qr', {}) as Promise<string>;
+    let qrOutcome: string | null = null;
+    void qrLogin.then(
+      () => { qrOutcome = 'resolved'; },
+      (err: Error) => { qrOutcome = `rejected:${err.message}`; },
+    );
+    expect(qrBackend.handle('steam_cancel_login')).toBeNull();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(qrOutcome).toBe('rejected:Steam sign-in was cancelled.');
+    expect(qrBackend.handle('steam_account')).toBeNull();
   });
 
   it('steam_logout clears the account, quiesces in-flight downloads, and settles pending credentials + QR logins as cancelled', async () => {
@@ -2069,7 +2128,7 @@ describe('createMockBackend (browser preview)', () => {
     // reject and leave the stored limit untouched, asserted per case.)
   });
 
-  it('photo_set_cache_limit evicts oldest pooled first, then oldest queued, sparing favorites and displayed photos, and emits status', () => {
+  it('photo_set_cache_limit evicts oldest POOLED photos only (queued-but-unshown retained), sparing favorites and displayed photos, and emits status', () => {
     const MBYTES = 1024 * 1024;
     const events: Array<[string, unknown]> = [];
     const queued: Array<() => void> = [];

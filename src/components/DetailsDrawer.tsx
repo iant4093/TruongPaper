@@ -71,6 +71,15 @@ export const DetailsDrawer: React.FC<{
   // start: if the selection changed mid-flight, the settle must not drop
   // focus on the NEW selection's button.
   const selectionKey = photoSource ? '__photo__' : playlist ? `playlist:${playlist.playlistId}` : selected?.wallpaperId ?? '';
+  // Whether this selection is CURRENT on the selected display. Computed here
+  // (before the apply-settle effect below) so the effect can depend on it: an
+  // EXTERNAL apply (another surface) flips this while Apply is focused,
+  // swapping the button for the "Current" span with no settle of our own.
+  const current = photoSource ? monitor.sourceKind === 'photo_api'
+    : playlist ? monitor.sourcePlaylistId === playlist.playlistId
+      : monitor.sourceKind === 'workshop' && monitor.sourceWallpaperId === selected?.wallpaperId;
+  const prevCurrentRef = useRef<{ key: string; monitorId: string | undefined; current: boolean }>({ key: selectionKey, monitorId: monitor.id, current });
+  const externalCurrentRef = useRef(false);
   const applyContextRef = useRef<{ key: string; monitorId: string | undefined } | null>(null);
   // Remove settle is likewise keyed (captured wallpaper) + away-aware.
   const removeAwayRef = useRef(false);
@@ -82,9 +91,30 @@ export const DetailsDrawer: React.FC<{
     // Cycle-start reset: a stale away record must not block this cycle.
     if (!wasApplying && applying) applyAwayRef.current = false;
     const settled = wasApplying && !applying;
+    // External-current flip (same selection + display): Apply swaps to the
+    // Current span without any settle of our own. Record it (a modal may
+    // suppress the refocus below, like a settle) instead of missing it.
+    const prevCurrent = prevCurrentRef.current;
+    if (prevCurrent.key === selectionKey && prevCurrent.monitorId === monitor.id && !prevCurrent.current && current) {
+      externalCurrentRef.current = true;
+    }
+    prevCurrentRef.current = { key: selectionKey, monitorId: monitor.id, current };
     if (modalOpenPresentApply || anyModalOpenInDom()) {
       if (settled) applyModalSuppressedRef.current = true;
       return;
+    }
+    // Refocus for the external flip: the focused Apply button unmounted, so
+    // land on Close (or the view heading) rather than stranding focus on
+    // <body> — only when focus was actually lost there and not moved away.
+    if (externalCurrentRef.current) {
+      externalCurrentRef.current = false;
+      if (applyHadFocusRef.current && document.activeElement === document.body && !applyAwayRef.current) {
+        applyHadFocusRef.current = false;
+        applyAwayRef.current = false;
+        (closeRef.current ?? document.querySelector<HTMLElement>('.view-content h2[tabindex="-1"]'))?.focus();
+        return;
+      }
+      if (applyHadFocusRef.current && document.activeElement !== document.body) applyHadFocusRef.current = false;
     }
     const due = settled || applyModalSuppressedRef.current;
     applyModalSuppressedRef.current = false;
@@ -103,7 +133,7 @@ export const DetailsDrawer: React.FC<{
       ?? closeRef.current
       ?? document.querySelector<HTMLElement>('.view-content h2[tabindex="-1"]');
     target?.focus();
-  }, [applying, closeRef, modalOpenPresentApply, selectionKey, monitor.id]);
+  }, [applying, closeRef, modalOpenPresentApply, selectionKey, monitor.id, current, monitor.sourceKind]);
   // Favorite toggle: guarded by the shared pending registry (a card star
   // write in flight disables this toggle and vice versa).
   const favPending = useWallpaperFavoritePending(selected?.wallpaperId ?? '');
@@ -251,10 +281,6 @@ export const DetailsDrawer: React.FC<{
   const title = photoSource ? 'Ian Truong Photography' : playlist ? playlist.name : selected!.title;
   const source: WallpaperSource = photoSource ? { kind: 'photo_api' }
     : playlist ? { kind: 'playlist', playlistId: playlist.playlistId } : { kind: 'workshop', wallpaperId: selected!.wallpaperId };
-  const current = photoSource ? monitor.sourceKind === 'photo_api'
-    : playlist ? monitor.sourcePlaylistId === playlist.playlistId
-      : monitor.sourceKind === 'workshop' && monitor.sourceWallpaperId === selected!.wallpaperId;
-
   const apply = async () => {
     if (!monitor.id || current || applying || removingRef.current) return;
     applyContextRef.current = { key: selectionKey, monitorId: monitor.id };
@@ -329,6 +355,11 @@ export const DetailsDrawer: React.FC<{
               onFocus={() => { applyHadFocusRef.current = true; favHadFocusRef.current = false; removeHadFocusRef.current = false; }}
               onBlur={(event) => {
                 if (applyingRenderRef.current) return;
+                // Blur to <body> (relatedTarget null) is focus LOST to a
+                // swap/unmount — keep the record so the settle / external-
+                // current refocus above can still fire. A blur INTO another
+                // element is a deliberate move away and clears it.
+                if (event.relatedTarget === null) return;
                 if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) applyHadFocusRef.current = false;
               }}
               onClick={() => void apply()}>

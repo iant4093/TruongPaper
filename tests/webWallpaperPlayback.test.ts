@@ -4,12 +4,15 @@ import { expect, it, vi } from 'vitest';
 
 const preload = readFileSync(new URL('../src-tauri/src/web-wallpaper-playback.js', import.meta.url), 'utf8');
 
-function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boolean; withEvent?: boolean; injectedToken?: string; withPreExistingShadow?: boolean; withPreExistingClosedShadow?: boolean; withWebkitAudioContext?: boolean; audioContextState?: string; withPreExistingIframe?: boolean } = {}) {
+function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boolean; withEvent?: boolean; injectedToken?: string; withPreExistingShadow?: boolean; withPreExistingClosedShadow?: boolean; withWebkitAudioContext?: boolean; audioContextState?: string; withPreExistingIframe?: boolean; nullDocumentElement?: boolean } = {}) {
   const pending = new Map<number, (time: number) => void>();
   let next = 0;
   class Media extends EventTarget {
     paused = true;
     ended = false;
+    // Real element tagName: the playing fixture is a <video>, the idle
+    // fixture is promoted to <audio> below (harness selector fidelity).
+    tagName = 'VIDEO';
     private level = 1;
     private rateLevel = 1;
     get volume() { return this.level; }
@@ -83,14 +86,15 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
       if (attr.ownerElement != null && attr.ownerElement !== this) {
         throw new Error(`Failed to execute 'setAttributeNode' on 'Element': attribute '${key}' is already in use`);
       }
-      const prev = this.attrs.has(key) ? { name: key, value: this.attrs.get(key)! } : null;
+      // Real DOM returns the REPLACED Attr node itself (identity), or null
+      // when no node was attached for the name — not a synthesized copy.
       const prevNode = this.attrNodes.get(key);
       if (prevNode && prevNode !== attr) { try { (prevNode as { ownerElement?: unknown }).ownerElement = null; } catch {} }
       this.attrNodes.set(key, attr);
       try { attr.ownerElement = this; } catch {}
       this.attrs.set(key, String(attr.value));
       if (key === 'src') this.srcLevel = String(attr.value);
-      return prev;
+      return prevNode ?? null;
     }
     removeAttributeNode(attr: { name: string; value?: string; ownerElement?: unknown }) {
       const key = String(attr.name).toLowerCase();
@@ -138,6 +142,7 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
   }
   const playing = new Media();
   const idle = new Media();
+  idle.tagName = 'AUDIO';
   const animation = {
     id: 'scene-anim',
     playState: 'running',
@@ -234,6 +239,28 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
   }
   // Fake shadow root with capturable listeners, so a test can dispatch a
   // `play` event through the handler the preload wires into the root.
+  // Fake SVGSVGElement for SMIL: duck-typed pauseAnimations/unpause/
+  // get/setCurrentTime + animationsPaused, with call recording. The
+  // preload collects these via document.querySelectorAll('svg') (and
+  // shadow roots'), so the harness document must return them for 'svg'.
+  class FakeSvg {
+    tagName = 'svg';
+    children: unknown[] = [];
+    pauseCalls = 0;
+    unpauseCalls = 0;
+    setTimeCalls: number[] = [];
+    private timeLevel: number;
+    private pausedLevel: boolean;
+    constructor(initialTime = 0, initiallyPaused = false) {
+      this.timeLevel = initialTime;
+      this.pausedLevel = initiallyPaused;
+    }
+    pauseAnimations() { this.pauseCalls += 1; this.pausedLevel = true; }
+    unpauseAnimations() { this.unpauseCalls += 1; this.pausedLevel = false; }
+    animationsPaused() { return this.pausedLevel; }
+    getCurrentTime() { return this.timeLevel; }
+    setCurrentTime(value: number) { this.setTimeCalls.push(value); this.timeLevel = value; }
+  }
   class FakeShadowRoot {
     // Real ShadowRoot.host back-reference: the preload's
     // pruneDisconnectedShadowRoots resolves root.host (or its recorded
@@ -258,8 +285,13 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
       if (typeof selector === 'string' && selector.includes('iframe')) {
         return this.elements.filter((el) => (el as { tagName?: unknown }).tagName === 'IFRAME');
       }
+      if (typeof selector === 'string' && selector.includes('svg')) {
+        return this.elements.filter((el) => el instanceof FakeSvg);
+      }
       if (typeof selector === 'string' && (selector.includes('video') || selector.includes('audio'))) {
-        return this.elements.filter((el) => el instanceof Media);
+        const wantVideo = selector.includes('video');
+        const wantAudio = selector.includes('audio');
+        return this.elements.filter((el) => el instanceof Media && ((wantVideo && el.tagName === 'VIDEO') || (wantAudio && el.tagName === 'AUDIO')));
       }
       return this.elements;
     }
@@ -294,8 +326,13 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
       if (typeof selector === 'string' && selector.includes('iframe')) {
         return this.children.filter((el) => (el as { tagName?: unknown }).tagName === 'IFRAME');
       }
+      if (typeof selector === 'string' && selector.includes('svg')) {
+        return this.children.filter((el) => el instanceof FakeSvg);
+      }
       if (typeof selector === 'string' && (selector.includes('video') || selector.includes('audio'))) {
-        return this.children.filter((el) => el instanceof Media);
+        const wantVideo = selector.includes('video');
+        const wantAudio = selector.includes('audio');
+        return this.children.filter((el) => el instanceof Media && ((wantVideo && el.tagName === 'VIDEO') || (wantAudio && el.tagName === 'AUDIO')));
       }
       return this.children;
     }
@@ -358,14 +395,14 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
       if (attr.ownerElement != null && attr.ownerElement !== this) {
         throw new Error(`Failed to execute 'setAttributeNode' on 'Element': attribute '${key}' is already in use`);
       }
-      const prev = this.attrs.has(key) ? { name: key, value: this.attrs.get(key)! } : null;
+      // Real DOM returns the replaced Attr node itself (identity) or null.
       const prevNode = this.attrNodes.get(key);
       if (prevNode && prevNode !== attr) { try { (prevNode as { ownerElement?: unknown }).ownerElement = null; } catch {} }
       this.attrNodes.set(key, attr);
       try { attr.ownerElement = this; } catch {}
       this.attrs.set(key, String(attr.value));
       if (key === 'src') this.srcLevel = String(attr.value);
-      return prev;
+      return prevNode ?? null;
     }
     removeAttributeNode(attr: { name: string; value?: string; ownerElement?: unknown }) {
       const key = String(attr.name).toLowerCase();
@@ -479,6 +516,11 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
     return frame;
   };
   const documentIframes: Array<ReturnType<typeof makeIframe>> = [];
+  // Document-level SMIL SVGs: tests push makeSvg() fakes here and the
+  // preload's collectSmilSvgs must find them via
+  // document.querySelectorAll('svg') — and ONLY there.
+  const documentSvgs: FakeSvg[] = [];
+  const makeSvg = (initialTime = 0, initiallyPaused = false) => new FakeSvg(initialTime, initiallyPaused);
   // `children` is the SAME live array the scan reaches via the document
   // element (the preload walks children/childNodes directly now).
   const root = {
@@ -487,8 +529,13 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
       if (typeof selector === 'string' && selector.includes('iframe')) {
         return rootChildren.filter((el) => (el as { tagName?: unknown }).tagName === 'IFRAME');
       }
+      if (typeof selector === 'string' && selector.includes('svg')) {
+        return rootChildren.filter((el) => el instanceof FakeSvg);
+      }
       if (typeof selector === 'string' && (selector.includes('video') || selector.includes('audio'))) {
-        return rootChildren.filter((el) => el instanceof Media);
+        const wantVideo = selector.includes('video');
+        const wantAudio = selector.includes('audio');
+        return rootChildren.filter((el) => el instanceof Media && ((wantVideo && el.tagName === 'VIDEO') || (wantAudio && el.tagName === 'AUDIO')));
       }
       return rootChildren;
     },
@@ -517,12 +564,26 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
     // reaches everything.
     querySelectorAll: (selector?: string) => {
       if (typeof selector === 'string' && selector.includes('iframe')) return documentIframes;
-      if (typeof selector === 'string' && (selector.includes('video') || selector.includes('audio'))) return [playing, idle];
+      if (typeof selector === 'string' && selector.includes('svg')) return [...documentSvgs];
+      if (typeof selector === 'string' && (selector.includes('video') || selector.includes('audio'))) {
+        // Tag-respecting: a video-ONLY query returns only the <video>
+        // fixture, audio-only only the <audio> one; the preload's combined
+        // 'video, audio' sweep still gets both.
+        const wantVideo = selector.includes('video');
+        const wantAudio = selector.includes('audio');
+        return [playing, idle].filter((el) => (wantVideo && el.tagName === 'VIDEO') || (wantAudio && el.tagName === 'AUDIO'));
+      }
       if (selector === '*') return [...rootChildren, playing, idle, ...documentIframes];
       return [playing, idle];
     },
     documentElement: root,
   };
+  if (opts.nullDocumentElement) {
+    // Document-start injection before the parser creates <html>: the
+    // preload's first install attempt finds no root element and must
+    // defer (MutationObserver on document + DOMContentLoaded backstop).
+    (document as { documentElement: unknown }).documentElement = null;
+  }
   const clock = { t: 0, now() { return this.t; } };
   const wall = { t: 1_700_000_000_000 };
   const date = { now: () => wall.t };
@@ -631,7 +692,7 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
     pendingFrames: pending,
     FakeElement, FakeAudioContext, FakeWebkitAudioContext, FakeAnimation, FakeDateClass, FakeEventClass,
     FakeShadowRoot, FakeMutationObserver, mutationObservers, preHost, preShadow, preIframe,
-    FakeAttr, FakeSourceElement, documentIframes, makeIframe,
+    FakeAttr, FakeSourceElement, documentIframes, makeIframe, document, documentSvgs, makeSvg, FakeSvg,
     latestTimer() {
       return [...timerHandles.entries()].at(-1) as [number, { cb: unknown; delay?: number; args: unknown[] }] | undefined;
     },
@@ -682,6 +743,117 @@ it('freezes canvas frames, animations and playing media, then resumes the same w
   expect(animation.playState).toBe('running');
   expect(playing.paused).toBe(false);
   expect(idle.paused).toBe(true);
+});
+
+it('harness media selector respects tagName: video-only returns only the video fixture, audio-only only audio, combined both', () => {
+  const p = page();
+  expect(p.document.querySelectorAll('video')).toEqual([p.playing]);
+  expect(p.document.querySelectorAll('audio')).toEqual([p.idle]);
+  expect(p.document.querySelectorAll('video, audio')).toEqual([p.playing, p.idle]);
+  // And 'svg' returns the SMIL registry (empty before any svg is added),
+  // never the media fixtures.
+  expect(p.document.querySelectorAll('svg')).toEqual([]);
+});
+
+it('SMIL: SVGs from document.querySelectorAll(\'svg\') are host-paused and resumed at their captured time; a PAGE-paused SVG is left alone', () => {
+  const p = page();
+  const { win } = p;
+  const svg = p.makeSvg(2.5);
+  p.documentSvgs.push(svg);
+  const pagePaused = p.makeSvg(9, true);
+  p.documentSvgs.push(pagePaused);
+  win.__truongpaper_set_paused(true);
+  expect(svg.pauseCalls).toBe(1);
+  expect(svg.animationsPaused()).toBe(true);
+  expect(pagePaused.pauseCalls).toBe(0); // already page-paused: host leaves it
+  win.__truongpaper_set_paused(false);
+  expect(svg.setTimeCalls).toEqual([2.5]); // resumed at the captured time
+  expect(svg.unpauseCalls).toBe(1);
+  expect(svg.animationsPaused()).toBe(false);
+  expect(pagePaused.unpauseCalls).toBe(0);
+  expect(pagePaused.setTimeCalls).toEqual([]);
+});
+
+it('SMIL insertion while paused: a newly inserted <svg> is paused by the observer callback and resumed with the rest', () => {
+  const p = page();
+  const { win } = p;
+  win.__truongpaper_set_paused(true);
+  const late = p.makeSvg(7);
+  p.documentSvgs.push(late);
+  // Insertion record (addedNodes + target): the shared observer callback
+  // runs pauseSmilAnimations, which must reach the late SVG via the
+  // document 'svg' query.
+  p.mutationObservers[0].cb([{ target: p.root, addedNodes: [late] }]);
+  expect(late.pauseCalls).toBe(1);
+  expect(late.animationsPaused()).toBe(true);
+  win.__truongpaper_set_paused(false);
+  expect(late.setTimeCalls).toEqual([7]);
+  expect(late.unpauseCalls).toBe(1);
+});
+
+it('SMIL rate: the stepper advances setCurrentTime by dt*(rate-1) only on sub-second frames; insertion at rate joins it; rate 1 stops it', () => {
+  const p = page();
+  const { win, frame } = p;
+  // Rate 2 with NO svg yet: no stepper can start.
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 });
+  const svg = p.makeSvg(10);
+  p.documentSvgs.push(svg);
+  // Insertion while NOT paused at rate 2: the observer callback's
+  // syncSmilRateStepper leg must start the stepper for the new SVG.
+  p.mutationObservers[0].cb([{ target: p.root, addedNodes: [svg] }]);
+  frame(1000); // baseline frame: records the timestamp, steps nothing
+  expect(svg.setTimeCalls).toEqual([]);
+  frame(1500); // dt 0.5s: +0.5*(2-1) = +0.5
+  expect(svg.setTimeCalls).toEqual([10.5]);
+  frame(2500); // dt 1.0s is NOT < 1: no teleport step
+  expect(svg.setTimeCalls).toEqual([10.5]);
+  frame(3000); // dt 0.5s again: +0.5
+  expect(svg.setTimeCalls).toEqual([10.5, 11]);
+  // Back to rate 1: the stepper self-terminates (no further steps).
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 1 });
+  frame(3500);
+  frame(4000);
+  expect(svg.setTimeCalls).toEqual([10.5, 11]);
+});
+
+it('null documentElement at eval: deferred install retries via MutationObserver on document once <html> appears (exactly once)', () => {
+  const p = page(true, { nullDocumentElement: true, withPreExistingIframe: true });
+  // Deferred: ONLY the retry observer exists (on document, childList);
+  // the main observer is not installed and the pre-existing iframe is
+  // NOT synced yet.
+  expect(p.mutationObservers).toHaveLength(1);
+  expect(p.mutationObservers[0].observe).toHaveBeenCalledWith(p.document, { childList: true });
+  expect(p.preIframe!.state!.paused).toBeUndefined();
+  const retry = p.mutationObservers[0];
+  // The parser inserts <html>; the retry observer fires.
+  (p.document as { documentElement: unknown }).documentElement = p.root;
+  retry.cb([]);
+  expect(retry.disconnect).toHaveBeenCalledTimes(1);
+  expect(p.mutationObservers).toHaveLength(2);
+  expect(p.mutationObservers[1].observe).toHaveBeenCalledWith(p.root, { childList: true, subtree: true });
+  // Install ran its initial scans: the pre-existing iframe is synced.
+  expect(p.preIframe!.state!.paused).toBe(false);
+  expect(p.preIframe!.loadHandlerCount()).toBe(1);
+});
+
+it('null documentElement at eval: DOMContentLoaded backstop installs when the root exists by then; firing it while still null installs nothing', () => {
+  // Page B: root appears BEFORE DOMContentLoaded — the backstop installs.
+  const p = page(true, { nullDocumentElement: true });
+  expect(p.mutationObservers).toHaveLength(1);
+  const retryB = p.mutationObservers[0];
+  (p.document as { documentElement: unknown }).documentElement = p.root;
+  p.fire('DOMContentLoaded', p.document);
+  expect(retryB.disconnect).toHaveBeenCalledTimes(1);
+  expect(p.mutationObservers).toHaveLength(2);
+  expect(p.mutationObservers[1].observe).toHaveBeenCalledWith(p.root, { childList: true, subtree: true });
+  // Page A: DOMContentLoaded fires while documentElement is STILL null —
+  // the retry must not install (and must not disconnect the retry
+  // observer: the mutation path can still succeed when <html> appears).
+  const q = page(true, { nullDocumentElement: true });
+  const retryA = q.mutationObservers[0];
+  q.fire('DOMContentLoaded', q.document);
+  expect(q.mutationObservers).toHaveLength(1);
+  expect(retryA.disconnect).not.toHaveBeenCalled();
 });
 
 it('cancels the native frame handle when a frame is cancelled during playback', () => {
@@ -896,6 +1068,17 @@ it('Attr node fakes throw for REUSED and DETACHED nodes (real DOM attachment sem
   expect(idle.removeAttributeNode(owned)).toBe(owned);
   expect((owned as { ownerElement?: unknown }).ownerElement).toBeNull();
   expect(idle.src).toBe('');
+  // setAttributeNode RETURNS the replaced Attr node (identity): a first
+  // attach returns null; replacing that node returns IT (ownerless now),
+  // and the new node owns the attribute.
+  expect(idle.setAttributeNode(owned)).toBeNull();
+  const replacement = { name: 'src', value: 'z.mp4' };
+  expect(idle.setAttributeNode(replacement)).toBe(owned);
+  expect((owned as { ownerElement?: unknown }).ownerElement).toBeNull();
+  expect((replacement as { ownerElement?: unknown }).ownerElement).toBe(idle);
+  expect(idle.src).toBe('z.mp4');
+  // A name with nothing attached returns null (no synthesized copy).
+  expect(playing.setAttributeNode({ name: 'poster', value: 'p.png' })).toBeNull();
   // <source> node forms enforce the same attachment rules.
   const source = new p.FakeSourceElement();
   source.parentNode = idle;
@@ -3012,6 +3195,55 @@ it('shadow-tree media pause/rate/volume sweeps reach only ACTIVE (play-tracked) 
   win.__truongpaper_set_paused(false);
   expect(tracked.paused).toBe(false);
   expect(untracked.paused).toBe(false);
+});
+
+it('observer records WITH target: target scans wire shadow roots + sync subframes, and prune-drain resets a deferred play via the drained record target', async () => {
+  const p = page();
+  const { win, idle, playing } = p;
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 });
+  win.__truongpaper_set_paused(true);
+  // (a) SHADOW TARGET scan: a record whose TARGET is a host with a
+  // pre-existing unwired shadow root and EMPTY addedNodes (declarative
+  // shadowrootmode attach: no insertion record under the host). Only the
+  // per-record target scan can wire it — addedNodes-only scanning (the
+  // older records at :2904) would miss it entirely.
+  const declHost = new p.FakeElement();
+  const declShadow = new p.FakeShadowRoot(declHost);
+  declHost.shadowRoot = declShadow;
+  p.mutationObservers[0].cb([{ target: declHost, addedNodes: [] }]);
+  expect(declShadow.handlers.get('play')).toHaveLength(1);
+  expect(p.mutationObservers[0].observe).toHaveBeenCalledWith(declShadow, { childList: true, subtree: true });
+  idle.paused = false;
+  declShadow.dispatch('play', { target: declHost, composedPath: () => [idle, declShadow, declHost] });
+  expect(idle.paused).toBe(true);
+  expect(idle.playbackRate).toBe(2);
+  // (b) SUBFRAME TARGET scan: a record whose target SUBTREE carries an
+  // iframe (addedNodes empty): syncInsertedSubframes(record.target) must
+  // find and sync it (paused state + load handler applied).
+  const container = new p.FakeElement();
+  const frame = p.makeIframe();
+  container.children.push(frame);
+  expect(frame.state!.paused).toBeUndefined();
+  p.mutationObservers[0].cb([{ target: container, addedNodes: [] }]);
+  expect(frame.state!.paused).toBe(true);
+  expect(frame.loadHandlerCount()).toBe(1);
+  // (c) PRUNE-DRAIN reset: queue a record (target = idle media, added =
+  // a <source> node) into the observer's pending records, then trigger a
+  // prune via an empty callback. The drain runs the source-reset leg on
+  // the QUEUED record's target: idle's deferred play (suppressed while
+  // paused) is discarded — while the control's deferred play replays.
+  await idle.play(); // suppressed + deferred while paused
+  await playing.play();
+  expect(idle.paused).toBe(true);
+  const sourceNode = new p.FakeSourceElement();
+  const takeBefore = p.mutationObservers[0].takeRecords.mock.calls.length;
+  p.mutationObservers[0].queuedRecords.push({ target: idle, addedNodes: [sourceNode], removedNodes: [] });
+  p.mutationObservers[0].cb([]);
+  expect(p.mutationObservers[0].takeRecords.mock.calls.length).toBeGreaterThan(takeBefore);
+  expect(p.mutationObservers[0].queuedRecords).toHaveLength(0); // drained, not discarded silently
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(true); // drain reset won: NOT replayed
+  expect(playing.paused).toBe(false); // control replayed
 });
 
 it('prunes a shadow root when its host disconnects, and rewires it when the host is removed and reinserted', () => {

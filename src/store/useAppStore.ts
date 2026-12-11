@@ -409,10 +409,27 @@ export function presetsFrom(raw: unknown): Record<string, WallpaperPreset[]> {
 /**
  * Albums saved by older builds (localStorage only) that the backend does not have.
  * Run once; the keys are then removed.
+ *
+ * Retry set: a backend-existing album whose legacy record is DISABLED
+ * (`isEnabled: false`) while the backend copy is still enabled is INCLUDED
+ * again. The first migration pass re-adds the album (enabled) and then
+ * toggles it off; if that toggle fails the completion flag is not written
+ * and the next launch retries — but with a backend-only exclusion this
+ * album would be skipped forever (the backend already has it), the flag
+ * would then be written, and the disabled legacy album would silently end
+ * up enabled. Including it re-runs the add + disable toggle until it lands.
  */
 export function legacyAlbumsToMigrate(local: SavedAlbum[], backend: SavedAlbum[]): SavedAlbum[] {
-  const known = new Set(backend.map((a) => a.albumSlug));
-  return local.filter((a) => a && typeof a.albumSlug === 'string' && !known.has(a.albumSlug));
+  const backendBySlug = new Map<string, SavedAlbum>();
+  for (const a of backend) {
+    if (a && typeof a.albumSlug === 'string') backendBySlug.set(a.albumSlug, a);
+  }
+  return local.filter((a) => {
+    if (!a || typeof a.albumSlug !== 'string') return false;
+    const backendAlbum = backendBySlug.get(a.albumSlug);
+    if (!backendAlbum) return true;
+    return a.isEnabled === false && backendAlbum.isEnabled !== false;
+  });
 }
 
 /** Only one migration runs at a time, however many refreshes start it. */
@@ -992,7 +1009,17 @@ export const useAppStore = create<AppState>((set, get) => {
       }
     } catch { /* storage unavailable */ }
     if (legacy.length > 0) {
-      try { setSavedAlbums(await invoke<SavedAlbum[]>('photo_list_albums')); } catch { /* next refresh */ }
+      // Guarded landing like `loadAll`'s albums slice: capture `albumsSeq` at
+      // fetch start and DISCARD the snapshot if an add/toggle/remove landed
+      // during the flight (its local list is fresher than this pre-action
+      // read and must not be overwritten by it). The migration's own adds do
+      // not bump the seq (no local landing in the loop above), so only a
+      // genuine user action during the flight trips the guard.
+      const startAlbumsSeq = albumsSeq;
+      try {
+        const listedAlbums = await invoke<SavedAlbum[]>('photo_list_albums');
+        if (albumsSeq === startAlbumsSeq) setSavedAlbums(listedAlbums);
+      } catch { /* next refresh */ }
     }
   };
 
@@ -1154,6 +1181,11 @@ export const useAppStore = create<AppState>((set, get) => {
         // spend any earlier delete tombstone (a discarded/stale snapshot spends none).
         if (!wallpapersStale) spendDeletedWallpaperTombstones(wallpapers.map((w) => w.wallpaperId), deleteInFlightAtLoadStart);
         emitSelectedMonitorRepairIfChanged(selectedBeforeLanding, selectedWasKnownBeforeLanding);
+        // Monitor-removal / supersede landing: evict a trust occupant whose
+        // monitor this landing removed (or whose apply a newer one superseded
+        // during the flight) and promote the queue — the set above already
+        // landed the monitor list the staleness check reads.
+        promoteQueuedUntrustedApplication();
         // Landed-data epochs: this landing is fresher than any list fetch that
         // started before it (e.g. download completion), so those stale checks fire.
         // Per-monitor: only the displays this snapshot actually landed (not the
@@ -1273,6 +1305,9 @@ export const useAppStore = create<AppState>((set, get) => {
       if (!settingsStale) noteConfirmedSettings(startSettingsSeq, settings);
       if (!wallpapersStale) spendDeletedWallpaperTombstones(wallpapers.map((w) => w.wallpaperId), deleteInFlightAtLoadStart);
       emitSelectedMonitorRepairIfChanged(selectedBeforeLanding, selectedWasKnownBeforeLanding);
+      // Monitor-removal / supersede landing (same rule as the light path):
+      // evict a trust occupant this landing orphaned and promote the queue.
+      promoteQueuedUntrustedApplication();
       if (savedAlbums) void migrateLegacyLists(savedAlbums);
   };
 
@@ -1291,6 +1326,16 @@ export const useAppStore = create<AppState>((set, get) => {
     || !get().monitors.some((m) => m.monitorId === occupant.monitorId);
 
   const promoteQueuedUntrustedApplication = (): void => {
+    // Evict a stale/gone occupant EVEN WHEN THE QUEUE IS EMPTY: the loop
+    // below only runs for a non-empty queue, so a dead prompt (superseded by
+    // a newer apply, or its monitor removed by a landing) would otherwise
+    // persist forever with nothing queued behind it. Landings that remove
+    // monitors / land a superseding apply call this after their `set`, so
+    // the occupant check reads the just-landed monitor list.
+    const occupantAtEntry = get().pendingUntrustedApplication;
+    if (occupantAtEntry && pendingOccupantStaleOrGone(occupantAtEntry)) {
+      set({ pendingUntrustedApplication: null });
+    }
     while (queuedUntrustedApplications.length > 0) {
       const occupant = get().pendingUntrustedApplication;
       if (occupant) {
@@ -1549,6 +1594,16 @@ export const useAppStore = create<AppState>((set, get) => {
           shortcutTrusted = current !== null;
         }
         if (!shortcutTrusted) {
+          // Superseded (or deleted) BEFORE recording trust: a newer apply for
+          // this monitor started while the trust checks above were in flight
+          // and owns the display now. Recording `application_set_trusted`
+          // here would persist trust for an apply the user is no longer
+          // confirming (the post-trust replay check below would only cancel
+          // the replay, after the trust already landed). Cancel first — the
+          // catch below routes it through the generic branch, whose
+          // `canRestoreParked` gate refuses to restore the superseded prompt
+          // and promotes the queue instead.
+          if (!canRestoreParked()) throw new CancelledError();
           await invoke('application_set_trusted', { wallpaperId, expectedFingerprint: expected });
         }
       } catch (error) {
@@ -1655,6 +1710,14 @@ export const useAppStore = create<AppState>((set, get) => {
       const pendingVolumes = pendingVolumeMonitorIds();
       const pendingVolumeSeq = wallpaperWrites.scheduleGeneration();
       const startPolicySeq = policyEventSeq;
+      // Photo-landing epochs at flight start (like `loadAll`): a photo action
+      // (`refreshPhotoStatus`) or event landing DURING this flight bumps
+      // `livePhotoLandedSeq` (and `photoStatusSeq`) without bumping
+      // `refreshLiveSeq`, so the seq check below alone cannot see it — the
+      // landing must compare this epoch instead of blindly overwriting (and
+      // blindly invalidating in-flight photo fetches started after us).
+      const startLivePhotoLandedSeq = livePhotoLandedSeq;
+      const startPhotoStatusSeq = photoStatusSeq;
       try {
         const [photoStatus, monitors] = await Promise.all([
           invoke<PhotoStatus>('photo_get_status'),
@@ -1663,7 +1726,12 @@ export const useAppStore = create<AppState>((set, get) => {
         // A newer refresh, a full load, or a live event superseded this snapshot meanwhile.
         if (seq !== refreshLiveSeq) return;
         landedRefreshLiveSeq = Math.max(landedRefreshLiveSeq, seq);
-        photoStatusSeq += 1;
+        const photoLandedDuringFlight = livePhotoLandedSeq !== startLivePhotoLandedSeq;
+        // Invalidate only photo fetches that started *before* this refresh:
+        // a fetch that started during the flight is fresher than this
+        // snapshot and may still land after it (`loadAll`'s rule) — bumping
+        // unconditionally would drop the only copy of its data.
+        if (photoStatusSeq === startPhotoStatusSeq) photoStatusSeq += 1;
         liveMonitorsLandedSeq += 1;
         // Displays this snapshot REMOVED count as landed too: bumping their
         // per-monitor seq makes an in-flight `applyMonitorSource` list fetch
@@ -1673,12 +1741,15 @@ export const useAppStore = create<AppState>((set, get) => {
           ...monitors.map((m) => m.monitorId),
           ...get().monitors.map((m) => m.monitorId).filter((id) => !snapshotMonitorIds.has(id)),
         ]);
-        livePhotoLandedSeq += 1;
+        // This landing owns the photo slice only when no fresher photo
+        // landing happened during the flight; otherwise the live value
+        // stands (and already bumped the landed epoch itself).
+        if (!photoLandedDuringFlight) livePhotoLandedSeq += 1;
         const selectedBeforeLanding = get().selectedMonitorId;
         const selectedWasKnownBeforeLanding = selectedBeforeLanding !== null
           && get().monitors.some((m) => m.monitorId === selectedBeforeLanding);
         set((state) => ({
-          photoStatus,
+          photoStatus: photoLandedDuringFlight && state.photoStatus ? state.photoStatus : photoStatus,
           // A volume change still waiting to be sent wins over the value read just before it.
           monitors: mergeLiveMonitors(state.monitors, monitors, false, pendingVolumes, pendingVolumeSeq),
           // Same seeding as loadAll: a monitor first seen by a live refresh (plug/resize)
@@ -1689,6 +1760,11 @@ export const useAppStore = create<AppState>((set, get) => {
             : monitors[0]?.monitorId ?? null,
         }));
         emitSelectedMonitorRepairIfChanged(selectedBeforeLanding, selectedWasKnownBeforeLanding);
+        // Monitor-removal / supersede landing: this snapshot may have removed
+        // the monitor a trust prompt is parked for (or a newer apply may have
+        // superseded it during the flight) — evict the dead occupant and
+        // promote the queue now that the landed list is in state.
+        promoteQueuedUntrustedApplication();
       } finally {
         // Record an invalidated settle independently of the in-flight slot: a load
         // still in flight must relaunch this refresh after it lands even though the
@@ -1950,12 +2026,15 @@ export const useAppStore = create<AppState>((set, get) => {
             // Add new items and refresh this one (a re-download); other edits in flight stay.
             // Pending-aware merge (not a wholesale replace): a debounced edit for the
             // downloaded wallpaper that is still in flight must keep its local value.
-            const pendingWrites = capturePendingWrites(get().wallpapers);
-            const startWallpapersLandedSeq = liveWallpapersLandedSeq;
-            const presentAtStart = new Set(get().wallpapers.map((w) => w.wallpaperId));
-            const deleteGenerationsAtCapture = deleteGenerationsAtStart();
-            const deleteInFlightAtStart = deleteInFlightIdsAtStart();
-            void invoke<WallpaperItem[]>('library_list_wallpapers').then((listed) => {
+            // Each attempt re-captures its pending-write set + landed epoch at ITS
+            // fetch start, so a retry reads against the then-current state.
+            const landDownloaded = async (): Promise<void> => {
+              const pendingWrites = capturePendingWrites(get().wallpapers);
+              const startWallpapersLandedSeq = liveWallpapersLandedSeq;
+              const presentAtStart = new Set(get().wallpapers.map((w) => w.wallpaperId));
+              const deleteGenerationsAtCapture = deleteGenerationsAtStart();
+              const deleteInFlightAtStart = deleteInFlightIdsAtStart();
+              const listed = await invoke<WallpaperItem[]>('library_list_wallpapers');
               // Landed-epoch guard like the other landings: wallpaper data that landed
               // during this fetch (a favorite mark, a delete scrub, a changed event)
               // is fresher than this snapshot, so the wholesale merge must not land.
@@ -1989,7 +2068,19 @@ export const useAppStore = create<AppState>((set, get) => {
                 const localOnly = state.wallpapers.filter((w) => !listedIds.has(w.wallpaperId));
                 return { wallpapers: mergeNewWallpapers(mergedListed, localOnly) };
               });
-            }).catch(() => {});
+            };
+            void landDownloaded().catch(async () => {
+              // A failed re-list must not be swallowed silently: the download
+              // DID complete (its card is already finished/gone), so losing
+              // this fetch would leave the new wallpaper out of the library
+              // until restart. Retry the landing once; only if the retry also
+              // fails, surface the error instead of dropping it.
+              try {
+                await landDownloaded();
+              } catch (retryError) {
+                toast.error(retryError, 'Download finished but the library could not be refreshed');
+              }
+            });
           }
         }),
 
@@ -2213,6 +2304,10 @@ export const useAppStore = create<AppState>((set, get) => {
       const presentAtStart = new Set(get().wallpapers.map((w) => w.wallpaperId));
       const deleteGenerationsAtCapture = deleteGenerationsAtStart();
       const deleteInFlightAtStart = deleteInFlightIdsAtStart();
+      // Pending-write snapshot at scan start: the authoritative merge below
+      // (non-stale path) preserves only writes pending at fetch start or
+      // started during the flight, exactly like every other list landing.
+      const pendingWrites = capturePendingWrites(get().wallpapers);
       const listed = await invoke<WallpaperItem[]>('steam_sync_local_folders');
       // Wallpaper data that landed during the scan (a delete scrub, a favorite
       // mark, a load) is fresher than this scan's snapshot: skip resurrections
@@ -2234,7 +2329,22 @@ export const useAppStore = create<AppState>((set, get) => {
         // Candidates this landing actually merges spend their tombstones (stale
         // candidates passed the during-flight delete guard above).
         spendDeletedWallpaperTombstones(candidates.map((item) => item.wallpaperId), deleteInFlightAtStart);
-        return { wallpapers: mergeNewWallpapers(state.wallpapers, candidates) };
+        if (stale) {
+          // A fresher landing during the scan owns the existing items: only
+          // genuinely new candidates are added (never resurrect/revert).
+          return { wallpapers: mergeNewWallpapers(state.wallpapers, candidates) };
+        }
+        // Non-stale scan is authoritative for EXISTING ids too: the backend
+        // fields (title/preview/type/bytes/projectJson/…) win over the local
+        // mirror, so a Steam-side update followed by Refresh does not leave
+        // stale metadata on screen for the whole session. Only fields with a
+        // still-pending debounced write keep their optimistic local value
+        // (`mergeListedWallpapers`); local-only items the scan does not list
+        // are preserved, like the download-completion landing.
+        const mergedListed = mergeListedWallpapers(state.wallpapers, candidates, pendingWrites);
+        const candidateIds = new Set(candidates.map((item) => item.wallpaperId));
+        const localOnly = state.wallpapers.filter((w) => !candidateIds.has(w.wallpaperId));
+        return { wallpapers: mergeNewWallpapers(mergedListed, localOnly) };
       });
     },
 

@@ -140,7 +140,41 @@ impl ChildGroup {
                             _ => false,
                         } =>
                     {
-                        std::mem::take(&mut g.instances)
+                        let mut instances = std::mem::take(&mut g.instances);
+                        if g.spec.kind != c.kind {
+                            // Preserving instances across a kind change
+                            // strands them: burst/static stepping never
+                            // retires a pre-existing instance (a static or
+                            // follow instance preserved into a burst keeps
+                            // emitting from its stale anchor forever,
+                            // holding its budget slot; surplus follow
+                            // instances preserved into a static update no
+                            // anchor at all). Orphan them instead: they
+                            // stop emitting and drain out through the
+                            // normal retain, while the new kind spawns
+                            // fresh instances under its own rules.
+                            for ci in &mut instances {
+                                ci.orphan = true;
+                                ci.inst.emitting = false;
+                            }
+                        } else if (g.spec.scale.x - c.scale.x).abs() > 0.0 {
+                            // Same kind, new scale: rescale the preserved
+                            // instances' draw scale by the spec ratio
+                            // (through the same sanity clamp `make_child`
+                            // applies, so an invalid new scale falls back
+                            // to the parent-relative scale instead of
+                            // keeping the old multiplier).
+                            let old_s = sane_draw_scale(g.spec.scale.x, 1.0);
+                            let new_s = sane_draw_scale(c.scale.x, 1.0);
+                            if old_s > 0.0 && old_s.is_finite() && new_s > 0.0 {
+                                for ci in &mut instances {
+                                    let prev = ci.inst.draw_scale;
+                                    ci.inst.draw_scale =
+                                        sane_draw_scale(prev * (new_s / old_s), prev);
+                                }
+                            }
+                        }
+                        instances
                     }
                     _ => Vec::new(),
                 };
@@ -995,6 +1029,72 @@ mod tests {
         let child = &sys.groups[0].instances[0].inst;
         assert_eq!(child.draw_scale, 1.0);
         assert_eq!(child.anchor, Vec3::ZERO);
+    }
+
+    #[test]
+    fn round19_reconcile_orphans_kind_changes_and_rescales_same_kind() {
+        let child_json = r#"{"maxcount":1,"operator":[{"name":"movement"}]}"#;
+        let make_instance = |file: &Arc<ParticleFile>, draw_scale: f32| {
+            let mut inst = ParticleSystemInstance::new_unwarmed(file.clone());
+            inst.draw_scale = draw_scale;
+            ChildInstance {
+                parent_id: 0,
+                inst,
+                orphan: false,
+                _slot: BudgetSlot::acquire(&new_budget()).expect("budget slot"),
+            }
+        };
+        // Kind change (static -> eventspawn) on the same child file Arc:
+        // the preserved instance is orphaned and stopped, not left to
+        // emit from its stale anchor under burst rules forever.
+        let file: Arc<ParticleFile> = Arc::new(parse(child_json));
+        let mut old_spec = parse(child_json);
+        old_spec.children = vec![ParticleChildSpec {
+            name: "s.json".into(),
+            kind: ParticleChildKind::Static,
+            origin: Vec3::ZERO,
+            scale: Vec3::splat(2.0),
+            angles: Vec3::ZERO,
+            maxcount: 10,
+            probability: 1.0,
+        }];
+        let old_group = ChildGroup {
+            spec: old_spec.children[0].clone(),
+            file: Some(file.clone()),
+            instances: vec![make_instance(&file, 2.0)],
+        };
+        let mut new_spec = parse(child_json);
+        new_spec.children = vec![ParticleChildSpec {
+            kind: ParticleChildKind::EventSpawn,
+            ..old_spec.children[0].clone()
+        }];
+        new_spec.child_files = vec![Some(file.clone())];
+        let groups = ChildGroup::reconcile(vec![old_group], &new_spec);
+        assert_eq!(groups[0].instances.len(), 1);
+        assert!(
+            groups[0].instances[0].orphan,
+            "kind-mismatched instance orphaned"
+        );
+        assert!(!groups[0].instances[0].inst.emitting);
+        // Scale-only change on the same kind refreshes the preserved
+        // instance's draw scale through the spec ratio (2 -> 3).
+        let old_group = ChildGroup {
+            spec: ParticleChildSpec {
+                kind: ParticleChildKind::Static,
+                ..old_spec.children[0].clone()
+            },
+            file: Some(file.clone()),
+            instances: vec![make_instance(&file, 2.0)],
+        };
+        let mut new_spec = parse(child_json);
+        new_spec.children = vec![ParticleChildSpec {
+            scale: Vec3::splat(3.0),
+            ..old_spec.children[0].clone()
+        }];
+        new_spec.child_files = vec![Some(file.clone())];
+        let groups = ChildGroup::reconcile(vec![old_group], &new_spec);
+        assert!(!groups[0].instances[0].orphan);
+        assert_eq!(groups[0].instances[0].inst.draw_scale, 3.0);
     }
 
     #[test]

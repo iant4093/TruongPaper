@@ -8,7 +8,6 @@ rust-version.workspace = true
 [dependencies]
 truongpaper-we-formats = { path = "../truongpaper-we-formats" }
 anyhow.workspace = true
-thiserror.workspace = true
 rustfft.workspace = true
 cpal.workspace = true
 kira.workspace = true

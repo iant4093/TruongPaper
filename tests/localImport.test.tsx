@@ -9,7 +9,7 @@ vi.mock('@tauri-apps/plugin-dialog', () => ({ open: (opts: unknown) => openMock(
 import { LocalImport } from '../src/components/LocalImport';
 import { WorkshopImport } from '../src/components/WorkshopImport';
 import { useAppStore } from '../src/store/useAppStore';
-import { useFeedback } from '../src/store/feedback';
+import { CancelledError, useFeedback } from '../src/store/feedback';
 import type { WallpaperItem } from '../src/types/ipc';
 
 const item = { wallpaperId: 'local:clip-1234abcd', title: 'clip', type: 'video' } as unknown as WallpaperItem;
@@ -152,6 +152,56 @@ it('does nothing (no error) when the dialog is cancelled, with onError handlers 
   expect(invokeMock).not.toHaveBeenCalled();
   expect(useFeedback.getState().toasts.filter((t) => t.tone === 'error')).toEqual([]);
   expect(useFeedback.getState().toasts).toEqual([]);
+});
+
+it('CancelledError silence: a REJECTED file dialog (CancelledError) reports NOTHING — no onError, no status error, no import', async () => {
+  // isCancelled (LocalImport.tsx) checks instanceof/name BEFORE extracting a
+  // message: a CancelledError rejection must stay silent on BOTH channels
+  // (a plain Error rejection reports through onError — pinned above).
+  const status = vi.fn();
+  const onError = vi.fn();
+  const onImported = vi.fn();
+  openMock.mockRejectedValue(new CancelledError());
+  render(<LocalImport onStatus={status} onError={onError} onImported={onImported} />);
+  fireEvent.click(screen.getByRole('button', { name: /Import from computer/ }));
+  await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Folder with project.json' })); });
+  expect(onError).not.toHaveBeenCalled();
+  expect(status.mock.calls.map((c) => String(c[0])).join(' ')).not.toContain('Cancelled');
+  expect(invokeMock).not.toHaveBeenCalled();
+  expect(onImported).not.toHaveBeenCalled();
+  cleanup();
+  // Through WorkshopImport (onError -> toast.error): no error toast either.
+  useFeedback.setState({ toasts: [] });
+  render(<WorkshopImport />);
+  fireEvent.click(screen.getByRole('button', { name: /Import from computer/ }));
+  await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Video file' })); });
+  expect(invokeMock).not.toHaveBeenCalled();
+  expect(useFeedback.getState().toasts).toEqual([]);
+});
+
+it('CancelledError silence: a REJECTED import (CancelledError via WorkshopImport) shows NO error toast', async () => {
+  // The store throws CancelledError for tombstone-suppressed imports; the
+  // import catch in LocalImport must silence it before reportError, or
+  // WorkshopImport's onError would toast a spurious red "Cancelled".
+  useFeedback.setState({ toasts: [] });
+  openMock.mockResolvedValue('/Users/me/clip.mp4');
+  invokeMock.mockRejectedValue(new CancelledError());
+  render(<WorkshopImport />);
+  fireEvent.click(screen.getByRole('button', { name: /Import from computer/ }));
+  await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Video file' })); });
+  expect(invokeMock).toHaveBeenCalledWith('library_import_local', { path: '/Users/me/clip.mp4' });
+  expect(useFeedback.getState().toasts).toEqual([]);
+  cleanup();
+  // Direct channel too: no onError, and no Imported status (nothing landed).
+  invokeMock.mockRejectedValue(new CancelledError());
+  const onError = vi.fn();
+  const status = vi.fn();
+  render(<LocalImport onStatus={status} onError={onError} />);
+  fireEvent.click(screen.getByRole('button', { name: /Import from computer/ }));
+  await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Video file' })); });
+  expect(onError).not.toHaveBeenCalled();
+  expect(status.mock.calls.map((c) => String(c[0])).join(' ')).not.toContain('Cancelled');
+  expect(status.mock.calls.map((c) => String(c[0])).join(' ')).not.toContain('Imported');
 });
 
 it('reports import errors', async () => {
@@ -318,13 +368,21 @@ it('WKWebView sequence: pointerdown on a menu item then a null-relatedTarget foc
   expect(screen.queryByRole('menu')).toBeTruthy();
   expect(trigger.getAttribute('aria-expanded')).toBe('true');
   const videoItem = screen.getAllByRole('menuitem')[1];
-  // The WKWebView/WebKit sequence: pointerdown on the item FIRST (the
-  // document capture handler records menuPointerDownRef), THEN the
-  // previously focused control blurs with relatedTarget null — before
-  // any click. The focusOut guard (LocalImport.tsx:200) must treat that
-  // blur as internal and keep the menu mounted for the click.
+  // The WKWebView/WebKit sequence: opening the menu AUTO-FOCUSES the FIRST
+  // item (the choosing effect), so when the pointer presses the SECOND
+  // item, the control that blurs with relatedTarget null is the FIRST
+  // item — not the pressed one. Fire the focusOut on that first item in
+  // BOTH legs (firing it on the pressed item, as this test used to,
+  // models a sequence no browser produces).
+  let firstItem = screen.getAllByRole('menuitem')[0];
+  expect(document.activeElement).toBe(firstItem);
+  // pointerdown on the item FIRST (the document capture handler records
+  // menuPointerDownRef), THEN the previously focused (first) control
+  // blurs with relatedTarget null — before any click. The focusOut guard
+  // (LocalImport.tsx:200) must treat that blur as internal and keep the
+  // menu mounted for the click.
   fireEvent.pointerDown(videoItem);
-  fireEvent.focusOut(videoItem, { relatedTarget: null });
+  fireEvent.focusOut(firstItem, { relatedTarget: null });
   expect(screen.queryByRole('menu')).toBeTruthy();
   expect(trigger.getAttribute('aria-expanded')).toBe('true');
   // The click the sequence was protecting lands the pick normally.
@@ -336,7 +394,10 @@ it('WKWebView sequence: pointerdown on a menu item then a null-relatedTarget foc
   // focus leaving closes the menu (aria-expanded must not lie).
   fireEvent.click(trigger);
   expect(screen.queryByRole('menu')).toBeTruthy();
-  const firstItem = screen.getAllByRole('menuitem')[0];
+  // Reopen also auto-focuses the (new) first item; the no-pointerdown
+  // null-relatedTarget focusOut lands on it, exactly as leg 1.
+  firstItem = screen.getAllByRole('menuitem')[0];
+  expect(document.activeElement).toBe(firstItem);
   fireEvent.focusOut(firstItem, { relatedTarget: null });
   expect(screen.queryByRole('menu')).toBeNull();
   expect(trigger.getAttribute('aria-expanded')).toBe('false');

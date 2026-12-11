@@ -39,6 +39,14 @@ pub fn evaluate_tick(
     system: SystemPowerState,
     battery: BatteryPolicy,
 ) -> Vec<PolicyStatePayload> {
+    // An empty occlusion list is an incomplete enumeration, not "every
+    // monitor unplugged": feeding it through would forget every tracked
+    // policy below (`retain_monitors` with an empty set), and the next good
+    // refresh would re-announce unchanged states as new transitions.
+    // Preserve the prior tracked state and report no changes.
+    if occlusion.is_empty() {
+        return Vec::new();
+    }
     let mut changes = Vec::new();
     for (id, occ) in occlusion {
         let decision = apply_system_policy(*occ, system, battery);
@@ -67,8 +75,15 @@ pub fn transitions_to_announce(
     live: impl IntoIterator<Item = String>,
     seed_new: bool,
 ) -> Vec<PolicyStatePayload> {
-    let live: std::collections::HashSet<String> = live.into_iter().collect();
-    seeded.retain(|id| live.contains(id));
+    let live: Vec<String> = live.into_iter().collect();
+    // An empty live set is an incomplete enumeration (see `evaluate_tick`):
+    // retaining against it would forget every seeded monitor, and its next
+    // good sighting would re-announce as a fresh transition. Preserve the
+    // seeded set; the changes pass through the seed filter below unchanged.
+    if !live.is_empty() {
+        let live: std::collections::HashSet<&str> = live.iter().map(|id| id.as_str()).collect();
+        seeded.retain(|id| live.contains(id.as_str()));
+    }
     changes
         .into_iter()
         .filter(|change| {
@@ -84,6 +99,40 @@ pub fn transitions_to_announce(
         .collect()
 }
 
+/// Whether a freshly enumerated monitor list may replace the prior one.
+/// An empty list never replaces a known one (incomplete enumeration), and a
+/// list missing previously known monitors is only accepted once the *same*
+/// list is enumerated twice in a row: a one-off partial enumeration (a
+/// per-monitor query failing mid-enumeration) keeps the prior list, while a
+/// genuine unplug is confirmed by the next refresh (2 s later) and accepted.
+/// `pending` carries the first suspect list between refreshes. Pure.
+fn enumeration_acceptable(
+    prior: &[String],
+    next: &[String],
+    pending: &mut Option<Vec<String>>,
+) -> bool {
+    if next.is_empty() {
+        return prior.is_empty();
+    }
+    if prior.is_empty() {
+        *pending = None;
+        return true;
+    }
+    if prior.iter().all(|id| next.iter().any(|n| n == id)) {
+        *pending = None;
+        return true;
+    }
+    let mut sorted = next.to_vec();
+    sorted.sort();
+    if pending.as_ref() == Some(&sorted) {
+        *pending = None;
+        true
+    } else {
+        *pending = Some(sorted);
+        false
+    }
+}
+
 fn prefs_from(settings: &AppSettings) -> (OcclusionPrefs, BatteryPolicy) {
     (
         OcclusionPrefs {
@@ -97,6 +146,7 @@ fn prefs_from(settings: &AppSettings) -> (OcclusionPrefs, BatteryPolicy) {
 #[cfg(target_os = "macos")]
 struct OcclusionProbe {
     monitors: Vec<(String, truongpaper_platform::ScreenRect)>,
+    pending_enumeration: Option<Vec<String>>,
 }
 
 #[cfg(target_os = "macos")]
@@ -104,17 +154,24 @@ impl OcclusionProbe {
     fn new() -> Self {
         Self {
             monitors: Vec::new(),
+            pending_enumeration: None,
         }
     }
 
     fn refresh_monitors(&mut self, app: &AppHandle) {
-        self.monitors = crate::desktop_host::live_monitors_cached(app)
-            .into_iter()
-            .map(|m| {
-                let (x, y, w, h) = m.logical_rect();
-                (m.id, truongpaper_platform::ScreenRect::new(x, y, w, h))
-            })
-            .collect();
+        let next: Vec<(String, truongpaper_platform::ScreenRect)> =
+            crate::desktop_host::live_monitors_cached(app)
+                .into_iter()
+                .map(|m| {
+                    let (x, y, w, h) = m.logical_rect();
+                    (m.id, truongpaper_platform::ScreenRect::new(x, y, w, h))
+                })
+                .collect();
+        let prior: Vec<String> = self.monitors.iter().map(|(id, _)| id.clone()).collect();
+        let ids: Vec<String> = next.iter().map(|(id, _)| id.clone()).collect();
+        if enumeration_acceptable(&prior, &ids, &mut self.pending_enumeration) {
+            self.monitors = next;
+        }
     }
 
     fn evaluate(&mut self, prefs: OcclusionPrefs) -> Vec<(String, MonitorPlaybackPolicy)> {
@@ -141,6 +198,7 @@ struct OcclusionProbe {
     monitors: Vec<truongpaper_platform::win_desktop::Win32MonitorDesc>,
     setup_attempts: u32,
     last_setup: Option<std::time::Instant>,
+    pending_enumeration: Option<Vec<String>>,
 }
 
 #[cfg(target_os = "windows")]
@@ -151,6 +209,7 @@ impl OcclusionProbe {
             monitors: Vec::new(),
             setup_attempts: 0,
             last_setup: None,
+            pending_enumeration: None,
         }
     }
 
@@ -172,7 +231,18 @@ impl OcclusionProbe {
             {
                 self.desktop = truongpaper_platform::win_desktop::setup_desktop_layer();
             }
-            self.monitors = truongpaper_platform::win_desktop::enumerate_monitors_win32();
+            // `enumerate_monitors_win32` discards the enumeration's
+            // completeness flag (its snapshot sibling is crate-private to the
+            // platform crate), so a partial/empty list is gated here: keep
+            // the prior list until the same enumeration repeats (a genuine
+            // unplug) instead of forgetting tracked monitors on a transient
+            // per-monitor query failure.
+            let next = truongpaper_platform::win_desktop::enumerate_monitors_win32();
+            let prior: Vec<String> = self.monitors.iter().map(|m| m.monitor_id.clone()).collect();
+            let ids: Vec<String> = next.iter().map(|m| m.monitor_id.clone()).collect();
+            if enumeration_acceptable(&prior, &ids, &mut self.pending_enumeration) {
+                self.monitors = next;
+            }
         }
     }
 
@@ -217,6 +287,7 @@ impl OcclusionProbe {
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 struct OcclusionProbe {
     monitors: Vec<String>,
+    pending_enumeration: Option<Vec<String>>,
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -224,14 +295,18 @@ impl OcclusionProbe {
     fn new() -> Self {
         Self {
             monitors: Vec::new(),
+            pending_enumeration: None,
         }
     }
 
     fn refresh_monitors(&mut self, app: &AppHandle) {
-        self.monitors = crate::desktop_host::live_monitors_cached(app)
+        let next: Vec<String> = crate::desktop_host::live_monitors_cached(app)
             .into_iter()
             .map(|m| m.id)
             .collect();
+        if enumeration_acceptable(&self.monitors.clone(), &next, &mut self.pending_enumeration) {
+            self.monitors = next;
+        }
     }
 
     fn evaluate(&mut self, _prefs: OcclusionPrefs) -> Vec<(String, MonitorPlaybackPolicy)> {
@@ -271,6 +346,15 @@ pub fn spawn(app: AppHandle, settings: Arc<Mutex<AppSettings>>, host: Arc<Wallpa
                     display_asleep: crate::power::rendering_suspended(),
                 };
                 let occlusion = probe.evaluate(prefs);
+                // Empty evaluation = no complete enumeration yet (startup, or
+                // every refresh so far came back empty): skip the tick entirely
+                // so PolicyMonitor/seeded/host policies keep their prior state
+                // instead of forgetting all monitors and re-announcing them as
+                // new on the next good refresh.
+                if occlusion.is_empty() {
+                    std::thread::sleep(next_poll_interval(stable_ticks));
+                    continue;
+                }
                 let changes = evaluate_tick(&mut pm, &occlusion, system, battery);
                 stable_ticks = if changes.is_empty() {
                     stable_ticks.saturating_add(1)
@@ -388,6 +472,58 @@ mod tests {
         );
         assert_eq!(fourth.len(), 1, "reappeared monitor announces after launch");
         assert_eq!(fourth[0].monitor_id, "B");
+    }
+
+    #[test]
+    fn empty_enumeration_preserves_tracked_and_seeded_state() {
+        let mut pm = PolicyMonitor::new();
+        let occ = vec![("A".to_string(), MonitorPlaybackPolicy::Playing)];
+        let idle = SystemPowerState::default();
+        assert_eq!(
+            evaluate_tick(&mut pm, &occ, idle, BatteryPolicy::PauseAnimations).len(),
+            1
+        );
+        // An empty (incomplete) enumeration forgets nothing and reports nothing.
+        assert!(evaluate_tick(&mut pm, &[], idle, BatteryPolicy::PauseAnimations).is_empty());
+        assert_eq!(pm.get("A"), Some(MonitorPlaybackPolicy::Playing));
+        // The same state re-evaluated after the gap is not a new transition.
+        assert!(evaluate_tick(&mut pm, &occ, idle, BatteryPolicy::PauseAnimations).is_empty());
+        // Seeded state likewise survives an empty live set.
+        let mut seeded: std::collections::HashSet<String> = ["A".to_string()].into_iter().collect();
+        let changes = vec![PolicyStatePayload {
+            monitor_id: "A".to_string(),
+            state: "playing",
+        }];
+        let announced = transitions_to_announce(&mut seeded, changes, Vec::<String>::new(), false);
+        assert_eq!(announced.len(), 1);
+        assert!(
+            seeded.contains("A"),
+            "empty live set must not forget seeded monitors"
+        );
+    }
+
+    #[test]
+    fn partial_enumeration_needs_confirmation_before_replacing_prior_list() {
+        let prior = vec!["A".to_string(), "B".to_string()];
+        let mut pending = None;
+        // Empty never replaces a known list.
+        assert!(!enumeration_acceptable(&prior, &[], &mut pending));
+        // A superset/addition is accepted immediately.
+        assert!(enumeration_acceptable(
+            &prior,
+            &["A".to_string(), "B".to_string(), "C".to_string()],
+            &mut pending
+        ));
+        // A missing monitor is suspect once, confirmed on the identical repeat.
+        let partial = vec!["A".to_string()];
+        assert!(!enumeration_acceptable(&prior, &partial, &mut pending));
+        assert!(enumeration_acceptable(&prior, &partial, &mut pending));
+        // A different partial list is suspect again (not carried over).
+        let other = vec!["B".to_string()];
+        assert!(!enumeration_acceptable(&prior, &other, &mut pending));
+        // A full list clears the suspicion.
+        assert!(enumeration_acceptable(&prior, &prior, &mut pending));
+        assert_eq!(pending, None);
     }
 
     #[test]

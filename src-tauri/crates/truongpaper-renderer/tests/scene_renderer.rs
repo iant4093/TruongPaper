@@ -234,6 +234,108 @@ fn pack_uniform_block_handles_mat3_unknown_and_out_of_range_fields() {
 }
 
 #[test]
+fn round19_pack_uniform_block_mirrors_std140_matrices_and_int_vectors() {
+    // mat2 columns pad to 16 B; a mat3 array strides 48 B per element;
+    // uvec/bvec vectors pack as integers at their true widths. The old
+    // flat default-4 packing corrupted every one of these.
+    let fields = vec![
+        ReflectedUniformField {
+            name: "u_M2".into(),
+            glsl_type: "mat2".into(),
+            byte_offset: 0,
+            byte_size: 32,
+        },
+        ReflectedUniformField {
+            name: "u_M2x3".into(),
+            glsl_type: "mat2x3".into(),
+            byte_offset: 32,
+            byte_size: 32,
+        },
+        ReflectedUniformField {
+            name: "u_Mats[2]".into(),
+            glsl_type: "mat3".into(),
+            byte_offset: 64,
+            byte_size: 96,
+        },
+        ReflectedUniformField {
+            name: "u_U".into(),
+            glsl_type: "uvec3".into(),
+            byte_offset: 160,
+            byte_size: 12,
+        },
+        ReflectedUniformField {
+            name: "u_B".into(),
+            glsl_type: "bvec2".into(),
+            byte_offset: 176,
+            byte_size: 8,
+        },
+        ReflectedUniformField {
+            name: "u_A[2]".into(),
+            glsl_type: "uint2".into(),
+            byte_offset: 192,
+            byte_size: 32,
+        },
+    ];
+    let mut values = UniformValues::default();
+    values
+        .constants
+        .insert("u_M2".into(), vec![1.0, 2.0, 3.0, 4.0]);
+    values
+        .constants
+        .insert("u_M2x3".into(), (1..=6).map(|n| n as f32).collect());
+    values
+        .constants
+        .insert("u_Mats".into(), (1..=18).map(|n| n as f32).collect());
+    values.constants.insert("u_U".into(), vec![5.0, 6.0, 7.0]);
+    values.constants.insert("u_B".into(), vec![1.0, 0.0]);
+    values
+        .constants
+        .insert("u_A".into(), vec![9.0, 10.0, 11.0, 12.0]);
+    let buf = pack_uniform_block(&fields, 224, &values);
+    // mat2: col0 (1,2) at 0, col1 (3,4) at 16.
+    assert_eq!(
+        [
+            f32_at(&buf, 0),
+            f32_at(&buf, 4),
+            f32_at(&buf, 16),
+            f32_at(&buf, 20)
+        ],
+        [1.0, 2.0, 3.0, 4.0]
+    );
+    assert_eq!(f32_at(&buf, 8), 0.0);
+    assert_eq!(f32_at(&buf, 24), 0.0);
+    // mat2x3: col0 (1,2,3) at 32.., col1 (4,5,6) at 48...
+    assert_eq!(
+        [
+            f32_at(&buf, 32),
+            f32_at(&buf, 36),
+            f32_at(&buf, 40),
+            f32_at(&buf, 48),
+            f32_at(&buf, 52),
+            f32_at(&buf, 56)
+        ],
+        [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+    );
+    // mat3 array: first matrix at 64 (cols 0/16/32), second at 112.
+    assert_eq!(f32_at(&buf, 64), 1.0);
+    assert_eq!(f32_at(&buf, 64 + 16), 4.0);
+    assert_eq!(f32_at(&buf, 64 + 32), 7.0);
+    assert_eq!(f32_at(&buf, 112), 10.0);
+    assert_eq!(f32_at(&buf, 112 + 32), 16.0);
+    // uvec3 / bvec2 pack integer bits, not float bits.
+    assert_eq!(i32_at(&buf, 160), 5);
+    assert_eq!(i32_at(&buf, 164), 6);
+    assert_eq!(i32_at(&buf, 168), 7);
+    assert_eq!(i32_at(&buf, 176), 1);
+    assert_eq!(i32_at(&buf, 180), 0);
+    // uint2 array: 16-byte element stride, u32 bits.
+    assert_eq!(i32_at(&buf, 192), 9);
+    assert_eq!(i32_at(&buf, 196), 10);
+    assert_eq!(i32_at(&buf, 208), 11);
+    assert_eq!(i32_at(&buf, 212), 12);
+}
+
+#[test]
 fn layer_quad_vertices_apply_uv_scale() {
     let v = layer_quad_vertices(Vec2::new(200.0, 100.0), [0.5, 0.25]);
     assert_eq!(v[0].position, [-100.0, -50.0, 0.0]);

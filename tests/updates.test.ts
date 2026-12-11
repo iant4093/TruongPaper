@@ -106,7 +106,11 @@ describe('services/updates', () => {
     const m = await freshModule();
     checkMock.mockRejectedValueOnce(new Error('network')).mockResolvedValueOnce(fakeUpdate());
     const p = m.checkForUpdate();
-    await vi.advanceTimersByTimeAsync(1500);
+    // Backoff timing pinned at the boundary: 1499ms in, the retry timer
+    // (1500ms) has NOT fired — exactly one attempt so far; at +1ms it has.
+    await vi.advanceTimersByTimeAsync(1499);
+    expect(checkMock).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
     await expect(p).resolves.toMatchObject({ version: '1.1.0' });
     expect(checkMock).toHaveBeenCalledTimes(2);
     // BOTH the first attempt and the retry carry the explicit 20s check
@@ -259,7 +263,15 @@ describe('services/updates', () => {
     expect(invokeMock).not.toHaveBeenCalledWith('restart_app_after_update');
     releaseMessage();
     await assertion;
-    expect(messageMock).toHaveBeenCalledWith(expect.stringContaining('admin prompt cancelled'), expect.anything());
+    // Failure dialog pinned EXACTLY: title/kind, the full message (install
+    // error text via Error.message — never a "Error:"-prefixed String(err) —
+    // plus the restart sentence), nothing more.
+    expect(messageMock).toHaveBeenCalledTimes(1);
+    expect(messageMock).toHaveBeenCalledWith(
+      'The update could not be installed: admin prompt cancelled\n\nTruongPaper will restart so your wallpapers come back.',
+      { title: 'Update failed', kind: 'error' },
+    );
+    expect(messageMock.mock.calls[0][0]).not.toContain('Error:');
     expect(invokeMock).toHaveBeenCalledWith('restart_app_after_update');
     // Relaunching exits this process, so the dialog must be shown first.
     expect(order.indexOf('message')).toBeGreaterThanOrEqual(0);
@@ -279,6 +291,42 @@ describe('services/updates', () => {
     update.install.mockRejectedValueOnce(new Error('admin prompt cancelled'));
     await expect(m.installUpdate(() => {})).rejects.toThrow('admin prompt cancelled');
     expect(messageMock).toHaveBeenCalledWith(expect.stringContaining('admin prompt cancelled'), expect.anything());
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'restart_app_after_update')).toHaveLength(1);
+  });
+
+  it('a restart_app_after_update REJECTION on the success path surfaces (installUpdate rejects with the restart error)', async () => {
+    const m = await freshModule();
+    const update = fakeUpdate();
+    checkMock.mockResolvedValue(update);
+    await m.checkForUpdate();
+    // Install succeeds; the restart invoke rejects. The success path awaits
+    // restart WITHOUT a catch (updates.ts success tail), so the restart
+    // error — not a silent resolve — is what the caller sees.
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'restart_app_after_update') throw new Error('restart boom');
+    });
+    await expect(m.installUpdate(() => {})).rejects.toThrow('restart boom');
+    expect(update.install).toHaveBeenCalledTimes(1);
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'restart_app_after_update')).toHaveLength(1);
+  });
+
+  it('a restart_app_after_update REJECTION on the generic-failure path does not mask the install error', async () => {
+    const m = await freshModule();
+    const update = fakeUpdate();
+    checkMock.mockResolvedValue(update);
+    await m.checkForUpdate();
+    // Generic install failure: the catch branch shows the dialog, then
+    // awaits restart WITH .catch(() => {}) — a restart rejection there must
+    // be swallowed so the ORIGINAL install error still propagates.
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'restart_app_after_update') throw new Error('restart boom');
+    });
+    update.install.mockRejectedValueOnce(new Error('admin prompt cancelled'));
+    await expect(m.installUpdate(() => {})).rejects.toThrow('admin prompt cancelled');
+    expect(messageMock).toHaveBeenCalledWith(
+      'The update could not be installed: admin prompt cancelled\n\nTruongPaper will restart so your wallpapers come back.',
+      { title: 'Update failed', kind: 'error' },
+    );
     expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'restart_app_after_update')).toHaveLength(1);
   });
 

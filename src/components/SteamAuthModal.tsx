@@ -74,6 +74,11 @@ export const SteamAuthModal: React.FC = () => {
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
   const qrButtonHadFocusRef = useRef(false);
   const passwordHadFocusRef = useRef(false);
+  // Whether focus was inside the 2FA form: when the prompt is ACKED the whole
+  // form unmounts (focus drops to <body>), and the settle refocus below used
+  // to bail on the now-null prompt — stranding focus outside the dialog.
+  const twoFaHadFocusRef = useRef(false);
+  const prevNeed2FaRef = useRef(need2Fa);
 
   // Every close path also drops the local "verifying" latch, so reopening (or a new
   // 2FA prompt) never starts stuck on Verifying… from an abandoned attempt. The
@@ -97,6 +102,11 @@ export const SteamAuthModal: React.FC = () => {
   }, [authModalOpen]);
   // A new 2FA prompt (or its disappearance) is a new attempt: reset verifying with it.
   useEffect(() => { setVerifying(false); if (!need2Fa) setTwoFaCode(''); }, [need2Fa]);
+  // Prompt arrival moves focus into the code field. The password→2FA form
+  // swap can reuse the password input's DOM node (same type/position), so
+  // React's mount-only `autoFocus` never fires there; focus explicitly
+  // after the prompt commits.
+  useEffect(() => { if (need2Fa) twoFaInputRef.current?.focus(); }, [need2Fa]);
   // The local starting flag only needs to cover the window until the store
   // publishes steamSigningIn (which then disables the tabs itself); clearing
   // it there keeps it from outliving the attempt (e.g. tabs re-enabled after
@@ -124,6 +134,22 @@ export const SteamAuthModal: React.FC = () => {
       titleRef.current?.focus();
     }
   }, [steamSigningIn, need2Fa, tab]);
+  // 2FA acked/cleared while the dialog stays open: the 2FA form unmounts,
+  // dropping its focused input to <body>. Re-park on the heading (and keep
+  // the heading record armed) when focus was in that form — or already
+  // heading-parked from the credentials submit — instead of stranding it.
+  useEffect(() => {
+    const prev = prevNeed2FaRef.current;
+    prevNeed2FaRef.current = need2Fa;
+    if (!prev || need2Fa || !authModalOpen) return;
+    const headingParked = headingLandedRef.current && document.activeElement === titleRef.current;
+    const hadTwoFaFocus = twoFaHadFocusRef.current;
+    twoFaHadFocusRef.current = false;
+    if (document.activeElement !== document.body && !headingParked) return;
+    if (!hadTwoFaFocus && !headingParked && !headingLandedRef.current) return;
+    headingLandedRef.current = true;
+    (titleRef.current ?? closeBtnRef.current)?.focus();
+  }, [need2Fa, authModalOpen]);
 
   useEffect(() => {
     const canvas = qrCanvasRef.current;
@@ -285,6 +311,11 @@ export const SteamAuthModal: React.FC = () => {
               </form>
             ) : (
               <form
+                onFocusCapture={() => { twoFaHadFocusRef.current = true; }}
+                onBlurCapture={(e) => {
+                  const next = e.relatedTarget as Node | null;
+                  if (!(next instanceof Node && e.currentTarget.contains(next))) twoFaHadFocusRef.current = false;
+                }}
                 onSubmit={(e) => {
                   e.preventDefault();
                   if (verifying) return;
@@ -296,12 +327,21 @@ export const SteamAuthModal: React.FC = () => {
                     setVerifying(false);
                     window.setTimeout(() => {
                       // Recheck at fire time: a newer attempt, a closed modal,
-                      // a cleared 2FA prompt, or a deliberate focus move since
-                      // scheduling must not be overridden.
+                      // or a deliberate focus move since scheduling must not
+                      // be overridden. A CLEARED prompt (acked) unmounted the
+                      // form this settle belonged to: park on the heading
+                      // instead of bailing with focus stranded on <body>.
                       if (attempt !== twoFaAttemptRef.current) return;
-                      if (!useAppStore.getState().authModalOpen || !useAppStore.getState().need2Fa) return;
-                      if (document.activeElement !== document.body) return;
-                      twoFaInputRef.current?.focus();
+                      if (!useAppStore.getState().authModalOpen) return;
+                      const headingLanded = headingLandedRef.current && document.activeElement === titleRef.current;
+                      if (document.activeElement !== document.body && !headingLanded) return;
+                      headingLandedRef.current = false;
+                      if (useAppStore.getState().need2Fa) {
+                        twoFaInputRef.current?.focus();
+                      } else {
+                        headingLandedRef.current = true;
+                        (titleRef.current ?? closeBtnRef.current)?.focus();
+                      }
                     }, 0);
                   });
                 }}

@@ -1134,8 +1134,14 @@ impl SceneRuntime {
         // A handler that overran its budget is disabled by the engine during dispatch:
         // drop it here too, not only in the frame step (timer-active, as above).
         self.drop_disabled_slots(DisableContext::Cursor);
+        // Pull layers before surfacing a handler error (like the buffered
+        // redelivery and `apply_user_properties` paths): the handler may have
+        // written `thisLayer` fields before throwing, and propagating first
+        // lost those writes — the next push would overwrite them with the
+        // stale synced copies. The error still propagates afterwards.
+        let pull_result = self.pull_layers();
         result?;
-        self.pull_layers()?;
+        pull_result?;
         Ok(())
     }
 
@@ -2412,6 +2418,33 @@ mod tests {
         assert_eq!(
             layer(&rt, "F").transform.origin.to_array(),
             [500.0, 500.0, 1.0]
+        );
+    }
+
+    #[test]
+    fn cursor_handler_writes_before_throwing_are_pulled_before_the_error_surfaces() {
+        let t = TempDir::new("cursor-throw");
+        t.write(
+            "models/solid.json",
+            br#"{ "solidlayer": true, "width": 10, "height": 10 }"#,
+        );
+        t.write(
+            "scene.json",
+            br#"{ "general": { "orthogonalprojection": { "width": 1000, "height": 500 } }, "objects": [
+                { "name": "C", "image": "models/solid.json",
+                  "origin": { "script": "export function cursorClick(e) { thisLayer.origin = new Vec3(e.x, e.y, 0); while (true) {} }", "value": "0 0 0" } } ] }"#,
+        );
+        let mut rt = SceneRuntime::load(&t.vfs(), "scene.json", None, [2000.0, 1000.0]).unwrap();
+        // The handler writes its layer, then overruns its budget, so the
+        // dispatch surfaces an Err: the write must still be pulled into the
+        // graph before that error propagates (a per-handler throw alone is
+        // caught inside the engine and returns Ok, never reaching this path).
+        let result = rt.dispatch_cursor(CursorEventKind::Click, [0.1, 0.2]);
+        assert!(result.is_err(), "the handler error still propagates");
+        assert_eq!(
+            layer(&rt, "C").transform.origin.to_array(),
+            [100.0, 400.0, 0.0],
+            "thisLayer writes made before the failure are salvaged, not lost"
         );
     }
 

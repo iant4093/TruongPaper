@@ -1,6 +1,6 @@
 [package]
 name = "truongpaper"
-version = "1.0.0"
+version.workspace = true
 description = "TruongPaper — dynamic desktop wallpaper engine & Ian Truong Photography API client"
 authors = ["Ian Truong"]
 edition = "2021"

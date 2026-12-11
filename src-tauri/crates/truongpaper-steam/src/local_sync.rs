@@ -383,7 +383,16 @@ fn metadata_identity(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        Some((meta.volume_serial_number()?, meta.creation_time()?))
+        // Stable surface only: `creation_time()` is a stable, infallible
+        // `u64` FILETIME, while `volume_serial_number()` is nightly-only
+        // (`windows_by_handle`, `Option<u32>` — verified against rustc:
+        // E0658 on stable). These comparisons are same-path pre/post-open
+        // checks (the volume is constant for a given path), so the
+        // creation FILETIME — which a swapped-in replacement cannot
+        // reproduce — is the discriminating component here; the watcher
+        // identity below carries the real (volume, creation) pair via
+        // `GetFileInformationByHandle`.
+        Some((0, meta.creation_time()))
     }
 }
 
@@ -951,14 +960,37 @@ fn dir_identity(path: &Path) -> Option<(u64, u64)> {
 /// stale-watch detection — the counterpart of the Unix (dev, ino) pair: a root
 /// deleted and recreated at the same path gets a new creation time, so the prune
 /// can tell the replacement apart from the directory the watch was attached to.
+///
+/// Taken from an open handle via the stable `windows` crate
+/// (`GetFileInformationByHandle`): `std`'s `MetadataExt::volume_serial_number`
+/// is nightly-only (`windows_by_handle`, returning `Option<u32>`), and
+/// `creation_time()` alone is infallible `u64` — neither can be `?`d into this
+/// pair. The directory is opened with `FILE_FLAG_BACKUP_SEMANTICS` (a plain
+/// `File::open` cannot open Windows directories); the handle type-checks
+/// against windows 0.62 (`HANDLE(file.as_raw_handle())`).
 #[cfg(windows)]
 fn dir_identity(path: &Path) -> Option<(u64, u64)> {
-    use std::os::windows::fs::MetadataExt;
-    let meta = std::fs::metadata(path).ok()?;
-    Some((
-        u64::from(meta.volume_serial_number()?),
-        meta.creation_time()?,
-    ))
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .ok()?;
+    let mut info = windows::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `file` is a live handle owned by this scope; `info` is a valid
+    // writable buffer for the call.
+    unsafe {
+        windows::Win32::Storage::FileSystem::GetFileInformationByHandle(
+            windows::Win32::Foundation::HANDLE(file.as_raw_handle()),
+            &mut info,
+        )
+    }
+    .ok()?;
+    let creation = (u64::from(info.ftCreationTime.dwHighDateTime) << 32)
+        | u64::from(info.ftCreationTime.dwLowDateTime);
+    Some((u64::from(info.dwVolumeSerialNumber), creation))
 }
 
 /// Re-scans roots on every retry tick: newly appeared content dirs (not just roots
@@ -1077,18 +1109,37 @@ where
                             Ok(()) => {
                                 #[cfg(any(unix, windows))]
                                 {
-                                    if id_before.is_some() && dir_identity(&dir) == id_before {
-                                        if let Some(id) = id_before {
-                                            watched_ids.insert(dir.clone(), id);
+                                    match id_before {
+                                        Some(before) if dir_identity(&dir) == Some(before) => {
+                                            watched_ids.insert(dir.clone(), before);
+                                            watched.insert(dir);
                                         }
-                                        watched.insert(dir);
-                                    } else {
-                                        tracing::warn!(
-                                            "workshop root {} changed while it was being watched; will re-watch",
-                                            dir.display()
-                                        );
-                                        let _ = watcher.unwatch(&dir);
-                                        still_unwatched.push(dir);
+                                        // Identity unavailable before the watch:
+                                        // the OS watch itself SUCCEEDED, so keep
+                                        // it watched with NO stored identity
+                                        // (the sentinel). The stale check above
+                                        // compares `dir_identity(dir)` against
+                                        // `watched_ids.get(dir).copied()` — both
+                                        // `None` while identity stays unavailable,
+                                        // so this root is not churned
+                                        // unwatch/retry every tick (previously an
+                                        // unavailable identity was treated as
+                                        // "changed" and the root was NEVER
+                                        // watched). It re-watches only on a
+                                        // positive mismatch: identity becomes
+                                        // available (`Some != None` in the stale
+                                        // check) or later changes.
+                                        None => {
+                                            watched.insert(dir);
+                                        }
+                                        Some(_) => {
+                                            tracing::warn!(
+                                                "workshop root {} changed while it was being watched; will re-watch",
+                                                dir.display()
+                                            );
+                                            let _ = watcher.unwatch(&dir);
+                                            still_unwatched.push(dir);
+                                        }
                                     }
                                 }
                                 #[cfg(not(any(unix, windows)))]

@@ -221,7 +221,7 @@ Pull requests and pushes to `main` run:
 
 Pushes to `main` produce test installers in the Actions artifacts. After desktop acceptance testing, manually run **CI** on `main` with **publish** enabled to publish a GitHub Release `v<major>.<minor>.<run number>` containing `TruongPaper-macOS.dmg`, `TruongPaper-Windows-Setup.exe`, the macOS updater archive (`TruongPaper-macOS.app.tar.gz`), `latest.json` (with the update signatures) and `SHA256SUMS`. The release notes are generated from the commit messages since the previous release, and the same list appears in **Settings › Updates** when a user checks for updates. Installed apps find the new version through `latest.json` only when the user chooses **Check for Updates** there — there is no automatic daily or startup check, and no **Settings › About** update section. Pull requests and ordinary pushes never publish, and pull-request builds are unsigned (code-signing secrets are gated to non-`pull_request` events).
 
-The updater signing key is stored as the `TAURI_SIGNING_PRIVATE_KEY` repository secret. Builds without it (such as fork pull requests) still produce installers, just without update signatures. GitHub Actions are pinned to commit SHAs, and Dependabot checks them weekly.
+The updater signing key is stored as the `TAURI_SIGNING_PRIVATE_KEY` repository secret. Non-pull-request builds (pushes to `main` and manual `workflow_dispatch` runs) hard-fail when that secret is absent, so they never silently produce unsigned updater artifacts. Only pull-request builds — including fork pull requests, where signing secrets are unavailable — produce unsigned installers, just without update signatures. GitHub Actions are pinned to commit SHAs, and Dependabot checks them weekly.
 
 ## Repository layout
 

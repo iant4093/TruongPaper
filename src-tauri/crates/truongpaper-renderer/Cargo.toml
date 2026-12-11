@@ -6,7 +6,6 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-truongpaper-core = { path = "../truongpaper-core" }
 truongpaper-we-formats = { path = "../truongpaper-we-formats" }
 anyhow.workspace = true
 thiserror.workspace = true
@@ -15,7 +14,6 @@ naga.workspace = true
 bytemuck.workspace = true
 glam.workspace = true
 image.workspace = true
-parking_lot.workspace = true
 tracing.workspace = true
 ab_glyph.workspace = true
 serde_json.workspace = true

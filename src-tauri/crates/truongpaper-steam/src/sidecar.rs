@@ -27,9 +27,16 @@ pub enum SidecarEvent {
     Completed,
 }
 
-/// Exact phrases of `ConsoleAuthenticator` prompts in DepotDownloader 3.4.0.
-const TOTP_MARKER: &str = "2 factor auth code";
-const EMAIL_MARKER: &str = "authentication code sent to your email";
+/// Exact phrases of `ConsoleAuthenticator` prompts in DepotDownloader 3.4.0
+/// (verified against the pinned binary's strings: `STEAM GUARD! Please enter
+/// your 2-factor auth code from your authenticator app: ` and `STEAM GUARD!
+/// Please enter the auth code sent to the email at <address>: `). The legacy
+/// spellings are kept as fallbacks for older builds.
+const TOTP_MARKERS: [&str; 2] = ["2-factor auth code", "2 factor auth code"];
+const EMAIL_MARKERS: [&str; 2] = [
+    "auth code sent to the email at",
+    "authentication code sent to your email",
+];
 /// Prefix/suffix of the password prompt written to stdout (no trailing newline).
 const PASSWORD_PROMPT_START: &str = "Enter account password for \"";
 const PASSWORD_PROMPT_END: &str = "\":";
@@ -86,10 +93,12 @@ pub struct TwoFaPrompt {
 pub fn detect_2fa_prompt(buf: &[u8]) -> Option<TwoFaPrompt> {
     let text = String::from_utf8_lossy(buf).into_owned();
     let lower = text.to_ascii_lowercase();
-    let (idx, kind) = if let Some(i) = lower.find(EMAIL_MARKER) {
-        (i, "email")
-    } else {
-        (lower.find(TOTP_MARKER)?, "totp")
+    let email_idx = EMAIL_MARKERS.iter().filter_map(|m| lower.find(m)).min();
+    let totp_idx = TOTP_MARKERS.iter().filter_map(|m| lower.find(m)).min();
+    let (idx, kind) = match (email_idx, totp_idx) {
+        (Some(i), _) => (i, "email"),
+        (None, Some(i)) => (i, "totp"),
+        (None, None) => return None,
     };
     // Keep the "STEAM GUARD!" prefix when present.
     let start = lower[..idx].rfind("steam guard").unwrap_or(idx);
@@ -110,16 +119,27 @@ impl StderrPromptScanner {
 
     /// Feeds a raw chunk. Returns the prompt once; the window is cleared after a hit.
     pub fn push(&mut self, chunk: &[u8]) -> Option<TwoFaPrompt> {
+        self.push_with_window(chunk).0
+    }
+
+    /// Feeds a raw chunk like [`Self::push`], also returning the accumulated
+    /// scan window as it was BEFORE any prompt-hit clear or length trim.
+    /// Failure scanning must run on this snapshot: checking the retained
+    /// window after `push` misses a failure phrase that completed in the
+    /// same chunk as a prompt hit (the hit clears the window) or sat in the
+    /// part of the window a trim just dropped.
+    pub fn push_with_window(&mut self, chunk: &[u8]) -> (Option<TwoFaPrompt>, Vec<u8>) {
         self.window.extend_from_slice(chunk);
+        let snapshot = self.window.clone();
         if let Some(p) = detect_2fa_prompt(&self.window) {
             self.window.clear();
-            return Some(p);
+            return (Some(p), snapshot);
         }
         if self.window.len() > SCAN_WINDOW {
             let cut = self.window.len() - SCAN_WINDOW;
             self.window.drain(..cut);
         }
-        None
+        (None, snapshot)
     }
 }
 
@@ -245,6 +265,13 @@ fn download_failure(output: &str) -> Option<&'static str> {
         Some("Steam could not find downloadable files for this Workshop item.")
     } else if output.contains("could not connect to steam after") {
         Some("The downloader could not connect to Steam. Try again when Steam is reachable.")
+    } else if output.contains("no valid depot key")
+        || output.contains("missing public subsection or manifest section")
+    {
+        // DepotDownloader 3.4.0 logs these GetDepotInfo failures (verified in
+        // the pinned binary's strings) but still exits 0, so without mapping
+        // them the run would report Completed having downloaded nothing.
+        Some("Steam did not provide the depot information needed for this download. Try again later or sign in again.")
     } else {
         None
     }
@@ -386,12 +413,13 @@ where
             Ok(0) | Err(_) => break,
             Ok(n) => n,
         };
-        // Scan the chunk itself first (a hit below clears the scanner window), then the
-        // retained window (catches phrases split across chunks).
-        failure = failure.or_else(|| download_failure(&String::from_utf8_lossy(&buf[..n])));
-        let prompt = scanner.push(&buf[..n]);
+        // Failure-scan the accumulated window SNAPSHOT from before the
+        // prompt-hit clear/trim inside the scanner: a failure phrase split
+        // across chunks (or completing in the same chunk as a prompt) must
+        // not be cleared or trimmed away before it is checked.
+        let (prompt, window_snapshot) = scanner.push_with_window(&buf[..n]);
         if failure.is_none() {
-            failure = download_failure(&String::from_utf8_lossy(&scanner.window));
+            failure = download_failure(&String::from_utf8_lossy(&window_snapshot));
         }
         let Some(mut prompt) = prompt else { continue };
         if drain_only {
@@ -432,10 +460,18 @@ where
                             match r {
                                 Ok(0) | Err(_) => break None,
                                 Ok(n) => {
-                                    failure = failure.or_else(|| {
-                                        download_failure(&String::from_utf8_lossy(&buf[..n]))
-                                    });
-                                    if let Some(p) = scanner.push(&buf[..n]) {
+                                    // Failure-scan the pre-clear/pre-trim window
+                                    // snapshot (see the main pump loop): a phrase
+                                    // completing with this chunk must survive the
+                                    // prompt hit below clearing the window.
+                                    let (interim_prompt, window_snapshot) =
+                                        scanner.push_with_window(&buf[..n]);
+                                    if failure.is_none() {
+                                        failure = download_failure(
+                                            &String::from_utf8_lossy(&window_snapshot),
+                                        );
+                                    }
+                                    if let Some(p) = interim_prompt {
                                         // Queue FIFO: a second interim prompt must not
                                         // overwrite (and lose) the first unconsumed one.
                                         // Capped: a child spewing prompt-shaped stderr
@@ -447,11 +483,6 @@ where
                                             interim_prompts.pop_front();
                                         }
                                         interim_prompts.push_back(p);
-                                    }
-                                    if failure.is_none() {
-                                        failure = download_failure(
-                                            &String::from_utf8_lossy(&scanner.window),
-                                        );
                                     }
                                 }
                             }
@@ -2602,6 +2633,48 @@ mod tests {
         assert_eq!(detect_2fa_prompt(b"Please enter your username: "), None);
         assert_eq!(detect_2fa_prompt(b""), None);
         assert_eq!(detect_2fa_prompt(&[0xff, 0xfe, 0x00]), None);
+    }
+
+    #[test]
+    fn detects_pinned_3_4_0_prompt_spellings() {
+        // Exact strings from the pinned DepotDownloader 3.4.0 binary.
+        let totp = detect_2fa_prompt(
+            b"STEAM GUARD! Please enter your 2-factor auth code from your authenticator app: ",
+        )
+        .unwrap();
+        assert_eq!(totp.kind, "totp");
+        let email = detect_2fa_prompt(
+            b"STEAM GUARD! Please enter the auth code sent to the email at ian@example.com: ",
+        )
+        .unwrap();
+        assert_eq!(email.kind, "email");
+    }
+
+    #[test]
+    fn depot_info_exit_zero_failures_map_to_failure() {
+        assert!(download_failure("No valid depot key for 431961, unable to download.").is_some());
+        assert!(
+            download_failure("Depot 431961 missing public subsection or manifest section.")
+                .is_some()
+        );
+        assert_eq!(download_failure("Downloaded 3 files"), None);
+    }
+
+    #[test]
+    fn scanner_snapshot_survives_prompt_hit_clear_for_failure_scan() {
+        // A failure phrase completing in the same chunk as a prompt hit must
+        // still be visible in the pre-clear snapshot the pump failure-scans.
+        let mut s = StderrPromptScanner::new();
+        let chunk = format!("{TOTP}error: no valid depot key for 431961");
+        let (prompt, window) = s.push_with_window(chunk.as_bytes());
+        assert!(prompt.is_some());
+        assert!(download_failure(&String::from_utf8_lossy(&window)).is_some());
+        // And a phrase split across chunks lands in the retained window.
+        let (none, w1) = s.push_with_window(b"Depot 431961 missing public subsec");
+        assert_eq!(none, None);
+        let (_, w2) = s.push_with_window(b"tion or manifest section.");
+        assert!(download_failure(&String::from_utf8_lossy(&w2)).is_some());
+        let _ = w1;
     }
 
     #[test]

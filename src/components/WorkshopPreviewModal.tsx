@@ -405,6 +405,16 @@ export const WorkshopPreviewModal: React.FC = () => {
           useAppStore.setState((state) => ({ guestAvailability: { ...state.guestAvailability, ...result } }));
           const latest = latestProbeByWorkshop.get(workshopId);
           if (latest?.token === probeToken) latest.settled = true;
+        } else if (latestProbeByWorkshop.get(workshopId)?.token === probeToken) {
+          // Settled after close/unmount (or an episode change): this probe is
+          // still the LATEST for the item (no newer probe superseded it), so
+          // publish its result into the store even though nothing is mounted
+          // to show it — otherwise the badge disappears on reopen. The
+          // latest-token check is the guard against overwriting a newer
+          // probe's answer.
+          useAppStore.setState((state) => ({ guestAvailability: { ...state.guestAvailability, ...result } }));
+          const latest = latestProbeByWorkshop.get(workshopId);
+          if (latest?.token === probeToken) latest.settled = true;
         } else if (useAppStore.getState().inspectedWorkshop?.workshopId === workshopId) {
           // Superseded by a recheck of the SAME item (close/reopen): its
           // answer may update the displayed stale status ONLY while the
@@ -428,6 +438,16 @@ export const WorkshopPreviewModal: React.FC = () => {
         if (isCurrentAttempt(workshopId, 'probe', probeToken)
           && useAppStore.getState().inspectedWorkshop?.workshopId === workshopId) {
           setStaleGuestEntry(workshopId, retainedStale?.status ?? null);
+          const latest = latestProbeByWorkshop.get(workshopId);
+          if (latest?.token === probeToken) latest.settled = true;
+        } else if (latestProbeByWorkshop.get(workshopId)?.token === probeToken) {
+          // Failed after close/unmount, still the latest probe: restore the
+          // retained stale status (and publish it where the store has no
+          // entry) instead of dropping the badge until the next probe.
+          setStaleGuestEntry(workshopId, retainedStale?.status ?? null);
+          if (retainedStale && useAppStore.getState().guestAvailability[workshopId] === undefined) {
+            useAppStore.setState((state) => ({ guestAvailability: { ...state.guestAvailability, [workshopId]: retainedStale.status } }));
+          }
           const latest = latestProbeByWorkshop.get(workshopId);
           if (latest?.token === probeToken) latest.settled = true;
         }
@@ -510,17 +530,17 @@ export const WorkshopPreviewModal: React.FC = () => {
         // it set would let the downloading→finished effect steal focus
         // again long after the user (or this handoff) moved on.
         cancelHadFocusRef.current = false;
-        if (!found) { toast.info('That download is not running yet. Try again in a moment.'); refocusAfterModalSettle(hadFocus, stillCurrent); }
+        if (!found) { toast.info('That download is not running yet. Try again in a moment.'); refocusAfterModalSettle(hadFocus, stillCurrent, sourceEl); }
         // Found: Cancelling… keeps the button disabled (dropping its focus
         // to <body>) until the download finishes — hand focus to the
         // successor control (primary/Close) now instead of stranding it.
-        else refocusAfterModalSettle(hadFocus, stillCurrent);
+        else refocusAfterModalSettle(hadFocus, stillCurrent, sourceEl);
       })
       .catch((e) => {
         if (attemptsFor(cancellingFor).cancel <= attempt) setCancellingEntry(cancellingFor, false);
         if (!stillCurrent()) return;
         cancelHadFocusRef.current = false;
-        toast.error(e, 'Could not cancel the download'); refocusAfterModalSettle(hadFocus, stillCurrent);
+        toast.error(e, 'Could not cancel the download'); refocusAfterModalSettle(hadFocus, stillCurrent, sourceEl);
       });
   };
   const startDownload = async (source: WorkshopDownloadSource, sourceEl?: HTMLElement) => {
@@ -571,7 +591,7 @@ export const WorkshopPreviewModal: React.FC = () => {
         clearDownloadRetrying(startedFor);
       }
       if (stillCurrent()) {
-        refocusAfterModalSettle(hadFocus, () => isCurrentAttempt(startedFor, 'start', startToken) && stillCurrent());
+        refocusAfterModalSettle(hadFocus, () => isCurrentAttempt(startedFor, 'start', startToken) && stillCurrent(), sourceEl);
       }
     }
   };
@@ -583,7 +603,7 @@ export const WorkshopPreviewModal: React.FC = () => {
   // drops its focus to <body>. When the action settles without closing the
   // modal (decline/failure/not-found), hand focus to the modal's primary
   // control (or the preview close button) if it was actually lost.
-  function refocusAfterModalSettle(hadFocus: boolean, stillCurrent?: () => boolean): void {
+  function refocusAfterModalSettle(hadFocus: boolean, stillCurrent?: () => boolean, preferred?: HTMLElement | null): void {
     if (!hadFocus) return;
     const schedule = typeof requestAnimationFrame === 'function'
       ? (cb: () => void) => requestAnimationFrame(cb)
@@ -595,10 +615,15 @@ export const WorkshopPreviewModal: React.FC = () => {
       const dialog = dialogRef.current;
       if (!dialog?.isConnected || !useAppStore.getState().inspectedWorkshop) return;
       if (document.activeElement !== document.body) return;
-      // Prefer the re-enabled primary (Download/Apply just settled): it is
-      // the control the user was operating. Close is the stable fallback
-      // when the primary swapped away or is still disabled.
-      const successor = dialog.querySelector<HTMLElement>('.button-primary:not(:disabled)')
+      // Prefer the ORIGINATING button that failed (the Steam button when the
+      // Steam start failed, GG only when GG was the one pressed): the old
+      // primary-first chain always landed on the GGNetwork button, so a
+      // following Enter started the MIRROR download instead of retrying
+      // Steam. Fall back to the re-enabled primary, then Close.
+      const origin = preferred?.isConnected && dialog.contains(preferred)
+        && !(preferred as HTMLButtonElement).disabled ? preferred : null;
+      const successor = origin
+        ?? dialog.querySelector<HTMLElement>('.button-primary:not(:disabled)')
         ?? dialog.querySelector<HTMLElement>('[aria-label="Close preview"]')
         ?? dialog.querySelector<HTMLElement>('.workshop-download-actions button:not(:disabled)');
       successor?.focus();
@@ -762,6 +787,7 @@ export const WorkshopPreviewModal: React.FC = () => {
                       onClick={(event) => {
                         if (applying) return;
                         const hadFocus = document.activeElement === event.currentTarget;
+                        const applyBtnEl = event.currentTarget;
                         const applyingFor = installed.workshopId ?? preview.workshopId;
                         const attempt = nextAttemptToken(applyingFor, 'apply');
                         setApplyingEntry(applyingFor, true);
@@ -811,7 +837,7 @@ export const WorkshopPreviewModal: React.FC = () => {
                             // disable dropped it to <body>. A successful apply
                             // closed the preview, so this is a no-op then.
                             if (isCurrentAttempt(applyingFor, 'apply', attempt)
-                              && useAppStore.getState().inspectedWorkshop?.workshopId === applyingFor) refocusAfterModalSettle(hadFocus);
+                              && useAppStore.getState().inspectedWorkshop?.workshopId === applyingFor) refocusAfterModalSettle(hadFocus, undefined, applyBtnEl);
                           });
                       }}
                     >

@@ -335,14 +335,15 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
   // event has landed) is no longer missing, even though the summary still
   // lists it — offering Download again would re-download (or resurrect) it.
   const wallpapers = useAppStore((s) => s.wallpapers);
-  const downloadsById = useAppStore((s) => s.downloadsById);
+  // Presence is judged ONLY against the current library (an installed check,
+  // like WorkshopPreviewModal's): a stale COMPLETED download record must not
+  // count as present — after a delete+restore the wallpaper is missing from
+  // the library again even though its old completed download still sits in
+  // downloadsById, and counting it would hide the Download-missing offer.
   const presentWorkshopIds = new Set<string>();
   for (const w of wallpapers) {
     if (w.workshopId) presentWorkshopIds.add(w.workshopId);
     if (w.wallpaperId) presentWorkshopIds.add(w.wallpaperId);
-  }
-  for (const d of Object.values(downloadsById)) {
-    if (d.state === 'completed' && d.workshopId) presentWorkshopIds.add(d.workshopId);
   }
   const missingWorkshopIds = summary
     ? summary.missingWorkshopIds.filter((id) => !presentWorkshopIds.has(id) && !presentWorkshopIds.has(`workshop:${id}`))

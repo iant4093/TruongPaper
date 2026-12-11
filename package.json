@@ -2,6 +2,7 @@
   "name": "truongpaper",
   "private": true,
   "version": "1.0.0",
+  "license": "MIT",
   "type": "module",
   "scripts": {
     "test": "vitest run",

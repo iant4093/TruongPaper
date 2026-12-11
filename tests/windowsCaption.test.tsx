@@ -47,6 +47,63 @@ describe('WindowsCaptionButtons', () => {
     expect(await screen.findByRole('button', { name: 'Maximize window' })).toBeTruthy();
   });
 
+  it('toggle click RE-QUERIES isMaximized after toggleMaximize (a toggle that does not flip win.max leaves the label unchanged) — both variants', async () => {
+    // The default mock toggle flips win.max, so the toggle-click test above
+    // cannot distinguish a genuine re-query from an optimistic local flip.
+    // Here the toggle mock does NOT flip win.max: only a post-toggle
+    // isMaximized() re-query can leave the label correct.
+    win.max = true;
+    await act(async () => { render(<WindowsCaptionButtons />); });
+    expect(screen.getByRole('button', { name: 'Restore window' })).toBeTruthy();
+    win.isMaximized.mockClear();
+    win.toggleMaximize.mockImplementationOnce(async () => {});
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Restore window' })); });
+    expect(win.toggleMaximize).toHaveBeenCalledTimes(1);
+    expect(win.isMaximized).toHaveBeenCalledTimes(1); // exactly the re-query
+    expect(screen.getByRole('button', { name: 'Restore window' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Maximize window' })).toBeNull();
+    // Traffic-light twin: maximized=false, toggle does not flip, the
+    // re-query (false) keeps Maximize (an optimistic flip would show Restore).
+    cleanup();
+    win.max = false;
+    await act(async () => { render(<WindowControls />); });
+    expect(screen.getByRole('button', { name: 'Maximize window' })).toBeTruthy();
+    win.isMaximized.mockClear();
+    win.toggleMaximize.mockClear();
+    win.toggleMaximize.mockImplementationOnce(async () => {});
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Maximize window' })); });
+    expect(win.toggleMaximize).toHaveBeenCalledTimes(1);
+    expect(win.isMaximized).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('button', { name: 'Maximize window' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Restore window' })).toBeNull();
+  });
+
+  it('toggle click-path REJECTIONS: toggleMaximize reject skips the re-query; a rejecting re-query leaves the previous label (both swallowed)', async () => {
+    // Toggle rejects: the async click handler throws BEFORE the re-query,
+    // run()'s catch swallows it — label unchanged, isMaximized NOT called.
+    await act(async () => { render(<WindowsCaptionButtons />); });
+    expect(screen.getByRole('button', { name: 'Maximize window' })).toBeTruthy();
+    win.isMaximized.mockClear();
+    win.toggleMaximize.mockRejectedValueOnce(new Error('toggle down'));
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Maximize window' })); });
+    await act(async () => {});
+    expect(win.toggleMaximize).toHaveBeenCalledTimes(1);
+    expect(win.isMaximized).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: 'Maximize window' })).toBeTruthy();
+    // Re-query rejects (toggle itself flips win.max to true): setMaximized
+    // never runs, so the label stays at the PREVIOUS state (Maximize) —
+    // an optimistic flip would wrongly show Restore here.
+    win.isMaximized.mockClear();
+    win.isMaximized.mockRejectedValueOnce(new Error('query down'));
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Maximize window' })); });
+    await act(async () => {});
+    expect(win.toggleMaximize).toHaveBeenCalledTimes(2);
+    expect(win.max).toBe(true); // the (default mock) toggle did flip it
+    expect(win.isMaximized).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('button', { name: 'Maximize window' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Restore window' })).toBeNull();
+  });
+
   it('pending isMaximized (pre-flush): label is "Toggle window size" with the unknown dashed glyph until the sync lands', async () => {
     // Gate the mount sync: maximized stays null, so BOTH variants must
     // show the unknown state — 'Toggle window size' / 'Window size' with
@@ -101,6 +158,48 @@ describe('WindowsCaptionButtons', () => {
     expect(screen.getByRole('button', { name: 'Maximize window' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Toggle window size' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Restore window' })).toBeNull();
+
+    // Traffic-light twin (WindowControls shares the sync logic, not tested
+    // by the legs above): mount rejection keeps Toggle/unknown, a later
+    // successful resize sync recovers, and a resize rejection keeps the
+    // previous known state.
+    cleanup();
+    win.max = false;
+    win.isMaximized.mockRejectedValueOnce(new Error('window gone'));
+    await act(async () => { render(<WindowControls />); });
+    await act(async () => {});
+    expect(screen.getByRole('button', { name: 'Toggle window size' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Toggle window size' }).getAttribute('title')).toBe('Window size');
+    // Recovery via a successful resize sync (win.max=false -> Maximize)…
+    await act(async () => { await resizeHandler!(); });
+    expect(screen.getByRole('button', { name: 'Maximize window' })).toBeTruthy();
+    // …then a rejecting resize sync keeps that previous state.
+    win.isMaximized.mockRejectedValueOnce(new Error('window gone again'));
+    win.max = true;
+    await act(async () => { await resizeHandler!(); });
+    expect(screen.getByRole('button', { name: 'Maximize window' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Toggle window size' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Restore window' })).toBeNull();
+  });
+
+  it('onResized subscription REJECTION keeps the mount-synced label and registers no handler (both variants)', async () => {
+    // Windows variant: the mount sync lands (Maximize) even though the
+    // resize subscription rejects — the .catch on onResized must swallow it
+    // (no unhandled rejection) and no resize handler is captured.
+    win.onResized.mockRejectedValueOnce(new Error('resize subscription down'));
+    await act(async () => { render(<WindowsCaptionButtons />); });
+    await act(async () => {});
+    expect(win.onResized).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('button', { name: 'Maximize window' })).toBeTruthy();
+    expect(resizeHandler).toBeNull();
+    // Traffic-light variant: same swallow + mount-synced label.
+    cleanup();
+    win.isMaximized.mockClear();
+    win.onResized.mockRejectedValueOnce(new Error('resize subscription down'));
+    await act(async () => { render(<WindowControls />); });
+    await act(async () => {});
+    expect(screen.getByRole('button', { name: 'Maximize window' })).toBeTruthy();
+    expect(resizeHandler).toBeNull();
   });
 
   it('flips Maximize to Restore when a window resize reports the window maximized', async () => {

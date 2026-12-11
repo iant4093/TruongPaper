@@ -6,13 +6,10 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-truongpaper-core = { path = "../truongpaper-core" }
 truongpaper-we-formats = { path = "../truongpaper-we-formats" }
 anyhow.workspace = true
-thiserror.workspace = true
 http.workspace = true
 percent-encoding.workspace = true
-raw-window-handle.workspace = true
 parking_lot.workspace = true
 tracing.workspace = true
 

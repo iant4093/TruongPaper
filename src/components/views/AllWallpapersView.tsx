@@ -9,7 +9,7 @@ import { Dropdown } from '../Dropdown';
 import { LocalImport } from '../LocalImport';
 import { ViewHeader, SegmentedControl } from '../ui';
 import { VirtualGrid } from '../VirtualGrid';
-import { DownloadCard, WallpaperCard, clearDownloadRetrying, isDownloadRetrying, markDownloadRetrying, useRetryingDownloads } from '../WallpaperCard';
+import { DownloadCard, WallpaperCard, clearDownloadCancelling, clearDownloadRetrying, getCancellingDownloadsSnapshot, isDownloadCancelling, isDownloadRetrying, markDownloadCancelling, markDownloadRetrying, useCancellingDownloads, useRetryingDownloads } from '../WallpaperCard';
 import { ensureApplicationTrusted } from '../applicationTrust';
 
 type LibraryFilter = 'all' | 'favorites' | 'playlists' | WallpaperType;
@@ -102,7 +102,10 @@ export const AllWallpapersView: React.FC<{
   const cancelWorkshopDownload = useAppStore((s) => s.cancelWorkshopDownload);
   const dismissDownload = useAppStore((s) => s.dismissDownload);
   const refreshAll = useAppStore((s) => s.refreshAll);
-  const [cancelling, setCancelling] = useState<ReadonlySet<string>>(new Set());
+  // Cancelling marks live in the shared registry (WallpaperCard), like the
+  // retrying downloads below: a remount mid-cancel still shows "Cancelling…"
+  // and disables the duplicate cancel instead of resetting to a local set.
+  const cancelling = useCancellingDownloads();
   const [prefs] = useState(loadPrefs);
   const [selectedFilter, setFilter] = useState<LibraryFilter>(prefs.filter);
   const [query, setQuery] = useState('');
@@ -127,12 +130,15 @@ export const AllWallpapersView: React.FC<{
   /** A playlist tile shows its first wallpaper, or the current photo for photo-only lists. */
   const playlistPreviews = useMemo(() => {
     const map = new Map<string, string | undefined>();
+    // One id→item index for the whole memo (was a `wallpapers.find` per
+    // playlist item: O(playlists × items × wallpapers) on every change).
+    const byId = new Map(wallpapers.map((w) => [w.wallpaperId, w] as const));
     for (const playlist of playlists) {
       // First usable workshop item: skip missing wallpapers and ones with no preview.
       let preview: string | null | undefined;
       for (const i of playlist.items) {
         if (i.kind !== 'workshop') continue;
-        const item = wallpapers.find((w) => w.wallpaperId === i.wallpaperId);
+        const item = byId.get(i.wallpaperId);
         preview = wallpaperPreviewSrc(item);
         if (preview) break;
       }
@@ -189,11 +195,18 @@ export const AllWallpapersView: React.FC<{
     };
     document.addEventListener('pointerdown', onAway, true);
     document.addEventListener('wheel', onAway, true);
+    // Touch-scroll / page-scroll away, like wheel-away (WallpaperCard treats
+    // scroll as away too): a scroll outside the card during the write cancels
+    // the settle's search recovery.
+    document.addEventListener('touchmove', onAway, true);
+    document.addEventListener('scroll', onAway, true);
     document.addEventListener('keydown', onScrollKey, true);
     document.addEventListener('focusin', onFocusIn, true);
     return () => {
       document.removeEventListener('pointerdown', onAway, true);
       document.removeEventListener('wheel', onAway, true);
+      document.removeEventListener('touchmove', onAway, true);
+      document.removeEventListener('scroll', onAway, true);
       document.removeEventListener('keydown', onScrollKey, true);
       document.removeEventListener('focusin', onFocusIn, true);
     };
@@ -269,6 +282,12 @@ export const AllWallpapersView: React.FC<{
     document.addEventListener('pointerdown', awayIfOutside, true);
     document.addEventListener('wheel', clearIfOutside, true);
     document.addEventListener('wheel', awayIfOutside, true);
+    // Touch-scroll / page-scroll away ends the download cards' recovery
+    // rights and cancels a cancel/retry flight's recovery, like wheel.
+    document.addEventListener('touchmove', clearIfOutside, true);
+    document.addEventListener('touchmove', awayIfOutside, true);
+    document.addEventListener('scroll', clearIfOutside, true);
+    document.addEventListener('scroll', awayIfOutside, true);
     document.addEventListener('keydown', onScrollKey, true);
     document.addEventListener('focusin', clearIfOutside, true);
     return () => {
@@ -276,6 +295,10 @@ export const AllWallpapersView: React.FC<{
       document.removeEventListener('pointerdown', awayIfOutside, true);
       document.removeEventListener('wheel', clearIfOutside, true);
       document.removeEventListener('wheel', awayIfOutside, true);
+      document.removeEventListener('touchmove', clearIfOutside, true);
+      document.removeEventListener('touchmove', awayIfOutside, true);
+      document.removeEventListener('scroll', clearIfOutside, true);
+      document.removeEventListener('scroll', awayIfOutside, true);
       document.removeEventListener('keydown', onScrollKey, true);
       document.removeEventListener('focusin', clearIfOutside, true);
     };
@@ -289,12 +312,12 @@ export const AllWallpapersView: React.FC<{
       searchRef.current?.focus();
     }
   }, [downloadsById]);
-  // A finished or cancelled download forgets its "Cancelling…" mark.
+  // A finished or cancelled download forgets its "Cancelling…" mark (in the
+  // shared registry, so a remounted view converges on the same marks).
   useEffect(() => {
-    setCancelling((set) => {
-      const kept = [...set].filter((id) => downloadsById[id]?.state === 'downloading');
-      return kept.length === set.size ? set : new Set(kept);
-    });
+    for (const id of getCancellingDownloadsSnapshot()) {
+      if (downloadsById[id]?.state !== 'downloading') clearDownloadCancelling(id);
+    }
   }, [downloadsById]);
   // Disabling a focused Cancel/Retry button (cancelling/retrying marks) drops
   // focus to <body>; when the settle re-enables it (not-found / rejected /
@@ -312,18 +335,21 @@ export const AllWallpapersView: React.FC<{
     });
   }, []);
   const cancelDownload = useCallback((workshopId: string) => {
+    // Shared registry: a cancel already in flight (from either surface, or
+    // before a remount) disables the duplicate instead of re-cancelling.
+    if (isDownloadCancelling(workshopId)) return;
     const hadFocusAtInitiation = downloadCardHadFocusRef.current;
     downloadAwayRef.current = false;
-    setCancelling((set) => new Set(set).add(workshopId));
+    markDownloadCancelling(workshopId);
     cancelWorkshopDownload(workshopId)
       .then((found) => {
         if (found) return;
-        setCancelling((set) => { const next = new Set(set); next.delete(workshopId); return next; });
+        clearDownloadCancelling(workshopId);
         toast.info('That download is not running yet. Try again in a moment.');
         recoverDownloadFocus(hadFocusAtInitiation);
       })
       .catch((e) => {
-        setCancelling((set) => { const next = new Set(set); next.delete(workshopId); return next; });
+        clearDownloadCancelling(workshopId);
         toast.error(e, 'Could not cancel the download');
         recoverDownloadFocus(hadFocusAtInitiation);
       });
@@ -469,11 +495,16 @@ export const AllWallpapersView: React.FC<{
     };
     document.addEventListener('pointerdown', onAway, true);
     document.addEventListener('wheel', onAway, true);
+    // Touch-scroll / page-scroll away cancels the retry's search recovery.
+    document.addEventListener('touchmove', onAway, true);
+    document.addEventListener('scroll', onAway, true);
     document.addEventListener('keydown', onScrollKey, true);
     document.addEventListener('focusin', onAway, true);
     return () => {
       document.removeEventListener('pointerdown', onAway, true);
       document.removeEventListener('wheel', onAway, true);
+      document.removeEventListener('touchmove', onAway, true);
+      document.removeEventListener('scroll', onAway, true);
       document.removeEventListener('keydown', onScrollKey, true);
       document.removeEventListener('focusin', onAway, true);
     };
@@ -521,11 +552,17 @@ export const AllWallpapersView: React.FC<{
     };
     document.addEventListener('pointerdown', clearExcept, true);
     document.addEventListener('wheel', clearExcept, true);
+    // Touch-scroll / page-scroll away clears the had-focus records too, so a
+    // background settle does not steal focus back to search.
+    document.addEventListener('touchmove', clearExcept, true);
+    document.addEventListener('scroll', clearExcept, true);
     document.addEventListener('keydown', onScrollKey, true);
     document.addEventListener('focusin', clearExcept, true);
     return () => {
       document.removeEventListener('pointerdown', clearExcept, true);
       document.removeEventListener('wheel', clearExcept, true);
+      document.removeEventListener('touchmove', clearExcept, true);
+      document.removeEventListener('scroll', clearExcept, true);
       document.removeEventListener('keydown', onScrollKey, true);
       document.removeEventListener('focusin', clearExcept, true);
     };
@@ -619,11 +656,13 @@ export const AllWallpapersView: React.FC<{
       {photoStatus?.offline && (
         <div role="status" className="offline-notice">
           <span>{OFFLINE_NOTICE}</span>
-          <button type="button" className="button" disabled={offlineRetrying} onClick={(event) => {
+          <button type="button" className="button" disabled={offlineRetrying || photoStatus?.isRefilling} onClick={(event) => {
               // Busy guard: one retry flight at a time (disabled + in-flight
               // ref), and only the flight that owns the guard clears it — a
               // superseded flight's finally must not clear a newer flight's.
-              if (offlineRetryInFlightRef.current) return;
+              // A photo refill in flight counts too (the mount-local flag
+              // alone would re-enable Retry during a store-level refill).
+              if (offlineRetryInFlightRef.current || useAppStore.getState().photoStatus?.isRefilling) return;
               const flight = ++offlineRetryFlightRef.current;
               const hadFocus = document.activeElement === event.currentTarget;
               offlineRetryInFlightRef.current = true;

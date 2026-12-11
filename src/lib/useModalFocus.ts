@@ -138,17 +138,26 @@ function topmostComposedAncestor(el: Element): Element {
 /** Whether `el` is a reading-flow container: a `reading-flow` declaration other
  *  than the default `normal` (inline style text first — jsdom drops the unknown
  *  property from computed style — then the computed value where supported). */
+/** Strip a trailing `!important` priority (and normalize case/whitespace) so
+ *  an inline `reading-flow: normal !important` is judged by its VALUE —
+ *  comparing the raw captured text misclassified it as a reading-flow
+ *  container. */
+function stripImportantPriority(value: string): string {
+  return value.trim().toLowerCase().replace(/\s*!\s*important\s*$/, '').trim();
+}
+
 function isReadingFlowContainer(el: Element): boolean {
   try {
     const styleAttr = (el as HTMLElement).getAttribute?.('style') ?? '';
     if (/reading-flow\s*:\s*([^;]+)/i.test(styleAttr)) {
-      const value = /reading-flow\s*:\s*([^;]+)/i.exec(styleAttr)?.[1]?.trim().toLowerCase() ?? '';
+      const value = stripImportantPriority(/reading-flow\s*:\s*([^;]+)/i.exec(styleAttr)?.[1] ?? '');
       if (value && value !== 'normal') return true;
     }
   } catch { /* fall through to computed style */ }
   try {
     if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
-      const value = (window.getComputedStyle(el as HTMLElement) as CSSStyleDeclaration & { readingFlow?: string }).readingFlow;
+      const raw = (window.getComputedStyle(el as HTMLElement) as CSSStyleDeclaration & { readingFlow?: string }).readingFlow;
+      const value = raw ? stripImportantPriority(raw) : raw;
       if (value && value !== 'normal') return true;
     }
   } catch { /* not a reading-flow container */ }
@@ -312,40 +321,62 @@ function findPopoverTrigger(popover: Element, preferredCandidates: Iterable<Elem
     }
     const id = (popover as HTMLElement).id;
     const seen = new Set<Element>();
-    const scan = (candidates: Iterable<Element>): HTMLElement | null => {
+    // Candidate lists in authority order (preferred, document, own tree),
+    // deduped across lists. Lists are taken lazily, in order, so an early
+    // exact hit still short-circuits the wider scans.
+    const lists: Element[][] = [];
+    const takeList = (candidates: Iterable<Element>): Element[] => {
       const list = [...candidates].filter((c) => {
         if (seen.has(c)) return false;
         seen.add(c);
         return true;
       });
+      lists.push(list);
+      return list;
+    };
+    const scanNative = (list: Element[]): HTMLElement | null => {
       for (const candidate of list) {
         try { if (popoverTargetElementOf(candidate) === popover) return candidate as HTMLElement; } catch { /* keep scanning */ }
       }
-      if (id) {
-        for (const candidate of list) {
-          try {
-            if ((candidate as HTMLElement).getAttribute?.('popovertarget') !== id) continue;
-            const resolved = elementByIdInTreeRoot(candidate, id);
-            if (resolved === popover) return candidate as HTMLElement;
-            // Cross-tree/portaled: no resolution in the candidate's tree at
-            // all, but the attribute still names this popover's id.
-            if (!resolved) return candidate as HTMLElement;
-          } catch { /* keep scanning */ }
-        }
+      return null;
+    };
+    // `exact` pass: the candidate's `popovertarget` resolves (in the
+    // CANDIDATE's tree root) to THIS popover. Unresolved pass (below): no
+    // resolution in the candidate's tree at all, but the attribute still
+    // names this popover's id (cross-tree/portaled). Exact candidates must
+    // win over unresolved ones wherever they sit in the lists — an
+    // unresolved match earlier in tree order previously preempted a later
+    // exact same-tree candidate.
+    const scanAttr = (list: Element[], exact: boolean): HTMLElement | null => {
+      if (!id) return null;
+      for (const candidate of list) {
+        try {
+          if ((candidate as HTMLElement).getAttribute?.('popovertarget') !== id) continue;
+          const resolved = elementByIdInTreeRoot(candidate, id);
+          if (exact ? resolved === popover : !resolved) return candidate as HTMLElement;
+        } catch { /* keep scanning */ }
       }
       return null;
     };
-    const fromPreferred = scan(preferredCandidates);
+    const scanExact = (list: Element[]): HTMLElement | null =>
+      scanNative(list) ?? scanAttr(list, true);
+    const fromPreferred = scanExact(takeList(preferredCandidates));
     if (fromPreferred) return fromPreferred;
     const docRoot = popover.ownerDocument?.documentElement;
     if (docRoot) {
-      const fromDoc = scan(allTreeElements(docRoot));
+      const fromDoc = scanExact(takeList(allTreeElements(docRoot)));
       if (fromDoc) return fromDoc;
     }
     try {
-      const fromTree = scan(allTreeElements(topmostComposedAncestor(popover)));
+      const fromTree = scanExact(takeList(allTreeElements(topmostComposedAncestor(popover))));
       if (fromTree) return fromTree;
     } catch { /* no detached-tree candidates */ }
+    // No exact candidate anywhere: fall back to unresolved matches, in the
+    // same list order.
+    for (const list of lists) {
+      const fromUnresolved = scanAttr(list, false);
+      if (fromUnresolved) return fromUnresolved;
+    }
     return null;
   } catch { return null; }
 }
@@ -359,8 +390,8 @@ function findPopoverTrigger(popover: Element, preferredCandidates: Iterable<Elem
  *  sorts within this scope. The shadow host is DEFERRED while walking to the
  *  top of that shadow tree so a slot/popover/reading-flow boundary inside the
  *  same shadow tree wins over the host. */
-function focusScopeOwner(el: Element): object {
-  let node: Element | null = el;
+function focusScopeOwner(el: Element, startNode: Element | null = el): object {
+  let node: Element | null = startNode;
   const seen = new Set<Element>();
   let shadowCandidate: object | null = null;
   while (node && !seen.has(node)) {
@@ -447,10 +478,13 @@ function isModalDialogStop(node: Element): boolean {
       // `:modal` is unsupported (selector throws), fall back to `open`.
       try { return node.matches(':modal'); } catch { return (node as unknown as HTMLDialogElement).open === true; }
     }
-    // Custom (div) dialogs: role=dialog + aria-modal marks a modal stop;
-    // `hasInertAncestorOrSelf` then lets only the TOPMOST such stop (last
-    // in document order — the top of the modal stack) escape ancestor inert.
-    if (node.getAttribute?.('role') === 'dialog' && node.getAttribute?.('aria-modal') === 'true') return true;
+    // Custom (div) dialogs: role=dialog/alertdialog + aria-modal marks a
+    // modal stop; `hasInertAncestorOrSelf` then lets only the TOPMOST such
+    // stop (last in document order — the top of the modal stack) escape
+    // ancestor inert. (alertdialog is the other modal dialog role — the
+    // confirm/trust prompts use it — and stops the walk exactly like dialog.)
+    const role = node.getAttribute?.('role');
+    if ((role === 'dialog' || role === 'alertdialog') && node.getAttribute?.('aria-modal') === 'true') return true;
   } catch { /* not a stop */ }
   return false;
 }
@@ -635,13 +669,14 @@ function isTabbable(el: HTMLElement): boolean {
   const hasTabIndex = parsedTab !== null;
   const tabIndexAttr = el.getAttribute('tabindex');
   const invalidTabIndex = tabIndexAttr !== null && parsedTab === null;
+  const scrollContainerStop = isScrollContainerStop(el);
   const naturallyTabbable =
     isFirstSummary
     || isSummarylessDetails
     || ((el.tagName === 'AUDIO' || el.tagName === 'VIDEO') && el.hasAttribute('controls'))
     || editingHost
     || el.tagName === 'IFRAME'
-    || isScrollContainerStop(el)
+    || scrollContainerStop
     || ['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA'].includes(el.tagName)
     || (el.tagName === 'A' && el.hasAttribute('href'))
     || (el.tagName === 'AREA' && isAreaInReferencedMap(el));
@@ -652,6 +687,7 @@ function isTabbable(el: HTMLElement): boolean {
   // default tabIndex for such an element is not -1.
   const NATIVELY_TABBABLE = new Set(['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'SUMMARY']);
   if (contentEditableAttr !== null && !editingHost && !hasTabIndex
+    && !scrollContainerStop
     && !NATIVELY_TABBABLE.has(el.tagName)
     && el.tagName !== 'IFRAME'
     && !isSummarylessDetails
@@ -983,7 +1019,19 @@ function tabbableIn(root: HTMLElement, includeForOrder?: HTMLElement | null): HT
       guard.add(cur);
       const scope = focusScopeOwner(cur);
       if (scope !== cur) return scope;
-      cur = composedParent(cur);
+      // `cur` is its OWN scope owner (a shadow host: focusScopeOwner returns
+      // the host itself). Its MEMBER scope is decided by its composed
+      // ancestors INCLUSIVE of the immediate parent — hopping to the parent
+      // and recomputing with the parent as `el` suppressed the parent's own
+      // slot/popover/reading-flow boundary (the walk only checks ancestors
+      // OTHER than the starting element), so the host scope was attached to
+      // the grandparent scope and its contents never interleaved at the
+      // host's position. Walk from the parent with `cur` as the origin.
+      const parent = composedParent(cur);
+      if (!parent) break;
+      const memberScope = focusScopeOwner(cur, parent);
+      if (memberScope !== cur) return memberScope;
+      cur = parent;
     }
     try { return el.ownerDocument ?? el.getRootNode(); } catch { return el; }
   };
@@ -1333,13 +1381,32 @@ export function useModalFocus(
             ? (items[frameIndex - 1] ?? items[items.length - 1])
             : (items[frameIndex + 1] ?? items[0]);
         } else {
-          // The frame itself is excluded from the tab order: search from the exit
-          // side — forward finds the first following item, Shift+Tab REVERSE-searches
-          // for the nearest preceding one (not the first preceding in tab order).
-          target = event.shiftKey
-            ? [...items].reverse().find((item) => !!(iframeElement.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_PRECEDING))
-            : items.find((item) => !!(iframeElement.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_FOLLOWING));
-          target ??= event.shiftKey ? items[items.length - 1] : items[0];
+          // The frame itself is excluded from the tab order (tabindex="-1"):
+          // step by SEQUENTIAL position, like the main-dialog entry below —
+          // virtually include the frame in the ordering and take its
+          // neighbour there. Document position is wrong here: a positive-
+          // tabindex item that is DOM-after the frame sorts BEFORE it
+          // sequentially, so a forward document-position search would land
+          // on it wrongly. Document position remains only as the fallback.
+          try {
+            const virtualItems = tabbableIn(dialog, iframeElement);
+            const at = virtualItems.indexOf(iframeElement);
+            if (at >= 0) {
+              target = event.shiftKey
+                ? (virtualItems[at - 1] ?? items[items.length - 1])
+                : (virtualItems[at + 1] ?? items[0]);
+              if (target === iframeElement) target = undefined;
+            }
+          } catch { target = undefined; }
+          if (!target) {
+            // Search from the exit side — forward finds the first following
+            // item, Shift+Tab REVERSE-searches for the nearest preceding one
+            // (not the first preceding in tab order).
+            target = event.shiftKey
+              ? [...items].reverse().find((item) => !!(iframeElement.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_PRECEDING))
+              : items.find((item) => !!(iframeElement.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_FOLLOWING));
+            target ??= event.shiftKey ? items[items.length - 1] : items[0];
+          }
         }
         target?.focus();
         return;
@@ -1347,13 +1414,32 @@ export function useModalFocus(
       // Resolve through open shadow roots first: `document.activeElement` stops at
       // the host, so a shadow button would never compare equal to its flat item.
       const activeElement = deepActiveElement(document) as HTMLElement | null;
+      // A body-portaled popover's items are part of `items` (gathered in
+      // tabbableIn) even though composedContains(dialog, …) is false for them:
+      // treat a collected item as INSIDE for the next/prev computation below
+      // instead of jumping straight to a dialog edge and skipping the
+      // popover's own sequence.
+      const activeInItems = activeElement ? items.includes(activeElement as HTMLElement) : false;
       // The focused button may have just become disabled, which drops focus to <body>: pull it back in.
-      if (!activeElement || !composedContains(dialog, activeElement)) {
+      if (!activeElement || (!composedContains(dialog, activeElement) && !activeInItems)) {
         event.preventDefault();
         (event.shiftKey ? items[items.length - 1] : items[0])?.focus();
         return;
       }
       if (items.length === 0) { event.preventDefault(); return; }
+      if (!composedContains(dialog, activeElement)) {
+        // Portaled-popover item: the browser's default Tab would follow the
+        // popover's body DOM order out of the dialog, so step explicitly to
+        // the next/previous item in sequential (tabbableIn) order, wrapping
+        // at the dialog edges like every other stop.
+        event.preventDefault();
+        const at = items.indexOf(activeElement as HTMLElement);
+        const target = event.shiftKey
+          ? (items[at - 1] ?? items[items.length - 1])
+          : (items[at + 1] ?? items[0]);
+        target?.focus();
+        return;
+      }
       // Focus inside the dialog but not on a tabbable item (the dialog container
       // itself, a `tabindex="-1"` element, a control that just stopped being
       // tabbable): contain it based on the element's position — the next tabbable
@@ -1506,14 +1592,29 @@ export function useModalFocus(
         rescue = backward
           ? (items[at - 1] ?? items[items.length - 1])
           : (items[at + 1] ?? items[0]);
-      } else if (backward) {
-        rescue = [...items].reverse().find(
-          (item) => !!(frame.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_PRECEDING),
-        ) ?? items[items.length - 1];
       } else {
-        rescue = items.find(
-          (item) => !!(frame.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_FOLLOWING),
-        ) ?? items[0];
+        // Frame excluded from the tab order: neighbour by SEQUENTIAL
+        // position (virtual inclusion, like the iframe-exit path above) —
+        // document position misorders positive-tabindex items.
+        try {
+          const virtualItems = tabbableIn(dialogRef.current, frame);
+          const virtAt = virtualItems.indexOf(frame);
+          if (virtAt >= 0) {
+            rescue = backward
+              ? (virtualItems[virtAt - 1] ?? items[items.length - 1])
+              : (virtualItems[virtAt + 1] ?? items[0]);
+            if (rescue === frame) rescue = undefined;
+          }
+        } catch { rescue = undefined; }
+        if (!rescue) {
+          rescue = backward
+            ? [...items].reverse().find(
+              (item) => !!(frame.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_PRECEDING),
+            ) ?? items[items.length - 1]
+            : items.find(
+              (item) => !!(frame.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_FOLLOWING),
+            ) ?? items[0];
+        }
       }
       rescue?.focus();
     };

@@ -633,8 +633,22 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
     // HTML comment (`<!-- <script id="valve-ssr-data"> -->`), a quoted attribute
     // value (`<div title="<script id='valve-ssr-data'>">`), or another script's
     // text is rejected — the marker is only real inside an actual `<script …>`
-    // start tag. (Bounded: this runs at most once per candidate occurrence.)
-    let marker_context_ok = |at: usize| -> Option<usize> {
+    // start tag.
+    //
+    // SINGLE PASS over all candidates: `targets` are the decoded-value
+    // candidate positions in ascending order, and the verdict for each is
+    // recorded from the scanner state as the one forward pass reaches it
+    // (see `record_due!` at the loop top). This bounds the total context
+    // parse to one linear pass: running this scan from byte 0 per candidate
+    // is O(n^2) on a page repeating the marker token (a CPU spin well past
+    // the fetch timeout). The trajectory is the same deterministic scan the
+    // per-candidate version ran to the LAST target; a target the scan jumps
+    // over mid-iteration is verdicted with the post-iteration state, exactly
+    // as the per-candidate loop exited with that state.
+    let marker_context_ok = |targets: &[usize]| -> Vec<Option<usize>> {
+        let limit = targets.last().copied().unwrap_or(0);
+        let mut results: Vec<Option<usize>> = Vec::with_capacity(targets.len());
+        let mut next_target = 0usize;
         // Element contents that are raw text / RCDATA (plus inert template
         // contents): a `<script …>` spelled inside them is text, not a tag, so the
         // scan skips to the matching end tag. `plaintext` never ends.
@@ -1201,13 +1215,13 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         let end_tag_at = |i: usize, prefix: &[u8]| -> bool { html_tag_at(lower_bytes, i, prefix) };
         // Skip the remainder of a tag (attributes through the closing `>`,
         // quoted values respected) starting at `from`; returns the index
-        // just past `>` (or `at` if the tag never closes within the scan).
+        // just past `>` (or `limit` if the tag never closes within the scan).
         // Used for nested end tags inside templates: a quoted `</template>`
         // in an end tag's attributes is attribute text, not a close.
         let skip_tag_tail = |from: usize| -> usize {
             let mut sc = TagAttrScanner::default();
             let mut k = from;
-            while k < at {
+            while k < limit {
                 let done = sc.feed(lower_bytes[k]);
                 k += 1;
                 if done {
@@ -1291,7 +1305,63 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             }
             out
         }
-        while i < at {
+        // Verdict for each candidate the scan has reached (`targets[next] <= i`
+        // at a loop top, i.e. the scanner state after consuming every byte
+        // before the candidate — the same state the per-candidate scan
+        // verdicted with). The marker must sit inside the script start tag
+        // as the value of its (first) `id` attribute: the state machine
+        // knows which attribute the current value belongs to, so a quote
+        // that merely precedes the marker (e.g. the closing quote of a prior
+        // attribute whose quoted value ends with a literal `id=`) is never
+        // misread as the id value's opening quote. In a quoted value the
+        // preceding byte must be that value's own opening quote; in
+        // expecting/unquoted state the value must be the first `id` with no
+        // earlier `id` attribute in the tag. A `<script>` whose current node
+        // is a PLAIN foreign element (svg/math) is a foreign element, not an
+        // HTML script element: never a marker carrier. On an HTML current
+        // node — top-level, below an HTML element inside foreign content, or
+        // at an integration point, where the script token is processed as
+        // HTML — it IS an HTML script element and can carry the marker. The
+        // same holds in frameset context (script tokens are ignored there).
+        // On a hit, report the script tag's start as tracked by this forward
+        // scan (comment/rawtext/template state included), so callers never
+        // re-derive it with a state-free backward search.
+        macro_rules! record_due {
+            () => {{
+                while next_target < targets.len() && targets[next_target] <= i {
+                    let at = targets[next_target];
+                    let value_is_first_id = scanner.value_attr == "id" && scanner.id_count == 1;
+                    let quote_ok = match scanner.state {
+                        TagAttrState::QuotedValue(q) => {
+                            value_is_first_id && at > 0 && lower_bytes[at - 1] == q
+                        }
+                        _ => value_is_first_id,
+                    };
+                    let current_node_is_html = foreign_stack.is_empty()
+                        || foreign_html_open
+                            .iter()
+                            .zip(foreign_html_depths.iter())
+                            .any(|(_, d)| *d == foreign_stack.len())
+                        || foreign_elem_stack.last().is_some_and(|(_, k, _)| *k != 0);
+                    results.push(
+                        if in_tag
+                            && tag_name == "script"
+                            && !tag_closing
+                            && current_node_is_html
+                            && !frameset_context
+                            && quote_ok
+                        {
+                            Some(cur_tag_start)
+                        } else {
+                            None
+                        },
+                    );
+                    next_target += 1;
+                }
+            }};
+        }
+        while i < limit {
+            record_due!();
             let window = &lower_bytes[i..];
             if in_cdata {
                 // Foreign-content CDATA (`<![CDATA[ … ]]>` in SVG/MathML): the
@@ -1508,7 +1578,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                         }
                         if lower_bytes.get(j).is_some_and(|b| b.is_ascii_alphabetic()) {
                             let ns = j;
-                            while j < at
+                            while j < limit
                                 && !lower_bytes[j].is_ascii_whitespace()
                                 && lower_bytes[j] != b'/'
                                 && lower_bytes[j] != b'>'
@@ -1523,7 +1593,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                 let mut k = j;
                                 let mut ended = false;
                                 let mut self_closing = false;
-                                while k < at {
+                                while k < limit {
                                     let state_before = sc.state;
                                     let done = sc.feed(lower_bytes[k]);
                                     k += 1;
@@ -2503,7 +2573,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 }
                 tag_closing = closing;
                 let name_start = j;
-                while j < at
+                while j < limit
                     && !lower_bytes[j].is_ascii_whitespace()
                     && lower_bytes[j] != b'/'
                     && lower_bytes[j] != b'>'
@@ -2548,62 +2618,27 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             }
             i += 1;
         }
-        // The marker must sit inside the script start tag as the value of its
-        // (first) `id` attribute: the state machine knows which attribute the
-        // current value belongs to, so a quote that merely precedes the marker
-        // (e.g. the closing quote of a prior attribute whose quoted value ends
-        // with a literal `id=`) is never misread as the id value's opening
-        // quote. In a quoted value the preceding byte must be that value's own
-        // opening quote; in expecting/unquoted state the value must be the
-        // first `id` with no earlier `id` attribute in the tag.
-        let value_is_first_id = scanner.value_attr == "id" && scanner.id_count == 1;
-        let quote_ok = match scanner.state {
-            TagAttrState::QuotedValue(q) => value_is_first_id && at > 0 && lower_bytes[at - 1] == q,
-            _ => value_is_first_id,
-        };
-        // A `<script>` whose current node is a PLAIN foreign element
-        // (svg/math) is a foreign element, not an HTML script element:
-        // never a marker carrier. On an HTML current node — top-level,
-        // below an HTML element inside foreign content, or at an
-        // integration point, where the script token is processed as
-        // HTML — it IS an HTML script element and can carry the marker.
-        // The same holds in frameset context (script tokens are ignored
-        // there). On a hit, report the script tag's start as tracked by
-        // this forward scan (comment/rawtext/template state included), so
-        // callers never re-derive it with a state-free backward search.
-        let current_node_is_html = foreign_stack.is_empty()
-            || foreign_html_open
-                .iter()
-                .zip(foreign_html_depths.iter())
-                .any(|(_, d)| *d == foreign_stack.len())
-            || foreign_elem_stack.last().is_some_and(|(_, k, _)| *k != 0);
-        if in_tag
-            && tag_name == "script"
-            && !tag_closing
-            && current_node_is_html
-            && !frameset_context
-            && quote_ok
-        {
-            Some(cur_tag_start)
-        } else {
-            None
-        }
+        // Flush candidates the final iteration jumped past (or landed on at
+        // `limit`): same post-iteration state the per-candidate scan exited
+        // with.
+        record_due!();
+        results
     };
-    let is_marker_at = |at: usize| -> bool {
+    // Decoded-value boundary (cheap; runs before the forward context
+    // scan so stray `v`/`&` candidates die here): the attribute value
+    // starting at `at` must DECODE (character references included —
+    // `id="valve-ssr-&#100;ata"` carries the marker in a browser) to
+    // exactly `valve-ssr-data`, terminated by the MATCHING closing
+    // quote (an `id="valve-ssr-data'` mismatched-quote decoy ends
+    // somebody else's string, not this value) or, unquoted,
+    // whitespace/`>` right after. A `/` does NOT terminate an
+    // unquoted value (it is part of the value:
+    // `id=valve-ssr-data/` is a different id), and any extra decoded
+    // char (`valve-ssr-dataX`, `…-extra`) is a different value.
+    let decoded_marker_ok = |at: usize| -> bool {
         let opening_quote = (at > 0)
             .then(|| lower_bytes[at - 1])
             .filter(|b| *b == b'"' || *b == b'\'');
-        // Decoded-value boundary (cheap; runs before the forward context
-        // scan so stray `v`/`&` candidates die here): the attribute value
-        // starting at `at` must DECODE (character references included —
-        // `id="valve-ssr-&#100;ata"` carries the marker in a browser) to
-        // exactly `valve-ssr-data`, terminated by the MATCHING closing
-        // quote (an `id="valve-ssr-data'` mismatched-quote decoy ends
-        // somebody else's string, not this value) or, unquoted,
-        // whitespace/`>` right after. A `/` does NOT terminate an
-        // unquoted value (it is part of the value:
-        // `id=valve-ssr-data/` is a different id), and any extra decoded
-        // char (`valve-ssr-dataX`, `…-extra`) is a different value.
         {
             let src = html.as_bytes();
             let target = "valve-ssr-data";
@@ -2639,9 +2674,11 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 return false;
             }
         }
-        let Some(tag_start) = marker_context_ok(at) else {
-            return false;
-        };
+        true
+    };
+    // Backward tag checks for a candidate whose context verdict (`tag_start`
+    // from the single-pass forward scan above) is `Some`.
+    let marker_tag_ok = |at: usize, tag_start: usize| -> bool {
         // The script tag start (`tag_start`, from the forward scanner
         // above) is used for the boundary/id-count checks below; the old
         // state-free backward search could land on a `<script` spelled
@@ -2720,23 +2757,30 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
     // `valve-ssr-data` spelling in the original document is the marker.
     // Candidate value starts: every `v` in the lowercased copy and every
     // `&` (a numeric reference can decode to the leading `v`, and any
-    // char of the marker can be reference-encoded). `is_marker_at`'s
-    // decoded-value check is case-sensitive on the ORIGINAL text and
-    // rejects almost every candidate before the forward context scan.
-    let marker = (0..lower_bytes.len())
-        .filter(|&at| lower_bytes[at] == b'v' || lower_bytes[at] == b'&')
-        .find(|&at| is_marker_at(at))
+    // char of the marker can be reference-encoded). The decoded-value check
+    // is case-sensitive on the ORIGINAL text and rejects almost every
+    // candidate cheaply; the survivors go through ONE forward context pass
+    // (see `marker_context_ok`), not one scan per candidate.
+    let candidates: Vec<usize> = (0..lower_bytes.len())
+        .filter(|&at| (lower_bytes[at] == b'v' || lower_bytes[at] == b'&') && decoded_marker_ok(at))
+        .collect();
+    let contexts = marker_context_ok(&candidates);
+    let (marker, tag_start) = candidates
+        .iter()
+        .copied()
+        .zip(contexts.iter().copied())
+        .find_map(|(at, ctx)| ctx.and_then(|ts| marker_tag_ok(at, ts).then_some((at, ts))))
         .context(
             "Steam changed its Workshop page format. Try again later or import a direct link.",
         )?;
+    let _ = marker;
     // Scan from the tag's `<` (not from inside the id value) with the attribute
     // state machine, so the start tag's real `>` is found even when a quoted
     // value contains one (and a `>` right after `=` still ends the tag).
     // The accepted marker always carries its forward-scanner tag start
-    // (`is_marker_at` required it); there is no backward-search fallback —
-    // a `<script` fragment the forward scan tracked as attribute text is
-    // never an opener.
-    let tag_start = marker_context_ok(marker).unwrap_or(marker);
+    // (the context pass above required it); there is no backward-search
+    // fallback — a `<script` fragment the forward scan tracked as attribute
+    // text is never an opener.
     let mut scanner = TagAttrScanner::default();
     let mut start = None;
     {
@@ -3061,6 +3105,21 @@ mod tests {
             {"publishedfileid":"1234567890","consumer_appid":431960,"title":"Ocean"}
         ]))
         .replacen("<script", "<script data-x=don't", 1);
+        let page = parse_browse_page(&html).unwrap();
+        assert_eq!(page.items[0].preview.title, "Ocean");
+    }
+
+    #[test]
+    fn marker_search_stays_linear_on_token_repeated_pages() {
+        // ~3 MiB of decoded-ok marker tokens before the real script: a
+        // per-candidate forward context rescan is O(n^2) here (tens of
+        // seconds); the single-pass context scan must find the real marker
+        // promptly.
+        let real = fixture(json!([
+            {"publishedfileid":"1234567890","consumer_appid":431960,"title":"Ocean"}
+        ]));
+        let filler = "valve-ssr-data ".repeat(200_000);
+        let html = format!("{filler}{real}");
         let page = parse_browse_page(&html).unwrap();
         assert_eq!(page.items[0].preview.title, "Ocean");
     }

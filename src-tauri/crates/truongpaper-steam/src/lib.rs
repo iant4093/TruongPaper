@@ -18,9 +18,9 @@ pub const WALLPAPER_ENGINE_APP_ID: u32 = 431960;
 pub const WALLPAPER_ENGINE_CORE_DEPOT_ID: u32 = 431961;
 
 pub use commands::{
-    core_assets_bootstrap_args, core_assets_bootstrapped, password_login_args,
-    pubfile_download_args, qr_login_args, validate_password, write_core_assets_filelist,
-    DEFAULT_MAX_DOWNLOADS,
+    core_assets_bootstrap_args, core_assets_bootstrapped, mark_core_assets_bootstrapped,
+    password_login_args, pubfile_download_args, qr_login_args, validate_password,
+    write_core_assets_filelist, DEFAULT_MAX_DOWNLOADS,
 };
 pub use local_sync::{
     discover_all_steam_libraries, find_default_steam_roots, find_local_we_core_assets_dir,

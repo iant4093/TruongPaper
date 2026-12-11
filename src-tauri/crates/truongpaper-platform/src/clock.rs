@@ -184,6 +184,13 @@ pub fn region_defaults_to_12_hour(region: &str) -> bool {
 /// extension, and must never match.
 fn unicode_extension_value(locale: &str, key: &str) -> Option<String> {
     let base = locale.split('@').next().unwrap_or_default();
+    // POSIX codeset suffix (`en-US-u-hc-h23.UTF-8`, `.utf8`, `.ISO8859-1`):
+    // it is glued to the last subtag (`h23.UTF-8` -> the `hc` value would be
+    // read as `h23.UTF`, which `hour_cycle_family` cannot match, silently
+    // dropping the explicit override). Strip the `.…` suffix (any case)
+    // before splitting, like `locale_defaults_to_12_hour` does for its
+    // base; BCP47 subtags never contain a dot, so this is unambiguous.
+    let base = base.split('.').next().unwrap_or_default();
     // Split on both separators: locales reach this function in mixed
     // forms (`en_US-u-hc-h23`, `en-US_u_hc_h23`) where `-`-only splitting
     // leaves the `u` singleton glued to a neighbouring subtag.
@@ -360,8 +367,12 @@ fn likely_region(language: &str, script: Option<&str>) -> Option<&'static str> {
         ),
         // Chinese varieties maximizing to mainland China (CLDR 49
         // likelySubtags: `wuu-Hans-CN`, `gan-Hans-CN`, `hsn-Hans-CN`,
-        // `cdo-Hans-CN`, `lzh-Hant-CN`).
-        "wuu" | "gan" | "hsn" | "lzh" | "cdo" => Some("CN"),
+        // `cdo-Hans-CN`, `lzh-Hant-CN`). The remaining `zh` extlang
+        // varieties (`zh-cjy`, `zh-cnp`, `zh-cpx`, `zh-csp`, `zh-czh`,
+        // `zh-czo`, `zh-hnm`, `zh-luh`, `zh-mnp`, `zh-sjc`) maximize to
+        // CN too; `cmn` canonicalizes to `zh` before this lookup.
+        "wuu" | "gan" | "hsn" | "lzh" | "cdo" | "cjy" | "cnp" | "cpx" | "csp" | "czh" | "czo"
+        | "hnm" | "luh" | "mnp" | "sjc" => Some("CN"),
         // Hakka/Min Nan are script-guarded (CLDR 49): Hant script
         // maximizes to TW (12-hour); Hans (and any other/no script) to CN.
         "hak" | "nan" => Some(
@@ -381,11 +392,20 @@ fn likely_region(language: &str, script: Option<&str>) -> Option<&'static str> {
             },
         ),
         "ar" => Some("EG"),
+        // Arabic extlang varieties maximizing to a 24-hour region, unlike
+        // the `ar` macrolanguage (`abh-Arab-TJ`, `auz-Arab-UZ` in CLDR 49);
+        // the other `ar` extlangs maximize to 12-hour regions (like EG),
+        // so they keep the US fallback, which is also 12-hour.
+        "abh" => Some("TJ"),
+        "auz" => Some("UZ"),
         "he" => Some("IL"),
         "fa" => Some("IR"),
         "hi" => Some("IN"),
         "ur" => Some("PK"),
         "th" => Some("TH"),
+        // Malay extlangs maximizing to Thailand (24-hour), unlike the
+        // `ms` macrolanguage (`mfa-Arab-TH`, `urk-Thai-TH` in CLDR 49).
+        "mfa" | "urk" => Some("TH"),
         "vi" => Some("VN"),
         "id" => Some("ID"),
         "ms" => Some("MY"),
@@ -437,6 +457,10 @@ fn likely_region(language: &str, script: Option<&str>) -> Option<&'static str> {
         ),
         "tk" => Some("TM"),
         "uz" => Some("UZ"),
+        // Uzbek extlangs (24-hour either way): Northern -> UZ (like the
+        // macrolanguage), Southern -> AF (`uzs-Arab-AF` in CLDR 49).
+        "uzn" => Some("UZ"),
+        "uzs" => Some("AF"),
         // Tibetan/Divehi/Yi/Javanese/Lao/Burmese/Nepali/Pashto/Sinhala/
         // Sundanese/Uyghur/Zhuang (all 24-hour; note Burmese `my` -> MM,
         // not Malay `ms` -> MY, which is 12-hour).
@@ -470,6 +494,9 @@ fn likely_region(language: &str, script: Option<&str>) -> Option<&'static str> {
         "rn" => Some("BI"),
         "rw" => Some("RW"),
         "sw" => Some("TZ"),
+        // Swahili extlangs (both 24-hour regions, unlike a US fallback).
+        "swc" => Some("CD"),
+        "swh" => Some("KE"),
         // Haitian Creole, Greenlandic, Nauru, Tahitian (all 24-hour).
         "ht" => Some("HT"),
         "kl" => Some("GL"),
@@ -592,11 +619,20 @@ fn likely_region(language: &str, script: Option<&str>) -> Option<&'static str> {
         "smn" | "sms" => Some("FI"),
         "nqo" | "sus" => Some("GN"),
         "bew" => Some("ID"),
+        // Malay (`ms`) extlang varieties maximizing to Indonesia
+        // (24-hour), unlike the macrolanguage's MY (12-hour): CLDR 49
+        // `bjn-Latn-ID`, `min-Latn-ID`, `max-Latn-ID`, etc. The `ms`
+        // extlangs maximizing to MY/BN/AU keep the US fallback (also
+        // 12-hour), so they need no entry here.
+        "bjn" | "btj" | "bve" | "bvu" | "dup" | "hji" | "jax" | "kvb" | "kvr" | "lce" | "lcf"
+        | "liw" | "max" | "mfb" | "min" | "mqg" | "mui" | "pel" | "pse" | "vkk" | "vkt" | "xmm" => {
+            Some("ID")
+        }
         "bqi" | "lrc" | "mzn" | "sdh" => Some("IR"),
         "lij" | "lld" | "lmo" | "mhn" | "pms" => Some("IT"),
         "dav" | "ebu" | "guz" | "kam" | "kln" | "luo" | "luy" | "mas" | "mer" | "saq" => Some("KE"),
         "sgs" => Some("LT"),
-        "ltg" => Some("LV"),
+        "ltg" | "lvs" => Some("LV"),
         "ary" | "rif" | "shi" | "tzm" | "zgh" => Some("MA"),
         "khq" | "ses" => Some("ML"),
         "rhg" | "shn" => Some("MM"),
@@ -741,7 +777,9 @@ pub fn locale_defaults_to_12_hour(locale: &str) -> bool {
         .to_ascii_lowercase();
     let second_lower = subtags.get(1).map(|s| s.to_ascii_lowercase());
     // Grandfathered tags whose language spans two subtags (`i-hak` /
-    // `i_hak` -> `hak`, `i-lux` -> `lb`, `art-lojban` -> `jbo`): the
+    // `i_hak` -> `hak`, `i-lux` -> `lb`, `art-lojban` -> `jbo`,
+    // `zh-guoyu` -> `cmn` (then `zh`), `zh-hakka` -> `hak`,
+    // `zh-min`/`zh-min-nan` -> `nan`, `zh-xiang` -> `hsn`): the
     // second subtag is language, not a script/region candidate, and the
     // leading `i`/`art` must not be taken as the extension singleton
     // that ends the pre-extension region/script scan below.
@@ -749,9 +787,68 @@ pub fn locale_defaults_to_12_hour(locale: &str) -> bool {
         ("i", Some("hak")) => Some("hak"),
         ("i", Some("lux")) => Some("lb"),
         ("art", Some("lojban")) => Some("jbo"),
+        ("zh", Some("guoyu")) => Some("cmn"),
+        ("zh", Some("hakka")) => Some("hak"),
+        ("zh", Some("min")) => Some("nan"),
+        ("zh", Some("xiang")) => Some("hsn"),
         _ => None,
     };
-    let language_start = if grandfathered_language.is_some() {
+    // Leading private-use singleton (`x-DE`, `x-GB`, `x-Hans-CN`): `x` is
+    // not a language subtag, so the following subtags are private-use
+    // text, not a language/script/region to read a clock from. The
+    // language is unknown, so no script/region subtag may be picked up
+    // from the private-use sequence (below) and the caller keeps the
+    // unknown-language US fallback (12-hour) instead of misreading
+    // `DE`/`GB`/… as the region.
+    let leading_private_use = first_lower == "x";
+    // Extended language subtag (BCP47 extlang): a macrolanguage prefix
+    // (`ar`, `zh`, `ms`, …) followed by a registered 3-letter extlang
+    // (`ar-ary`, `zh-yue`) names the *second* subtag's language, whose
+    // likely region may differ from the macrolanguage's (`ary` -> MA,
+    // 24-hour, not `ar` -> EG, 12-hour; `yue` -> HK, 12-hour, not
+    // `zh` -> CN, 24-hour). Promotion is by the IANA extlang registry
+    // (prefix + extlang pairs below, preferred value == the extlang
+    // subtag itself), not by any 3-letter second subtag, and the
+    // following script/region is then read after it (`zh-yue-Latn` ->
+    // `yue` + `Latn`). Sign-language (`sgn`) extlangs are omitted: CLDR
+    // carries no likely-subtag data for them, so they would only fall
+    // back to US exactly like the `sgn` prefix itself.
+    let extlang_language = match (first_lower.as_str(), second_lower.as_deref()) {
+        (
+            "ar",
+            Some(
+                "aao" | "abh" | "abv" | "acm" | "acq" | "acw" | "acx" | "acy" | "adf" | "aeb"
+                | "aec" | "afb" | "ajp" | "apc" | "apd" | "arb" | "arq" | "ars" | "ary" | "arz"
+                | "auz" | "avl" | "ayh" | "ayl" | "ayn" | "ayp" | "pga" | "shu" | "ssh",
+            ),
+        )
+        | (
+            "zh",
+            Some(
+                "cdo" | "cjy" | "cmn" | "cnp" | "cpx" | "csp" | "czh" | "czo" | "gan" | "hak"
+                | "hnm" | "hsn" | "luh" | "lzh" | "mnp" | "nan" | "sjc" | "wuu" | "yue",
+            ),
+        )
+        | (
+            "ms",
+            Some(
+                "bjn" | "btj" | "bve" | "bvu" | "coa" | "dup" | "hji" | "jak" | "jax" | "kvb"
+                | "kvr" | "kxd" | "lce" | "lcf" | "liw" | "max" | "meo" | "mfa" | "mfb" | "min"
+                | "mqg" | "msi" | "mui" | "orn" | "ors" | "pel" | "pse" | "tmw" | "urk" | "vkk"
+                | "vkt" | "xmm" | "zlm" | "zmi" | "zsm",
+            ),
+        )
+        | ("lv", Some("ltg" | "lvs"))
+        | ("uz", Some("uzn" | "uzs"))
+        | ("kok", Some("gom" | "knn"))
+        | ("sw", Some("swc" | "swh")) => second_lower.clone(),
+        _ => None,
+    };
+    let language_start = if leading_private_use {
+        // Skip the whole private-use sequence: nothing after the leading
+        // `x` singleton is a script/region candidate.
+        subtags.len()
+    } else if grandfathered_language.is_some() || extlang_language.is_some() {
         2
     } else {
         1
@@ -767,25 +864,33 @@ pub fn locale_defaults_to_12_hour(locale: &str) -> bool {
     // `deu`->`de`, `spa`->`es`, `arm`->`hy`).
     let latn_implying_alias = first_lower == "sh" || first_lower == "hbs";
     let cnr_implies_me = first_lower == "cnr";
-    let language = if let Some(grandfathered) = grandfathered_language {
-        grandfathered.to_string()
-    } else {
-        match first_lower.as_str() {
-            "in" => "id".to_string(),
-            "iw" => "he".to_string(),
-            "ji" => "yi".to_string(),
-            "jw" => "jv".to_string(),
-            "mo" => "ro".to_string(),
-            "scc" => "sr".to_string(),
-            "scr" => "hr".to_string(),
-            "sh" | "hbs" | "cnr" => "sr".to_string(),
-            "cmn" => "zh".to_string(),
-            "fra" => "fr".to_string(),
-            "deu" => "de".to_string(),
-            "spa" => "es".to_string(),
-            "arm" => "hy".to_string(),
-            _ => first_lower,
-        }
+    // The raw language is the grandfathered/extlang-promoted subtag when
+    // present (`zh-yue` -> `yue`, `zh-guoyu` -> `cmn`), else the first
+    // subtag; legacy aliases canonicalize through the same match either
+    // way (`cmn` -> `zh`, `fra` -> `fr`, …). A leading private-use `x`
+    // falls through as-is: `likely_region` has no `x` entry and the
+    // script/region scan above is already disabled, so only the US
+    // fallback (or an explicit `@rg=`/`-u-rg-` override, which
+    // `region_override` reads independently) can name a region.
+    let raw_language = grandfathered_language
+        .map(str::to_string)
+        .or(extlang_language)
+        .unwrap_or_else(|| first_lower.clone());
+    let language = match raw_language.as_str() {
+        "in" => "id".to_string(),
+        "iw" => "he".to_string(),
+        "ji" => "yi".to_string(),
+        "jw" => "jv".to_string(),
+        "mo" => "ro".to_string(),
+        "scc" => "sr".to_string(),
+        "scr" => "hr".to_string(),
+        "sh" | "hbs" | "cnr" => "sr".to_string(),
+        "cmn" => "zh".to_string(),
+        "fra" => "fr".to_string(),
+        "deu" => "de".to_string(),
+        "spa" => "es".to_string(),
+        "arm" => "hy".to_string(),
+        _ => raw_language,
     };
     // Only pre-extension subtags name script/region: after the first
     // singleton (e.g. `-u-` in `en-US-u-hc-h23`) tokens are extension
@@ -1182,6 +1287,67 @@ mod tests {
                                                  // An explicit region still wins over the likely region.
         assert!(!locale_defaults_to_12_hour("fr_CA"));
         assert!(locale_defaults_to_12_hour("es_MX")); // es_MX is `h`, not es_ES
+    }
+
+    #[test]
+    fn posix_suffix_private_use_and_extlang_locales() {
+        // POSIX codeset suffix after a `-u-` extension: the `hc` value
+        // must be read as `h23`, not `h23.UTF` (case-insensitive suffix).
+        assert_eq!(
+            unicode_extension_value("en-US-u-hc-h23.UTF-8", "hc").as_deref(),
+            Some("h23")
+        );
+        assert_eq!(
+            unicode_extension_value("en-US-u-hc-h23.utf8", "hc").as_deref(),
+            Some("h23")
+        );
+        assert_eq!(
+            unicode_extension_value("en-US-u-hc-h12.UTF8", "hc").as_deref(),
+            Some("h12")
+        );
+        assert!(!locale_defaults_to_12_hour("en-US-u-hc-h23.UTF-8"));
+        assert!(locale_defaults_to_12_hour("en-US-u-hc-h12.UTF-8"));
+        assert!(!locale_defaults_to_12_hour("en-US-u-rg-gbzzzz.UTF-8"));
+        // Leading private-use singleton: `x` is not a language, so the
+        // following subtag must not be read as the region (unknown
+        // language -> US fallback, 12-hour).
+        assert!(locale_defaults_to_12_hour("x-DE"));
+        assert!(locale_defaults_to_12_hour("x-GB"));
+        assert!(locale_defaults_to_12_hour("x-Hans-CN"));
+        assert!(locale_defaults_to_12_hour("x-DE-u-hc-h23"));
+        // An explicit `@rg=` override still wins for a private-use tag.
+        assert!(!locale_defaults_to_12_hour("x-DE@rg=GBZZ"));
+        // Extlang promotion: `ar-ary` is Moroccan Arabic (MA, 24-hour),
+        // not the `ar` macrolanguage's EG (12-hour); `zh-yue` is Cantonese
+        // (HK, 12-hour), not `zh`'s CN (24-hour). Hans script flips
+        // Cantonese back to CN; an explicit region still wins.
+        assert!(!locale_defaults_to_12_hour("ar-ary"));
+        assert!(!locale_defaults_to_12_hour("ar_ary"));
+        assert!(!locale_defaults_to_12_hour("ar-ary-Latn"));
+        assert!(!locale_defaults_to_12_hour("ar-ary-MA"));
+        assert!(locale_defaults_to_12_hour("zh-yue"));
+        assert!(locale_defaults_to_12_hour("zh_yue"));
+        assert!(locale_defaults_to_12_hour("zh-yue-Latn"));
+        assert!(locale_defaults_to_12_hour("zh-yue-Hant"));
+        assert!(!locale_defaults_to_12_hour("zh-yue-Hans"));
+        assert!(locale_defaults_to_12_hour("zh-yue-HK"));
+        // Other registered extlangs promote the same way.
+        assert!(!locale_defaults_to_12_hour("zh-wuu")); // wuu -> CN
+        assert!(!locale_defaults_to_12_hour("zh-cmn")); // cmn -> zh -> CN
+        assert!(locale_defaults_to_12_hour("zh-hak-Hant")); // hak_Hant -> TW
+        assert!(!locale_defaults_to_12_hour("ar-abh")); // abh -> TJ
+        assert!(!locale_defaults_to_12_hour("ms-min")); // min -> ID, not MY
+        assert!(!locale_defaults_to_12_hour("ms-bjn-Latn")); // bjn -> ID
+        assert!(!locale_defaults_to_12_hour("lv-ltg")); // ltg -> LV
+        assert!(!locale_defaults_to_12_hour("uz-uzs")); // uzs -> AF
+                                                        // Grandfathered zh-* tags promote like extlangs.
+        assert!(locale_defaults_to_12_hour("zh-hakka-Hant")); // hak_Hant -> TW
+        assert!(!locale_defaults_to_12_hour("zh-guoyu")); // cmn -> zh -> CN
+        assert!(!locale_defaults_to_12_hour("zh-xiang")); // hsn -> CN
+        assert!(locale_defaults_to_12_hour("zh-min-nan-Hant")); // nan_Hant -> TW
+                                                                // A non-extlang 3-letter second subtag is not promoted.
+        assert!(locale_defaults_to_12_hour("ar-zzz")); // ar -> EG (12-hour)
+        assert!(!locale_defaults_to_12_hour("zh-zzz")); // zh -> CN (24-hour)
     }
 
     #[test]

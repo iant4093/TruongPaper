@@ -84,12 +84,29 @@ fn data_dir(
 const AUTOSTART_ARG: &str = "--autostart";
 
 /// Desktops that ship a StatusNotifierWatcher host for libappindicator tray icons
-/// (token = lower-cased `XDG_CURRENT_DESKTOP`/`DESKTOP_SESSION` entry).
+/// by default (token = lower-cased `XDG_CURRENT_DESKTOP`/`DESKTOP_SESSION` entry).
+/// Only desktops verified to run a watcher out of the box belong here: a false
+/// positive enables close-to-hide behind an invisible tray and strands a
+/// windowless process, while a false negative merely loses close-to-hide, so
+/// anything unsure is excluded. Notably excluded: `pantheon` (elementary OS
+/// dropped the Ayatana wingpanel indicator in 0.4/Juno; stock installs have no
+/// watcher — a manual wingpanel plugin is required), `lxde` (lxpanel's tray is
+/// XEmbed-only; its indicator plugin is optional and not default), `mate`
+/// (SNI support exists but `org.mate.panel enable-sni-support` defaults to
+/// false), and `budgie`/`cinnamon`/`deepin` (watcher presence depends on
+/// optional applets/daemons per distro). Plain `gnome` ships no watcher by
+/// default either.
 const LINUX_STATUS_NOTIFIER_DESKTOPS: &[&str] = &[
-    "kde", "plasma", "xfce", "lxqt", "mate", "budgie", "cinnamon", "deepin", "lxde", "pantheon",
+    // KDE Plasma runs its StatusNotifierWatcher service by default.
+    "kde", "plasma",
+    // Xfce's default panel includes the systray plugin, which registers the
+    // StatusNotifierWatcher (integrated into xfce4-panel since 4.15).
+    "xfce", // LXQt's default panel config includes the statusnotifier plugin.
+    "lxqt",
     // Ubuntu's session enables GNOME's AppIndicators extension (bundled); plain
     // `GNOME` does not, so `ubuntu` is listed instead of `gnome`.
-    "ubuntu", "unity",
+    "ubuntu", // Unity's panel is a StatusNotifier host by default.
+    "unity",
 ];
 
 /// Whether a `:`-separated desktop-session value names a desktop with a
@@ -640,11 +657,27 @@ mod tests {
 
     #[test]
     fn linux_close_to_hide_needs_a_status_notifier_desktop() {
-        for yes in ["KDE", "KDE-Plasma", "XFCE", "ubuntu:GNOME", "LXQt", "MATE"] {
+        for yes in ["KDE", "KDE-Plasma", "XFCE", "ubuntu:GNOME", "LXQt", "Unity"] {
             assert!(super::status_notifier_likely_present(yes), "{yes}");
         }
-        // Plain GNOME has no watcher by default; empty/unknown fails safe (off).
-        for no in ["GNOME", "", "unknownde", "kdenlive"] {
+        // Plain GNOME has no watcher by default; Pantheon (elementary OS needs
+        // a manual wingpanel plugin) and LXDE (lxpanel is XEmbed-only, its
+        // indicator plugin optional) ship none stock; MATE's SNI defaults off
+        // and Budgie/Cinnamon/Deepin watcher presence is distro-applet
+        // dependent — all excluded (fail safe: no close-to-hide). Empty and
+        // unknown values fail safe (off) too.
+        for no in [
+            "GNOME",
+            "Pantheon",
+            "LXDE",
+            "MATE",
+            "Budgie",
+            "X-Cinnamon",
+            "Deepin",
+            "",
+            "unknownde",
+            "kdenlive",
+        ] {
             assert!(!super::status_notifier_likely_present(no), "{no}");
         }
     }

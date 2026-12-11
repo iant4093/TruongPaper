@@ -695,8 +695,8 @@ struct WebpRetained {
     /// is present): the decoder retains its 4B/px data buffer (while it is
     /// collected into the 2B/px `Vec<u16>`), charged 6B/entropy-px there.
     entropy_px: u64,
-    /// The consumed animated VP8 stream's header dims exceed the ANMF
-    /// frame dims, or are zero against a nonzero frame: the decoder's
+    /// The consumed animated VP8 stream's header dims differ from the ANMF
+    /// frame dims (either direction), or are zero against a nonzero frame: the decoder's
     /// frame path assumes the frame buffer holds the inner frame
     /// (`fill_rgba` panics otherwise), so the probe fails closed
     /// (`webp_retained_peak` returns `None`) instead of charging the
@@ -735,14 +735,16 @@ fn vp8_header_dims_raw(bytes: &[u8], payload: usize, size: usize) -> Option<(u32
     Some((le16(payload + 6), le16(payload + 8)))
 }
 
-/// Animated inner-VP8 mismatch: header dims exceeding the ANMF frame
-/// dims, or a zero inner dimension (any parseable ANMF frame is
-/// nonzero, its fields being stored as `dim - 1`).
+/// Animated inner-VP8 mismatch: header dims differing from the ANMF
+/// frame dims in EITHER direction (a smaller inner frame is just as
+/// invalid — the frame buffer is sized to the ANMF dims and `fill_rgba`
+/// panics on a smaller inner frame), or a zero inner dimension (any
+/// parseable ANMF frame is nonzero, its fields being stored as `dim - 1`).
 fn vp8_dims_mismatch(bytes: &[u8], payload: usize, size: usize, frame: Option<(u32, u32)>) -> bool {
     let Some((w, h)) = vp8_header_dims_raw(bytes, payload, size) else {
         return false;
     };
-    w == 0 || h == 0 || frame.is_some_and(|(fw, fh)| w > fw || h > fh)
+    w == 0 || h == 0 || frame.is_some_and(|(fw, fh)| w != fw || h != fh)
 }
 
 /// Bounded VP8 boolean-decoder probe mirroring image-webp's header parse
@@ -896,8 +898,46 @@ pub fn vp8_partition_claimed_bytes(bytes: &[u8], payload: usize, size: usize) ->
     let Some(first_data) = bytes.get(first_start..first_end) else {
         return first_alloc;
     };
-    let mut br = Vp8BoolProbe::new(first_data);
-    let parsed = (|| -> Option<usize> {
+    // Claimed total for a parsed partition count: first allocation plus
+    // each non-final partition's claimed size (rounded to 4) from the
+    // size array right after the first partition, when that array is
+    // present in the clamped stream.
+    let claimed_for = |num_partitions: usize| -> u64 {
+        if num_partitions <= 1 {
+            return first_alloc;
+        }
+        let sizes_start = first_start.saturating_add(first_partition_size);
+        let sizes_len = 3 * (num_partitions - 1);
+        if sizes_start
+            .checked_add(sizes_len)
+            .is_none_or(|e| e > present_end)
+        {
+            return first_alloc;
+        }
+        let mut total = first_alloc;
+        for i in 0..num_partitions - 1 {
+            let at = sizes_start + 3 * i;
+            let claimed = u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], 0]) as usize;
+            total =
+                total.saturating_add(u64::try_from(claimed.div_ceil(4) * 4).unwrap_or(u64::MAX));
+        }
+        total
+    };
+    // Boolean-header parse up to `num_partitions`, mirroring the vendored
+    // decoder's field order (frame header → segment updates → loop-filter
+    // fields → partition count). The loop-filter adjustment fields are the
+    // one place the flag consumption is disputed between readings of the
+    // format: vendored image-webp 0.2.4 (`read_loop_filter_adjustments`)
+    // reads a nested update flag and only then the 8 delta optionals,
+    // while a plainer reading consumes the deltas directly when the
+    // adjustments-enabled flag is set. A single interpretation can
+    // misalign and parse `num_partitions = 1` where the other (and the
+    // actual decoder) allocates up to 8 partitions, losing the claimed
+    // charge for a truncated max partition (~16 MiB). Charge the max over
+    // BOTH interpretations so neither decoder's claimed partitions go
+    // uncharged; overcharging only ever rejects nearer the cap.
+    let parse_partitions = |nested_lf_flag: bool| -> Option<usize> {
+        let mut br = Vp8BoolProbe::new(first_data);
         if keyframe {
             br.literal(1)?;
             br.literal(1)?;
@@ -925,34 +965,24 @@ pub fn vp8_partition_claimed_bytes(bytes: &[u8], payload: usize, size: usize) ->
         br.flag()?;
         br.literal(6)?;
         br.literal(3)?;
-        if br.flag()? && br.flag()? {
-            for _ in 0..8 {
-                br.optional_signed(6)?;
+        let lf_adjustments = br.flag()?;
+        if lf_adjustments {
+            let read_deltas = if nested_lf_flag { br.flag()? } else { true };
+            if read_deltas {
+                for _ in 0..8 {
+                    br.optional_signed(6)?;
+                }
             }
         }
         Some(1usize << br.literal(2)?)
-    })();
-    let Some(num_partitions) = parsed else {
-        return first_alloc;
     };
-    if num_partitions <= 1 {
-        return first_alloc;
+    let mut best = first_alloc;
+    for nested_lf_flag in [true, false] {
+        if let Some(num_partitions) = parse_partitions(nested_lf_flag) {
+            best = best.max(claimed_for(num_partitions));
+        }
     }
-    let sizes_start = first_start.saturating_add(first_partition_size);
-    let sizes_len = 3 * (num_partitions - 1);
-    if sizes_start
-        .checked_add(sizes_len)
-        .is_none_or(|e| e > present_end)
-    {
-        return first_alloc;
-    }
-    let mut total = first_alloc;
-    for i in 0..num_partitions - 1 {
-        let at = sizes_start + 3 * i;
-        let claimed = u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], 0]) as usize;
-        total = total.saturating_add(u64::try_from(claimed.div_ceil(4) * 4).unwrap_or(u64::MAX));
-    }
-    total
+    best
 }
 
 /// Sniffs a WebP container's RIFF chunks for [`WebpRetained`], gated PER
@@ -1955,6 +1985,84 @@ pub fn vp8l_meta_group_info(data: &[u8], implicit: Option<(u32, u32)>) -> Option
     vp8l_meta_info(data, implicit)
 }
 
+/// Decompressed-profile size of one `iCCP` chunk payload (profile name +
+/// method byte + zlib stream), measured by a bounded counting inflate —
+/// the same derivation photo-api's decoder prescan uses, with the same
+/// 512 MiB ceiling. `None` on malformed/truncated data (the caller then
+/// charges the compressed length only).
+fn embedded_iccp_profile_len(chunk_data: &[u8]) -> Option<u64> {
+    use std::io::Read as _;
+    const CAP: u64 = 512 * 1024 * 1024;
+    let nul = chunk_data[..chunk_data.len().min(81)]
+        .iter()
+        .position(|&b| b == 0)?;
+    if chunk_data.get(nul + 1) != Some(&0) {
+        return None;
+    }
+    let compressed = chunk_data.get(nul + 2..)?;
+    let mut decoder = flate2::read::ZlibDecoder::new(compressed);
+    let mut total = 0u64;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        match decoder.read(&mut buf) {
+            Ok(0) => return Some(total),
+            Ok(n) => {
+                total = total.saturating_add(n as u64);
+                if total > CAP {
+                    return Some(CAP);
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+/// Extra retained bytes an embedded PNG/JPEG holds beyond its native +
+/// RGBA buffers, mirroring photo-api's decoder prescan (same 512 MiB
+/// ceiling): a JPEG's whole-input copy (`read_to_end` at decoder
+/// construction, retained for the decode), and a PNG's PRE-IDAT ancillary
+/// retention (`iCCP` at decompressed profile size, `zTXt`/`iTXt` at
+/// compressed length, `tEXt`/`eXIf` at 2x). `0` for other formats.
+fn embedded_retained_bound(raw: &[u8]) -> u64 {
+    const CAP: u64 = 512 * 1024 * 1024;
+    if raw.starts_with(b"\xFF\xD8") {
+        return raw.len() as u64;
+    }
+    if !raw.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return 0;
+    }
+    let mut bound = 0u64;
+    let mut rel = 8usize;
+    while rel.saturating_add(8) <= raw.len() {
+        let chunk_len = u32::from_be_bytes([raw[rel], raw[rel + 1], raw[rel + 2], raw[rel + 3]]);
+        let ty = &raw[rel + 4..rel + 8];
+        if ty == b"IEND" || ty == b"IDAT" {
+            break;
+        }
+        let data_start = rel + 8;
+        let data_end = data_start.saturating_add(chunk_len as usize).min(raw.len());
+        let extra = match ty {
+            b"iCCP" => embedded_iccp_profile_len(&raw[data_start..data_end])
+                .unwrap_or_else(|| u64::from(chunk_len)),
+            b"zTXt" | b"iTXt" => u64::from(chunk_len),
+            b"tEXt" | b"eXIf" => u64::from(chunk_len).saturating_mul(2),
+            _ => 0,
+        };
+        bound = bound.saturating_add(extra);
+        if bound >= CAP {
+            return CAP;
+        }
+        match data_start
+            .saturating_add(chunk_len as usize)
+            .saturating_add(4)
+        {
+            next if next > rel => rel = next,
+            _ => break,
+        }
+    }
+    bound.min(CAP)
+}
+
 pub fn decode_tex_mipmap_to_rgba8(
     format: TexFormat,
     free_image_format: i32,
@@ -2003,6 +2111,17 @@ pub fn decode_tex_mipmap_to_rgba8(
         // accounts for each per image-webp's internals.
         {
             use image::ImageDecoder as _;
+            // PNG/JPEG retained-input charge, computed from the raw bytes
+            // BEFORE the probe constructs a decoder (construction itself
+            // allocates the JPEG input copy / inflates the PNG iCCP): a
+            // charge that alone busts the budget rejects here, before that
+            // allocation; otherwise it joins the combined peak below.
+            let embedded_extra = embedded_retained_bound(&mipmap.raw_bytes);
+            if embedded_extra >= MAX_RGBA_BYTES {
+                return Err(invalid(
+                    "Decoded image too large to convert to RGBA8 within the size cap",
+                ));
+            }
             let probe = make_reader()?;
             let decoder = probe
                 .into_decoder()
@@ -2035,7 +2154,13 @@ pub fn decode_tex_mipmap_to_rgba8(
             // included); see `webp_retained_peak`.
             let retained_extra = webp_retained_peak(&mipmap.raw_bytes, w, h)
                 .ok_or_else(|| invalid("WebP VP8L meta-Huffman group count exceeds the limit"))?;
-            peak_bytes = peak_bytes.saturating_add(retained_extra);
+            peak_bytes = peak_bytes
+                .saturating_add(retained_extra)
+                // PNG iCCP / JPEG whole-input copy retention (see
+                // `embedded_retained_bound`): previously uncharged, so a
+                // near-cap embedded image could exceed the budget by the
+                // full retained-input size on top of native + RGBA.
+                .saturating_add(embedded_extra);
             if peak_bytes > MAX_RGBA_BYTES {
                 return Err(invalid(
                     "Decoded image too large to convert to RGBA8 within the size cap",
@@ -2959,9 +3084,77 @@ mod tests {
         // Exceeding the ANMF frame fails closed.
         assert_eq!(webp_retained_peak(&build(200, 100), 100, 100), None);
         assert_eq!(webp_retained_peak(&build(100, 200), 100, 100), None);
+        // SMALLER inner dims fail closed too: the frame buffer is sized to
+        // the ANMF dims and filling it from a smaller inner frame panics.
+        assert_eq!(webp_retained_peak(&build(99, 100), 100, 100), None);
+        assert_eq!(webp_retained_peak(&build(100, 99), 100, 100), None);
+        assert_eq!(webp_retained_peak(&build(50, 50), 100, 100), None);
         // Zero inner dims against the nonzero frame fail closed too
         // (previously charged at the caller's dims).
         assert_eq!(webp_retained_peak(&build(0, 100), 100, 100), None);
         assert_eq!(webp_retained_peak(&build(100, 0), 100, 100), None);
+    }
+
+    #[test]
+    fn vp8_partition_claimed_charges_both_lf_flag_interpretations() {
+        // Real libvpx keyframe header (64x48, first partition 128 B;
+        // loop-filter adjustments enabled with delta update): the
+        // vendored nested-flag parse reads num_partitions=1, the plainer
+        // single-flag parse reads 4. The claimed charge must include the
+        // size-array entries the 4-partition reading claims, not just the
+        // first-partition allocation.
+        let mut bytes: Vec<u8> = vec![
+            0x10, 0x10, 0x00, 0x9d, 0x01, 0x2a, 0x40, 0x00, 0x30, 0x00, 0x00, 0x07, 0x08, 0x85,
+            0x85, 0x88, 0x85, 0x84, 0x88, 0x02, 0x02, 0x02, 0x75, 0xba, 0x24, 0xef, 0x3e, 0x5b,
+            0xf9, 0x29, 0xf8, 0xc1, 0xf2, 0x13, 0x68, 0x7e, 0x85, 0xf7, 0xb3, 0xf6, 0xaf, 0x70,
+            0x90, 0x82, 0xf5, 0xc7, 0xd4, 0x07, 0xb6, 0x2f, 0xf0, 0x1c, 0xe3, 0xdf, 0xdd, 0xff,
+            0x28, 0x37, 0x88, 0x37, 0x93, 0x7f, 0x80, 0xfa, 0x9c, 0xf5, 0x00, 0xf9, 0x2a, 0xfe,
+            0xc9, 0x7c, 0x00, 0xfe, 0xb7, 0xfa, 0x88, 0xff, 0x55, 0xbb, 0xb9, 0xf4, 0x07, 0xf9,
+            0x1d, 0x9f, 0xfe, 0x0e, 0x2d, 0x04, 0xbc, 0x01, 0xf4, 0x01, 0xf6, 0xbf, 0xb8, 0xbd,
+            0xf6, 0x0c, 0xa0, 0xdd, 0xc4, 0x63, 0x46, 0xa1, 0xd0, 0x11, 0xad, 0xe8, 0xdc, 0x2b,
+            0x25, 0x7a, 0xec, 0xbf, 0x8a, 0xd1, 0x0e, 0xf5, 0xb9, 0x1b, 0xfc, 0xd5, 0x04, 0xe1,
+            0x0b, 0xd5, 0x2f, 0x65, 0xbd, 0x6a, 0xe3, 0xf4, 0x94, 0x4c, 0x48, 0x80,
+        ];
+        assert_eq!(bytes.len(), 138);
+        for claimed in [1000u32, 2000, 3000, 4000, 5000, 6000, 7000] {
+            bytes.extend_from_slice(&claimed.to_le_bytes()[..3]);
+        }
+        // first_alloc = ceil4(128) = 128; 4-partition reading claims
+        // three more entries (1000 + 2000 + 3000).
+        assert_eq!(
+            vp8_partition_claimed_bytes(&bytes, 0, bytes.len()),
+            128 + 6000
+        );
+    }
+
+    #[test]
+    fn embedded_retained_bound_covers_jpeg_copy_and_png_iccp() {
+        // JPEG: whole-input copy.
+        let mut jpeg = vec![0xFF, 0xD8];
+        jpeg.resize(4096, 0);
+        assert_eq!(embedded_retained_bound(&jpeg), 4096);
+        // PNG: iCCP at decompressed size + zTXt compressed, pre-IDAT only.
+        fn chunk(out: &mut Vec<u8>, ty: &[u8; 4], data: &[u8]) {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(ty);
+            out.extend_from_slice(data);
+            out.extend_from_slice(&[0, 0, 0, 0]); // CRC not consulted by the walk
+        }
+        use std::io::Write as _;
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        enc.write_all(&vec![9u8; 50_000]).unwrap();
+        let profile = enc.finish().unwrap();
+        let mut iccp = b"ICC\0".to_vec();
+        iccp.push(0);
+        iccp.extend_from_slice(&profile);
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        chunk(&mut png, b"IHDR", &[0u8; 13]);
+        chunk(&mut png, b"iCCP", &iccp);
+        chunk(&mut png, b"zTXt", &vec![b'z'; 1234]);
+        chunk(&mut png, b"IDAT", &[]);
+        chunk(&mut png, b"tEXt", &vec![b't'; 9999]); // post-IDAT: not counted
+        assert_eq!(embedded_retained_bound(&png), 50_000 + 1234);
+        // Other formats charge nothing here.
+        assert_eq!(embedded_retained_bound(b"RIFF....WEBP"), 0);
     }
 }

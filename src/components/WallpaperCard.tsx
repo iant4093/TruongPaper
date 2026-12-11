@@ -36,6 +36,37 @@ export const clearDownloadRetrying = (workshopId: string): void => {
 };
 
 /**
+ * Download cancels in flight, keyed by workshop id — the same shared-registry
+ * pattern as the retries above (one registry for every surface that renders a
+ * cancel: the Library download cards and the Workshop view's Downloads list),
+ * so a view remounting mid-cancel still shows "Cancelling…" and a duplicate
+ * cancel cannot start from the other surface while one is already running.
+ */
+let cancellingDownloadsSnapshot: ReadonlySet<string> = new Set();
+const cancellingDownloadsListeners = new Set<() => void>();
+const notifyCancellingDownloads = () => { cancellingDownloadsListeners.forEach((l) => l()); };
+export const subscribeCancellingDownloads = (listener: () => void): (() => void) => {
+  cancellingDownloadsListeners.add(listener);
+  return () => { cancellingDownloadsListeners.delete(listener); };
+};
+export const getCancellingDownloadsSnapshot = (): ReadonlySet<string> => cancellingDownloadsSnapshot;
+export const useCancellingDownloads = (): ReadonlySet<string> =>
+  useSyncExternalStore(subscribeCancellingDownloads, getCancellingDownloadsSnapshot, getCancellingDownloadsSnapshot);
+export const isDownloadCancelling = (workshopId: string): boolean => cancellingDownloadsSnapshot.has(workshopId);
+export const markDownloadCancelling = (workshopId: string): void => {
+  if (cancellingDownloadsSnapshot.has(workshopId)) return;
+  cancellingDownloadsSnapshot = new Set(cancellingDownloadsSnapshot).add(workshopId);
+  notifyCancellingDownloads();
+};
+export const clearDownloadCancelling = (workshopId: string): void => {
+  if (!cancellingDownloadsSnapshot.has(workshopId)) return;
+  const next = new Set(cancellingDownloadsSnapshot);
+  next.delete(workshopId);
+  cancellingDownloadsSnapshot = next;
+  notifyCancellingDownloads();
+};
+
+/**
  * Favorite writes in flight, keyed by wallpaper id — a shared registry like
  * the download retries above, so a card remounting mid-write (virtualized
  * grid scroll, filter switch) still shows its star disabled instead of

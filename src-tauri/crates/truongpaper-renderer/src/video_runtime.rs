@@ -435,6 +435,32 @@ fn file_identity(meta: &fs::Metadata) -> Option<(u64, u64)> {
     }
 }
 
+/// Whether `name` is an actual extraction temp file, by the exact
+/// generated shape `<stem>.mp4.part-<pid>-<counter>-<hex>` anchored at
+/// the end of the name (see `unique_part`). A substring test also
+/// matched legitimate final cache files whose stem merely contains
+/// `.mp4.part-` (`<name>-<hash>.mp4`): after an hour the sweep deleted
+/// the live cache entry, and the next extract re-did the whole job.
+fn is_part_temp_name(name: &str) -> bool {
+    let Some(idx) = name.rfind(".mp4.part-") else {
+        return false;
+    };
+    let suffix = &name[idx + ".mp4.part-".len()..];
+    let mut parts = suffix.split('-');
+    let (Some(pid), Some(counter), Some(mix), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    digits(pid)
+        && digits(counter)
+        && !mix.is_empty()
+        && mix
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 /// Removes `.mp4.part-*` temps older than an hour from the cache dir. Symlinks are
 /// never followed (the link itself is left alone too).
 fn sweep_stale_part_files(dir: &Path) {
@@ -445,7 +471,7 @@ fn sweep_stale_part_files(dir: &Path) {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        if !name.contains(".mp4.part-") {
+        if !is_part_temp_name(name) {
             continue;
         }
         let Ok(meta) = fs::symlink_metadata(entry.path()) else {
@@ -753,5 +779,25 @@ impl VideoTexture {
             }
             None => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_part_temp_name;
+
+    #[test]
+    fn round19_part_temp_matching_is_exact() {
+        // The generated temp shape: `<stem>.mp4.part-<pid>-<n>-<hex>`.
+        assert!(is_part_temp_name("clip-0123abcd.mp4.part-4242-7-deadbeef"));
+        assert!(is_part_temp_name("a.mp4.part-b.mp4.part-1-2-0"));
+        // Legitimate final cache files merely containing the substring
+        // (always ending `.mp4`) are not temps.
+        assert!(!is_part_temp_name("clip.mp4.part-foo-0123456789abcdef.mp4"));
+        assert!(!is_part_temp_name("clip.mp4.part-"));
+        assert!(!is_part_temp_name("clip.mp4.part-1-2"));
+        assert!(!is_part_temp_name("clip.mp4.part-1-2-xyz"));
+        assert!(!is_part_temp_name("clip.mp4.part-a-b-c"));
+        assert!(!is_part_temp_name("clip.mp4"));
     }
 }

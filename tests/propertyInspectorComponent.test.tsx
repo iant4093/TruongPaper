@@ -115,6 +115,84 @@ describe('<PropertyInspector />', () => {
     expect(screen.queryByText('Caption')).toBeNull();
   });
 
+  it('implicit defaults (NO value in the definition): dependents are judged against the DISPLAYED implicit default per type', () => {
+    // effectiveValues substitutes when prop.value is ABSENT: bool -> false,
+    // slider -> min (0 when no finite min), text/textinput/combo -> ''.
+    // A condition on such a gate must judge THAT displayed value — not
+    // missing/undefined, and not a hardcoded 0/true.
+    const implicitProject: ProjectJsonSchema = {
+      title: 'Implicit Defaults',
+      type: 'scene',
+      file: 'scene.json',
+      general: {
+        properties: {
+          gate_bool: { type: 'bool', text: 'Gate Bool', order: 0 },
+          dep_bool_false: { type: 'textinput', text: 'Dep Bool False', order: 1, condition: 'gate_bool.value == false' },
+          dep_bool_true: { type: 'textinput', text: 'Dep Bool True', order: 2, condition: 'gate_bool.value == true' },
+          gate_slider: { type: 'slider', text: 'Gate Slider', order: 3, min: 5, max: 10 },
+          dep_slider_min: { type: 'textinput', text: 'Dep Slider Min', order: 4, condition: 'gate_slider.value == 5' },
+          dep_slider_zero: { type: 'textinput', text: 'Dep Slider Zero', order: 5, condition: 'gate_slider.value == 0' },
+          gate_slider_nomin: { type: 'slider', text: 'Gate Slider Nomin', order: 6, max: 10 },
+          dep_slidernomin_zero: { type: 'textinput', text: 'Dep SliderNomin Zero', order: 7, condition: 'gate_slider_nomin.value == 0' },
+          gate_text: { type: 'textinput', text: 'Gate Text', order: 8 },
+          dep_text_empty: { type: 'textinput', text: 'Dep Text Empty', order: 9, condition: "gate_text.value == ''" },
+          dep_text_x: { type: 'textinput', text: 'Dep Text X', order: 10, condition: "gate_text.value == 'x'" },
+          gate_combo: { type: 'combo', text: 'Gate Combo', order: 11, options: [{ label: 'Low', value: 'low' }, { label: 'High', value: 'high' }] },
+          dep_combo_empty: { type: 'textinput', text: 'Dep Combo Empty', order: 12, condition: "gate_combo.value == ''" },
+          dep_combo_low: { type: 'textinput', text: 'Dep Combo Low', order: 13, condition: "gate_combo.value == 'low'" },
+        },
+      },
+    };
+    const assertImplicit = (label: string) => {
+      // bool gate: displayed unchecked; == false dependent shown, == true hidden.
+      expect((screen.getByRole('checkbox', { name: 'Gate Bool' }) as HTMLInputElement).checked, label).toBe(false);
+      expect(screen.getByRole('textbox', { name: 'Dep Bool False' }), label).toBeTruthy();
+      expect(screen.queryByRole('textbox', { name: 'Dep Bool True' }), label).toBeNull();
+      // slider gates: displayed at min (5) / at 0 with no finite min.
+      // (The UniversalAdjustments section renders its own range inputs
+      // first; the two gate sliders are the LAST two range inputs.)
+      const ranges = [...document.querySelectorAll('input[type="range"]')].map((el) => (el as HTMLInputElement).value);
+      expect(ranges.slice(-2), label).toEqual(['5', '0']);
+      expect(screen.getByRole('textbox', { name: 'Dep Slider Min' }), label).toBeTruthy();
+      expect(screen.queryByRole('textbox', { name: 'Dep Slider Zero' }), label).toBeNull();
+      expect(screen.getByRole('textbox', { name: 'Dep SliderNomin Zero' }), label).toBeTruthy();
+      // text gate: displayed empty; == '' dependent shown, == 'x' hidden.
+      expect((screen.getByRole('textbox', { name: 'Gate Text' }) as HTMLInputElement).value, label).toBe('');
+      expect(screen.getByRole('textbox', { name: 'Dep Text Empty' }), label).toBeTruthy();
+      expect(screen.queryByRole('textbox', { name: 'Dep Text X' }), label).toBeNull();
+      // combo gate: displayed placeholder (no option matches ''); == ''
+      // dependent shown, == 'low' hidden.
+      expect(screen.getByRole('combobox', { name: 'Gate Combo' }).textContent, label).toContain('Select…');
+      expect(screen.getByRole('textbox', { name: 'Dep Combo Empty' }), label).toBeTruthy();
+      expect(screen.queryByRole('textbox', { name: 'Dep Combo Low' }), label).toBeNull();
+    };
+    // Missing values: implicit defaults apply.
+    renderInspector({}, implicitProject);
+    assertImplicit('missing');
+    cleanup();
+    // Stored-null values: the SAME implicit defaults apply (null substitutes
+    // then deletes only when no implicit form exists — these all have one).
+    renderInspector({
+      gate_bool: null, gate_slider: null, gate_slider_nomin: null, gate_text: null, gate_combo: null,
+    } as never, implicitProject);
+    assertImplicit('stored-null');
+    cleanup();
+    // Definition-null values (`"value": null` in project.json): NO explicit
+    // default either — the same implicit form applies (never a literal null
+    // substitute judged by dependents).
+    const nullDefProject = {
+      ...implicitProject,
+      general: {
+        ...implicitProject.general,
+        properties: Object.fromEntries(
+          Object.entries(implicitProject.general!.properties!).map(([k, p]) => [k, { ...p, value: null }]),
+        ),
+      },
+    } as unknown as ProjectJsonSchema;
+    renderInspector({}, nullDefProject);
+    assertImplicit('definition-null');
+  });
+
   it('renders combo and text DEFAULTS for stored-null values (null is not the empty/placeholder value)', () => {
     // Combo: a stored null must render the project default OPTION ('Clear',
     // value 0), not the dropdown placeholder an absent/empty value shows.
@@ -165,6 +243,9 @@ describe('<PropertyInspector />', () => {
       { key: 'Alt', altKey: true },
       { key: 'Meta', metaKey: true },
       { key: 'Shift', shiftKey: true },
+      { key: 'AltGraph' },
+      { key: 'CapsLock' },
+      { key: 'Process' },
     ]) {
       fireEvent.keyDown(document, mod);
       expect(onPropertyChange, mod.key).not.toHaveBeenCalled();
@@ -813,7 +894,12 @@ describe('<PropertyInspector />', () => {
     const { onPropertyChange } = renderInspector({ enable_rain: true });
     fireEvent.click(screen.getByText('Choose File...'));
     await vi.waitFor(() => expect(onPropertyChange).toHaveBeenCalledWith('logo', '/Users/ian/Pictures/logo.png'));
-    expect(dialogOpenMock).toHaveBeenCalledWith({ directory: false, multiple: false });
+    // A missing fileType takes WE's default (image) filter now (never an
+    // unfiltered dialog for a file property).
+    expect(dialogOpenMock).toHaveBeenCalledWith({
+      directory: false, multiple: false,
+      filters: [{ name: 'Image', extensions: ['jpg', 'jpeg', 'jfif', 'png', 'bmp', 'gif', 'svg', 'webp'] }],
+    });
   });
 
   it('relativizes scenetexture/directory picks inside installDir in the monitor_update_property write', async () => {
@@ -839,7 +925,11 @@ describe('<PropertyInspector />', () => {
     // scenetexture inside the install dir: stored relative, and written through.
     fireEvent.click(screen.getByRole('button', { name: 'Choose file for Rain Texture' }));
     await vi.waitFor(() => expect(onPropertyChange).toHaveBeenCalledWith('tex', 'textures/rain.png'));
-    expect(dialogOpenMock).toHaveBeenCalledWith({ directory: false, multiple: false });
+    // Missing fileType -> WE's default image filter (see the file-dialog pin).
+    expect(dialogOpenMock).toHaveBeenCalledWith({
+      directory: false, multiple: false,
+      filters: [{ name: 'Image', extensions: ['jpg', 'jpeg', 'jfif', 'png', 'bmp', 'gif', 'svg', 'webp'] }],
+    });
     expect(invokeMock).toHaveBeenCalledWith('monitor_update_property', {
       wallpaperId: 'workshop:1', propKey: 'tex', propValue: 'textures/rain.png',
     });

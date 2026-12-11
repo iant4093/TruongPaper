@@ -22,6 +22,40 @@ export const photoAlbumTitle = (photo: { albumSlug: string }, titles?: Record<st
 
 const SITE = 'iantruongphotography.com';
 
+/** Replace unpaired surrogates with U+FFFD so `encodeURIComponent` cannot throw
+ *  a URIError on a crafted slug (a lone `'\uD800'` previously escaped the
+ *  try/catch in `safeAlbumUrl` and crashed the caller). */
+function sanitizeLoneSurrogates(slug: string): string {
+  let out = '';
+  for (let i = 0; i < slug.length; i += 1) {
+    const code = slug.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = slug.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) { out += slug[i] + slug[i + 1]; i += 1; }
+      else out += '\uFFFD';
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      out += '\uFFFD';
+    } else {
+      out += slug[i];
+    }
+  }
+  return out;
+}
+
+/** Encode an album slug for a URL path segment: never throws (lone surrogates
+ *  are replaced first), and a pure dot slug ('.'/'..') has its dots encoded so
+ *  URL normalization cannot resolve the link away from the intended album. */
+function encodeAlbumSlug(slug: string): string {
+  let encoded: string;
+  try {
+    encoded = encodeURIComponent(slug);
+  } catch {
+    encoded = encodeURIComponent(sanitizeLoneSurrogates(slug));
+  }
+  if (slug === '.' || slug === '..') encoded = encoded.replace(/\./g, '%2E');
+  return encoded;
+}
+
 /**
  * The album page to open: only the canonical bare-host link the backend builds
  * (`https://iantruongphotography.com/album/<slug>`, no credentials/port/query/
@@ -36,12 +70,12 @@ export const safeAlbumUrl = (photo: { albumSlug: string; albumUrl: string }): st
       // Lone trailing `?`/`#` serialize in href but fail the shell-open regex;
       // treat them as absent and rebuild the canonical bare form below.
       && (url.search === '' || url.search === '?') && (url.hash === '' || url.hash === '#')
-      && encodeURIComponent(photo.albumSlug) === photo.albumSlug
+      && encodeAlbumSlug(photo.albumSlug) === photo.albumSlug
       && url.pathname === `/album/${photo.albumSlug}`) {
       return `https://${SITE}${url.pathname}`;
     }
   } catch { /* fall through */ }
-  return `https://${SITE}/album/${encodeURIComponent(photo.albumSlug)}`;
+  return `https://${SITE}/album/${encodeAlbumSlug(photo.albumSlug)}`;
 };
 
 export function formatBytes(bytes: number): string {

@@ -374,6 +374,17 @@ fn rect_from_win32(r: &windows::Win32::Foundation::RECT) -> ScreenRect {
     ScreenRect::from_ltrb(r.left as f64, r.top as f64, r.right as f64, r.bottom as f64)
 }
 
+/// Whether a layered-window attribute triple describes a fully transparent
+/// window: `WS_EX_LAYERED` set (`0x00080000`), the `LWA_ALPHA` flag set
+/// (`0x2`, so the saved alpha is the window's opacity and not a colorkey
+/// window's unset byte), and alpha exactly 0. Values mirror the vendored
+/// `windows` 0.62.2 `WS_EX_LAYERED` / `LWA_ALPHA` constants.
+pub fn layered_window_fully_transparent(ex_style: u32, flags: u32, alpha: u8) -> bool {
+    const WS_EX_LAYERED_VALUE: u32 = 0x0008_0000;
+    const LWA_ALPHA_VALUE: u32 = 0x2;
+    (ex_style & WS_EX_LAYERED_VALUE) != 0 && (flags & LWA_ALPHA_VALUE) != 0 && alpha == 0
+}
+
 /// `true` for windows that never hide the wallpaper: the desktop shell itself (also the
 /// top-level `WorkerW` that hosts the icons, which is the foreground window after a click on
 /// the desktop), tool windows, click-through overlays, and cloaked windows (suspended UWP apps,
@@ -420,6 +431,20 @@ unsafe fn is_ignored_desktop_window(
     let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
     if (ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_TRANSPARENT.0)) != 0 {
         return true;
+    }
+    // A fully transparent layered window (`WS_EX_LAYERED` + `LWA_ALPHA`
+    // with alpha 0 — the Win32 twin of the macOS `kCGWindowAlpha == 0`
+    // skip in `cursor.rs`) hides nothing, so it must not count toward
+    // fullscreen/maximized occlusion; `WS_EX_TRANSPARENT` above is the
+    // unrelated click-through bit, not window alpha.
+    if (ex_style & WS_EX_LAYERED.0) != 0 {
+        let mut alpha: u8 = 0;
+        let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS::default();
+        if GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)).is_ok()
+            && layered_window_fully_transparent(ex_style, flags.0, alpha)
+        {
+            return true;
+        }
     }
     let mut cloaked: u32 = 0;
     DwmGetWindowAttribute(
@@ -984,6 +1009,28 @@ mod tests {
             decide_occlusion_snapshot(m, work, &snapshot, BOTH),
             MonitorPlaybackPolicy::Playing
         );
+    }
+
+    #[test]
+    fn fully_transparent_layered_windows_are_ignored() {
+        const LAYERED: u32 = 0x0008_0000; // WS_EX_LAYERED
+        const LWA_ALPHA: u32 = 0x2;
+        const LWA_COLORKEY: u32 = 0x1;
+        // Fully transparent layered window: ignored, like a macOS
+        // alpha-0 window.
+        assert!(layered_window_fully_transparent(LAYERED, LWA_ALPHA, 0));
+        assert!(layered_window_fully_transparent(
+            LAYERED,
+            LWA_COLORKEY | LWA_ALPHA,
+            0
+        ));
+        // Any visible alpha, a colorkey-only layered window (alpha byte
+        // is not opacity), or a non-layered window does not count.
+        assert!(!layered_window_fully_transparent(LAYERED, LWA_ALPHA, 1));
+        assert!(!layered_window_fully_transparent(LAYERED, LWA_ALPHA, 255));
+        assert!(!layered_window_fully_transparent(LAYERED, LWA_COLORKEY, 0));
+        assert!(!layered_window_fully_transparent(0, LWA_ALPHA, 0));
+        assert!(!layered_window_fully_transparent(LAYERED, 0, 0));
     }
 
     #[test]

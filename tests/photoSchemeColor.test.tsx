@@ -48,6 +48,12 @@ describe('PhotoSchemeColorControls', () => {
         const view = render(<PhotosApiView />);
         expect(screen.queryByRole('combobox', { name: 'Windows color for photos' })).toBeNull();
         expect(screen.queryByText('Windows color')).toBeNull();
+        // POSITIVE CONTROL: the surrounding PhotosApiView section DID
+        // render on non-Windows (the Photo fit picker in the same section
+        // as the gated controls is present) — so the missing combobox is
+        // the platform gate removing ONE control, not the whole view
+        // failing to render under this seed.
+        expect(screen.getByRole('combobox', { name: 'Photo fit' }), platform).toBeTruthy();
         view.unmount();
         cleanup();
       }

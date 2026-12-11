@@ -196,6 +196,27 @@ describe('context menu', () => {
     expect(menu.style.left).toBe('100px');
     expect(menu.style.top).toBe('80px');
     await close();
+    // NON-ZERO menu rect: the clamp subtracts the MEASURED rect, not a
+    // zero-rect assumption — a 120x80 menu opened past the corner lands at
+    // exactly innerWidth-rect.width-4 / innerHeight-rect.height-4 (a
+    // width-blind clamp would land at innerWidth-4 and overflow).
+    const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(() => ({
+      x: 0, y: 0, left: 0, top: 0, right: 120, bottom: 80, width: 120, height: 80,
+      toJSON: () => ({}),
+    }) as DOMRect);
+    try {
+      menu = await openAt(window.innerWidth + 50, window.innerHeight + 50);
+      expect(menu.style.left).toBe(`${window.innerWidth - 120 - 4}px`);
+      expect(menu.style.top).toBe(`${window.innerHeight - 80 - 4}px`);
+      await close();
+      // Just inside the measured clamp passes through untouched.
+      menu = await openAt(window.innerWidth - 120 - 4, window.innerHeight - 80 - 4);
+      expect(menu.style.left).toBe(`${window.innerWidth - 120 - 4}px`);
+      expect(menu.style.top).toBe(`${window.innerHeight - 80 - 4}px`);
+      await close();
+    } finally {
+      rectSpy.mockRestore();
+    }
   });
 
   it('moves with ArrowDown/ArrowUp/Home/End wrapping past disabled items, focuses on open, and runs with Enter/Space', async () => {
@@ -551,6 +572,24 @@ describe('context menu', () => {
     await act(async () => { fireEvent.contextMenu(document.body); });
     await act(async () => { fireEvent.keyDown(screen.getByRole('menu'), { key: 'Escape' }); });
     expect(screen.queryByRole('menu')).toBeNull();
+    // Body right-click Escape RESTORE TARGET: with no button/[tabindex]
+    // ancestor, the opener falls back to the element focused at open time
+    // — Escape must restore THAT element (not strand focus on <body>,
+    // and not guess some other control).
+    const fallback = document.createElement('button');
+    fallback.textContent = 'fallback opener';
+    document.body.appendChild(fallback);
+    try {
+      fallback.focus();
+      expect(document.activeElement).toBe(fallback);
+      await act(async () => { fireEvent.contextMenu(document.body); });
+      expect(document.activeElement).toBe(screen.getByRole('menu'));
+      await act(async () => { fireEvent.keyDown(screen.getByRole('menu'), { key: 'Escape' }); });
+      expect(screen.queryByRole('menu')).toBeNull();
+      expect(document.activeElement).toBe(fallback);
+    } finally {
+      fallback.remove();
+    }
   });
 
   it('Escape layer competition via the REAL escape stack: two newer layers own Escape until both pop, then Escape closes and restores focus', async () => {
@@ -766,5 +805,45 @@ describe('context menu', () => {
       delete (document as unknown as Record<string, unknown>).execCommand;
       input.remove();
     }
+  });
+
+  it('number/email field paste fallback: no selection API — the value is written directly and an input event fires', async () => {
+    // Number/email inputs have no usable selection/setRangeText API (reading
+    // selectionStart throws or yields null in a real browser): insertText
+    // must fall back to writing the value directly, via the NATIVE setter
+    // (React's tracked setter would swallow the synthetic input event),
+    // instead of surfacing "Could not paste". execCommand reports failure
+    // (false) so the fallback is the only path that can land the text.
+    const exec = vi.fn(() => false);
+    Object.defineProperty(document, 'execCommand', { configurable: true, value: exec });
+    for (const [type, initial, pasted] of [
+      ['number', '42', '99'],
+      ['email', 'a@example.com', 'x@y.example'],
+    ] as const) {
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: vi.fn(async () => {}), readText: vi.fn(async () => pasted) } });
+      const field = document.createElement('input');
+      field.type = type;
+      field.value = initial;
+      document.body.appendChild(field);
+      try {
+        field.focus();
+        const items = contextMenuItems(field, actions());
+        // Both types are editable targets with the editing entries offered.
+        expect(items.map((i) => i.label).slice(0, 4), type).toEqual(['Cut', 'Copy', 'Paste', 'Select all']);
+        expect(items.find((i) => i.label === 'Paste')!.disabled, type).toBeFalsy();
+        let inputEvents = 0;
+        field.addEventListener('input', () => { inputEvents += 1; });
+        await items.find((i) => i.label === 'Paste')!.run();
+        expect(exec, type).toHaveBeenCalledWith('insertText', false, pasted);
+        // Direct-write fallback: the WHOLE value becomes the pasted text
+        // (no selection to replace on these types), and React still sees
+        // the change via the bubbling input event.
+        expect(field.value, type).toBe(pasted);
+        expect(inputEvents, type).toBe(1);
+      } finally {
+        field.remove();
+      }
+    }
+    delete (document as unknown as Record<string, unknown>).execCommand;
   });
 });

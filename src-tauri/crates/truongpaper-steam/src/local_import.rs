@@ -360,9 +360,43 @@ fn write_marker_no_follow(marker: &Path) -> Result<()> {
 /// [`install_lock`] so a concurrent `scan_local_root` recovery (or a
 /// concurrent same-folder install reusing the `.previous` path) cannot
 /// race it.
+/// Removes a DANGLING symlink at `path` itself (never its target): `exists()`
+/// is false for a dangling link, so dest handling keyed on `exists()` treats
+/// the occupied path as absent and every later rename onto it fails. Returns
+/// true when a dangling link was unlinked. A link whose target exists (live
+/// dest) is left alone.
+fn remove_dangling_link(path: &Path) -> bool {
+    let is_dangling =
+        fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) && !path.exists();
+    if !is_dangling {
+        return false;
+    }
+    // Unlink the link itself: `remove_file` for a file link, `remove_dir` as
+    // the fallback for a directory link (Windows removes the reparse point
+    // itself with `remove_dir`). Neither follows the link.
+    if fs::remove_file(path).is_ok() {
+        return true;
+    }
+    fs::remove_dir(path).is_ok()
+}
+
 fn install(staging: &Path, local_root: &Path, folder: &str) -> Result<DiscoveredWorkshopWallpaper> {
     let _guard = install_lock().lock();
     let dest = local_root.join(folder);
+    // A dangling symlink at dest occupies the name while `exists()` reports
+    // it absent: without unlinking the link itself, the staging rename onto
+    // it fails on every reimport. Do this BEFORE the marker/previous logic
+    // (no marker has been written yet, so a failed unlink just fails the
+    // install visibly with dest untouched).
+    if fs::symlink_metadata(&dest).is_ok_and(|m| m.file_type().is_symlink())
+        && !dest.exists()
+        && !remove_dangling_link(&dest)
+    {
+        bail!(
+            "A broken link occupies {} and could not be removed; delete it and import again",
+            dest.display()
+        );
+    }
     // Crash marker written BEFORE the destination is moved aside: `scan_local_root`
     // may only restore a stranded `.previous` when the marker proves the delete was
     // ours (an interrupted install). Without it, a `.previous` left by a completed
@@ -380,9 +414,16 @@ fn install(staging: &Path, local_root: &Path, folder: &str) -> Result<Discovered
         marker_written = true;
         let aside = local_root.join(format!(".{folder}.previous"));
         let _ = fs::remove_dir_all(&aside);
-        fs::rename(&dest, &aside).context(
-            "Could not replace the earlier import. If it is on screen, switch to another wallpaper and import again",
-        )?;
+        if let Err(err) = fs::rename(&dest, &aside) {
+            // The destination was never moved aside, so the crash marker
+            // must not survive: recovery would otherwise resurrect the stale
+            // `.previous` if the user later deletes dest on purpose. Dest is
+            // untouched; clear OUR marker before failing.
+            let _ = fs::remove_file(&marker);
+            return Err(err).context(
+                "Could not replace the earlier import. If it is on screen, switch to another wallpaper and import again",
+            );
+        }
         Some(aside)
     } else {
         None
@@ -857,6 +898,12 @@ pub fn scan_local_root(local_root: &Path) -> Vec<DiscoveredWorkshopWallpaper> {
                 let dest = local_root.join(folder);
                 let marker = local_root.join(format!(".{folder}.installing"));
                 let mut keep_marker = false;
+                // A dangling symlink at dest reports `exists() == false`
+                // while occupying the name: restoring the aside copy onto
+                // it would fail (and retry invisibly) on every scan. Unlink
+                // the link itself first so the restore below can proceed
+                // onto the freed path (consistent with `install`).
+                remove_dangling_link(&dest);
                 if dest.exists() {
                     if let Err(err) = fs::remove_dir_all(&aside) {
                         tracing::warn!(
@@ -886,13 +933,23 @@ pub fn scan_local_root(local_root: &Path) -> Vec<DiscoveredWorkshopWallpaper> {
                 }
             }
             // Clear orphaned markers whose install finished without leaving a `.previous`.
+            // A marker is also orphaned when neither dest nor `.previous`
+            // exists (e.g. dest was user-deleted after a failed swap left no
+            // aside copy): clearing it here stops the recovery above from
+            // resurrecting a stale aside copy on a later scan. Dest presence
+            // is judged by `symlink_metadata` so a dangling link at dest
+            // still counts as present.
             for entry in fs::read_dir(local_root).into_iter().flatten().flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 if let Some(folder) = name
                     .strip_prefix('.')
                     .and_then(|n| n.strip_suffix(".installing"))
                 {
-                    if local_root.join(folder).exists() {
+                    let dest_present = fs::symlink_metadata(local_root.join(folder)).is_ok();
+                    let aside_present =
+                        fs::symlink_metadata(local_root.join(format!(".{folder}.previous")))
+                            .is_ok();
+                    if dest_present || !aside_present {
                         let _ = fs::remove_file(entry.path());
                     }
                 }
@@ -989,6 +1046,54 @@ mod tests {
         assert_eq!(a.wallpaper_id, b.wallpaper_id);
         assert_eq!(scan_local_root(&root).len(), 1);
         assert_eq!(scan_local_root(&root)[0].wallpaper_id, a.wallpaper_id);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_symlink_at_dest_does_not_block_reimport_or_recovery() {
+        // Install: a dangling symlink at dest (exists() == false, name
+        // occupied) must be unlinked (the link itself) so the staging rename
+        // can land; previously every reimport failed on the rename.
+        let base = tmp("danglingdest");
+        let src = base.join("My Scene");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(
+            src.join("project.json"),
+            r#"{"title":"Neon","type":"scene"}"#,
+        )
+        .unwrap();
+        let root = base.join("local");
+        let first = import_local(&src, &root).unwrap();
+        let dest = PathBuf::from(&first.install_dir);
+        fs::remove_dir_all(&dest).unwrap();
+        std::os::unix::fs::symlink(base.join("no-such-target"), &dest).unwrap();
+        assert!(!dest.exists());
+        let second = import_local(&src, &root).unwrap();
+        assert_eq!(first.wallpaper_id, second.wallpaper_id);
+        assert!(dest.join("project.json").is_file());
+        assert!(!dest.is_symlink());
+        let _ = fs::remove_dir_all(&base);
+
+        // Recovery: marked `.previous` with a dangling symlink at dest
+        // restores onto the freed path instead of retrying forever.
+        let base = tmp("danglingrecover");
+        let root = base.join("local");
+        fs::create_dir_all(&root).unwrap();
+        let aside = root.join(".my-item-abc.previous");
+        fs::create_dir_all(&aside).unwrap();
+        fs::write(
+            aside.join("project.json"),
+            r#"{"title":"Old","type":"scene"}"#,
+        )
+        .unwrap();
+        fs::write(root.join(".my-item-abc.installing"), b"installing").unwrap();
+        std::os::unix::fs::symlink(base.join("gone"), root.join("my-item-abc")).unwrap();
+        let found = scan_local_root(&root);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].title, "Old");
+        assert!(root.join("my-item-abc").is_dir());
+        assert!(!root.join("my-item-abc.installing").exists());
         let _ = fs::remove_dir_all(&base);
     }
 

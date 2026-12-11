@@ -381,7 +381,19 @@ fn store_files_scan(root: &Path) -> (Vec<PathBuf>, bool) {
         complete = false;
     }
     let mut stack = vec![(root.to_path_buf(), 0usize)];
+    // Canonical identities of directories already scanned: an in-root
+    // symlinked dir is pushed by its canonical target, and a self-link
+    // (`a/self -> a`) or any link cycle would otherwise rescan the same
+    // tree at every depth (branching^depth — a hang on sign-in/out, with
+    // duplicate found paths). A revisit is NOT an incomplete scan: the
+    // tree under it was already scanned once.
+    let mut visited_dirs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     while let Some((dir, depth)) = stack.pop() {
+        if let Ok(canon_dir) = dir.canonicalize() {
+            if !visited_dirs.insert(canon_dir) {
+                continue;
+            }
+        }
         let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(err) => {
@@ -963,5 +975,25 @@ mod tests {
             let (_found, complete) = store_files_scan(root);
             assert!(!complete);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_skips_symlink_cycles_without_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let sub = root.join("a");
+        std::fs::create_dir_all(&sub).unwrap();
+        let store_path = sub.join("account.config");
+        std::fs::write(&store_path, deflate(&store()).unwrap()).unwrap();
+        // Self-link and parent-link cycles inside the root: without a
+        // visited set these rescan the tree at every depth (and duplicate
+        // the found path); with it the scan terminates promptly, complete,
+        // with the store found exactly once.
+        std::os::unix::fs::symlink(&sub, sub.join("self")).unwrap();
+        std::os::unix::fs::symlink(root, sub.join("up")).unwrap();
+        let (found, complete) = store_files_scan(root);
+        assert!(complete);
+        assert_eq!(found.len(), 1, "{found:?}");
     }
 }

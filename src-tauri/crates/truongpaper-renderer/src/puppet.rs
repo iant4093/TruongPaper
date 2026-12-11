@@ -1084,6 +1084,76 @@ fn exact_header(bytes: &[u8], pos: usize) -> bool {
     true
 }
 
+/// Monotonic first-NUL tracker for the fallback header prefilter.
+///
+/// The single cached "next NUL" it replaces was wrong across candidates:
+/// a candidate's deeper scans (name terminator, then mode terminator)
+/// advanced the cursor past intermediate NULs, so the next candidate —
+/// whose scan restarts a byte later, behind the cached mode terminator —
+/// was handed the mode terminator as its "name end", measured lengths to
+/// the wrong terminator, and the true header was prefilter-rejected.
+///
+/// Instead every NUL the tracker scans past is recorded (the segments
+/// between successive recorded NULs contain none, by construction), and
+/// a query binary-searches the recorded positions. Queries only move
+/// forward across candidates (`retain_from` drops positions no future
+/// query can ask about), so each input byte is scanned once overall
+/// while every query still gets the first NUL at/after its own start.
+struct FollowingNulTracker {
+    /// One past the last recorded NUL (or the search origin): every NUL
+    /// in `[retain_from, searched_to)` is in `positions[front..]`.
+    searched_to: usize,
+    positions: Vec<usize>,
+    front: usize,
+    done: bool,
+}
+
+impl FollowingNulTracker {
+    fn new(from: usize) -> Self {
+        Self {
+            searched_to: from,
+            positions: Vec::new(),
+            front: 0,
+            done: false,
+        }
+    }
+
+    /// Drop recorded NULs before `start` (future query starts are all
+    /// at/after it, since fallback candidates only move forward).
+    fn retain_from(&mut self, start: usize) {
+        self.front += self.positions[self.front..].partition_point(|&z| z < start);
+        if self.front > 4096 {
+            self.positions.drain(..self.front);
+            self.front = 0;
+        }
+    }
+
+    /// First NUL at/after `start` strictly before `limit_end`, if any.
+    /// `start` must be at/after the last `retain_from` bound.
+    fn find(&mut self, bytes: &[u8], start: usize, limit_end: usize) -> Option<usize> {
+        loop {
+            let idx = self.front + self.positions[self.front..].partition_point(|&z| z < start);
+            if let Some(&z) = self.positions.get(idx) {
+                return (z < limit_end).then_some(z);
+            }
+            if self.done {
+                return None;
+            }
+            match bytes[self.searched_to..].iter().position(|&b| b == 0) {
+                Some(rel) => {
+                    let z = self.searched_to + rel;
+                    self.positions.push(z);
+                    self.searched_to = z + 1;
+                }
+                None => {
+                    self.done = true;
+                    self.searched_to = bytes.len();
+                }
+            }
+        }
+    }
+}
+
 /// First byte offset at or after `from` where a clip header starts.
 fn find_next_header(bytes: &[u8], from: usize) -> Option<usize> {
     let end = bytes
@@ -1283,60 +1353,33 @@ fn find_next_header(bytes: &[u8], from: usize) -> Option<usize> {
     // candidate inside it must not extend the window (and thereby pull in
     // ever-later spurious hits) — the window was resetting on each best.
     let mut window_end: Option<usize> = None;
-    // Monotonic next-NUL tracker for the prefilter's name/mode scans:
-    // `p` (and every scan start derived from it) only moves forward,
-    // so the first NUL at/after each start is found by advancing one
-    // cursor over the window instead of rescanning a 257-byte window
-    // at every byte (quadratic on terminator-free tails).
-    let mut nul_cursor = from;
-    let mut nul_at: Option<usize> = None;
-    let mut nul_done = false;
+    // Monotonic NUL tracker for the prefilter's name/mode scans: `p`
+    // only moves forward, so each byte is scanned for NULs once overall
+    // — but every recorded terminator stays available to later
+    // candidates whose scans restart behind an earlier candidate's
+    // deeper (mode) terminator. Serving only the latest cached NUL
+    // measured the next candidate's name to the wrong terminator and
+    // prefilter-rejected the true header behind it.
+    let mut nul_tracker = FollowingNulTracker::new(from);
     for p in from..end {
         if let Some(we) = window_end {
             if p > we {
                 break;
             }
         }
+        nul_tracker.retain_from(p.saturating_add(8));
         // Cheap bounded prefilter (id > 0 and short name/mode
         // cstrings) before the full plausible check. Name cstr
         // within 256 bytes (empty name reads a second cstr, like the
-        // parser); mode cstr within 64 bytes.
+        // parser); mode cstr within 64 bytes. The find limits encode
+        // those bounds (a NUL at/after the limit rejects identically).
         let prefilter_ok = (|| -> Option<bool> {
             let id_bytes = bytes.get(p..p + 4)?;
             if i32::from_le_bytes([id_bytes[0], id_bytes[1], id_bytes[2], id_bytes[3]]) <= 0 {
                 return Some(false);
             }
-            // First NUL at or after `start`, via the tracker.
-            let mut find_nul = |start: usize,
-                                nul_cursor: &mut usize,
-                                nul_at: &mut Option<usize>,
-                                nul_done: &mut bool|
-             -> Option<usize> {
-                loop {
-                    if let Some(z) = *nul_at {
-                        if z >= start {
-                            return Some(z);
-                        }
-                        *nul_at = None;
-                    }
-                    if *nul_done {
-                        return None;
-                    }
-                    match bytes[*nul_cursor..].iter().position(|&b| b == 0) {
-                        Some(rel) => {
-                            let z = *nul_cursor + rel;
-                            *nul_at = Some(z);
-                            *nul_cursor = z + 1;
-                        }
-                        None => {
-                            *nul_done = true;
-                            return None;
-                        }
-                    }
-                }
-            };
             let mut pos = p + 8;
-            let name_end = find_nul(pos, &mut nul_cursor, &mut nul_at, &mut nul_done)?;
+            let name_end = nul_tracker.find(bytes, pos, pos.saturating_add(257))?;
             if name_end - pos > 256 {
                 return Some(false);
             }
@@ -1348,13 +1391,13 @@ fn find_next_header(bytes: &[u8], from: usize) -> Option<usize> {
             // empty-name headers with a nonzero one. The parser reads
             // a second cstr as the name.
             if pos == p + 9 {
-                let second_end = find_nul(pos, &mut nul_cursor, &mut nul_at, &mut nul_done)?;
+                let second_end = nul_tracker.find(bytes, pos, pos.saturating_add(257))?;
                 if second_end - pos > 256 {
                     return Some(false);
                 }
                 pos = second_end + 1;
             }
-            let mode_end = find_nul(pos, &mut nul_cursor, &mut nul_at, &mut nul_done)?;
+            let mode_end = nul_tracker.find(bytes, pos, pos.saturating_add(65))?;
             Some(mode_end - pos <= 64)
         })()
         .unwrap_or(false);
@@ -1971,6 +2014,44 @@ mod resync_tests {
             bytes.extend(b"loop\0");
         }
         let _ = find_next_header(&bytes, 0);
+    }
+
+    #[test]
+    fn round19_nul_tracker_serves_each_candidates_own_terminator() {
+        // Candidate scans restart one byte later but behind the previous
+        // candidate's mode terminator: the tracker must return each
+        // candidate's own first NUL (name end), not the cached later
+        // (mode) terminator — the stale-cache desync rejected the true
+        // header behind a junk candidate in the fallback scan.
+        let mut bytes = vec![b'A'; 64];
+        // NULs at 10 (name end), 11+4=15 (mode end), 40 (later header's
+        // name end) and 46.
+        bytes[10] = 0;
+        bytes[15] = 0;
+        bytes[40] = 0;
+        bytes[46] = 0;
+        let mut tracker = FollowingNulTracker::new(0);
+        // Candidate at p=0: name scan from 8 finds the NUL at 10; its
+        // mode scan from 11 finds 15 (deep past the name terminator).
+        tracker.retain_from(8);
+        assert_eq!(tracker.find(&bytes, 8, 8 + 257), Some(10));
+        assert_eq!(tracker.find(&bytes, 11, 11 + 65), Some(15));
+        // Next candidate restarts at 9, behind the cached 15: its name
+        // terminator is still 10, never 15.
+        tracker.retain_from(9);
+        assert_eq!(tracker.find(&bytes, 9, 9 + 257), Some(10));
+        assert_eq!(tracker.find(&bytes, 11, 11 + 65), Some(15));
+        // A later restart past 10 resolves the next terminators, and
+        // limits reject a terminator at/after the bound.
+        tracker.retain_from(33);
+        assert_eq!(tracker.find(&bytes, 33, 33 + 257), Some(40));
+        tracker.retain_from(41);
+        assert_eq!(tracker.find(&bytes, 41, 41 + 6), Some(46));
+        assert_eq!(tracker.find(&bytes, 41, 41 + 5), None);
+        // No NUL left: the scan terminates instead of looping.
+        tracker.retain_from(47);
+        assert_eq!(tracker.find(&bytes, 47, 47 + 257), None);
+        assert_eq!(tracker.find(&bytes, 48, 48 + 257), None);
     }
 
     #[test]

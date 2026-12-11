@@ -4,8 +4,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import React, { useRef } from 'react';
 
-const invokeMock = vi.fn(async (cmd: string, _args?: unknown): Promise<unknown> =>
-  cmd === 'steam_login_credentials' ? new Promise(() => {}) : null);
+const defaultInvoke = async (cmd: string, _args?: unknown): Promise<unknown> =>
+  cmd === 'steam_login_credentials' ? new Promise(() => {}) : null;
+const invokeMock = vi.fn(defaultInvoke);
 const saveMock = vi.fn(async (_opts: unknown): Promise<string | null> => '/tmp/playlists.json');
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: (cmd: string, args?: unknown) => invokeMock(cmd, args),
@@ -24,7 +25,11 @@ import { useFeedback } from '../src/store/feedback';
 const initial = useAppStore.getState();
 
 beforeEach(() => {
-  invokeMock.mockClear();
+  // mockReset (not mockClear): a test's mockImplementation replacement must
+  // not leak into later tests — reset removes it, then the default
+  // implementation is restored explicitly.
+  invokeMock.mockReset();
+  invokeMock.mockImplementation(defaultInvoke);
   saveMock.mockClear();
   useAppStore.setState(initial, true);
   useFeedback.setState({ toasts: [] });

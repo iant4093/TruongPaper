@@ -882,7 +882,15 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
                     unused_count: unused,
                 });
             }
-            reset_history(db, filter, currently_displayed_ids)?;
+            let requeued = reset_history(db, filter, currently_displayed_ids)?;
+            // Empty/all-excluded deck (`eligible == 0`) with nothing
+            // requeued by the reset: there is nothing to show, and mapping
+            // this to `FilterExhaustedAndReset { 0 }` would skip the quiet
+            // period — the caller would sweep and re-run this reset on
+            // every rotation forever. Report the exhausted small pool.
+            if eligible == 0 && requeued == 0 {
+                return Ok(RefillOutcome::SmallPoolFullyQueued { unused_count: 0 });
+            }
             // Union, don't replace: photos rejected during this same call stay skipped.
             skipped_ids.extend(held_rejections(app_data_dir));
             did_reset = true;
@@ -1772,6 +1780,13 @@ async fn refill_queue_limited<T: PhotoTransport>(
             if history_dups > 0 && unused == 0 {
                 if filter.auto_reset_history_on_exhaustion {
                     let after = reset_history(db, filter, currently_displayed_ids)?;
+                    // A reset that requeued nothing is an exhausted pool,
+                    // not a reset outcome (see the deck path): keep the
+                    // caller's quiet period instead of re-sweeping every
+                    // rotation.
+                    if after == 0 {
+                        return Ok(RefillOutcome::SmallPoolFullyQueued { unused_count: 0 });
+                    }
                     return Ok(RefillOutcome::FilterExhaustedAndReset {
                         unused_count: after,
                     });
@@ -2947,6 +2962,44 @@ mod tests {
         }
         assert_eq!(pass2.len(), 6);
         assert!(!pass2.contains(&displayed[0]));
+    }
+
+    #[tokio::test]
+    async fn empty_deck_with_reset_requeueing_nothing_is_small_pool_not_reset() {
+        // eligible == 0, unused == 0, auto-reset on: the reset requeues
+        // nothing, so the outcome is the exhausted small pool (quiet
+        // period), not FilterExhaustedAndReset { 0 } (which re-sweeps and
+        // re-resets on every rotation forever).
+        let dir = TempDir::new();
+        let db = new_db();
+        let transport = FnTransport(|url: &str, _q: &[(&str, &str)]| {
+            if url == crate::API_PHOTOS_URL {
+                Ok(HttpResponse::json(
+                    200,
+                    r#"{"items":[],"fallbackUsed":false,"nextCursor":null}"#,
+                ))
+            } else {
+                Ok(HttpResponse {
+                    status: 200,
+                    body: make_jpeg(8, 8),
+                    retry_after: None,
+                })
+            }
+        });
+        let out = refill_queue_with_deck(
+            &transport,
+            &SlidingRateLimiter::new(),
+            &db,
+            &dir.0,
+            &filter(&[]),
+            1 << 30,
+            &[],
+            usize::MAX,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out, RefillOutcome::SmallPoolFullyQueued { unused_count: 0 });
     }
 
     #[tokio::test]

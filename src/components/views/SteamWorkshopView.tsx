@@ -4,7 +4,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { RefreshCw, Search } from 'lucide-react';
 import { WorkshopBrowser } from '../WorkshopBrowser';
 import { WorkshopImport } from '../WorkshopImport';
-import { WallpaperCard, clearDownloadRetrying, isDownloadRetrying, markDownloadRetrying, useRetryingDownloads } from '../WallpaperCard';
+import { WallpaperCard, clearDownloadCancelling, clearDownloadRetrying, getCancellingDownloadsSnapshot, isDownloadCancelling, isDownloadRetrying, markDownloadCancelling, markDownloadRetrying, useCancellingDownloads, useRetryingDownloads } from '../WallpaperCard';
 import { VirtualGrid } from '../VirtualGrid';
 import { isCancelMessage, useAppStore } from '../../store/useAppStore';
 import { toast } from '../../store/feedback';
@@ -103,7 +103,10 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
   const downloadWorkshopItem = useAppStore((s) => s.downloadWorkshopItem);
   const dismissDownload = useAppStore((s) => s.dismissDownload);
   const cancelWorkshopDownload = useAppStore((s) => s.cancelWorkshopDownload);
-  const [cancelling, setCancelling] = useState<Set<string>>(new Set());
+  // Cancelling marks live in the shared registry (WallpaperCard, shared with
+  // the Library download cards): a remount mid-cancel keeps the mark and a
+  // duplicate cancel from either surface is disabled.
+  const cancelling = useCancellingDownloads();
   const retrying = useRetryingDownloads();
   // Recovery callback via ref so download-state effects don't churn on identity.
   const recoverRef = useRef(onRecoverFocus);
@@ -164,10 +167,9 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
   }, []);
   // A finished or cancelled card forgets its "Cancelling…" mark, so a new download starts clean.
   useEffect(() => {
-    setCancelling((set) => {
-      const kept = [...set].filter((id) => downloadsById[id]?.state === 'downloading');
-      return kept.length === set.size ? set : new Set(kept);
-    });
+    for (const id of getCancellingDownloadsSnapshot()) {
+      if (downloadsById[id]?.state !== 'downloading') clearDownloadCancelling(id);
+    }
   }, [downloadsById]);
   // A download state flip swaps Cancel for Retry/Dismiss (or removes the card):
   // recover focus lost to <body> the same way the Library does.
@@ -187,10 +189,11 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
   }, [downloadsById]);
   const active = Object.values(downloadsById).filter((d) => d.state !== 'completed');
   const cancel = (workshopId: string) => {
+    if (isDownloadCancelling(workshopId)) return;
     const hadFocusAtInitiation = downloadHadFocusRef.current;
     downloadAwayRef.current = false;
-    setCancelling((set) => new Set(set).add(workshopId));
-    const clear = () => setCancelling((set) => { const next = new Set(set); next.delete(workshopId); return next; });
+    markDownloadCancelling(workshopId);
+    const clear = () => clearDownloadCancelling(workshopId);
     cancelWorkshopDownload(workshopId)
       .then((found) => {
         if (found) return;

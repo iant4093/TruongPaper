@@ -803,10 +803,13 @@ pub fn apply_backup(
     // a crafted backup with thousands of invalid slugs must not become a
     // per-slug warn storm under the DB lock.
     let mut seen_album_slugs: BTreeSet<String> = BTreeSet::new();
-    let mut stored_albums = 0usize;
+    // Validate/dedupe/cap first, then store in one bulk pass (see below):
+    // a per-album upsert + set-enabled here re-scanned/re-sorted every
+    // stored slug per album under the DB lock — O(n²) on a 10k-album
+    // backup, hanging the import while blocking the DB.
+    let mut pending_albums: Vec<(SavedAlbumUpsert, bool)> = Vec::new();
     let mut invalid_album_slugs = 0usize;
     let mut overlong_album_entries = 0usize;
-    let mut failed_album_upserts = 0usize;
     let mut albums_truncated = false;
     for album in &backup.saved_albums {
         // Normalize/validate the slug; a malformed album is skipped, never stored with a
@@ -840,7 +843,7 @@ pub fn apply_backup(
         if seen_album_slugs.contains(&slug) {
             continue;
         }
-        if stored_albums >= MAX_IMPORT_ALBUMS {
+        if pending_albums.len() >= MAX_IMPORT_ALBUMS {
             albums_truncated = true;
             break;
         }
@@ -848,9 +851,13 @@ pub fn apply_backup(
             url.len() <= MAX_IMPORT_ALBUM_COVER_URL_BYTES
                 && truongpaper_photo_api::is_allowed_image_url(url)
         });
-        let upsert = truongpaper_core::upsert_saved_album(
-            conn,
-            &SavedAlbumUpsert {
+        // First occurrence wins (duplicates are skipped above). The bulk
+        // store below applies the upsert and the enabled flag together per
+        // album, so a stored album never transiently keeps a previous
+        // enabled state.
+        seen_album_slugs.insert(slug.clone());
+        pending_albums.push((
+            SavedAlbumUpsert {
                 album_slug: slug.clone(),
                 title: album.title.clone(),
                 description: album.description.clone(),
@@ -861,20 +868,16 @@ pub fn apply_backup(
                 image_count: album.image_count,
                 added_at: now_ms(),
             },
-        );
-        if upsert.is_err() {
-            failed_album_upserts += 1;
-            continue;
-        }
-        // Mark seen only after a successful upsert: a failed first entry
-        // must not shadow a later duplicate entry for the same slug that
-        // would succeed.
-        seen_album_slugs.insert(slug.clone());
-        // Propagated: inside the atomic import this rolls the whole import back rather
-        // than silently keeping the album's previous enabled state.
-        truongpaper_core::set_album_enabled(conn, &slug, album.is_enabled).map_err(s)?;
-        stored_albums += 1;
+            album.is_enabled,
+        ));
     }
+    // One snapshot + one prepared statement + primary-key writes for the
+    // whole batch (see `upsert_saved_albums_bulk`), still inside the
+    // import's DB lock/transaction. Entries the bulk store could not apply
+    // are tallied as failed upserts, matching the per-album tally before.
+    let stored_albums =
+        truongpaper_core::upsert_saved_albums_bulk(conn, &pending_albums).map_err(s)?;
+    let failed_album_upserts = pending_albums.len() - stored_albums;
     if invalid_album_slugs > 0 {
         tracing::warn!(
             "backup import: skipped {invalid_album_slugs} saved albums with invalid slugs"
@@ -1492,44 +1495,85 @@ pub async fn backup_import(
     // debug log, since the display keeps showing its previous wallpaper.
     if let Some(photo) = app.try_state::<crate::commands::photo::PhotoServiceState>() {
         for (monitor_id, source) in sources {
+            // Per-iteration updater gate (cf. `playlist_delete`): the
+            // settings apply above can take long enough for the install
+            // window to open, and churning through the remaining refreshes
+            // would only fail spawn gates one by one and pile spurious
+            // failures into the summary, delaying teardown. Bail cleanly:
+            // the imported sources are already persisted, so each display
+            // picks them up on the next launch/restore.
+            if crate::commands::updater::updater_shutdown_requested() {
+                tracing::warn!(
+                    "backup import: updater shutdown in progress; stopping display \
+                     refresh (imported sources are persisted)"
+                );
+                break;
+            }
+            // Connected-displays contract: only refresh displays that are
+            // actually connected right now (same enumeration the rest of
+            // the app uses). A disconnected display's imported source is
+            // already persisted above; applying it here fails not-connected
+            // (Web/Video) or creates phantom host entries (Scene/Photo)
+            // for a display that is not there. It restores on reconnect.
+            if !crate::commands::monitor::live_monitors(&app)
+                .iter()
+                .any(|m| m.id == monitor_id)
+            {
+                continue;
+            }
             enum RefreshOutcome {
                 Applied(Result<(), String>),
                 Superseded,
+                Shutdown,
             }
             let outcome = {
                 let _apply = crate::commands::monitor::lock_monitor_apply(&monitor_id).await;
-                // Recheck under the apply lock: a user apply that landed after
-                // the import commit (while this refresh waited on the lock, or
-                // during the settings apply above) changed the persisted
-                // source, and refreshing the imported source now would silently
-                // overwrite that newer choice. Skip and report it as not
-                // refreshed (superseded) instead. A DB read failure likewise
-                // skips the refresh rather than applying blind.
-                let still_imported = db::monitor_sources(&state.db.lock())
-                    .map(|sources| sources.get(&monitor_id) == Some(&source))
-                    .unwrap_or(false);
-                if !still_imported {
-                    RefreshOutcome::Superseded
+                // In-lock updater recheck: the window can open while this
+                // refresh waited on the apply lock. Bail without recording
+                // a failure for this display (see the per-iteration gate).
+                if crate::commands::updater::updater_shutdown_requested() {
+                    RefreshOutcome::Shutdown
                 } else {
-                    let res = crate::commands::monitor::apply_source(
-                        &app,
-                        &state,
-                        &photo,
-                        &monitor_id,
-                        &source,
-                    )
-                    .await;
-                    // Noted while the `_apply` guard is still held (scheduler
-                    // contract: the generation bump must land before the lock is
-                    // released, or a waiting scheduled draw could recheck the
-                    // pre-bump generation and overwrite this refresh).
-                    if res.is_ok() {
-                        crate::scheduler::note_manual_rotation(Some(&monitor_id), true);
+                    // Recheck under the apply lock: a user apply that landed after
+                    // the import commit (while this refresh waited on the lock, or
+                    // during the settings apply above) changed the persisted
+                    // source, and refreshing the imported source now would silently
+                    // overwrite that newer choice. Skip and report it as not
+                    // refreshed (superseded) instead. A DB read failure likewise
+                    // skips the refresh rather than applying blind.
+                    let still_imported = db::monitor_sources(&state.db.lock())
+                        .map(|sources| sources.get(&monitor_id) == Some(&source))
+                        .unwrap_or(false);
+                    if !still_imported {
+                        RefreshOutcome::Superseded
+                    } else {
+                        let res = crate::commands::monitor::apply_source(
+                            &app,
+                            &state,
+                            &photo,
+                            &monitor_id,
+                            &source,
+                        )
+                        .await;
+                        // Noted while the `_apply` guard is still held (scheduler
+                        // contract: the generation bump must land before the lock is
+                        // released, or a waiting scheduled draw could recheck the
+                        // pre-bump generation and overwrite this refresh).
+                        if res.is_ok() {
+                            crate::scheduler::note_manual_rotation(Some(&monitor_id), true);
+                        }
+                        RefreshOutcome::Applied(res)
                     }
-                    RefreshOutcome::Applied(res)
                 }
             };
             match outcome {
+                RefreshOutcome::Shutdown => {
+                    tracing::warn!(
+                        "backup import: updater shutdown in progress; stopping display \
+                         refresh (imported sources are persisted)"
+                    );
+                    break;
+                }
                 RefreshOutcome::Superseded => {
                     tracing::warn!(
                         "backup import: {monitor_id} was changed after the import \

@@ -1060,7 +1060,12 @@ export const PhotosApiView: React.FC = () => {
               // Kick a fresh status fetch through the store and re-check:
               // a settled refreshed status resolves the wait immediately,
               // while a still-refilling one keeps waiting for the event.
-              try { await refreshLive(); } catch { /* the wait below still applies */ }
+              // Race the refresh against the SAME bounded wait: a refreshLive
+              // that never settles must not stick this action's pending
+              // counter for the rest of the mount — the timer-bounded
+              // `waited` promise always resolves, so the race (and then the
+              // wait below) still finishes.
+              try { await Promise.race([(async () => refreshLive())(), waited]); } catch { /* the wait below still applies */ }
               const refreshed = useAppStore.getState().photoStatus;
               if (isSettledLanding(refreshed) || (refreshed && !refreshed.isRefilling)) {
                 if (timer !== undefined) window.clearTimeout(timer);

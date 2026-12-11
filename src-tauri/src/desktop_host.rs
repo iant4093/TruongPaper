@@ -296,6 +296,23 @@ pub fn span_canvas_size(geoms: &[MonitorGeometry]) -> Option<[f32; 2]> {
     Some([w.round() as f32, h.round() as f32])
 }
 
+/// The span canvas size a display's own scene job must load against: the union
+/// canvas only when this display actually draws spanned (the same
+/// [`display_is_spanned`] gate the frame draw uses). A display drawn unspanned
+/// (its own pinned runtime, or no eligible span source) loads its scene at its
+/// own size, so scripts sizing from `screenResolution` never lay out against a
+/// union canvas they are not drawn on.
+pub fn display_span_size(
+    span_on: bool,
+    own: Option<&MonitorRuntime>,
+    span_rt: Option<&MonitorRuntime>,
+    geoms: &[MonitorGeometry],
+) -> Option<[f32; 2]> {
+    display_is_spanned(span_on, own, span_rt)
+        .then(|| span_canvas_size(geoms))
+        .flatten()
+}
+
 /// What the render loop has seen since its last full pass, to decide whether it can go back to
 /// sleep without touching any state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5801,13 +5818,12 @@ fn run_renderer(
                 span_rt,
             )
         };
-        // Scene jobs in span mode load against the union canvas (in logical
-        // points off Windows), not the submitting display's own size: scripts
-        // sizing from the screen resolution must see the whole spanned scene,
-        // whose slice each display draws.
-        let span_size = (span_on && geoms.len() > 1)
-            .then(|| span_canvas_size(&geoms))
-            .flatten();
+        // Scene jobs load against the union canvas (in logical points off
+        // Windows) only on displays that actually draw spanned: scripts
+        // sizing from the screen resolution must see the whole spanned scene
+        // whose slice each such display draws, while a display drawn
+        // unspanned must lay out against its own size (see
+        // `display_span_size`, computed per display below).
         let playing = |id: &str| !suspended && host.monitor_should_render(id);
         // `newly_blocked` was taken before the idle gate above.
         // One monitor per scene plays its sounds. Computed before the per-monitor
@@ -5862,6 +5878,11 @@ fn run_renderer(
                 }
             }
             m.mark_current();
+            let own_rt = snapshot
+                .iter()
+                .find(|(id, _)| id == &m.monitor_id)
+                .map(|(_, rt)| rt);
+            let span_size = display_span_size(span_on, own_rt, span_rt, &geoms);
             m.sync_content(
                 &gpu.device,
                 &gpu.queue,
@@ -7151,6 +7172,62 @@ mod tests {
         ));
         assert!(spanned_runtime(true, Some(&own_photo), None)
             .is_some_and(|r| std::ptr::eq(r, &own_photo)));
+    }
+
+    #[test]
+    fn span_size_is_gated_per_display_on_actual_spanned_draw() {
+        use crate::host::{MonitorRuntime, WebviewKind};
+        let geoms = [
+            geom("L", 0.0, 0.0, 1920.0, 1080.0, 1.0),
+            geom("R", 1920.0, 0.0, 1280.0, 1024.0, 1.0),
+        ];
+        let rt = |active: ActiveRuntime| MonitorRuntime {
+            active,
+            ..MonitorRuntime::default()
+        };
+        let span_photo = rt(ActiveRuntime::Photo {
+            path: Some("/p.jpg".into()),
+        });
+        let web = rt(ActiveRuntime::Webview {
+            kind: WebviewKind::Web,
+            label: "wallpaper-B".into(),
+            preview_path: None,
+        });
+        let own_photo = rt(ActiveRuntime::Photo { path: None });
+        // A pinned own runtime draws unspanned: no union canvas for its job.
+        assert_eq!(
+            display_span_size(true, Some(&web), Some(&span_photo), &geoms),
+            None
+        );
+        // No eligible span source: the display's own scene loads at its own size.
+        assert_eq!(
+            display_span_size(true, Some(&own_photo), None, &geoms),
+            None
+        );
+        assert_eq!(
+            display_span_size(true, Some(&own_photo), Some(&web), &geoms),
+            None
+        );
+        // Span off: no union canvas either.
+        assert_eq!(
+            display_span_size(false, Some(&own_photo), Some(&span_photo), &geoms),
+            None
+        );
+        // Actually spanned (and the span source itself): the union canvas.
+        let union = span_canvas_size(&geoms);
+        assert!(union.is_some());
+        assert_eq!(
+            display_span_size(true, Some(&own_photo), Some(&span_photo), &geoms),
+            union
+        );
+        assert_eq!(
+            display_span_size(true, Some(&span_photo), Some(&span_photo), &geoms),
+            union
+        );
+        assert_eq!(
+            display_span_size(true, None, Some(&span_photo), &geoms),
+            union
+        );
     }
 
     #[test]

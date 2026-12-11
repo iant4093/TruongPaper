@@ -30,6 +30,38 @@ function showBootError(error: unknown): void {
   root.append(box);
 }
 
+/** Render-error boundary (mirrors the main window's `ErrorBoundary` in
+ *  src/main.tsx): the boot catch below only covers failures BEFORE the first
+ *  render, so a post-boot throw in TrayApp/StatusBanner would otherwise
+ *  unmount the whole root and leave a blank popover. The fallback reuses the
+ *  boot-error presentation instead. */
+export class TrayErrorBoundary extends React.Component<{ children: React.ReactNode }, { error: Error | null }> {
+  state: { error: Error | null } = { error: null };
+
+  static getDerivedStateFromError(error: Error): { error: Error } {
+    return { error };
+  }
+
+  componentDidCatch(error: Error): void {
+    console.error('TruongPaper tray hit a render error', error);
+  }
+
+  private reload = (): void => {
+    window.location.reload();
+  };
+
+  render(): React.ReactNode {
+    if (!this.state.error) return this.props.children;
+    return (
+      <div role="alert" style={{ maxWidth: 480, margin: '12vh auto', padding: 24, fontFamily: 'system-ui, sans-serif', textAlign: 'center' }}>
+        <h1 style={{ fontSize: 20 }}>TruongPaper tray ran into a problem</h1>
+        <p>Something went wrong while showing the tray: {this.state.error.message}</p>
+        <button type="button" onClick={this.reload}>Reload TruongPaper</button>
+      </div>
+    );
+  }
+}
+
 async function boot() {
   // The browser-preview mock is dev-only; production builds do not carry it.
   if (import.meta.env.DEV) (await import('../dev/mockTauri')).installBrowserPreviewMocksIfNeeded();
@@ -37,10 +69,12 @@ async function boot() {
   if (!root) throw new Error('The tray root element is missing.');
   ReactDOM.createRoot(root).render(
     <React.StrictMode>
-      <TrayApp />
-      {/* The tray mounts no floating toast stack; the status banner is how tray
-          toasts (and Undo) surface here. */}
-      <StatusBanner />
+      <TrayErrorBoundary>
+        <TrayApp />
+        {/* The tray mounts no floating toast stack; the status banner is how tray
+            toasts (and Undo) surface here. */}
+        <StatusBanner />
+      </TrayErrorBoundary>
     </React.StrictMode>
   );
 }

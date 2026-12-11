@@ -8,11 +8,9 @@ rust-version.workspace = true
 [dependencies]
 anyhow.workspace = true
 chrono.workspace = true
-thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 rquickjs.workspace = true
-glam.workspace = true
 parking_lot.workspace = true
 rand.workspace = true
 tracing.workspace = true

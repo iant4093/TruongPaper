@@ -255,7 +255,16 @@ const MAX_EXPANDED_SHADER_BYTES: usize = 4 * 1024 * 1024;
 fn expand_includes(vfs: &WallpaperVfs, source: &str) -> IoResult<String> {
     let mut stack = Vec::new();
     let mut result = String::with_capacity(source.len());
-    expand_includes_recursive(vfs, source, 0, &mut stack, &mut result)?;
+    // Memoised expanded include contents per path: diamond include
+    // graphs (`a` and `b` both include `d`, which includes further
+    // headers) otherwise re-read and re-expand `d`'s whole subtree at
+    // every occurrence — exponential VFS reads on a chain of diamonds
+    // that stays under the output cap. The ancestor-cycle stack is
+    // still consulted before a hit (a path currently being expanded is
+    // skipped, as before), and the output cap still applies to the
+    // expanded text a hit inserts.
+    let mut memo: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    expand_includes_recursive(vfs, source, 0, &mut stack, &mut result, &mut memo)?;
     Ok(result)
 }
 
@@ -280,6 +289,7 @@ fn expand_includes_recursive(
     depth: usize,
     stack: &mut Vec<String>,
     result: &mut String,
+    memo: &mut std::collections::HashMap<String, String>,
 ) -> IoResult<()> {
     if depth > 16 {
         // A deeper chain is a cycle/runaway include, not more source: pushing the raw text
@@ -310,10 +320,46 @@ fn expand_includes_recursive(
                 // Already being expanded: a cycle.
                 continue;
             }
+            if let Some(cached) = memo.get(&full_inc) {
+                // Diamond reuse: insert the memoised expansion without
+                // re-reading/re-expanding the subtree. The depth and
+                // output caps apply exactly as on the cold path.
+                if depth + 1 > 16 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "shader #include nesting exceeds 16 levels",
+                    ));
+                }
+                result.push_str(cached);
+                if result.len() > MAX_EXPANDED_SHADER_BYTES {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "shader is too large after #include expansion",
+                    ));
+                }
+                result.push('\n');
+                continue;
+            }
             if let Ok(inc_content) = vfs.read_string(&full_inc) {
-                stack.push(full_inc);
-                expand_includes_recursive(vfs, &inc_content, depth + 1, stack, result)?;
+                stack.push(full_inc.clone());
+                let mut expanded = String::new();
+                let expanded_result = expand_includes_recursive(
+                    vfs,
+                    &inc_content,
+                    depth + 1,
+                    stack,
+                    &mut expanded,
+                    memo,
+                );
                 stack.pop();
+                expanded_result?;
+                // Retain the expansion for later occurrences, bounded
+                // by the same total budget as the output cap.
+                let memo_total: usize = memo.values().map(|v| v.len()).sum();
+                if memo_total.saturating_add(expanded.len()) <= MAX_EXPANDED_SHADER_BYTES {
+                    memo.insert(full_inc, expanded.clone());
+                }
+                result.push_str(&expanded);
                 result.push('\n');
                 continue;
             }
@@ -6716,15 +6762,26 @@ fn strip_precision_qualifiers(mut s: &str) -> &str {
 }
 
 /// Global `const int` definitions (`const int N = 4;`, grouped
-/// declarators included) from both stages, folded through the
-/// collected `#define`s and each other. Only depth-0 declarations
-/// count: a function-local shadow is not an array-length definition
-/// for the block emitted before the body.
+/// declarators included), folded through the collected `#define`s and
+/// each other. Only depth-0 declarations count: a function-local shadow
+/// is not an array-length definition for the block emitted before the
+/// body.
+///
+/// Every declaration of a name is kept (not just the first): a name
+/// declared with two different folded values in one stage can only be
+/// legal under mutually exclusive preprocessor branches
+/// (`#ifdef BIG const int N = 8; #else const int N = 4; #endif`), so such
+/// names are reported in the second return (branch-varying) and left
+/// out of the value map — there is no single stage value to re-emit
+/// ahead of the UBO, and picking the first branch's value silently
+/// rewrote the inactive branch. Callers collect per stage: the same
+/// name may have one clean value in the vertex stage and be
+/// branch-varying (or differently valued) in the fragment stage.
 fn collect_global_const_ints(
     sources: &[&str],
     int_defines: &HashMap<String, usize>,
-) -> HashMap<String, i64> {
-    let mut raw: HashMap<String, String> = HashMap::new();
+) -> (HashMap<String, i64>, std::collections::HashSet<String>) {
+    let mut raw: HashMap<String, Vec<String>> = HashMap::new();
     for src in sources {
         let mut depth = 0i32;
         for line in src.lines() {
@@ -6759,8 +6816,11 @@ fn collect_global_const_ints(
                         if !name.is_empty()
                             && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
                         {
-                            raw.entry(name.to_string())
-                                .or_insert_with(|| declarator[eq + 1..].trim().to_string());
+                            let expr = declarator[eq + 1..].trim().to_string();
+                            let exprs = raw.entry(name.to_string()).or_default();
+                            if !exprs.contains(&expr) {
+                                exprs.push(expr);
+                            }
                         }
                     }
                 }
@@ -6768,28 +6828,52 @@ fn collect_global_const_ints(
             depth += code.matches('{').count() as i32 - code.matches('}').count() as i32;
         }
     }
-    // Fixpoint-fold through defines and previously resolved consts.
+    // Fixpoint-fold through defines and previously resolved consts. A
+    // name resolves only once *every* expression declared for it folds
+    // (to one distinct non-negative value); differing folded values
+    // mark it branch-varying and it never enters the environment, so
+    // other consts cannot silently fold through a branch-chosen value.
     let mut env: HashMap<String, usize> = int_defines.clone();
     let mut out: HashMap<String, i64> = HashMap::new();
+    let mut varying: std::collections::HashSet<String> = std::collections::HashSet::new();
     for _ in 0..raw.len() {
         let mut progress = false;
-        for (name, expr) in &raw {
-            if out.contains_key(name) {
+        for (name, exprs) in &raw {
+            if out.contains_key(name) || varying.contains(name) {
                 continue;
             }
-            if let Some(v) = eval_int_expr(expr, &env) {
-                if v >= 0 {
-                    out.insert(name.clone(), v);
-                    env.insert(name.clone(), v as usize);
-                    progress = true;
+            let mut values: Vec<i64> = Vec::new();
+            let mut all_resolved = true;
+            for expr in exprs {
+                match eval_int_expr(expr, &env).filter(|v| *v >= 0) {
+                    Some(v) => {
+                        if !values.contains(&v) {
+                            values.push(v);
+                        }
+                    }
+                    None => {
+                        all_resolved = false;
+                        break;
+                    }
                 }
+            }
+            if !all_resolved {
+                continue;
+            }
+            progress = true;
+            if values.len() == 1 {
+                let v = values[0];
+                out.insert(name.clone(), v);
+                env.insert(name.clone(), v as usize);
+            } else {
+                varying.insert(name.clone());
             }
         }
         if !progress {
             break;
         }
     }
-    out
+    (out, varying)
 }
 
 fn upgrade_to_naga_glsl450(
@@ -6800,59 +6884,114 @@ fn upgrade_to_naga_glsl450(
     let mut current_offset = 0usize;
     let mut varying_locations: HashMap<String, u32> = HashMap::new();
     let mut next_varying_loc = 0u32;
-    let int_defines = collect_int_defines(&[vert_src, frag_src]);
+    let defines_only = collect_int_defines(&[vert_src, frag_src]);
+    // Global `const int` lengths are collected per stage and merged
+    // into the define environment *before* uniform sizing and
+    // attribute/varying location allocation below: a
+    // `const int N = 4; uniform float g_A[N];` sized through defines
+    // alone reflected 16 B while the emitted block declared
+    // `vec4 g_A[N]` (64 B) with every following offset wrong. The
+    // merged map is first-wins (vertex stage first) for sizing; the
+    // per-stage maps drive each stage's re-emitted const below, and
+    // branch-varying names (differing values under `#if` branches in
+    // one stage) are excluded from both — their original declarations
+    // stay in place instead of a first-branch value being re-emitted
+    // for every branch.
+    let (vert_consts, vert_varying) = collect_global_const_ints(&[vert_src], &defines_only);
+    let (frag_consts, frag_varying) = collect_global_const_ints(&[frag_src], &defines_only);
+    let mut int_defines = defines_only.clone();
+    for (name, value) in vert_consts.iter().chain(frag_consts.iter()) {
+        if *value >= 0 {
+            int_defines.entry(name.clone()).or_insert(*value as usize);
+        }
+    }
+    // Set when any sizing/location arithmetic overflows: the emitted
+    // stages get an `#error` poison (see `rewrite_stage`) so the shift
+    // surfaces as a shader parse error instead of a panic (debug) or
+    // wrapped offsets/locations (release).
+    let mut sizing_overflow = false;
 
     for src in [vert_src, frag_src] {
         for line in joined_uniform_lines(src) {
-            let t = line.trim();
-            if let Some(rest) = uniform_decl_rest(t) {
-                let decl = rest
-                    .split("//")
-                    .next()
-                    .unwrap_or(rest)
-                    .trim()
-                    .trim_end_matches(';')
-                    .trim();
-                let Some((ty, names)) = decl.split_once(char::is_whitespace) else {
-                    continue;
-                };
-                if is_opaque_sampler_or_image_type(ty) {
-                    // Every opaque sampler/image type (samplerCube/3D,
-                    // isampler*/usampler*, shadow variants, image* storage)
-                    // stays out of the std140 block: sampler-family types take
-                    // the separated texture/sampler split in the rewrite
-                    // below, never a UBO field.
+            // Split the line at statement boundaries first: several
+            // statements can share one line (`uniform float g_A;
+            // uniform float g_B`), and the whole-line parse garbled
+            // the first field name into `g_A; uniform float g_B`.
+            for stmt in line.split(';') {
+                let t = stmt.trim();
+                if t.is_empty() {
                     continue;
                 }
-                // Grouped declarators (`uniform float g_A, g_B, g_C[4];`) each get their
-                // own UBO field; previously only the first name was reflected and the
-                // rest were silently dropped from the block.
-                for segment in split_top_level_commas(names) {
-                    let raw_name = segment.split('=').next().unwrap_or("").trim().to_string();
-                    let clean_name = raw_name.split('[').next().unwrap_or("").trim();
-                    if clean_name.is_empty()
-                        || !uniform_fields
-                            .iter()
-                            .any(|f| f.name.split('[').next() == Some(clean_name))
-                    {
-                        if clean_name.is_empty() {
-                            continue;
+                if let Some(rest) = uniform_decl_rest(t) {
+                    let decl = rest
+                        .split("//")
+                        .next()
+                        .unwrap_or(rest)
+                        .trim()
+                        .trim_end_matches(';')
+                        .trim();
+                    let Some((ty, names)) = decl.split_once(char::is_whitespace) else {
+                        continue;
+                    };
+                    if is_opaque_sampler_or_image_type(ty) {
+                        // Every opaque sampler/image type (samplerCube/3D,
+                        // isampler*/usampler*, shadow variants, image* storage)
+                        // stays out of the std140 block: sampler-family types take
+                        // the separated texture/sampler split in the rewrite
+                        // below, never a UBO field.
+                        continue;
+                    }
+                    // Grouped declarators (`uniform float g_A, g_B, g_C[4];`) each get their
+                    // own UBO field; previously only the first name was reflected and the
+                    // rest were silently dropped from the block.
+                    for segment in split_top_level_commas(names) {
+                        let raw_name = segment.split('=').next().unwrap_or("").trim().to_string();
+                        let clean_name = raw_name.split('[').next().unwrap_or("").trim();
+                        if clean_name.is_empty()
+                            || !uniform_fields
+                                .iter()
+                                .any(|f| f.name.split('[').next() == Some(clean_name))
+                        {
+                            if clean_name.is_empty() {
+                                continue;
+                            }
+                            let (align, size) = std140_align_and_size(ty, &raw_name, &int_defines);
+                            if size == usize::MAX {
+                                sizing_overflow = true;
+                            }
+                            current_offset = match current_offset.checked_add(align - 1) {
+                                Some(v) => v & !(align - 1),
+                                None => {
+                                    sizing_overflow = true;
+                                    usize::MAX
+                                }
+                            };
+                            uniform_fields.push(ReflectedUniformField {
+                                name: raw_name,
+                                glsl_type: ty.to_string(),
+                                byte_offset: current_offset,
+                                byte_size: size,
+                            });
+                            current_offset = match current_offset.checked_add(size) {
+                                Some(v) => v,
+                                None => {
+                                    sizing_overflow = true;
+                                    usize::MAX
+                                }
+                            };
                         }
-                        let (align, size) = std140_align_and_size(ty, &raw_name, &int_defines);
-                        current_offset = (current_offset + align - 1) & !(align - 1);
-                        uniform_fields.push(ReflectedUniformField {
-                            name: raw_name,
-                            glsl_type: ty.to_string(),
-                            byte_offset: current_offset,
-                            byte_size: size,
-                        });
-                        current_offset += size;
                     }
                 }
             }
         }
     }
-    let total_ubo_size = (current_offset + 15) & !15;
+    let total_ubo_size = match current_offset.checked_add(15) {
+        Some(v) => v & !15,
+        None => {
+            sizing_overflow = true;
+            usize::MAX
+        }
+    };
 
     // std140 gives every array element a 16-byte stride, which `naga` only accepts for vector
     // elements. Scalar arrays (`float g_AudioSpectrum16Left[16]`) live in the block as
@@ -6909,7 +7048,7 @@ fn upgrade_to_naga_glsl450(
                         if token.is_empty() {
                             continue;
                         }
-                        if let Some((name, v)) = int_defines.get_key_value(token) {
+                        if let Some((name, v)) = defines_only.get_key_value(token) {
                             if !needed_defines.iter().any(|(n, _)| *n == name) {
                                 needed_defines.push((name, v));
                             }
@@ -6925,27 +7064,39 @@ fn upgrade_to_naga_glsl450(
     // so a length referencing a `const int N = …;` declared later in
     // the source would be used before declaration. Re-emit those
     // const definitions (as literal values) ahead of the block too;
-    // the rewrite strips the original declarations (see
-    // `needed_const_names` below) so no duplicate remains.
-    let global_const_ints = collect_global_const_ints(&[vert_src, frag_src], &int_defines);
-    let mut needed_consts: Vec<(String, i64)> = Vec::new();
-    for f in &uniform_fields {
-        for inner in bracket_inners(&f.name) {
-            for token in inner.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
-                if token.is_empty() || int_defines.contains_key(token) {
-                    continue;
-                }
-                if let Some(&value) = global_const_ints.get(token) {
-                    if !needed_consts.iter().any(|(n, _)| n == token) {
-                        needed_consts.push((token.to_string(), value));
+    // the rewrite strips the original declarations (see the per-stage
+    // needed-name sets below) so no duplicate remains. The values are
+    // per stage: a stage whose `N` differs (or is branch-varying, in
+    // which case it is in neither map and its original declarations
+    // stay in place unstripped) re-emits only its own clean value.
+    let stage_needed_consts = |consts: &HashMap<String, i64>| -> Vec<(String, i64)> {
+        let mut needed: Vec<(String, i64)> = Vec::new();
+        for f in &uniform_fields {
+            for inner in bracket_inners(&f.name) {
+                for token in inner.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+                    if token.is_empty() || defines_only.contains_key(token) {
+                        continue;
+                    }
+                    if let Some(&value) = consts.get(token) {
+                        if !needed.iter().any(|(n, _)| n == token) {
+                            needed.push((token.to_string(), value));
+                        }
                     }
                 }
             }
         }
-    }
-    needed_consts.sort();
-    let needed_const_names: std::collections::HashSet<&str> =
-        needed_consts.iter().map(|(n, _)| n.as_str()).collect();
+        needed.sort();
+        needed
+    };
+    let vert_needed_consts = stage_needed_consts(&vert_consts);
+    let frag_needed_consts = stage_needed_consts(&frag_consts);
+    let vert_needed_names: std::collections::HashSet<String> =
+        vert_needed_consts.iter().map(|(n, _)| n.clone()).collect();
+    let frag_needed_names: std::collections::HashSet<String> =
+        frag_needed_consts.iter().map(|(n, _)| n.clone()).collect();
+    // Touch the branch-varying sets so the intent is explicit at the
+    // call site: those names are deliberately absent above.
+    let _ = (&vert_varying, &frag_varying);
     // The folded values above are re-emitted ahead of the UBO block; the original
     // (expression) `#define NAME (... * ...)` lines still sit in the body, and
     // naga's preprocessor rejects a second, different definition of the same
@@ -6961,13 +7112,15 @@ fn upgrade_to_naga_glsl450(
     let rewrite_stage = |src: &str,
                          is_vert: bool,
                          varying_locs: &mut HashMap<String, u32>,
-                         next_loc: &mut u32|
+                         next_loc: &mut u32,
+                         stage_needed_consts: &[(String, i64)],
+                         stage_needed_names: &std::collections::HashSet<String>|
      -> String {
         let mut out = String::from("#version 450\n");
         for (name, value) in &needed_defines {
             out.push_str(&format!("#define {name} {value}\n"));
         }
-        for (name, value) in &needed_consts {
+        for (name, value) in stage_needed_consts {
             out.push_str(&format!("const int {name} = {value};\n"));
         }
         if !uniform_fields.is_empty() {
@@ -7043,6 +7196,10 @@ fn upgrade_to_naga_glsl450(
         let mut in_main_signature = false;
 
         let mut attr_loc = 0u32;
+        // Checked location arithmetic below saturates here and poisons
+        // the stage output with `#error` (a downstream parse error)
+        // instead of panicking/wrapping on huge array dimensions.
+        let mut location_overflow = false;
         let src_lines: Vec<&str> = src.lines().collect();
         // Brace depth before each physical line (comments stripped):
         // global `const int` stripping below must not touch a
@@ -7138,11 +7295,13 @@ fn upgrade_to_naga_glsl450(
                 }
             }
             // Global `const int` lengths re-emitted ahead of the UBO
-            // (see `needed_consts`): strip those declarators from
-            // their original declaration so the emitted copy is the
+            // (see the per-stage needed consts): strip those declarators
+            // from their original declaration so the emitted copy is the
             // only definition. Function-local shadows (brace depth >
             // 0 at the line) and unneeded grouped declarators stay.
-            if !needed_const_names.is_empty() && depth_before[logical_start] == 0 {
+            // Branch-varying names are in no stage's needed set, so
+            // their conditional originals stay in place entirely.
+            if !stage_needed_names.is_empty() && depth_before[logical_start] == 0 {
                 let const_int_rest = strip_precision_qualifiers(t)
                     .strip_prefix("const")
                     .filter(|rest| rest.starts_with(char::is_whitespace))
@@ -7153,10 +7312,19 @@ fn upgrade_to_naga_glsl450(
                     })
                     .map(|rest| rest.trim().trim_end_matches(';').trim());
                 if let Some(rest) = const_int_rest {
-                    let declarators = split_top_level_commas(rest);
+                    // The declaration ends at its first `;`: anything
+                    // after it on the same line is following code
+                    // (`const int N = 4; float g_Init = 1.0;`) that
+                    // stripping the declarators must preserve, not
+                    // discard with the line.
+                    let (decls, tail) = match rest.find(';') {
+                        Some(idx) => (rest[..idx].trim(), rest[idx + 1..].trim()),
+                        None => (rest, ""),
+                    };
+                    let declarators = split_top_level_commas(decls);
                     let is_needed = |d: &str| {
                         let name = d.split('=').next().unwrap_or("").trim();
-                        needed_const_names.contains(name)
+                        stage_needed_names.contains(name)
                     };
                     if declarators.iter().any(|d| is_needed(d)) {
                         let remaining: Vec<&str> = declarators
@@ -7164,12 +7332,17 @@ fn upgrade_to_naga_glsl450(
                             .copied()
                             .filter(|d| !is_needed(d))
                             .collect();
-                        if remaining.is_empty() {
-                            continue;
+                        if !remaining.is_empty() {
+                            let remaining: Vec<String> =
+                                remaining.iter().map(|d| d.trim().to_string()).collect();
+                            out.push_str(&format!("const int {};\n", remaining.join(", ")));
                         }
-                        let remaining: Vec<String> =
-                            remaining.iter().map(|d| d.trim().to_string()).collect();
-                        out.push_str(&format!("const int {};\n", remaining.join(", ")));
+                        if !tail.is_empty() {
+                            // The line's trailing `;` was trimmed above;
+                            // restore the terminator for the preserved
+                            // remainder statement(s).
+                            out.push_str(&format!("{tail};\n"));
+                        }
                         continue;
                     }
                 }
@@ -7227,7 +7400,13 @@ fn upgrade_to_naga_glsl450(
                     let len = bracket_total_count_u32(segment, &int_defines).max(1);
                     slots = slots.saturating_add(len.saturating_mul(cols));
                 }
-                attr_loc += slots.max(1);
+                match attr_loc.checked_add(slots.max(1)) {
+                    Some(v) => attr_loc = v,
+                    None => {
+                        location_overflow = true;
+                        attr_loc = u32::MAX;
+                    }
+                }
                 continue;
             }
             if main_pending && (in_main_signature || t.starts_with("void main(")) {
@@ -7375,7 +7554,13 @@ fn upgrade_to_naga_glsl450(
                             .saturating_mul(matrix_columns(ty));
                         let loc = *varying_locs.entry(base.to_string()).or_insert_with(|| {
                             let l = *next_loc;
-                            *next_loc += slots;
+                            match next_loc.checked_add(slots) {
+                                Some(v) => *next_loc = v,
+                                None => {
+                                    location_overflow = true;
+                                    *next_loc = u32::MAX;
+                                }
+                            }
                             l
                         });
                         out.push_str(&format!(
@@ -7386,64 +7571,83 @@ fn upgrade_to_naga_glsl450(
                 continue;
             }
             if uniform_decl_rest(t).is_some() {
-                if let Some((sampler_ty, declared)) = uniform_sampler_declarators(t) {
-                    // `naga::front::glsl` has no combined `sampler2D` uniform type, so each WE
-                    // sampler is split into a `texture2D` at (set 1, binding N) and a `sampler`
-                    // at (set 1, binding N + 8); a macro re-combines them at every use site.
-                    // Grouped declarators emit one pair per name, and the slot is matched on
-                    // the exact name (`g_Texture10` must not alias slot 1 via substring).
-                    // The declarator list comes from the shared whitespace-flexible parser
-                    // (`sampler2d_declarator_names`), so a tab-aligned declaration emits at
-                    // exactly the slot the extra-slot allocation and reflect pass compute.
-                    // An array declaration (`sampler2D g_Texture0[2]`) is emitted under its
-                    // base name only: the base slot carries element 0's binding
-                    // (per-element bindings for indexed uses are not modelled), so a bare
-                    // `g_Texture0` samples element 0 and `g_Texture0[0]` still expands
-                    // through the macro. Reflection strips `[..]` the same way.
-                    let mut emitted_samplers: std::collections::HashSet<String> =
-                        std::collections::HashSet::new();
-                    for name in declared {
-                        if !emitted_samplers.insert(name.clone()) {
-                            continue;
-                        }
-                        let name = name.as_str();
-                        let slot = (0..8)
-                            .find(|s| name == format!("g_Texture{s}"))
-                            .map(|s| s as u32)
-                            .or_else(|| extra_sampler_slots.get(name).copied())
-                            // Unreachable for a name the pre-scan accepted; stay off slot 0.
-                            .unwrap_or(WE_EXTRA_TEXTURE_BINDING_BASE);
-                        // The separated texture type follows the sampler family
-                        // (`samplerCube` -> `textureCube`, `isampler2D` ->
-                        // `itexture2D`, shadow variants keep their suffix); the
-                        // macro still recombines under the original type name.
-                        let texture_ty = separated_texture_type(&sampler_ty)
-                            .unwrap_or_else(|| "texture2D".to_string());
-                        out.push_str(&format!(
+                // Split at statement boundaries: several statements can
+                // share the line (`uniform float g_A; void main() {}`),
+                // and dropping the whole line for its uniform statement
+                // discarded the following code. Uniform chunks are
+                // dropped/split as before; every other chunk is emitted
+                // verbatim, in order.
+                for chunk in line.split_inclusive(';') {
+                    let ct = chunk.trim();
+                    if uniform_decl_rest(ct).is_none() {
+                        out.push_str(chunk);
+                        continue;
+                    }
+                    if let Some((sampler_ty, declared)) = uniform_sampler_declarators(ct) {
+                        // `naga::front::glsl` has no combined `sampler2D` uniform type, so each WE
+                        // sampler is split into a `texture2D` at (set 1, binding N) and a `sampler`
+                        // at (set 1, binding N + 8); a macro re-combines them at every use site.
+                        // Grouped declarators emit one pair per name, and the slot is matched on
+                        // the exact name (`g_Texture10` must not alias slot 1 via substring).
+                        // The declarator list comes from the shared whitespace-flexible parser
+                        // (`sampler2d_declarator_names`), so a tab-aligned declaration emits at
+                        // exactly the slot the extra-slot allocation and reflect pass compute.
+                        // An array declaration (`sampler2D g_Texture0[2]`) is emitted under its
+                        // base name only: the base slot carries element 0's binding
+                        // (per-element bindings for indexed uses are not modelled), so a bare
+                        // `g_Texture0` samples element 0 and `g_Texture0[0]` still expands
+                        // through the macro. Reflection strips `[..]` the same way.
+                        let mut emitted_samplers: std::collections::HashSet<String> =
+                            std::collections::HashSet::new();
+                        for name in declared {
+                            if !emitted_samplers.insert(name.clone()) {
+                                continue;
+                            }
+                            let name = name.as_str();
+                            let slot = (0..8)
+                                .find(|s| name == format!("g_Texture{s}"))
+                                .map(|s| s as u32)
+                                .or_else(|| extra_sampler_slots.get(name).copied())
+                                // Unreachable for a name the pre-scan accepted; stay off slot 0.
+                                .unwrap_or(WE_EXTRA_TEXTURE_BINDING_BASE);
+                            // The separated texture type follows the sampler family
+                            // (`samplerCube` -> `textureCube`, `isampler2D` ->
+                            // `itexture2D`, shadow variants keep their suffix); the
+                            // macro still recombines under the original type name.
+                            let texture_ty = separated_texture_type(&sampler_ty)
+                                .unwrap_or_else(|| "texture2D".to_string());
+                            out.push_str(&format!(
                             "layout(set = 1, binding = {slot}) uniform {texture_ty} {name}{WE_TEXTURE_SUFFIX};\n\
                              layout(set = 1, binding = {}) uniform sampler {name}{WE_SAMPLER_SUFFIX};\n\
                              #define {name} {sampler_ty}({name}{WE_TEXTURE_SUFFIX}, {name}{WE_SAMPLER_SUFFIX})\n",
                             slot + WE_SAMPLER_BINDING_OFFSET,
                         ));
+                        }
+                    } else if uniform_decl_rest(ct)
+                        .and_then(|rest| rest.split_whitespace().next())
+                        .is_some_and(|ty| {
+                            ty.starts_with("image")
+                                || ty.starts_with("iimage")
+                                || ty.starts_with("uimage")
+                        })
+                    {
+                        // Storage-image uniforms have no separated split and no
+                        // UBO home: keep the declaration verbatim (GLSL 450 form)
+                        // instead of dropping it with the UBO uniforms.
+                        out.push_str(chunk);
                     }
-                } else if uniform_decl_rest(t)
-                    .and_then(|rest| rest.split_whitespace().next())
-                    .is_some_and(|ty| {
-                        ty.starts_with("image")
-                            || ty.starts_with("iimage")
-                            || ty.starts_with("uimage")
-                    })
-                {
-                    // Storage-image uniforms have no separated split and no
-                    // UBO home: keep the declaration verbatim (GLSL 450 form)
-                    // instead of dropping it with the UBO uniforms.
-                    out.push_str(line);
-                    out.push('\n');
                 }
+                out.push('\n');
                 continue;
             }
             out.push_str(line);
             out.push('\n');
+        }
+        if location_overflow || sizing_overflow {
+            // Overflowed location/size arithmetic (huge crafted array
+            // dimensions): fail the shader as a parse error via the
+            // preprocessor instead of emitting wrapped locations.
+            out.push_str("#error \"shader location/size overflow\"\n");
         }
         out
     };
@@ -7453,12 +7657,16 @@ fn upgrade_to_naga_glsl450(
         true,
         &mut varying_locations,
         &mut next_varying_loc,
+        &vert_needed_consts,
+        &vert_needed_names,
     );
     let f450 = rewrite_stage(
         frag_src,
         false,
         &mut varying_locations,
         &mut next_varying_loc,
+        &frag_needed_consts,
+        &frag_needed_names,
     );
     (v450, f450, uniform_fields, total_ubo_size)
 }
@@ -7531,12 +7739,15 @@ fn std140_align_and_size(
         // mat4 64) — not a flat 16*count for every element type.
         let (_, elem_size) = std140_scalar_align_and_size(glsl_type);
         let stride = elem_size.div_ceil(16) * 16;
-        return (16, stride * count);
+        // Saturating: a crafted huge dimension saturates to the
+        // `usize::MAX` sentinel the sizing loop turns into a shader
+        // parse error, instead of panicking/wrapping here.
+        return (16, stride.checked_mul(count).unwrap_or(usize::MAX));
     }
     std140_scalar_align_and_size(glsl_type)
 }
 
-fn std140_scalar_align_and_size(glsl_type: &str) -> (usize, usize) {
+pub(crate) fn std140_scalar_align_and_size(glsl_type: &str) -> (usize, usize) {
     // Matrix spellings (`mat2x4`, HLSL `float4x2`, …) size from their
     // spelling: `cols` columns of `rows`-component vectors, each
     // column padded to a 16-byte std140 stride. Unlisted non-square
@@ -7565,7 +7776,7 @@ fn std140_matrix_size(glsl_type: &str) -> Option<usize> {
 /// `(columns, rows)` of a matrix type spelling, following the
 /// `matrix_columns` convention (first number is the column count):
 /// `mat2x4` → (2, 4), `mat3` → (3, 3), `float4x2` → (4, 2).
-fn parse_matrix_dims(glsl_type: &str) -> Option<(usize, usize)> {
+pub(crate) fn parse_matrix_dims(glsl_type: &str) -> Option<(usize, usize)> {
     let ty = glsl_type.trim();
     let dims = |rest: &str| -> Option<(usize, usize)> {
         if let Some((c, r)) = rest.split_once('x') {
@@ -8229,6 +8440,66 @@ mod compat_tests {
         let (_, f450, _, _) = upgrade_to_naga_glsl450("", frag);
         assert!(f450.contains("const int N = 2;"), "{f450}");
         assert!(!f450.contains("const int N = 4"), "{f450}");
+    }
+
+    #[test]
+    fn round19_const_int_lengths_size_uniforms_and_locations() {
+        // (16) `const int N` lengths size the UBO reflection and advance
+        // attribute/varying locations by N, not by 1.
+        let frag = "const int N = 4;\nuniform float g_A[N];\nuniform float g_B;\nvoid main() {}\n";
+        let (_, _, fields, total) = upgrade_to_naga_glsl450("void main() {}\n", frag);
+        let a = fields.iter().find(|f| f.name == "g_A[N]").expect("g_A");
+        assert_eq!(a.byte_size, 64, "{fields:?}");
+        let b = fields.iter().find(|f| f.name == "g_B").expect("g_B");
+        assert_eq!(b.byte_offset, 64, "{fields:?}");
+        assert_eq!(total, 80, "{fields:?}");
+        let vert = "const int N = 4;\nattribute vec4 a_X[N];\nattribute vec4 a_Y;\nvarying vec4 v_X[N];\nvarying vec4 v_Y;\nvoid main() {}\n";
+        let frag = "const int N = 4;\nvarying vec4 v_X[N];\nvarying vec4 v_Y;\nvoid main() {}\n";
+        let (v450, f450, _, _) = upgrade_to_naga_glsl450(vert, frag);
+        assert!(v450.contains("layout(location = 4) in vec4 a_Y"), "{v450}");
+        assert!(f450.contains("layout(location = 4) in vec4 v_Y"), "{f450}");
+        // (17) Per-stage values re-emit per stage.
+        let vert = "const int N = 2;\nuniform float g_A[N];\nvoid main() {}\n";
+        let frag = "const int N = 3;\nvoid main() {}\n";
+        let (v450, f450, _, _) = upgrade_to_naga_glsl450(vert, frag);
+        assert_eq!(v450.matches("const int N = 2;").count(), 1, "{v450}");
+        assert_eq!(f450.matches("const int N = 3;").count(), 1, "{f450}");
+        // Branch-varying values are left in place, not re-emitted (and
+        // not stripped): both conditional originals survive below the
+        // block, and neither is promoted ahead of it.
+        let frag = "#ifdef BIG\nconst int N = 8;\n#else\nconst int N = 4;\n#endif\nuniform float g_A[N];\nvoid main() {}\n";
+        let (_, f450, _, _) = upgrade_to_naga_glsl450("void main() {}\n", frag);
+        assert!(f450.contains("const int N = 8;"), "{f450}");
+        assert!(f450.contains("const int N = 4;"), "{f450}");
+        let block_at = f450.find("layout(std140").expect("ubo block");
+        assert!(block_at < f450.find("const int N = 8;").unwrap(), "{f450}");
+        // (18) Several statements on one uniform line: every declarator
+        // is collected under its own name and the following code is not
+        // discarded by the rewrite.
+        let frag = "uniform float g_A; uniform float g_B; void main() {}\n";
+        let (_, f450, fields, _) = upgrade_to_naga_glsl450("void main() {}\n", frag);
+        let names: Vec<&str> = fields.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, vec!["g_A", "g_B"], "{fields:?}");
+        assert!(f450.contains("void main() {}"), "{f450}");
+        assert!(f450.contains("float g_B;"), "{f450}");
+        // (19) Stripping a needed const declarator preserves the rest
+        // of its line.
+        let frag = "const int N = 4; float g_Init = 1.0;\nuniform float g_A[N];\nvoid main() {}\n";
+        let (_, f450, _, _) = upgrade_to_naga_glsl450("void main() {}\n", frag);
+        assert!(f450.contains("float g_Init = 1.0;"), "{f450}");
+        assert_eq!(f450.matches("const int N =").count(), 1, "{f450}");
+        // (21) Huge dimensions saturate and poison the stage (`#error`)
+        // instead of overflowing location/size arithmetic.
+        let vert = "varying vec4 v_X[4294967295];\nvarying vec4 v_Y;\nvoid main() {}\n";
+        let (v450, _, _, _) = upgrade_to_naga_glsl450(vert, "void main() {}\n");
+        assert!(v450.contains("#error"), "{v450}");
+        let frag = "uniform float g_A[18446744073709551615];\nvoid main() {}\n";
+        let (_, f450, fields, _) = upgrade_to_naga_glsl450("void main() {}\n", frag);
+        assert!(f450.contains("#error"), "{f450}");
+        assert!(
+            fields.iter().any(|f| f.byte_size == usize::MAX),
+            "{fields:?}"
+        );
     }
 
     #[test]

@@ -194,6 +194,39 @@ fn self_including_header_terminates() {
 }
 
 #[test]
+fn diamond_includes_expand_memoised_text_at_every_occurrence() {
+    // Round 19: diamond graphs re-read/re-expanded shared subtrees at
+    // every occurrence (exponential reads on a chain). The memoised
+    // expansion must still be inserted at *every* occurrence (output
+    // semantics unchanged), just without re-reading the files.
+    let tmp = TempDir::new("include-diamond");
+    tmp.write("core/shaders/leaf.h", "#define LEAF_MARKER 1\n");
+    tmp.write(
+        "core/shaders/d.h",
+        "#include \"leaf.h\"\n#define D_MARKER 1\n",
+    );
+    tmp.write("core/shaders/b.h", "#include \"d.h\"\n#include \"d.h\"\n");
+    tmp.write("core/shaders/c.h", "#include \"d.h\"\n#include \"d.h\"\n");
+    tmp.write(
+        "wall/shaders/a.frag",
+        "#include \"b.h\"\n#include \"c.h\"\nvoid main() {}\n",
+    );
+    let vfs = mount(&tmp);
+    let f = pp(
+        &vfs,
+        "shaders/a.frag",
+        WeShaderStage::Fragment,
+        &HashMap::new(),
+        None,
+        &NO_SLOTS,
+    );
+    // d.h is reached 4 times (twice via b.h, twice via c.h); the leaf
+    // rides along each time.
+    assert_eq!(f.matches("#define D_MARKER 1").count(), 4, "{f}");
+    assert_eq!(f.matches("#define LEAF_MARKER 1").count(), 4, "{f}");
+}
+
+#[test]
 fn header_including_itself_many_times_stays_small() {
     // Without cycle detection this grows as 4^16 copies until memory runs out.
     let tmp = TempDir::new("include-bomb");

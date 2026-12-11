@@ -56,18 +56,47 @@ pub struct SceneDescriptor {
 }
 
 /// Detect changed/deleted/replaced assets without hashing large media files on the render
-/// thread. Called on a blocking worker when applying a scene. Symlinks are not followed.
+/// thread. Called on a blocking worker when applying a scene. Symlinks are followed for
+/// the revision inputs: a symlinked install root or linked asset contributes its
+/// resolved target's path/size/mtime (and a symlinked directory is traversed), so edits
+/// behind the link change the revision; canonical directories already visited are not
+/// re-traversed, so a symlink cycle cannot loop the walk.
 pub(crate) fn scene_content_revision(roots: &[PathBuf]) -> std::io::Result<u64> {
     use std::hash::{Hash, Hasher};
     let mut files = Vec::new();
     let mut pending = roots.to_vec();
+    let mut visited_dirs = std::collections::HashSet::new();
     while let Some(path) = pending.pop() {
-        let metadata = match std::fs::symlink_metadata(&path) {
+        let link_metadata = match std::fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
             Err(err) => return Err(err),
         };
+        // Resolve symlinks (the path itself or through a symlinked parent) to the
+        // canonical target the OS would open: its identity is hashed below, and a
+        // directory target is traversed. An unresolvable link (broken or looping)
+        // contributes its own link metadata as a plain file instead of failing the
+        // revision (or looping the walk).
+        let (resolved, metadata) = if link_metadata.file_type().is_symlink() {
+            match std::fs::canonicalize(&path)
+                .and_then(|canon| std::fs::metadata(&canon).map(|metadata| (canon, metadata)))
+            {
+                Ok(pair) => pair,
+                Err(_) => {
+                    files.push((path, link_metadata.len(), link_metadata.modified().ok()));
+                    continue;
+                }
+            }
+        } else {
+            match std::fs::canonicalize(&path) {
+                Ok(canon) => (canon, link_metadata),
+                Err(_) => (path.clone(), link_metadata),
+            }
+        };
         if metadata.is_dir() {
+            if !visited_dirs.insert(resolved) {
+                continue;
+            }
             for entry in std::fs::read_dir(&path)? {
                 let entry = entry?;
                 // Embedded MP4 extraction creates this runtime cache during the first load.
@@ -76,7 +105,7 @@ pub(crate) fn scene_content_revision(roots: &[PathBuf]) -> std::io::Result<u64> 
                 }
             }
         } else {
-            files.push((path, metadata.len(), metadata.modified().ok()));
+            files.push((resolved, metadata.len(), metadata.modified().ok()));
         }
     }
     files.sort();
@@ -423,6 +452,11 @@ pub struct WallpaperHost {
     next_clobber_seq: AtomicU64,
     /// Album name and camera settings of photos that were shown, by file.
     photo_captions: Mutex<HashMap<PathBuf, crate::photo_caption::PhotoCaption>>,
+    /// Least-recently-used order (front = oldest) of `photo_captions` keys:
+    /// reads (the drawn overlay) and writes move a key to the back, so the
+    /// bounded map evicts a single stale entry instead of clearing all.
+    /// Lock order: `photo_captions` -> `photo_caption_lru`.
+    photo_caption_lru: Mutex<std::collections::VecDeque<PathBuf>>,
     /// Which parts of the photo caption each display draws.
     overlay_prefs: Mutex<crate::photo_caption::CaptionSettings>,
     /// Largest display size a photo is shown at (set by the renderer); photos are decoded
@@ -483,24 +517,68 @@ impl WallpaperHost {
         self.epoch()
     }
 
+    /// Moves `path` to the most-recently-used end of the caption LRU order.
+    /// Callers hold `photo_captions` (lock order captions -> LRU).
+    fn touch_photo_caption_lru(&self, path: &Path) {
+        let mut lru = self.photo_caption_lru.lock();
+        if let Some(pos) = lru.iter().position(|p| p == path) {
+            lru.remove(pos);
+        }
+        lru.push_back(path.to_path_buf());
+    }
+
     /// Remembers the caption of a photo file (drawn while that photo is on screen).
     pub fn set_photo_caption(&self, path: PathBuf, caption: crate::photo_caption::PhotoCaption) {
+        // Photos currently installed (on any entry, incl. a span source) must
+        // not lose their caption to eviction: their overlays are drawn from
+        // this map every frame and would vanish until the photo is shown again.
+        let displayed: std::collections::HashSet<PathBuf> = self
+            .monitors
+            .lock()
+            .values()
+            .filter_map(|rt| match &rt.active {
+                ActiveRuntime::Photo { path: Some(p) } => Some(p.clone()),
+                _ => None,
+            })
+            .collect();
         {
             let mut captions = self.photo_captions.lock();
             if captions.get(&path) == Some(&caption) {
+                self.touch_photo_caption_lru(&path);
                 return;
             }
-            // Only photos on screen matter; drop old entries instead of growing forever.
-            if captions.len() >= 64 {
-                captions.clear();
+            // Only photos on screen matter; drop a single old entry instead of
+            // growing forever (never the whole map: still-displayed photos on
+            // other monitors would lose their overlays until their next show).
+            if !captions.contains_key(&path) && captions.len() >= 64 {
+                let mut lru = self.photo_caption_lru.lock();
+                lru.retain(|p| captions.contains_key(p));
+                let victim = lru
+                    .iter()
+                    .find(|p| **p != path && !displayed.contains(*p))
+                    .cloned()
+                    .or_else(|| lru.iter().find(|p| **p != path).cloned())
+                    .or_else(|| captions.keys().filter(|p| *p != &path).min().cloned());
+                if let Some(victim) = victim {
+                    captions.remove(&victim);
+                    lru.retain(|p| p != &victim);
+                }
             }
-            captions.insert(path, caption);
+            captions.insert(path.clone(), caption);
+            self.touch_photo_caption_lru(&path);
         }
         self.bump();
     }
 
     pub fn photo_caption(&self, path: &Path) -> Option<crate::photo_caption::PhotoCaption> {
-        self.photo_captions.lock().get(path).cloned()
+        let captions = self.photo_captions.lock();
+        let caption = captions.get(path).cloned();
+        if caption.is_some() {
+            // The drawn overlay reads through here: mark it recently used so
+            // eviction sheds genuinely stale entries first.
+            self.touch_photo_caption_lru(path);
+        }
+        caption
     }
 
     /// Replaces album names made from a slug once the real titles are known.
@@ -544,7 +622,10 @@ impl WallpaperHost {
     /// When the source actually changes (including span turning off), stashed routed writes
     /// are drained: each clobbered span source gets its previous fields back while they still
     /// match what the routed write installed, instead of leaving the stash to leak or to be
-    /// restored against a source that is no longer spanning.
+    /// restored against a source that is no longer spanning. Still-pending writes (their
+    /// paired runtime has not landed yet) are carried forward onto the new source instead
+    /// of being dropped, so the paired set_runtime/set_photo that lands next finds its
+    /// written fields standing on the new source (see `drain_clobbered_stash_locked`).
     pub fn set_span_source(&self, source: Option<String>) {
         // Publish + drain under one stash hold (lock order stash -> monitors
         // -> span_source, as in `route_apply_locked`): publishing first and
@@ -554,6 +635,7 @@ impl WallpaperHost {
         // old source could stash an entry the drain missed.
         let mut stash_guard = self.clobbered_span_source.lock();
         let mut monitors = self.monitors.lock();
+        let new_source = source.clone();
         let changed = {
             let mut current = self.span_source.lock();
             if *current == source {
@@ -571,6 +653,7 @@ impl WallpaperHost {
                 &mut monitors,
                 global_paused,
                 &connected,
+                new_source.as_deref(),
             );
             drop(monitors);
             drop(stash_guard);
@@ -591,17 +674,44 @@ impl WallpaperHost {
     /// earlier target's `written`): restore in match order so the chain unwinds to the
     /// original fields — whichever entry's `written` currently matches goes first, then
     /// the next matches the fields just restored. Callers hold stash -> monitors.
-    /// Returns whether anything was restored.
+    ///
+    /// Still-pending entries (paired runtime not landed yet) are then carried forward
+    /// onto `new_source` when the span source moved to one: the old source is restored
+    /// and the target materialized as below, and the written fields are re-routed as a
+    /// fresh routed write against the new source (its pre-write snapshot as `previous`,
+    /// the post-write snapshot — new source's generation/active/adjustments, carried
+    /// fields — as `written`), so the paired runtime landing next finds its fields
+    /// standing on the source it now routes to instead of landing under that source's
+    /// previous wallpaper/uniforms/transition. Entries already landed, entries whose
+    /// target is the new source itself, and entries against an already-removed new
+    /// source are not carried (their materialization above is their handling).
+    /// Returns whether anything was restored or carried.
     fn drain_clobbered_stash_locked(
         stash: &mut HashMap<(String, String), ClobberedSpanSource>,
         monitors: &mut HashMap<String, MonitorRuntime>,
         global_paused: bool,
         connected: &[String],
+        new_source: Option<&str>,
     ) -> bool {
         let mut pending: HashMap<(String, String), ClobberedSpanSource> = std::mem::take(stash);
         if pending.is_empty() {
             return false;
         }
+        // Carry-forward seeds, captured before the drain mutates any entry: the
+        // written fields each pending paired write installed, in insertion order.
+        let mut carry: Vec<(String, String, u64, SpanSourceSnapshot)> = pending
+            .iter()
+            .filter(|(_, entry)| !entry.landed)
+            .map(|((source_id, target_id), entry)| {
+                (
+                    source_id.clone(),
+                    target_id.clone(),
+                    entry.seq,
+                    entry.written.clone(),
+                )
+            })
+            .collect();
+        carry.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.1.cmp(&b.1)));
         let mut restored = false;
         // Chain-head picks go through `restore_chain_head` (seq-max among
         // matching): identical adjacent writes can leave several entries
@@ -625,6 +735,60 @@ impl WallpaperHost {
         for (key, entry) in &pending {
             restored |=
                 Self::materialize_written(monitors, global_paused, connected, key, &entry.written);
+        }
+        // Carry still-pending paired writes forward onto the new span source
+        // (see the doc comment): re-route each written snapshot as a fresh
+        // routed write against it, in insertion order so chained targets keep
+        // their chain (`previous` of a later carry is the earlier carry's
+        // written snapshot on the new source). The paired runtime has not
+        // landed yet, so without this the drain dropped the only record of
+        // its fields and it landed under the new source's previous ones.
+        if let Some(new_source) = new_source {
+            for (old_source, target_id, seq, written) in &carry {
+                if target_id == new_source || old_source == new_source {
+                    continue;
+                }
+                if monitors.get(new_source).is_none()
+                    && !connected.is_empty()
+                    && !connected.iter().any(|id| id == new_source)
+                {
+                    continue;
+                }
+                let previous = monitors.get(new_source).map(SpanSourceSnapshot::of);
+                {
+                    let rt =
+                        monitors
+                            .entry(new_source.to_string())
+                            .or_insert_with(|| MonitorRuntime {
+                                user_paused: global_paused,
+                                ..MonitorRuntime::default()
+                            });
+                    rt.source = written.source.clone();
+                    rt.wallpaper_id = written.wallpaper_id.clone();
+                    rt.uniforms = written.uniforms;
+                    rt.transition_secs = written.transition_secs;
+                }
+                let new_written = SpanSourceSnapshot::of(&monitors[new_source]);
+                match stash.entry((new_source.to_string(), target_id.clone())) {
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(ClobberedSpanSource {
+                            previous,
+                            written: new_written,
+                            landed: false,
+                            seq: *seq,
+                        });
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut entry) => {
+                        // Same target carried twice (two stale sources): keep
+                        // the first carry's `previous` (the new source's
+                        // original fields), refresh to the latest write.
+                        entry.get_mut().written = new_written;
+                        entry.get_mut().seq = *seq;
+                        entry.get_mut().landed = false;
+                    }
+                }
+                restored = true;
+            }
         }
         restored
     }
@@ -1382,6 +1546,16 @@ impl WallpaperHost {
                 if !standing {
                     paired_fields = Some(entry.written.clone());
                 }
+            } else if let Some(target_rt) = monitors.get(monitor_id) {
+                // No stash entry for this pairing: the span source changed between
+                // the paired `set_source` and this landing (None -> routed, where
+                // the direct write left its fields on the target itself, or a
+                // change whose drain materialized them onto the target), so the
+                // routed source has no record to reinstall from. The target's own
+                // entry holds exactly those paired fields: capture them and
+                // reinstall below, instead of landing this runtime under the new
+                // source's previous wallpaper_id/uniforms/transition.
+                paired_fields = Some(SpanSourceSnapshot::of(target_rt));
             }
         }
         let monitor_id = routed.as_str();
@@ -2645,6 +2819,38 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn scene_revision_follows_symlinked_roots_and_assets() {
+        use std::os::unix::fs::symlink;
+        let base =
+            std::env::temp_dir().join(format!("truongpaper-revision-link-{}", std::process::id()));
+        let real = base.join("real");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(real.join("scene.json"), b"{}").unwrap();
+        std::fs::write(outside.join("tex.png"), b"one").unwrap();
+        symlink(outside.join("tex.png"), real.join("linked.png")).unwrap();
+        let root_link = base.join("root-link");
+        symlink(&real, &root_link).unwrap();
+        let via_link = || scene_content_revision(std::slice::from_ref(&root_link)).unwrap();
+        let initial = via_link();
+        assert_eq!(
+            initial,
+            via_link(),
+            "stable while nothing behind the links changes"
+        );
+        // An edit to the target behind the linked asset changes the revision.
+        std::fs::write(outside.join("tex.png"), b"one-edited-longer").unwrap();
+        let edited = via_link();
+        assert_ne!(
+            initial, edited,
+            "linked-asset edits are seen through the symlink"
+        );
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
     #[test]
     fn pause_flags_and_policy_combine() {
         let host = WallpaperHost::new();
@@ -2940,6 +3146,119 @@ mod tests {
         let a = host.monitor("A").unwrap();
         assert_eq!(a.wallpaper_id.as_deref(), Some("scene"));
         assert_eq!(a.uniforms.zoom, 1.25);
+    }
+
+    #[test]
+    fn span_source_change_between_paired_writes_carries_the_fields_forward() {
+        let incoming = WallpaperSource::Workshop {
+            wallpaper_id: "incoming".into(),
+        };
+        let incoming_uniforms = CompositorUniforms {
+            zoom: 2.5,
+            ..Default::default()
+        };
+        // None -> A: the paired set_source wrote directly to B (no stash);
+        // span appears before the paired runtime lands on A.
+        let host = WallpaperHost::new();
+        host.set_source(
+            "A",
+            WallpaperSource::Workshop {
+                wallpaper_id: "a-old".into(),
+            },
+            Some("a-old".into()),
+            CompositorUniforms {
+                zoom: 1.0,
+                ..Default::default()
+            },
+        );
+        host.set_runtime("A", scene(), UniversalAdjustments::default(), false);
+        host.set_source(
+            "B",
+            incoming.clone(),
+            Some("incoming".into()),
+            incoming_uniforms,
+        );
+        host.set_transition_secs("B", Some(3.5));
+        host.set_span_source(Some("A".into()));
+        host.set_runtime("B", scene(), UniversalAdjustments::default(), false);
+        let a = host.monitor("A").unwrap();
+        assert_eq!(a.source, incoming);
+        assert_eq!(a.wallpaper_id.as_deref(), Some("incoming"));
+        assert_eq!(a.uniforms.zoom, 2.5);
+        assert_eq!(a.transition_secs, Some(3.5));
+        assert!(a.active.is_scene());
+        // A -> C: the paired set_source routed to A (stashed); the source
+        // moves to C before the paired runtime lands there.
+        let host = WallpaperHost::new();
+        for id in ["A", "C"] {
+            host.set_source(
+                id,
+                WallpaperSource::Workshop {
+                    wallpaper_id: format!("{id}-old"),
+                },
+                Some(format!("{id}-old")),
+                CompositorUniforms {
+                    zoom: 1.0,
+                    ..Default::default()
+                },
+            );
+            host.set_runtime(id, scene(), UniversalAdjustments::default(), false);
+        }
+        host.set_span_source(Some("A".into()));
+        host.set_source(
+            "B",
+            incoming.clone(),
+            Some("incoming".into()),
+            incoming_uniforms,
+        );
+        host.set_transition_secs("B", Some(3.5));
+        host.set_span_source(Some("C".into()));
+        host.set_runtime("B", scene(), UniversalAdjustments::default(), false);
+        let c = host.monitor("C").unwrap();
+        assert_eq!(c.source, incoming);
+        assert_eq!(c.wallpaper_id.as_deref(), Some("incoming"));
+        assert_eq!(c.uniforms.zoom, 2.5);
+        assert_eq!(c.transition_secs, Some(3.5));
+        assert!(c.active.is_scene());
+        // The old source was restored to its own fields by the drain.
+        let a = host.monitor("A").unwrap();
+        assert_eq!(a.wallpaper_id.as_deref(), Some("A-old"));
+        assert_eq!(a.uniforms.zoom, 1.0);
+    }
+
+    #[test]
+    fn photo_caption_cap_evicts_one_stale_entry_not_every_caption() {
+        let host = WallpaperHost::new();
+        let caption = |tag: &str| crate::photo_caption::PhotoCaption {
+            album_slug: tag.into(),
+            album: None,
+            exif: Some(tag.into()),
+        };
+        // One photo is on screen on A; its caption must survive the cap.
+        host.set_photo("A", PathBuf::from("/shown.jpg"), None);
+        for i in 0..64 {
+            host.set_photo_caption(PathBuf::from(format!("/p{i}.jpg")), caption(&i.to_string()));
+        }
+        host.set_photo_caption(PathBuf::from("/shown.jpg"), caption("shown"));
+        // Inserting past the cap evicts a single non-displayed entry.
+        host.set_photo_caption(PathBuf::from("/extra.jpg"), caption("extra"));
+        assert_eq!(host.photo_captions.lock().len(), 64);
+        assert!(
+            host.photo_caption(Path::new("/shown.jpg")).is_some(),
+            "the displayed photo keeps its caption"
+        );
+        assert!(host.photo_caption(Path::new("/extra.jpg")).is_some());
+        // The overwhelming majority of pre-cap captions survive too (no clear-all).
+        let survivors = (0..64)
+            .filter(|i| {
+                host.photo_caption(Path::new(&format!("/p{i}.jpg")))
+                    .is_some()
+            })
+            .count();
+        assert_eq!(
+            survivors, 62,
+            "one stale entry per over-cap insert (the shown insert and the extra insert)"
+        );
     }
 
     #[test]

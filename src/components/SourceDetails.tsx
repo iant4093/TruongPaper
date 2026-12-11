@@ -6,7 +6,7 @@ import { FIT_MODE_HINT, FIT_MODE_LABEL, PHOTO_POOL_OPTIONS, PHOTO_ROTATION_INTER
 import { useAppStore } from '../store/useAppStore';
 import { confirmAction, toast } from '../store/feedback';
 import type { AppSettings, FilterMode, FitMode, Playlist, TransitionType } from '../types/ipc';
-import { bumpSavingCount, isBackupImporting } from './settingsBusy';
+import { bumpSavingCount, isBackupImporting, useSettingsBusy } from './settingsBusy';
 import { Dropdown } from './Dropdown';
 import { PlaylistEditor, TRANSITION_LENGTHS, playlistIsValid } from './PlaylistEditor';
 import { isAnyPlaylistsBusy, setPlaylistsBusy, usePlaylistsBusy } from './playlistsBusy';
@@ -115,6 +115,13 @@ export const PhotoTransitionControls: React.FC = () => {
 export const PhotoSourceSettings: React.FC<{ onMore: () => void }> = ({ onMore }) => {
   const settings = useAppStore((s) => s.settings);
   const hasPhotoStatus = useAppStore((s) => s.photoStatus !== null && s.photoStatus !== undefined);
+  const photoRefilling = useAppStore((s) => s.photoStatus?.isRefilling ?? false);
+  // Shared settings-busy state (backup import / save in flight): the
+  // "Photos from" write is gated like every other write in this panel
+  // instead of landing ungated mid-restore / mid-refill.
+  const settingsBusy = useSettingsBusy();
+  const backupImporting = settingsBusy.backupAction === 'import';
+  const settingsSavePending = settingsBusy.savingCount > 0;
   const mode = useAppStore((s) => s.photoStatus?.filterMode ?? 'all');
   const featuredOnly = useAppStore((s) => s.photoStatus?.featuredOnly ?? false);
   const persistedFeaturedOnly = useAppStore((s) => persistedAlbumsFeaturedOnly(s.photoStatus));
@@ -155,6 +162,24 @@ export const PhotoSourceSettings: React.FC<{ onMore: () => void }> = ({ onMore }
     prevModeRef.current = mode;
   }, [mode, featuredOnly, persistedFeaturedOnly]);
   const saveSettings = (patch: Partial<AppSettings>): Promise<void> => gatedSettingsSave(updateSettings, patch);
+  // The photo-filter write through the same backup-import gate (like
+  // PhotosApiView's runPhotoAction): a restore replaces settings/photo
+  // state wholesale, so a filter change landing mid-restore must reject
+  // with the reason instead of reporting success over the restore.
+  const savePhotoFilter = async (next: FilterMode, featured: boolean): Promise<void> => {
+    if (isBackupImporting()) {
+      throw new Error('A backup is being restored — wait for it to finish before changing photos');
+    }
+    if (useAppStore.getState().photoStatus?.isRefilling) {
+      throw new Error('Photos are still downloading — wait for it to finish before changing photos');
+    }
+    bumpSavingCount(1);
+    try {
+      await setPhotoFilter(next, featured);
+    } finally {
+      bumpSavingCount(-1);
+    }
+  };
   // Settings not loaded yet: show loading placeholders (values absent from
   // the options) and disable, instead of posing as the defaults — like
   // PhotoTransitionControls above. Fake defaults (1800s, Fill + hint,
@@ -170,8 +195,8 @@ export const PhotoSourceSettings: React.FC<{ onMore: () => void }> = ({ onMore }
       <div className="settings-field">
         <span>Photos from</span>
         {/* A dropdown: three long labels wrap unevenly as buttons in the narrow drawer. */}
-        <Dropdown<FilterMode> label="Photos from" value={mode} options={PHOTO_POOL_OPTIONS} disabled={!hasPhotoStatus}
-          onChange={(next) => void saved(setPhotoFilter(next, storedAlbumsFeaturedOnly() ?? albumsFeaturedOnly))} />
+        <Dropdown<FilterMode> label="Photos from" value={mode} options={PHOTO_POOL_OPTIONS} disabled={!hasPhotoStatus || backupImporting || settingsSavePending || photoRefilling}
+          onChange={(next) => { if (backupImporting || photoRefilling) return; void saved(savePhotoFilter(next, storedAlbumsFeaturedOnly() ?? albumsFeaturedOnly)); }} />
         {mode === 'albums' && (
           <span className="view-subtitle">{albumCount ? plural(albumCount, 'album') + ' turned on.' : 'No albums turned on yet.'}</span>
         )}
@@ -287,6 +312,15 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
   }, [panelDisabled]);
   const playlistRef = useRef(playlist);
   playlistRef.current = playlist;
+  // Mounted flag for the delete settle: a mid-delete switch UNMOUNTS this
+  // panel (selection moves to a wallpaper/photo), freezing playlistRef at
+  // the deleted id — the ref check alone would then call onClose over the
+  // NEW selection's drawer and steal its focus.
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
   const draftRef = useRef(draft);
   draftRef.current = draft;
   // The playlist id the deferred reset belongs to: a bare boolean would pair
@@ -344,6 +378,17 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     baseJsonRef.current = json;
     setDraft(playlist);
   }, [playlist]);
+  // Edit-base resync when the draft REACHES the store copy: editing back to
+  // exactly the store copy (after a changed-elsewhere publish left the base
+  // stale) makes that copy the new base, so a FURTHER edit saves against it
+  // instead of being falsely blocked as "changed elsewhere" — the save-time
+  // resync in save() alone only fires when the draft still equals the store
+  // copy at save time, not when it passed through it and edited on.
+  useEffect(() => {
+    if (draft.playlistId === playlist.playlistId && JSON.stringify(draft) === JSON.stringify(playlist)) {
+      baseJsonRef.current = JSON.stringify(playlist);
+    }
+  }, [draft, playlist]);
   const dirty = JSON.stringify(draft) !== JSON.stringify(playlist);
 
   const save = async () => {
@@ -451,7 +496,9 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
       onPlaylistDeleted?.(playlist.playlistId);
       // Close only if the panel still shows the deleted playlist: switching
       // selection mid-delete must not close the drawer on the new playlist.
-      if (playlistRef.current.playlistId === playlist.playlistId) onClose();
+      // The mounted check matters when the switch unmounted this panel
+      // (playlistRef is then frozen at the deleted id and would pass alone).
+      if (mountedRef.current && playlistRef.current.playlistId === deletingFor) onClose();
       toast.info(`Deleted “${playlist.name}”`, undoDelete);
     } catch (err) {
       // Post-row backend failure ("Playlist deleted, but …" — the row is
@@ -463,7 +510,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
       if (message.startsWith('Playlist deleted, but') && rowGone) {
         deletedOk = true;
         onPlaylistDeleted?.(playlist.playlistId);
-        if (playlistRef.current.playlistId === playlist.playlistId) onClose();
+        if (mountedRef.current && playlistRef.current.playlistId === deletingFor) onClose();
         toast.info(message, undoDelete);
       } else {
         toast.error(err, 'Could not delete');

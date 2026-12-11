@@ -6,8 +6,6 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-anyhow.workspace = true
-thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 bytemuck.workspace = true
@@ -15,5 +13,4 @@ glam.workspace = true
 image.workspace = true
 lz4_flex.workspace = true
 memmap2.workspace = true
-parking_lot.workspace = true
-tracing.workspace = true
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }

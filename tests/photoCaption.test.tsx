@@ -96,6 +96,25 @@ describe('CaptionControls', () => {
     expect((screen.getByRole('checkbox', { name: 'Time and date' }) as HTMLInputElement).checked).toBe(true);
   });
 
+  it('zero monitors (transient [] before the display list lands): no picker, defaults shown, toggle patches the All-displays DEFAULT', () => {
+    // The empty-list transient: monitors=[] must not crash scope
+    // resolution (monitors[0] access) or mint a per-monitor scope — the
+    // scope falls back to ALL_DISPLAYS, checkboxes show the defaults, and
+    // a toggle writes photoShow* (never a photoCaptionByMonitor entry for
+    // a display that does not exist).
+    const onChange = vi.fn();
+    render(<CaptionControls settings={settings()} monitors={[]} onChange={onChange} />);
+    expect(screen.queryByRole('combobox', { name: 'Caption display' })).toBeNull();
+    expect((screen.getByRole('checkbox', { name: 'Time and date' }) as HTMLInputElement).checked).toBe(true);
+    expect((screen.getByRole('checkbox', { name: 'Album name' }) as HTMLInputElement).checked).toBe(false);
+    expect((screen.getByRole('checkbox', { name: /^Camera settings/ }) as HTMLInputElement).checked).toBe(false);
+    expect(screen.queryByRole('button', { name: 'Use All displays setting' })).toBeNull();
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Album name' }));
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(onChange).toHaveBeenLastCalledWith({ photoShowAlbum: true });
+    expect(onChange.mock.calls.some(([patch]) => 'photoCaptionByMonitor' in (patch as object))).toBe(false);
+  });
+
   it('single display with NO own override: toggling routes to the All-displays DEFAULT (photoShow*), not a per-monitor override', () => {
     // The twin of the own-override pin below: with one display and NO
     // stored override for it, the scope is ALL_DISPLAYS (it follows the

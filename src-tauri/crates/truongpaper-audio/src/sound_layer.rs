@@ -81,6 +81,375 @@ pub const MAX_SOUND_FILE_BYTES: u64 = 32 * 1024 * 1024;
 pub const MAX_SOUND_LAYER_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_SOUND_PLAN_BYTES: u64 = 128 * 1024 * 1024;
 pub const MAX_DECODED_SOUND_BYTES: u64 = 256 * 1024 * 1024;
+/// Aggregate decoded-frames budget for one player: every DISTINCT decoded
+/// sound retained in the player's decode cache (shared across layers that
+/// reference the same encoded file, like the encoded cache in
+/// `plan_scene_sounds`) counts once. Without it, N layers sharing one
+/// encoded file each decoded an independent copy with no aggregate bound.
+pub const MAX_DECODED_PLAN_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Bytes one decoded sample frame occupies in kira (`Frame` = stereo
+/// `f32` x2, regardless of the container's channel count).
+const DECODED_FRAME_BYTES: u64 = 8;
+
+fn be32(b: &[u8]) -> u32 {
+    u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+}
+fn le32(b: &[u8]) -> u32 {
+    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+}
+fn le16(b: &[u8]) -> u16 {
+    u16::from_le_bytes([b[0], b[1]])
+}
+
+/// Upper bound on the decoded frames size (in bytes) for an encoded sound,
+/// estimated BEFORE any decode from the container header/bytes, so a
+/// <=32 MiB low-bitrate file cannot expand to multi-GB frames inside
+/// `StaticSoundData::from_cursor` before the per-sound cap is consulted.
+/// WAV/MP3/FLAC bounds are exact frame counts; OGG/MP4 resolve duration
+/// from the container; AIFF reads its COMM/SSND counts. Unrecognized
+/// containers fall back to `encoded * 8` (the expansion ceiling of
+/// uncompressed PCM at 1 byte/sample — recognized compressed containers
+/// above never reach the fallback).
+fn decoded_size_bound(bytes: &[u8]) -> u64 {
+    if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WAVE") {
+        if let Some(bound) = wav_decoded_bound(bytes) {
+            return bound;
+        }
+    } else if bytes.starts_with(b"FORM") && bytes.get(8..12) == Some(b"AIFF") {
+        if let Some(bound) = aiff_decoded_bound(bytes) {
+            return bound;
+        }
+    } else if bytes.starts_with(b"fLaC") {
+        // Recognized compressed container: unparseable/unknown-length
+        // headers fail closed instead of reaching the PCM fallback (a
+        // crafted endless stream would otherwise be bounded by *8 while
+        // expanding far past it).
+        return flac_decoded_bound(bytes).unwrap_or(u64::MAX);
+    } else if bytes.starts_with(b"OggS") {
+        return ogg_decoded_bound(bytes).unwrap_or(u64::MAX);
+    } else if bytes.len() >= 8 && &bytes[4..8] == b"ftyp" {
+        return mp4_decoded_bound(bytes).unwrap_or(u64::MAX);
+    } else if let Some(bound) = mp3_decoded_bound(bytes) {
+        return bound;
+    }
+    (bytes.len() as u64).saturating_mul(DECODED_FRAME_BYTES)
+}
+
+fn wav_decoded_bound(bytes: &[u8]) -> Option<u64> {
+    let mut block_align: u64 = 0;
+    let mut pos = 12usize;
+    while pos + 8 <= bytes.len() {
+        let chunk_len = le32(&bytes[pos + 4..pos + 8]) as usize;
+        let data = &bytes[pos + 8..];
+        match &bytes[pos..pos + 4] {
+            b"fmt " => {
+                if data.len() >= 14 {
+                    let raw = le16(&data[12..14]);
+                    if raw > 0 {
+                        block_align = u64::from(raw);
+                    }
+                }
+            }
+            b"data" => {
+                if block_align == 0 {
+                    return None;
+                }
+                let avail = (chunk_len.min(data.len())) as u64;
+                let frames = avail / block_align;
+                return Some(frames.saturating_mul(DECODED_FRAME_BYTES));
+            }
+            _ => {}
+        }
+        match pos.checked_add(8).and_then(|p| p.checked_add(chunk_len)) {
+            Some(next) => pos = next + (chunk_len & 1),
+            None => return None,
+        }
+    }
+    None
+}
+
+fn aiff_decoded_bound(bytes: &[u8]) -> Option<u64> {
+    let mut pos = 12usize;
+    let mut frames: u64 = 0;
+    let mut channels: u64 = 0;
+    let mut sample_bytes: u64 = 0;
+    while pos + 8 <= bytes.len() {
+        let chunk_len = be32(&bytes[pos + 4..pos + 8]) as usize;
+        let data = &bytes[pos + 8..];
+        match &bytes[pos..pos + 4] {
+            b"COMM" if data.len() >= 10 => {
+                channels = u64::from(be32(&data[0..4]));
+                frames = u64::from(be32(&data[4..8]));
+                let bits = u64::from(u16::from_be_bytes([data[8], data[9]]));
+                sample_bytes = bits.div_ceil(8);
+            }
+            b"SSND" if data.len() >= 8 => {
+                let ssnd_frames = if channels > 0 && sample_bytes > 0 {
+                    (data.len().saturating_sub(8) as u64) / (channels.saturating_mul(sample_bytes))
+                } else {
+                    0
+                };
+                frames = frames.max(ssnd_frames);
+            }
+            _ => {}
+        }
+        match pos.checked_add(8).and_then(|p| p.checked_add(chunk_len)) {
+            Some(next) => pos = next + (chunk_len & 1),
+            None => break,
+        }
+    }
+    (frames > 0).then(|| frames.saturating_mul(DECODED_FRAME_BYTES))
+}
+
+fn flac_decoded_bound(bytes: &[u8]) -> Option<u64> {
+    // Streaminfo is the first metadata block (34 bytes after the 4-byte
+    // block header at offset 4): total samples is a 36-bit field packed
+    // at streaminfo bytes 13..18.
+    let data = bytes.get(8..8 + 34)?;
+    let total: u64 = (u64::from(data[13] & 0x0F) << 32)
+        | u64::from(u32::from_be_bytes([data[14], data[15], data[16], data[17]]));
+    // 0 means "unknown" (streaming); refusing to guess keeps a crafted
+    // endless stream from decoding without any bound.
+    (total > 0).then(|| total.saturating_mul(DECODED_FRAME_BYTES))
+}
+
+fn ogg_decoded_bound(bytes: &[u8]) -> Option<u64> {
+    let mut pos = 0usize;
+    let mut sample_rate: u64 = 0;
+    let mut max_granule: u64 = 0;
+    let mut pages = 0usize;
+    while pos + 27 <= bytes.len() && pages < 65_536 {
+        pages += 1;
+        if &bytes[pos..pos + 4] != b"OggS" {
+            break;
+        }
+        let granule = i64::from_le_bytes(bytes[pos + 6..pos + 14].try_into().ok()?);
+        if granule > 0 {
+            max_granule = max_granule.max(granule as u64);
+        }
+        let seg_count = bytes[pos + 26] as usize;
+        let body_start = pos + 27 + seg_count;
+        if body_start > bytes.len() {
+            break;
+        }
+        if sample_rate == 0 {
+            let body = &bytes[body_start..];
+            if body.starts_with(b"\x01vorbis") && body.len() >= 16 {
+                sample_rate = u64::from(le32(&body[12..16]));
+            } else if body.starts_with(b"OpusHead") && body.len() >= 16 {
+                let sr = u64::from(le32(&body[12..16]));
+                sample_rate = if sr == 0 { 48_000 } else { sr };
+            }
+        }
+        let page_len: usize = bytes[body_start - seg_count..body_start]
+            .iter()
+            .map(|&n| n as usize)
+            .sum();
+        match body_start.checked_add(page_len) {
+            Some(next) if next > pos => pos = next,
+            _ => break,
+        }
+    }
+    if sample_rate == 0 || max_granule == 0 {
+        return None;
+    }
+    // Last-page granule (+1s slack for the final partial page) at the
+    // stream's sample rate -- Opus granules are already at 48 kHz.
+    Some(
+        max_granule
+            .saturating_add(sample_rate)
+            .saturating_mul(DECODED_FRAME_BYTES),
+    )
+}
+
+fn mp4_decoded_bound(bytes: &[u8]) -> Option<u64> {
+    fn find_mvhd(bytes: &[u8], start: usize, end: usize, depth: usize) -> Option<(u64, u64)> {
+        if depth > 4 {
+            return None;
+        }
+        let mut pos = start;
+        while pos + 8 <= end && pos + 8 <= bytes.len() {
+            let mut size = be32(&bytes[pos..pos + 4]) as usize;
+            let ty = &bytes[pos + 4..pos + 8];
+            let header = if size == 1 {
+                if pos + 16 > bytes.len() {
+                    return None;
+                }
+                size = u64::from_be_bytes(bytes[pos + 8..pos + 16].try_into().ok()?) as usize;
+                16usize
+            } else {
+                8usize
+            };
+            if size == 0 {
+                size = bytes.len() - pos;
+            }
+            if size < header || pos + size > bytes.len() + 8 {
+                // Clamp a bogus declared size to the available bytes; the
+                // mvhd search below still respects `end`.
+                if pos + header > bytes.len() {
+                    return None;
+                }
+            }
+            let body_end = (pos + size).min(end).min(bytes.len());
+            let body = &bytes[pos + header..body_end];
+            match ty {
+                b"mvhd" => {
+                    let version = body.first().copied()?;
+                    let (timescale, duration) = if version == 1 && body.len() >= 32 {
+                        (
+                            u64::from(be32(&body[20..24])),
+                            u64::from_be_bytes(body[24..32].try_into().ok()?),
+                        )
+                    } else if body.len() >= 20 {
+                        (
+                            u64::from(be32(&body[12..16])),
+                            u64::from(be32(&body[16..20])),
+                        )
+                    } else {
+                        return None;
+                    };
+                    if timescale > 0 && duration > 0 {
+                        return Some((duration, timescale));
+                    }
+                }
+                b"moov" | b"trak" | b"mdia" | b"minf" | b"stbl" | b"udta" => {
+                    if let Some(found) = find_mvhd(bytes, pos + header, body_end, depth + 1) {
+                        return Some(found);
+                    }
+                }
+                _ => {}
+            }
+            if size <= header {
+                break;
+            }
+            pos = pos.saturating_add(size);
+        }
+        None
+    }
+    let (duration, timescale) = find_mvhd(bytes, 0, bytes.len(), 0)?;
+    // Duration in seconds times the maximum sample rate any AAC/MP4 audio
+    // realistically declares (96 kHz), times the decoded frame size.
+    let frames = duration.saturating_mul(96_000).checked_div(timescale)?;
+    Some(frames.saturating_mul(DECODED_FRAME_BYTES))
+}
+
+/// Parses one MPEG Layer III frame header at `pos`: returns
+/// `(frame_len_bytes, samples_per_frame)` or `None` when invalid.
+fn mp3_frame_header(bytes: &[u8], pos: usize) -> Option<(usize, u64)> {
+    let h = bytes.get(pos..pos + 4)?;
+    if h[0] != 0xFF || (h[1] & 0xE0) != 0xE0 {
+        return None;
+    }
+    let version = (h[1] >> 3) & 0x03; // 3=MPEG1, 2=MPEG2, 0=MPEG2.5, 1=reserved
+    if version == 1 {
+        return None;
+    }
+    let layer = (h[1] >> 1) & 0x03; // 3=Layer I, 2=Layer II, 1=Layer III
+    if layer != 1 {
+        return None;
+    }
+    let bitrate_idx = (h[2] >> 4) as usize;
+    let sr_idx = ((h[2] >> 2) & 0x03) as usize;
+    if bitrate_idx == 0 || bitrate_idx == 15 || sr_idx == 3 {
+        return None;
+    }
+    let padding = ((h[2] >> 1) & 0x01) as usize;
+    let (bitrate_kbps, sample_rate, samples) = if version == 3 {
+        (
+            [
+                0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0,
+            ][bitrate_idx],
+            [44100, 48000, 32000, 0][sr_idx],
+            1152,
+        )
+    } else {
+        (
+            [
+                0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0,
+            ][bitrate_idx],
+            if version == 2 {
+                [22050, 24000, 16000, 0][sr_idx]
+            } else {
+                [11025, 12000, 8000, 0][sr_idx]
+            },
+            576,
+        )
+    };
+    if bitrate_kbps == 0 || sample_rate == 0 {
+        return None;
+    }
+    let coef = if version == 3 { 144 } else { 72 };
+    let frame_len = (coef * bitrate_kbps * 1000) / sample_rate + padding;
+    (frame_len >= 4).then_some((frame_len, samples))
+}
+
+/// MP3 bound by walking frame headers (slice-only, no allocation): exact
+/// total samples when the walk reaches EOF (allowing a <=512 B trailing
+/// ID3v1 tag); a walk that stalls mid-stream refuses at `u64::MAX` -- the
+/// frames after the stall would otherwise be uncounted (crafted VBR with
+/// a high-bitrate first frame followed by a long low-bitrate tail).
+fn mp3_decoded_bound(bytes: &[u8]) -> Option<u64> {
+    // Skip an ID3v2 tag, then scan a bounded prefix for the first sync.
+    let mut start = 0usize;
+    if bytes.starts_with(b"ID3") && bytes.len() >= 10 {
+        let size = ((bytes[6] as usize & 0x7F) << 21)
+            + ((bytes[7] as usize & 0x7F) << 14)
+            + ((bytes[8] as usize & 0x7F) << 7)
+            + (bytes[9] as usize & 0x7F);
+        start = 10 + size;
+    }
+    let scan_end = (start + 256 * 1024).min(bytes.len());
+    let mut pos = start;
+    while pos + 4 <= scan_end {
+        if mp3_frame_header(bytes, pos).is_some() {
+            break;
+        }
+        pos += 1;
+    }
+    if pos + 4 > scan_end {
+        return None;
+    }
+    let mut samples: u64 = 0;
+    let mut reached_eof = false;
+    while pos < bytes.len() {
+        match mp3_frame_header(bytes, pos) {
+            Some((frame_len, frame_samples)) => {
+                samples = samples.saturating_add(frame_samples);
+                if samples.saturating_mul(DECODED_FRAME_BYTES) > MAX_DECODED_SOUND_BYTES {
+                    return Some(u64::MAX);
+                }
+                match pos.checked_add(frame_len) {
+                    Some(next) if next > pos => pos = next,
+                    _ => break,
+                }
+                if pos >= bytes.len() {
+                    reached_eof = true;
+                    break;
+                }
+            }
+            None => break,
+        }
+    }
+    let remaining = bytes.len().saturating_sub(pos);
+    if reached_eof || remaining <= 512 {
+        Some(samples.saturating_mul(DECODED_FRAME_BYTES))
+    } else {
+        Some(u64::MAX)
+    }
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Cache key for one distinct encoded sound's decoded form.
+type DecodedKey = (String, u64, u64);
 
 /// A resolved, ready-to-decode sound layer. Candidate bytes are shared `Arc`s so
 /// advancing a layer (or cloning a plan) never deep-copies the audio data on the
@@ -185,11 +554,18 @@ pub fn plan_scene_sounds<R: Rng + ?Sized>(
         }
         let mut candidates: Vec<(String, std::sync::Arc<[u8]>)> = Vec::new();
         let mut layer_bytes: u64 = 0;
+        // Attempts, not just ACCEPTED candidates, count toward the cap:
+        // every distinct path is inspected at most once per layer (missing
+        // and over-cap paths are deduped too, not just readable ones), and
+        // the loop breaks once the attempt budget is spent — a crafted
+        // scene repeating one missing path thousands of times previously
+        // reopened+warned per entry, unbounded, on every replan.
+        let mut attempted: std::collections::HashSet<String> = std::collections::HashSet::new();
         for rel in ordered {
-            if candidates.iter().any(|(p, _)| p == rel) {
+            if !attempted.insert(rel.clone()) {
                 continue;
             }
-            if candidates.len() >= MAX_SOUND_CANDIDATES_PER_LAYER {
+            if attempted.len() > MAX_SOUND_CANDIDATES_PER_LAYER {
                 tracing::warn!(
                     "Sound layer '{}': candidate cap ({MAX_SOUND_CANDIDATES_PER_LAYER}) reached; skipping {rel}",
                     obj.name
@@ -324,6 +700,16 @@ pub struct SceneSoundPlayer<B: Backend = DefaultBackend> {
     layers: Vec<ActiveLayer>,
     /// Naturally finished `Single` layers (see [`FinishedSingle`]).
     finished_singles: Vec<FinishedSingle>,
+    /// Shared decoded sounds: distinct encoded files decode ONCE and the
+    /// resulting `StaticSoundData` (whose frames are an `Arc`) is reused by
+    /// every layer/advance referencing the same encoded bytes — the decoded
+    /// counterpart of the encoded cache in `plan_scene_sounds`. Bounded in
+    /// aggregate by [`MAX_DECODED_PLAN_BYTES`].
+    decoded_cache: HashMap<DecodedKey, (StaticSoundData, u64)>,
+    /// Encoded-arc pointer -> cache key, so repeat plays from the same plan
+    /// arcs skip the content hash.
+    decoded_by_ptr: HashMap<usize, DecodedKey>,
+    decoded_cache_bytes: u64,
     master_volume: f32,
     paused: bool,
     /// When the current pause began (inter-delay `next_at` deadlines shift by the
@@ -345,6 +731,9 @@ impl<B: Backend> SceneSoundPlayer<B> {
             manager,
             layers: Vec::new(),
             finished_singles: Vec::new(),
+            decoded_cache: HashMap::new(),
+            decoded_by_ptr: HashMap::new(),
+            decoded_cache_bytes: 0,
             master_volume: 1.0,
             paused: false,
             paused_since: None,
@@ -438,6 +827,15 @@ impl<B: Backend> SceneSoundPlayer<B> {
             // match below — a live layer belonging to another layer
             // must not be consumed to replay this finished one, and a
             // shifted slot must not suppress a different live layer.
+            // A layer that has since been planned/started in a non-Single
+            // mode supersedes its finished-Single record (cleared here):
+            // suppression applies only while the layer has been Single
+            // continuously — otherwise Single→Loop→Single would keep the
+            // stale record and silence the live Loop layer forever.
+            if plan.mode != SoundPlaybackMode::Single {
+                let key = finished_identity_key(&plan);
+                self.finished_singles.retain(|f| f.key != key);
+            }
             if plan.mode == SoundPlaybackMode::Single
                 && self.finished_singles.iter().any(|f| {
                     f.key == finished_identity_key(&plan) && f.candidates == plan.candidates
@@ -445,23 +843,49 @@ impl<B: Backend> SceneSoundPlayer<B> {
             {
                 continue;
             }
-            // Candidate-aware match first (an old layer already on this
+            // Match by stable scene-object id FIRST: when both sides carry
+            // ids, only an equal id may claim the live layer (occurrence
+            // and name fallbacks below run only when ids are absent on the
+            // plan). Without this, the occurrence fallback claims a
+            // departed same-name layer's slot for a shifted survivor,
+            // restarting it at the wrong position/sound.
+            let ids_compatible = |layer: &ActiveLayer| match (plan.object_id, layer.plan.object_id)
+            {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            };
+            let mut match_idx = if plan.object_id.is_some() {
+                old_layers.iter().position(|l| {
+                    l.as_ref().is_some_and(|layer| {
+                        layer.plan.object_id.is_some() && layer.plan.object_id == plan.object_id
+                    })
+                })
+            } else {
+                None
+            };
+            // Candidate-aware match next (an old layer already on this
             // plan's first candidate keeps its position even when same-name
             // layers swapped order), then the same-occurrence old layer,
-            // then the first unconsumed same-name layer.
-            let mut match_idx = old_layers.iter().position(|l| {
-                l.as_ref().is_some_and(|layer| {
-                    layer.plan.object_name == plan.object_name
-                        && plan.candidates.first().is_some_and(|(fp, fb)| {
-                            layer
-                                .plan
-                                .candidates
-                                .get(layer.index)
-                                .is_some_and(|(cp, cb)| cp == fp && cb == fb)
-                        })
-                })
-            });
+            // then the first unconsumed same-name layer. When the plan
+            // carries an id, only id-compatible layers may be claimed by
+            // these fallbacks and the occurrence/first fallbacks are
+            // skipped entirely (ids absent only).
             if match_idx.is_none() {
+                match_idx = old_layers.iter().position(|l| {
+                    l.as_ref().is_some_and(|layer| {
+                        layer.plan.object_name == plan.object_name
+                            && ids_compatible(layer)
+                            && plan.candidates.first().is_some_and(|(fp, fb)| {
+                                layer
+                                    .plan
+                                    .candidates
+                                    .get(layer.index)
+                                    .is_some_and(|(cp, cb)| cp == fp && cb == fb)
+                            })
+                    })
+                });
+            }
+            if match_idx.is_none() && plan.object_id.is_none() {
                 let occ_candidate = old_occurrences
                     .get(&plan.object_name)
                     .and_then(|idxs| idxs.get(occurrence).copied())
@@ -470,7 +894,7 @@ impl<B: Backend> SceneSoundPlayer<B> {
                     match_idx = Some(idx);
                 }
             }
-            if match_idx.is_none() {
+            if match_idx.is_none() && plan.object_id.is_none() {
                 match_idx = old_layers.iter().position(|l| {
                     l.as_ref()
                         .is_some_and(|layer| layer.plan.object_name == plan.object_name)
@@ -522,12 +946,14 @@ impl<B: Backend> SceneSoundPlayer<B> {
                             old.handle.stop(Tween::default());
                             match played {
                                 Some((handle, index)) => {
-                                    // A fresh Single start supersedes only
-                                    // this layer's finished record.
-                                    if plan.mode == SoundPlaybackMode::Single {
-                                        let key = finished_identity_key(&plan);
-                                        self.finished_singles.retain(|f| f.key != key);
-                                    }
+                                    // A fresh start in ANY mode supersedes
+                                    // this layer's finished-Single record:
+                                    // the layer is playing again, so a later
+                                    // Single replan must not be suppressed by
+                                    // the stale record (and a Single→Loop→
+                                    // Single switch must not lose the Loop).
+                                    let key = finished_identity_key(&plan);
+                                    self.finished_singles.retain(|f| f.key != key);
                                     old.handle = handle;
                                     old.index = index;
                                     old.occurrence = occurrence;
@@ -553,10 +979,11 @@ impl<B: Backend> SceneSoundPlayer<B> {
                     }
                     match played {
                         Some((handle, index)) => {
-                            if plan.mode == SoundPlaybackMode::Single {
-                                let key = finished_identity_key(&plan);
-                                self.finished_singles.retain(|f| f.key != key);
-                            }
+                            // Fresh start in any mode supersedes this
+                            // layer's finished-Single record (see the
+                            // retune branch above).
+                            let key = finished_identity_key(&plan);
+                            self.finished_singles.retain(|f| f.key != key);
                             result.push(ActiveLayer {
                                 handle,
                                 plan,
@@ -611,14 +1038,38 @@ impl<B: Backend> SceneSoundPlayer<B> {
         )
     }
 
-    fn play_candidate_bytes(
+    /// Decodes (or reuses) the shared decoded form of one encoded file:
+    /// first the pre-decode size bound ([`decoded_size_bound`]) rejects
+    /// over-cap expansions BEFORE any decode allocation, then the cache
+    /// returns the one shared `StaticSoundData` per distinct encoded file
+    /// (keyed by content, with an arc-pointer fast path), charging the
+    /// player's aggregate decoded budget once per distinct sound. The
+    /// post-decode size is re-checked against the per-sound cap so an
+    /// estimate that undershot still cannot be retained.
+    fn decoded_sound(
         &mut self,
         object_name: &str,
         path: &str,
         bytes: &std::sync::Arc<[u8]>,
-        layer_volume: f32,
-        master_volume: f32,
-    ) -> Option<StaticSoundHandle> {
+    ) -> Option<StaticSoundData> {
+        let ptr_key = bytes.as_ptr() as usize;
+        if let Some(key) = self.decoded_by_ptr.get(&ptr_key) {
+            if let Some((data, _)) = self.decoded_cache.get(key) {
+                return Some(data.clone());
+            }
+        }
+        let bound = decoded_size_bound(bytes);
+        if bound > MAX_DECODED_SOUND_BYTES {
+            tracing::warn!(
+                "Sound layer '{object_name}': {path} would decode to over {MAX_DECODED_SOUND_BYTES} bytes (pre-decode estimate {bound}); skipping"
+            );
+            return None;
+        }
+        let key: DecodedKey = (path.to_string(), bytes.len() as u64, fnv1a64(bytes));
+        if let Some((data, _)) = self.decoded_cache.get(&key) {
+            self.decoded_by_ptr.insert(ptr_key, key);
+            return Some(data.clone());
+        }
         let sound_data = match StaticSoundData::from_cursor(Cursor::new(bytes.clone())) {
             Ok(d) => d,
             Err(e) => {
@@ -637,6 +1088,28 @@ impl<B: Backend> SceneSoundPlayer<B> {
             );
             return None;
         }
+        if self.decoded_cache_bytes.saturating_add(decoded_bytes) > MAX_DECODED_PLAN_BYTES {
+            tracing::warn!(
+                "Sound layer '{object_name}': {path} would exceed the aggregate decoded budget ({MAX_DECODED_PLAN_BYTES} bytes); skipping"
+            );
+            return None;
+        }
+        self.decoded_cache_bytes = self.decoded_cache_bytes.saturating_add(decoded_bytes);
+        self.decoded_cache
+            .insert(key.clone(), (sound_data.clone(), decoded_bytes));
+        self.decoded_by_ptr.insert(ptr_key, key);
+        Some(sound_data)
+    }
+
+    fn play_candidate_bytes(
+        &mut self,
+        object_name: &str,
+        path: &str,
+        bytes: &std::sync::Arc<[u8]>,
+        layer_volume: f32,
+        master_volume: f32,
+    ) -> Option<StaticSoundHandle> {
+        let sound_data = self.decoded_sound(object_name, path, bytes)?;
         // No loop_region: advancement (Loop/Random) is driven by `tick` so every file in
         // the list actually plays, with the mintime/maxtime delay in between.
         let target_volume = effective_volume(layer_volume, master_volume);
@@ -882,8 +1355,12 @@ impl<B: Backend> SceneSoundPlayer<B> {
         }
         self.layers.clear();
         // An explicit stop-all is a fresh start boundary: finished-Single
-        // records lapse so the next plans play from the top again.
+        // records lapse so the next plans play from the top again, and the
+        // shared decoded cache (with its aggregate budget) resets with it.
         self.finished_singles.clear();
+        self.decoded_cache.clear();
+        self.decoded_by_ptr.clear();
+        self.decoded_cache_bytes = 0;
     }
 
     pub fn active_sound_count(&self) -> usize {
@@ -1417,5 +1894,253 @@ mod tests {
             &plans[0].candidates[0].1,
             &plans[1].candidates[0].1
         ));
+    }
+
+    #[test]
+    fn decoded_bound_estimates_wav_mp3_and_flac_before_decode() {
+        // WAV: exact frames (8000) * 8 B/frame.
+        assert_eq!(decoded_size_bound(&wav_bytes(8000)), 8000 * 8);
+        // MP3: MPEG1 Layer III 128 kbps @48 kHz frames are 384 B / 1152
+        // samples; 100 frames -> 115200 samples * 8.
+        let mut mp3 = Vec::new();
+        for _ in 0..100 {
+            let mut frame = vec![0u8; 384];
+            frame[..4].copy_from_slice(&[0xFF, 0xFB, 0x94, 0x00]); // MPEG1 L3 128k @48k: 384 B frames
+            mp3.extend_from_slice(&frame);
+        }
+        assert_eq!(decoded_size_bound(&mp3), 100 * 1152 * 8);
+        // A walk stalling mid-stream (garbage after valid frames) refuses
+        // rather than undercounting the uncounted tail.
+        let mut stalled = mp3.clone();
+        stalled.extend_from_slice(&vec![0x01u8; 8192]);
+        assert_eq!(decoded_size_bound(&stalled), u64::MAX);
+        // Enough frames to bust the per-sound cap refuse during the walk.
+        let mut huge = Vec::new();
+        for _ in 0..30_000 {
+            let mut frame = vec![0u8; 384];
+            frame[..4].copy_from_slice(&[0xFF, 0xFB, 0x94, 0x00]); // MPEG1 L3 128k @48k: 384 B frames
+            huge.extend_from_slice(&frame);
+        }
+        assert_eq!(decoded_size_bound(&huge), u64::MAX);
+        // FLAC STREAMINFO total samples (36-bit) * 8.
+        let mut flac = b"fLaC".to_vec();
+        flac.extend_from_slice(&[0, 0, 0, 34]); // last-block, STREAMINFO, len 34
+        let mut streaminfo = vec![0u8; 34];
+        streaminfo[14..18].copy_from_slice(&1_000_000u32.to_be_bytes());
+        flac.extend_from_slice(&streaminfo);
+        assert_eq!(decoded_size_bound(&flac), 1_000_000 * 8);
+        // FLAC with unknown total samples (0) fails closed.
+        let mut flac0 = b"fLaC".to_vec();
+        flac0.extend_from_slice(&[0, 0, 0, 34]);
+        flac0.extend_from_slice(&vec![0u8; 34]);
+        assert_eq!(decoded_size_bound(&flac0), u64::MAX);
+        // MP4: mvhd timescale 1000, duration 60000 (=60 s) at the 96 kHz
+        // ceiling -> 60 * 96000 * 8.
+        let mut mp4 = Vec::new();
+        mp4.extend_from_slice(&24u32.to_be_bytes());
+        mp4.extend_from_slice(b"ftyp");
+        mp4.extend_from_slice(&[0u8; 16]);
+        let mut mvhd = vec![0u8; 20];
+        mvhd[12..16].copy_from_slice(&1000u32.to_be_bytes());
+        mvhd[16..20].copy_from_slice(&60_000u32.to_be_bytes());
+        let mut moov_body = Vec::new();
+        moov_body.extend_from_slice(&((mvhd.len() + 8) as u32).to_be_bytes());
+        moov_body.extend_from_slice(b"mvhd");
+        moov_body.extend_from_slice(&mvhd);
+        mp4.extend_from_slice(&((moov_body.len() + 8) as u32).to_be_bytes());
+        mp4.extend_from_slice(b"moov");
+        mp4.extend_from_slice(&moov_body);
+        assert_eq!(decoded_size_bound(&mp4), 60 * 96_000 * 8);
+    }
+
+    #[test]
+    fn plan_attempt_cap_counts_missing_paths_and_dedups_repeats() {
+        let tmp = TempDir::new("attempts");
+        let sounds = tmp.0.join("wall").join("sounds");
+        fs::create_dir_all(&sounds).unwrap();
+        fs::write(sounds.join("ok.wav"), wav_bytes(16)).unwrap();
+        let vfs = WeVirtualFileSystem::mount(tmp.0.join("wall"), tmp.0.join("core"));
+        let mut rng = StdRng::seed_from_u64(0);
+        let scene_for = |paths: &[String]| {
+            let list = paths
+                .iter()
+                .map(|p| format!("\"{p}\""))
+                .collect::<Vec<_>>()
+                .join(",");
+            parse_scene_json(&format!(
+                r#"{{ "general": {{}}, "objects": [
+                    {{ "name": "L", "sound": [{list}] }}
+                ] }}"#
+            ))
+            .unwrap()
+        };
+        // 16 distinct MISSING attempts exhaust the budget: the valid 17th
+        // candidate is never inspected.
+        let mut paths: Vec<String> = (0..16).map(|i| format!("sounds/m{i}.wav")).collect();
+        paths.push("sounds/ok.wav".to_string());
+        let scene = scene_for(&paths);
+        assert!(
+            plan_scene_sounds(&vfs, &scene.objects, &UserPropertyMap::new(), 1.0, &mut rng)
+                .is_empty(),
+            "attempt cap must stop before the 17th candidate"
+        );
+        // The same missing path repeated 100 times is ONE attempt: the
+        // valid candidate after it is still reached.
+        let mut paths = vec!["sounds/m0.wav".to_string(); 100];
+        paths.push("sounds/ok.wav".to_string());
+        let scene = scene_for(&paths);
+        let plans = plan_scene_sounds(&vfs, &scene.objects, &UserPropertyMap::new(), 1.0, &mut rng);
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].path, "sounds/ok.wav");
+    }
+
+    fn mock_player() -> SceneSoundPlayer<MockBackend> {
+        let manager = AudioManager::<MockBackend>::new(AudioManagerSettings::default()).unwrap();
+        SceneSoundPlayer::from_manager(manager)
+    }
+
+    fn id_plan(
+        name: &str,
+        id: i32,
+        mode: SoundPlaybackMode,
+        candidates: Vec<(String, Vec<u8>)>,
+    ) -> SoundLayerPlan {
+        let (path, bytes) = candidates.first().cloned().unwrap();
+        let mut plan = SoundLayerPlan::new(
+            name.into(),
+            path,
+            bytes,
+            candidates,
+            mode,
+            1.0,
+            1.0,
+            1.0,
+            0.0,
+            0.0,
+        );
+        plan.object_id = Some(id);
+        plan
+    }
+
+    #[test]
+    fn live_match_prefers_object_id_over_occurrence() {
+        let mut player = mock_player();
+        let a = ("a.wav".to_string(), wav_bytes(32));
+        let a2 = ("a2.wav".to_string(), wav_bytes(48));
+        let b = ("b.wav".to_string(), wav_bytes(64));
+        assert_eq!(
+            player.play_plans(vec![
+                id_plan("Dup", 1, SoundPlaybackMode::Loop, vec![a.clone()]),
+                id_plan(
+                    "Dup",
+                    2,
+                    SoundPlaybackMode::Loop,
+                    vec![a2.clone(), b.clone()]
+                ),
+            ]),
+            2
+        );
+        // Layer 2 has advanced to its second candidate.
+        player.layers[1].index = 1;
+        // Layer 1 departs; layer 2 shifts into slot 0. The occurrence
+        // fallback would claim layer 1 (candidate a.wav not in the new
+        // list -> retune to index 0); id-first matching keeps layer 2 on
+        // its current candidate (index 1) without a restart.
+        assert_eq!(
+            player.play_plans(vec![id_plan(
+                "Dup",
+                2,
+                SoundPlaybackMode::Loop,
+                vec![a2, b]
+            )]),
+            1
+        );
+        assert_eq!(player.layers[0].plan.object_id, Some(2));
+        assert_eq!(player.layers[0].index, 1);
+        assert_eq!(
+            player.layers[0].handle.state(),
+            kira::sound::PlaybackState::Playing
+        );
+    }
+
+    #[test]
+    fn finished_single_record_clears_when_layer_replans_as_loop() {
+        let mut player = mock_player();
+        let cand = vec![("s.wav".to_string(), wav_bytes(64))];
+        assert_eq!(
+            player.play_plans(vec![id_plan(
+                "L",
+                7,
+                SoundPlaybackMode::Single,
+                cand.clone()
+            )]),
+            1
+        );
+        let finished = player.layers[0].plan.clone();
+        player.record_finished_single(&finished);
+        player.layers.remove(0);
+        // Same identity replans as Loop: plays (suppression is Single-only)
+        // and supersedes the finished record.
+        assert_eq!(
+            player.play_plans(vec![id_plan("L", 7, SoundPlaybackMode::Loop, cand.clone())]),
+            1
+        );
+        // Back to Single while the Loop layer is live: NOT suppressed —
+        // the stale record was cleared when the layer started as Loop.
+        assert_eq!(
+            player.play_plans(vec![id_plan("L", 7, SoundPlaybackMode::Single, cand)]),
+            1
+        );
+        assert_eq!(player.layers[0].plan.mode, SoundPlaybackMode::Single);
+        assert_eq!(
+            player.layers[0].handle.state(),
+            kira::sound::PlaybackState::Playing
+        );
+    }
+
+    #[test]
+    fn decoded_cache_shares_one_decode_and_enforces_aggregate_budget() {
+        let mut player = mock_player();
+        let shared: std::sync::Arc<[u8]> = std::sync::Arc::from(wav_bytes(64));
+        let mk = |name: &str| {
+            let mut p = SoundLayerPlan::new(
+                name.into(),
+                "s.wav".into(),
+                shared.to_vec(),
+                vec![("s.wav".into(), shared.to_vec())],
+                SoundPlaybackMode::Loop,
+                1.0,
+                1.0,
+                1.0,
+                0.0,
+                0.0,
+            );
+            // Share the very same encoded Arc across both plans.
+            p.bytes = shared.clone();
+            p.candidates = vec![("s.wav".into(), shared.clone())];
+            p
+        };
+        assert_eq!(player.play_plans(vec![mk("One"), mk("Two")]), 2);
+        assert_eq!(
+            player.decoded_cache.len(),
+            1,
+            "one distinct encoded file decodes once and is shared"
+        );
+        // Aggregate budget exhausted: a fresh distinct sound is refused
+        // even though it is far under the per-sound cap.
+        player.decoded_cache_bytes = MAX_DECODED_PLAN_BYTES;
+        let fresh = SoundLayerPlan::new(
+            "Three".into(),
+            "t.wav".into(),
+            wav_bytes(32),
+            vec![("t.wav".into(), wav_bytes(32))],
+            SoundPlaybackMode::Loop,
+            1.0,
+            1.0,
+            1.0,
+            0.0,
+            0.0,
+        );
+        assert_eq!(player.play_plans(vec![mk("One"), fresh]), 1);
     }
 }

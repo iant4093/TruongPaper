@@ -50,7 +50,15 @@ function insertText(field: Editable, text: string) {
     if (start === null || end === null) throw new Error('selection API unavailable');
     field.setRangeText(text, start, end, 'end');
   } catch {
-    field.value = text;
+    // Write through the NATIVE value setter, bypassing React's tracked
+    // instance setter: `field.value = text` updates React's value tracker to
+    // the new text, so the synthetic 'input' below reads as "unchanged" and
+    // the controlled onChange never fires (a pasted number was lost, and
+    // invalid number text sanitized to '' with no onChange at all).
+    const descriptor = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field), 'value')
+      ?? Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+    if (descriptor?.set) descriptor.set.call(field, text);
+    else field.value = text;
   }
   field.dispatchEvent(new Event('input', { bubbles: true }));
 }
@@ -72,7 +80,14 @@ export function contextMenuItems(
       {
         label: 'Paste', icon: <ClipboardPaste size={14} />, disabled: readOnly,
         run: async () => {
-          try { insertText(field, await navigator.clipboard.readText()); } catch (err) { toast.error(err, 'Could not paste'); }
+          try {
+            const text = await navigator.clipboard.readText();
+            // An exactly-empty clipboard is a no-op: inserting '' would run
+            // insertText with an empty string and DELETE the field's current
+            // selection for no gain.
+            if (text === '') return;
+            insertText(field, text);
+          } catch (err) { toast.error(err, 'Could not paste'); }
         },
       },
       { label: 'Select all', icon: <TextSelect size={14} />, run: () => { field.focus(); field.select(); } },

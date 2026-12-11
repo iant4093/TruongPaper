@@ -2112,6 +2112,152 @@ pub fn upsert_saved_album(conn: &Connection, album: &SavedAlbumUpsert) -> CoreRe
     Ok(())
 }
 
+/// Bulk form of [`upsert_saved_album`] plus the enabled flag, for restoring
+/// many saved albums under one DB lock / transaction (backup import).
+///
+/// The single-album form re-scans and re-sorts every stored slug (twice per
+/// call, plus once more in [`set_album_enabled`]) — importing thousands of
+/// tiny albums through it is O(n²) scans+sorts+slug parses under the lock.
+/// This form snapshots the stored slugs *once* (`added_at, album_slug`
+/// order, exactly as [`all_saved_album_slugs`] returns them), groups them
+/// by canonical slug in memory, and then applies each entry against that
+/// snapshot with primary-key-indexed statements only: the legacy-spelling
+/// merge (rename the oldest legacy row onto the canonical slug when no
+/// canonical row exists, delete every other equivalent spelling, preserving
+/// `added_at`) and the `ON CONFLICT` cover/image-count coalescing are
+/// identical to the single form, as is the final enabled state (`enabled`
+/// here replaces the single form's `is_enabled = 1` followed by a separate
+/// [`set_album_enabled`], which after the merge would only ever touch the
+/// canonical row anyway).
+///
+/// Entries whose slug is not already canonical, or whose statements fail,
+/// are skipped (not counted) rather than aborting the batch — the backup
+/// import tallies them as failed upserts. Returns the number of entries
+/// successfully stored. A failure of the initial snapshot/prepare still
+/// propagates.
+pub fn upsert_saved_albums_bulk(
+    conn: &Connection,
+    albums: &[(SavedAlbumUpsert, bool)],
+) -> CoreResult<usize> {
+    if albums.is_empty() {
+        return Ok(0);
+    }
+    // One snapshot, in the single form's legacy-merge order. `present` and
+    // `by_canonical` are kept in step with every rename/delete/insert below,
+    // so later entries in the batch see the same state sequential
+    // single-album upserts would have left behind.
+    let existing_slugs = all_saved_album_slugs(conn)?;
+    let mut present: HashSet<String> = existing_slugs.iter().cloned().collect();
+    let mut by_canonical: HashMap<String, Vec<String>> = HashMap::new();
+    for stored in &existing_slugs {
+        let canonical = parse_album_slug(stored).unwrap_or_else(|| stored.clone());
+        by_canonical
+            .entry(canonical)
+            .or_default()
+            .push(stored.clone());
+    }
+    let mut stmt = conn.prepare(
+        "INSERT INTO saved_albums (
+            album_slug, title, description, category, album_url,
+            cover_thumbnail_url, cover_blurhash, image_count, is_enabled, added_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+        ON CONFLICT(album_slug) DO UPDATE SET
+            title = excluded.title,
+            description = excluded.description,
+            category = excluded.category,
+            album_url = excluded.album_url,
+            cover_thumbnail_url = COALESCE(excluded.cover_thumbnail_url, saved_albums.cover_thumbnail_url),
+            cover_blurhash = CASE
+                WHEN excluded.cover_thumbnail_url IS NOT NULL THEN excluded.cover_blurhash
+                ELSE saved_albums.cover_blurhash
+            END,
+            image_count = COALESCE(excluded.image_count, saved_albums.image_count),
+            is_enabled = excluded.is_enabled",
+    )?;
+    let mut stored_count = 0usize;
+    for (album, enabled) in albums {
+        if parse_album_slug(&album.album_slug).as_deref() != Some(album.album_slug.as_str()) {
+            continue;
+        }
+        let canonical_exists = present.contains(&album.album_slug);
+        let legacy: Vec<String> = by_canonical
+            .get(&album.album_slug)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|stored| stored != &album.album_slug)
+            .collect();
+        let mut entry_failed = false;
+        for (index, legacy_slug) in legacy.iter().enumerate() {
+            let mut renamed = false;
+            if index == 0 && !canonical_exists {
+                match conn.execute(
+                    "UPDATE saved_albums SET album_slug = ?1 WHERE album_slug = ?2",
+                    params![album.album_slug, legacy_slug],
+                ) {
+                    Ok(n) => renamed = n > 0,
+                    Err(_) => entry_failed = true,
+                }
+            }
+            if entry_failed {
+                break;
+            }
+            if renamed {
+                present.remove(legacy_slug);
+                present.insert(album.album_slug.clone());
+                if let Some(group) = by_canonical.get_mut(&album.album_slug) {
+                    for stored in group.iter_mut() {
+                        if stored == legacy_slug {
+                            *stored = album.album_slug.clone();
+                        }
+                    }
+                }
+            } else if conn
+                .execute(
+                    "DELETE FROM saved_albums WHERE album_slug = ?1",
+                    params![legacy_slug],
+                )
+                .is_err()
+            {
+                entry_failed = true;
+                break;
+            } else {
+                present.remove(legacy_slug);
+                if let Some(group) = by_canonical.get_mut(&album.album_slug) {
+                    group.retain(|stored| stored != legacy_slug);
+                }
+            }
+        }
+        if entry_failed {
+            continue;
+        }
+        match stmt.execute(params![
+            album.album_slug,
+            album.title,
+            album.description,
+            album.category,
+            album.album_url,
+            album.cover_thumbnail_url,
+            album.cover_blurhash,
+            album.image_count,
+            i32::from(*enabled),
+            album.added_at,
+        ]) {
+            Ok(_) => {
+                stored_count += 1;
+                if present.insert(album.album_slug.clone()) {
+                    by_canonical
+                        .entry(album.album_slug.clone())
+                        .or_default()
+                        .push(album.album_slug.clone());
+                }
+            }
+            Err(_) => continue,
+        }
+    }
+    Ok(stored_count)
+}
+
 /// Enables / disables an album in the rotation pool. Every row denoting the
 /// same album under canonicalization is updated, so disabling by the canonical
 /// slug cannot leave a legacy non-canonical spelling rotating (and vice versa).
@@ -3502,6 +3648,70 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].album_slug, "cape-horn-11-7");
         assert!(rows[0].is_enabled);
+    }
+
+    #[test]
+    fn saved_album_bulk_upsert_merges_legacy_and_sets_enabled() {
+        let conn = db();
+        let insert_row = |slug: &str, title: &str, added_at: i64| {
+            conn.execute(
+                "INSERT INTO saved_albums (album_slug, title, description, category,
+                    album_url, cover_thumbnail_url, cover_blurhash, image_count,
+                    is_enabled, added_at)
+                 VALUES (?1, ?2, NULL, NULL, '', NULL, NULL, NULL, 1, ?3)",
+                params![slug, title, added_at],
+            )
+            .unwrap();
+        };
+        // Legacy spelling of the first bulk entry's album, and a canonical
+        // row with a second legacy spelling beside it for the second entry.
+        insert_row("Cape-Horn-11-7", "Legacy", 5);
+        insert_row("other-album-3-2", "Other", 7);
+        insert_row("Other-Album-3-2", "Other legacy", 6);
+        let album = |slug: &str, title: &str, added_at: i64| SavedAlbumUpsert {
+            album_slug: slug.to_string(),
+            title: title.to_string(),
+            description: None,
+            category: None,
+            album_url: format!("https://iantruongphotography.com/album/{slug}"),
+            cover_thumbnail_url: None,
+            cover_blurhash: None,
+            image_count: None,
+            added_at,
+        };
+        let stored = upsert_saved_albums_bulk(
+            &conn,
+            &[
+                (album("cape-horn-11-7", "Cape Horn 11-7", 99), false),
+                (album("other-album-3-2", "Other New", 98), true),
+                (album("cape-horn-11-7", "Cape Horn Again", 97), true),
+                (album("Bad Slug", "Bad", 96), true),
+            ],
+        )
+        .unwrap();
+        // Three valid entries stored (the repeat updates the same row,
+        // the invalid slug is skipped and not counted).
+        assert_eq!(stored, 3);
+        let rows = list_saved_albums(&conn).unwrap();
+        assert_eq!(
+            rows.len(),
+            2,
+            "legacy spellings merged, no duplicates: {rows:?}"
+        );
+        let cape = rows
+            .iter()
+            .find(|r| r.album_slug == "cape-horn-11-7")
+            .unwrap();
+        assert_eq!(cape.added_at, 5, "legacy added_at preserved by the rename");
+        assert_eq!(cape.title, "Cape Horn Again");
+        assert!(cape.is_enabled, "last entry for the slug wins, enabled");
+        let other = rows
+            .iter()
+            .find(|r| r.album_slug == "other-album-3-2")
+            .unwrap();
+        assert_eq!(other.added_at, 7, "canonical row added_at preserved");
+        assert!(other.is_enabled);
+        assert_eq!(list_enabled_album_slugs(&conn).unwrap().len(), 2);
     }
 
     #[test]

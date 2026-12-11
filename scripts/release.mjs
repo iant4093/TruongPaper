@@ -1123,6 +1123,16 @@ if (effectiveUpdater != null && typeof effectiveUpdater === 'object' && Object.h
   }
   endpoint = first ?? '';
 }
+// Fail fast, before the sidecar bundle and the signed Tauri build below: an
+// empty or non-GitHub endpoint can never yield a publishable manifest, so
+// refuse now (next to the version validation above) instead of after the
+// expensive build has already run.
+if (!endpoint.trim()) {
+  fail('Updater endpoint is empty (tauri.conf plugins.updater.endpoints[0]); refusing to build a manifest with no download URL.');
+}
+if (!endpoint.includes('/releases/latest/download/')) {
+  fail(`Updater endpoint does not look like a GitHub latest-download URL, refusing to build a manifest for it: ${endpoint}`);
+}
 
 // --- Target / platform validation ---
 // The manifest platform key must be derived from a validated target triple,
@@ -1324,12 +1334,8 @@ const bundleDir = join(targetReleaseDir, 'bundle');
 const downloadBase = endpoint.includes('/releases/latest/download/')
   ? endpoint.replace(/\/releases\/latest\/download\/.*$/, `/releases/download/v${version}/`)
   : '';
-if (!endpoint.trim()) {
-  fail('Updater endpoint is empty (tauri.conf plugins.updater.endpoints[0]); refusing to build a manifest with no download URL.');
-}
-if (!downloadBase) {
-  fail(`Updater endpoint does not look like a GitHub latest-download URL, refusing to build a manifest for it: ${endpoint}`);
-}
+// Empty / non-GitHub endpoints were already refused fail-fast above, before
+// the sidecar bundle and signed build.
 
 const archives = [];
 for (const sub of ['macos', 'nsis', 'msi', 'appimage']) {

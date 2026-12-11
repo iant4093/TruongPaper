@@ -723,15 +723,27 @@ pub fn fold_str(s: &str) -> String {
             // controls (LRM/RLM, embeddings/overrides, isolates),
             // variation selectors (FE00–FE0F, E0100–E01EF) and tags
             // (E0001, E0020–E007F) all vanish, so `__vi<ZWSP>deo…` or
-            // `COM<SHY>1` cannot hide their letters behind them.
+            // `COM<SHY>1` cannot hide their letters behind them. The
+            // Hangul/Khmer/halfwidth fillers (115F, 1160, 3164, FFA0,
+            // 17B4, 17B5) and the shorthand/musical format controls
+            // (1BCA0–1BCA3, 1D173–1D17A) are Default_Ignorable too and
+            // delete the same way.
             '\u{00AD}'
             | '\u{034F}'
             | '\u{061C}'
+            | '\u{115F}'
+            | '\u{1160}'
+            | '\u{17B4}'
+            | '\u{17B5}'
             | '\u{180B}'..='\u{180F}'
             | '\u{200B}'..='\u{200F}'
             | '\u{202A}'..='\u{202E}'
             | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
             | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FFA0}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
             | '\u{E0000}'..='\u{E0001}'
             | '\u{E0020}'..='\u{E007F}'
             | '\u{E0100}'..='\u{E01EF}' => Vec::new(),
@@ -1216,7 +1228,14 @@ fn open_contained(
             }
             Ok(Some(asset))
         }
-        Err(err) => Err(err),
+        // Linked-branch open/read errors (unreadable or swapped-away loose
+        // file) FALL THROUGH to the next layer, mirroring the plain branch
+        // above: a broken symlink in the wallpaper dir must not abort the
+        // whole lookup when scene.pkg/core assets can still serve it.
+        // Containment violations stay fail-closed — the escape check and
+        // the swapped-during-open verification above return
+        // PermissionDenied errors, which are not reachable from here.
+        Err(_) => Ok(None),
     }
 }
 
@@ -1999,5 +2018,36 @@ mod tests {
         symlink(tmp.0.join("nowhere"), wall.join("x.txt")).unwrap();
         let vfs = WeVirtualFileSystem::mount(wall, tmp.0.join("core"));
         assert_eq!(vfs.read_bytes("x.txt").unwrap(), b"from-pkg");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_linked_file_falls_through_to_pkg() {
+        // Linked branch: canonical target stays INSIDE the root but cannot
+        // be opened (mode 000). The open error must fall through to the
+        // next layer (scene.pkg), not abort the lookup — containment
+        // escapes remain PermissionDenied (covered above).
+        use std::os::unix::fs::symlink;
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new("unreadablelink");
+        let wall = tmp.0.join("wall");
+        fs::create_dir_all(&wall).unwrap();
+        fs::write(wall.join("scene.pkg"), build_pkg(&[("x.txt", b"from-pkg")])).unwrap();
+        fs::write(wall.join("target.txt"), b"real").unwrap();
+        fs::set_permissions(wall.join("target.txt"), fs::Permissions::from_mode(0o000)).unwrap();
+        symlink(wall.join("target.txt"), wall.join("x.txt")).unwrap();
+        let vfs = WeVirtualFileSystem::mount(wall.clone(), tmp.0.join("core"));
+        assert_eq!(vfs.read_bytes("x.txt").unwrap(), b"from-pkg");
+        let _ = fs::set_permissions(wall.join("target.txt"), fs::Permissions::from_mode(0o644));
+    }
+
+    #[test]
+    fn fold_deletes_assigned_default_ignorables() {
+        // Hangul/Khmer/halfwidth fillers and shorthand/musical format
+        // controls are Default_Ignorable in UTS #39 and delete in the fold.
+        assert_eq!(
+            fold_str("x\u{115F}\u{1160}\u{17B4}\u{17B5}\u{3164}\u{FFA0}\u{1BCA0}\u{1BCA3}\u{1D173}\u{1D17A}y"),
+            "xy"
+        );
     }
 }

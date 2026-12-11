@@ -246,7 +246,10 @@ pub(crate) fn note_wallpaper_completed_delete(
                 current = current.max(persisted);
             }
         }
-        let next = current + 1;
+        // Saturating: a persisted `u64::MAX` generation (corrupt or
+        // hand-edited settings) must stay at MAX (monotonic) instead of
+        // wrapping to 0 or panicking in debug builds.
+        let next = current.saturating_add(1);
         generations.insert(key.clone(), next);
         (key, next)
     };
@@ -347,7 +350,11 @@ fn import_backup_marker_time(marker: &Path) -> Option<SystemTime> {
     // First line only: the marker may carry a second origin-identity line
     // (see `write_import_backup_marker_with_origin`).
     let secs: u64 = text.lines().next()?.trim().parse().ok()?;
-    Some(SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
+    // Checked: a corrupt marker with a huge value (`> i64::MAX` secs) would
+    // overflow `SystemTime` and panic inside the import's blocking closure,
+    // failing every import naming that folder until the sweep runs. Treat
+    // overflow as invalid/`None` (fail closed, still sweepable).
+    SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(secs))
 }
 
 /// Stable identity string of the folder at `path` (device/inode on Unix,
@@ -1617,6 +1624,7 @@ pub async fn library_import_local(
             let actual_cleanup_dest = captured_actual_cleanup_dest.clone();
             let planned_dest_for_cleanup = planned_dest_string.clone().map(PathBuf::from);
             let backup_for_cleanup = import_backup.clone();
+            let cleanup_db = std::sync::Arc::clone(&state.db);
             let failed_dirs = tokio::task::spawn_blocking(move || {
                 let mut failed: Vec<PathBuf> = Vec::new();
                 let dest_restored = match &backup_for_cleanup {
@@ -1641,7 +1649,37 @@ pub async fn library_import_local(
                     // only if it is a different folder.
                     let is_restored_planned =
                         dest_restored && planned_dest_for_cleanup.as_ref() == Some(&actual);
-                    if !is_restored_planned && !remove_dir_all_retry(&actual) {
+                    // The diff-attributed folder may not be this call's copy
+                    // at all: a concurrent different-folder import swapping
+                    // in meanwhile looks identical in the snapshot diff, and
+                    // deleting its folder would leave its committed row
+                    // dangling. Skip the removal when the folder is owned by
+                    // another in-flight import (`IMPORTING_DIRS`) or already
+                    // has a live row. This call's own planned destination is
+                    // exempt from both checks: its importing registration is
+                    // this call's guard (held until this command returns),
+                    // and the planned row is the pre-existing row the
+                    // restore-failure path above already accounts for.
+                    let actual_str = actual.to_string_lossy().into_owned();
+                    let is_own_planned = planned_dest_for_cleanup.as_ref().is_some_and(|planned| {
+                        same_install_dir(&planned.to_string_lossy(), &actual_str)
+                    });
+                    let foreign_import =
+                        !is_own_planned && wallpaper_importing_contains(&actual_str);
+                    // Fail closed: an unreadable row list counts as a live
+                    // row (skip), never as licence to delete.
+                    let has_live_row = !is_own_planned && {
+                        let conn = cleanup_db.lock();
+                        !live_row_dirs_covering(&conn, &actual_str)
+                            .is_ok_and(|rows| rows.is_empty())
+                    };
+                    if foreign_import || has_live_row {
+                        tracing::warn!(
+                            "import error cleanup: leaving {} in place (foreign import: \
+                             {foreign_import}, live row: {has_live_row})",
+                            actual.display()
+                        );
+                    } else if !is_restored_planned && !remove_dir_all_retry(&actual) {
                         failed.push(actual);
                     }
                 }
@@ -2071,7 +2109,8 @@ pub async fn library_delete_wallpaper(
         // and (with the sweep's verified-live-row rule) linger misleadingly.
         clear_live_row_overrides_canonical(&conn, &pending_dir);
     }
-    let (switched, _captured) = switch_monitors_off(&app, &state, &wallpaper_id, true).await;
+    let (switched, _captured, _switched_sources) =
+        switch_monitors_off(&app, &state, &wallpaper_id, true).await;
     state.host.unmount_if(&wallpaper_id);
 
     let install_dir = PathBuf::from(&row.install_dir);
@@ -2639,12 +2678,29 @@ pub(crate) async fn release_wallpaper_files(
             (id, source)
         })
         .collect();
-    let (switched, captured) = switch_monitors_off(app, state, wallpaper_id, false).await;
+    let (switched, captured, switched_sources) =
+        switch_monitors_off(app, state, wallpaper_id, false).await;
     state.host.unmount_if(wallpaper_id);
     if switched {
         tokio::time::sleep(DELETE_SETTLE).await;
     }
-    monitors
+    // Union the release set captured above with the monitors
+    // `switch_monitors_off` actually switched: it re-enumerates showing
+    // monitors at its start, so a monitor that began showing the wallpaper
+    // between the enumeration above and that re-enumeration was switched
+    // off there but is absent here — without the union it would stay on
+    // photos forever (its captured pair exists, but no release entry would
+    // ever restore it). Switch-time sources win for monitors in both sets
+    // (they are the sources the switch actually replaced).
+    let mut release_set = monitors;
+    for (id, source) in &switched_sources {
+        if let Some(existing) = release_set.iter_mut().find(|(mid, _)| mid == id) {
+            existing.1 = source.clone();
+        } else {
+            release_set.push((id.clone(), source.clone()));
+        }
+    }
+    release_set
         .into_iter()
         .map(|(id, source)| {
             // Generation/ticket captured at switch time under the apply lock. A monitor
@@ -2774,12 +2830,16 @@ where
 /// Moves every monitor showing `wallpaper_id` so nothing holds its files open. Returns
 /// whether any monitor was switched, plus — per monitor this call actually switched,
 /// under its apply lock — the `(generation, ticket)` pair captured *at that moment*, right
-/// after its switch. A monitor found already moved when its turn comes gets *no*
+/// after its switch, and the pre-switch source that monitor was showing (in switch
+/// order). A monitor found already moved when its turn comes gets *no*
 /// captured pair (its newer apply must never become the release baseline; see the
 /// in-loop comment). Callers restoring later ([`release_wallpaper_files`]) compare against
 /// these to tell "still in the state the release left behind" from a manual apply made
 /// during the settle/reinstall that followed; capturing the pair after the whole loop
-/// would lose exactly that distinction. Failures are logged: the delete still goes ahead.
+/// would lose exactly that distinction. The returned sources let the caller union
+/// this call's switch set with its own earlier enumeration (a monitor that
+/// started showing between the two enumerations is switched here and must
+/// still be restored). Failures are logged: the delete still goes ahead.
 ///
 /// With `scrub_playlists` (a real delete, not a reinstall release), the wallpaper is first
 /// removed from every playlist in the DB; monitors showing it *via a playlist* keep their
@@ -2791,10 +2851,14 @@ async fn switch_monitors_off(
     state: &AppState,
     wallpaper_id: &str,
     scrub_playlists: bool,
-) -> (bool, HashMap<String, (u64, u64)>) {
+) -> (
+    bool,
+    HashMap<String, (u64, u64)>,
+    Vec<(String, crate::models::WallpaperSource)>,
+) {
     let showing = state.host.monitors_showing(wallpaper_id);
     let Some(photo) = app.try_state::<crate::commands::photo::PhotoServiceState>() else {
-        return (false, HashMap::new());
+        return (false, HashMap::new(), Vec::new());
     };
     if scrub_playlists {
         match db::scrub_wallpaper_from_playlists(&state.db.lock(), wallpaper_id) {
@@ -2808,6 +2872,10 @@ async fn switch_monitors_off(
     let saved_sources = db::monitor_sources(&state.db.lock()).unwrap_or_default();
     let mut switched = false;
     let mut captured: HashMap<String, (u64, u64)> = HashMap::new();
+    // Pre-switch source per switched monitor, in switch order (see the
+    // return-value doc above): the source this switch replaced, read from
+    // the same saved-sources snapshot the switch decision used.
+    let mut switched_sources: Vec<(String, crate::models::WallpaperSource)> = Vec::new();
     // `(generation, ticket)` of a monitor right now; only called while its apply lock is
     // held, so the pair is a consistent snapshot no apply of ours can straddle.
     let current_pair = |monitor_id: &str| {
@@ -2834,6 +2902,17 @@ async fn switch_monitors_off(
             // sentinel in `release_wallpaper_files`, which never restores.
             continue;
         }
+        // Still showing under the apply lock: record the exact source being
+        // replaced (the saved source, or the direct workshop source when
+        // none was persisted) for the caller's restore set.
+        switched_sources.push((
+            monitor_id.clone(),
+            saved_sources.get(&monitor_id).cloned().unwrap_or_else(|| {
+                crate::models::WallpaperSource::Workshop {
+                    wallpaper_id: wallpaper_id.to_string(),
+                }
+            }),
+        ));
         let playlist_source = match saved_sources.get(&monitor_id) {
             Some(src @ crate::models::WallpaperSource::Playlist { .. }) if scrub_playlists => {
                 Some(src.clone())
@@ -2872,7 +2951,7 @@ async fn switch_monitors_off(
         // will match because the wallpaper is still showing there).
         captured.insert(monitor_id.clone(), current_pair(&monitor_id));
     }
-    (switched, captured)
+    (switched, captured, switched_sources)
 }
 
 /// Marks / unmarks any library wallpaper as a favorite.

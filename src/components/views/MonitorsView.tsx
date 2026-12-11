@@ -182,6 +182,11 @@ export const MonitorsView: React.FC = () => {
   // instead of discarding every other app's pending result with it.
   const trustCheckSeq = useRef(0);
   const justTrustedRef = useRef<Set<string>>(new Set());
+  // The pending slot as of the last trust check: a clear (non-null → null)
+  // at confirm START is pre-trust (the store clears the slot before it
+  // records trust), so that pass's false verdict must not stick — see the
+  // bounded recheck after the initial publish below.
+  const prevPendingRef = useRef<typeof pendingUntrustedApplication>(null);
   const forgetUntrusted = (wallpaperId: string) => {
     justTrustedRef.current.add(wallpaperId);
     setUntrustedApps((set) => { const next = new Set(set); next.delete(wallpaperId); return next; });
@@ -191,14 +196,40 @@ export const MonitorsView: React.FC = () => {
     const seq = ++trustCheckSeq.current;
     // A fresh check is authoritative again (the program may have changed since a grant).
     justTrustedRef.current.clear();
+    const prevPending = prevPendingRef.current;
+    prevPendingRef.current = pendingUntrustedApplication;
+    const clearedPendingId = prevPending && pendingUntrustedApplication?.wallpaperId !== prevPending.wallpaperId
+      ? prevPending.wallpaperId : null;
     const apps = wallpapers.filter((w) => w.type === 'application');
     if (apps.length === 0) { setUntrustedApps(new Set()); return; }
     void Promise.allSettled(apps.map((w) => isApplicationTrusted(w.wallpaperId))).then((results) => {
       if (!alive || seq !== trustCheckSeq.current) return;
-      setUntrustedApps(new Set(apps.filter((_, i) => {
+      const next = new Set(apps.filter((_, i) => {
         if (justTrustedRef.current.has(apps[i].wallpaperId)) return false;
         const r = results[i]; return !r || r.status !== 'fulfilled' || r.value === false;
-      }).map((w) => w.wallpaperId)));
+      }).map((w) => w.wallpaperId));
+      setUntrustedApps(next);
+      // The slot cleared at confirm START, before trust was recorded, so
+      // this pass may have read the pre-trust false for the cleared item.
+      // Recheck THAT item (bounded, backing off) until trust is recorded —
+      // its label must clear once the grant lands, not stick as
+      // "(Application — not trusted)" forever. A dismiss also clears the
+      // slot; the retries then simply keep answering false and stop.
+      if (clearedPendingId && next.has(clearedPendingId)) {
+        void (async () => {
+          for (const delay of [0, 100, 250, 500, 1000, 2000]) {
+            await new Promise((resolve) => { setTimeout(resolve, delay); });
+            if (!alive || seq !== trustCheckSeq.current) return;
+            try {
+              if (await isApplicationTrusted(clearedPendingId)) {
+                if (!alive || seq !== trustCheckSeq.current) return;
+                forgetUntrusted(clearedPendingId);
+                return;
+              }
+            } catch { /* keep rechecking within the bound */ }
+          }
+        })();
+      }
     });
     return () => { alive = false; };
   }, [wallpapers, pendingUntrustedApplication]);
@@ -396,7 +427,15 @@ export const MonitorsView: React.FC = () => {
       const labelByMonitor = new Map(monitorsAtStart.map((m) => [m.monitorId, monitorLabel(m)]));
       const labelFor = (monitorId: string): string => {
         const landed = useAppStore.getState().monitors.find((m) => m.monitorId === monitorId);
-        return landed ? monitorLabel(landed) : labelByMonitor.get(monitorId) ?? monitorId;
+        if (landed) {
+          // Cache every label seen (hot-plugged displays included), so a
+          // display that later vanishes mid-clone is still named by its own
+          // label at error time instead of its raw id.
+          const label = monitorLabel(landed);
+          labelByMonitor.set(monitorId, label);
+          return label;
+        }
+        return labelByMonitor.get(monitorId) ?? monitorId;
       };
       // Landed verification: a secondary in span mode renders the routed
       // span (primary) source, so compare that entry — not the secondary's
@@ -469,6 +508,12 @@ export const MonitorsView: React.FC = () => {
           } catch { return false; }
         });
       };
+      // Why an inferred park is still pending: the occupant this display
+      // queued BEHIND when its park was first inferred. Inference from "some
+      // occupant matches this source" alone miscounts once that occupant is
+      // dismissed/promoted past (the next occupant also matches): the
+      // display is then no longer pending at all, and must recheck as such.
+      const inferredBasisByMonitor = new Map<string, string>();
       const isParkedFor = (monitorId: string): boolean => {
         const slot = useAppStore.getState().pendingUntrustedApplication;
         if (!slot || typeof slot !== 'object') return false;
@@ -483,8 +528,31 @@ export const MonitorsView: React.FC = () => {
         // in this loop) means this monitor's apply queued behind it rather
         // than failing. An occupant from outside this clone does not qualify.
         if (queuedParkList() !== null) return hasQueuedEntry(monitorId);
-        return seq === showsSeq.current && parkedIds.has(slot.monitorId);
+        if (seq !== showsSeq.current || !parkedIds.has(slot.monitorId)) return false;
+        // Recheck still-pending for THIS display: it queued behind the basis
+        // occupant recorded at inference time. While that SAME occupant
+        // still holds the slot it is still queued behind it; once the slot
+        // moves to anyone else (basis dismissed, or this display promoted
+        // and settled/dismissed, or a later display's prompt promoted), the
+        // inference no longer proves THIS display is pending.
+        const basis = inferredBasisByMonitor.get(monitorId);
+        if (basis !== undefined) return slot.monitorId === basis;
+        inferredBasisByMonitor.set(monitorId, slot.monitorId);
+        return true;
       };
+      // Still-pending recheck for the verify pass: a queued entry only
+      // counts while a prompt is actually pending for this display — behind
+      // a live occupant, as the occupant, or in an exact park's replay. A
+      // queued entry with an empty slot and no exact park is a cleared /
+      // dismissed queue remnant (e.g. failed during replay and dropped),
+      // not a waiting display.
+      const queuedStillPending = (monitorId: string): boolean => {
+        if (!hasQueuedEntry(monitorId)) return false;
+        const slot = useAppStore.getState().pendingUntrustedApplication;
+        return !!slot || exactParkedIds.has(monitorId);
+      };
+      const stillPendingFor = (monitorId: string): boolean =>
+        isParkedFor(monitorId) || queuedStillPending(monitorId);
       // The real per-display backend errors, kept for the final tally: a
       // display still failing at re-verification must report its original
       // cause, not a synthesized "did not change".
@@ -528,8 +596,13 @@ export const MonitorsView: React.FC = () => {
       // of hot-plugs during late passes still gets its final stability pass
       // instead of stopping mid-arrival at an arbitrary small cap).
       for (let pass = 0; pass < 25; pass += 1) {
-        const lateIds = useAppStore.getState().monitors.map((m) => m.monitorId).filter((id) => !targets.includes(id));
-        if (lateIds.length === 0) break;
+        const lateMonitors = useAppStore.getState().monitors.filter((m) => !targets.includes(m.monitorId));
+        if (lateMonitors.length === 0) break;
+        const lateIds = lateMonitors.map((m) => m.monitorId);
+        // Capture hot-plugged displays' labels NOW (labelByMonitor only had
+        // the at-start set): one that vanishes before its error is reported
+        // must still be named, not shown as a raw id.
+        for (const m of lateMonitors) labelByMonitor.set(m.monitorId, monitorLabel(m));
         targets.push(...lateIds);
         await applyTo(lateIds);
         if (seq !== showsSeq.current) return;
@@ -559,8 +632,7 @@ export const MonitorsView: React.FC = () => {
             finalCloned += 1;
             parkedIds.delete(monitorId);
             exactParkedIds.delete(monitorId);
-          } else if (parkedIds.has(monitorId) && (isParkedFor(monitorId)
-            || hasQueuedEntry(monitorId)
+          } else if (parkedIds.has(monitorId) && (stillPendingFor(monitorId)
             // Just-confirmed replay in flight: confirming clears the slot
             // (applySeq consumed) while the replay is still unsettled, so
             // an exact-parked display with no slot occupant and no landing

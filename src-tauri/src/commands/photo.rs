@@ -83,6 +83,20 @@ fn e(err: impl std::fmt::Display) -> String {
     err.to_string()
 }
 
+/// Removes a cached photo's final file and every sibling, retrying once
+/// after a short settle. `true` only when the final *and* every sibling are
+/// gone afterwards (see `truongpaper_core::remove_cached_photo_files`): a
+/// `false` with the final gone means a preview/kept sibling survived (e.g.
+/// briefly locked), and callers must not report success for it — they
+/// restore the cache row so a later clear/eviction can retry the sibling
+/// instead of orphaning it outside every budget forever.
+fn remove_cached_photo_files_retry(path: &Path) -> bool {
+    remove_cached_photo_files(path) || {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        remove_cached_photo_files(path)
+    }
+}
+
 #[derive(Clone)]
 pub struct PhotoServiceState {
     pub db: Arc<Mutex<Connection>>,
@@ -807,13 +821,18 @@ async fn drop_undecodable_photo(state: &PhotoServiceState, item: &PhotoItem) {
         Ok(path) => {
             let check_path = path.clone();
             let removed =
-                tokio::task::spawn_blocking(move || remove_cached_photo_files(&path)).await;
-            if removed.is_err() || check_path.exists() {
-                // Removal failed (locked file, permission, task panic): the row was
-                // already marked evicted, so restore `file_present` instead of leaving
-                // orphaned bytes on disk that the row claims are gone (the pattern
-                // `photo_clear_cache` uses). The photo is skipped for this rotation
-                // either way via `displayed_ids` at the call site.
+                tokio::task::spawn_blocking(move || remove_cached_photo_files_retry(&path)).await;
+            // `Ok(false)` is a removal failure too: the final may be gone
+            // while a preview/kept sibling survives, which the final-only
+            // `exists()` check cannot see. Checking the returned bool (not
+            // just the final path) keeps the sibling accounted for.
+            if !matches!(removed, Ok(true)) || check_path.exists() {
+                // Removal failed (locked file, permission, task panic, or a
+                // surviving sibling): the row was already marked evicted, so
+                // restore `file_present` instead of leaving orphaned bytes
+                // on disk that the row claims are gone (the pattern
+                // `photo_clear_cache` uses). The photo is skipped for this
+                // rotation either way via `displayed_ids` at the call site.
                 let conn = state.db.lock();
                 let _ = conn.execute(
                     "UPDATE photos_cache SET file_present = 1 WHERE id = ?1 AND file_present = 0",
@@ -892,10 +911,14 @@ pub(crate) fn drop_cached_photos_without_camera_settings(
             }
         };
         if claimed {
-            remove_cached_photo_files(&path);
-            if path.exists() {
-                // Removal failed (locked file, permissions): restore the row and leave the
-                // once-flag unset so the next launch retries instead of reusing the orphaned
+            // `false` covers a surviving preview/kept sibling even when the
+            // final itself is gone — the final-only `exists()` check below
+            // cannot see that, so gate on the removal result as well.
+            let removed = remove_cached_photo_files_retry(&path);
+            if !removed || path.exists() {
+                // Removal failed (locked file, permissions, surviving
+                // sibling): restore the row and leave the once-flag unset
+                // so the next launch retries instead of reusing the orphaned
                 // EXIF-less file forever.
                 removal_failed = true;
                 let conn = db.lock();
@@ -1238,6 +1261,13 @@ pub(crate) async fn rotate_photo_for_locked_monitor(
     monitor_id: &str,
     mix_favorites: bool,
 ) -> Result<PhotoItem, String> {
+    // Register from entry, before the routed-entry lock wait below (up to
+    // ~120s across attempts): the updater drain must observe this apply
+    // while it is still queued, exactly like `rotate_photo_next` and
+    // `photo_apply_favorite`. Callers holding the target's apply lock (the
+    // scheduler) create no guard of their own, so without this the drain
+    // could see quiescence and begin teardown while this draw is queued.
+    let _photo_guard = PhotoApplyGuard::new();
     let host = app.try_state::<AppState>().map(|s| Arc::clone(&s.host));
     let mut _routed_apply: Option<tokio::sync::OwnedMutexGuard<()>> = None;
     let mut settled_routed: Option<String> = None;
@@ -2298,6 +2328,9 @@ pub async fn photo_add_album(
     // A disallowed (or empty) catalog cover falls back to the sample image;
     // a disallowed fallback yields `None` (the UI's own fallback), never
     // `Some("")` stored/returned as a broken cover URL.
+    let catalog_cover_used = catalog_entry
+        .as_ref()
+        .is_some_and(|c| truongpaper_photo_api::is_allowed_image_url(&c.cover_thumbnail_url));
     let mut cover_thumb = catalog_entry
         .as_ref()
         .map(|c| c.cover_thumbnail_url.clone())
@@ -2309,7 +2342,16 @@ pub async fn photo_add_album(
     let album_url = format!("https://iantruongphotography.com/album/{slug}");
     let mut description = catalog_entry.as_ref().map(|c| c.description.clone());
     let mut category = catalog_entry.as_ref().map(|c| c.category.clone());
-    let mut cover_blurhash = catalog_entry.as_ref().map(|c| c.cover_blurhash.clone());
+    // The catalog blurhash belongs to the catalog cover only: when that
+    // cover was empty/disallowed and the cover fell back to the sample
+    // image, drop the blurhash instead of mispairing it with the sample
+    // (mirrors the stored-cover branch below, which pairs blurhash to the
+    // cover actually stored).
+    let mut cover_blurhash = if catalog_cover_used {
+        catalog_entry.as_ref().map(|c| c.cover_blurhash.clone())
+    } else {
+        None
+    };
     let mut image_count = catalog_entry.as_ref().map(|c| c.image_count);
     let mut added_at = now_ms();
 
@@ -2860,8 +2902,12 @@ pub async fn photo_blacklist_and_skip(
     let blacklisted_path = file_to_delete.clone();
     if let Some(path) = file_to_delete {
         let check_path = path.clone();
-        let removed = tokio::task::spawn_blocking(move || remove_cached_photo_files(&path)).await;
-        if removed.is_err() || check_path.exists() {
+        let removed =
+            tokio::task::spawn_blocking(move || remove_cached_photo_files_retry(&path)).await;
+        // `Ok(false)` (final gone, preview/kept sibling surviving) is a
+        // failure the final-only `exists()` check cannot see — gate on the
+        // removal result so the sibling stays accounted for and retryable.
+        if !matches!(removed, Ok(true)) || check_path.exists() {
             // Removal failed: `blacklist_photo` already marked the file gone, so restore
             // `file_present` to keep the row accounting consistent with the bytes still
             // on disk. The blacklist row itself is untouched, so the photo still never
@@ -2910,6 +2956,7 @@ pub async fn photo_blacklist_and_skip(
         })
         .collect();
 
+    let mut clear_error: Option<String> = None;
     for mid in affected_carriers {
         if photo_rotate_next(app.clone(), state.clone(), Some(mid.clone()))
             .await
@@ -2933,8 +2980,13 @@ pub async fn photo_blacklist_and_skip(
                 // scheduled draw cannot land between them and be clobbered.
                 // Routing is re-read under the locks; if it moved since the
                 // candidate was computed, drop the guards and retry with the
-                // new routed entry.
-                loop {
+                // new routed entry. Bounded (like
+                // `rotate_photo_for_locked_monitor`): a flapping dock that
+                // keeps changing routing between the candidate snapshot and
+                // the lock must not retry forever — after a few attempts we
+                // give up and surface an error instead of parking.
+                let mut settled = false;
+                for _attempt in 0..4 {
                     let routed_candidate = app_state.host.route_apply(&mid, true);
                     let mut candidates: Vec<String> = live_monitor_orientations(&app)
                         .into_iter()
@@ -3020,14 +3072,26 @@ pub async fn photo_blacklist_and_skip(
                         crate::accent::photo_installed(&app, &mid, Path::new(""), None);
                         retry_empty_displays_later(&app);
                     }
+                    settled = true;
                     break;
+                }
+                if !settled {
+                    clear_error.get_or_insert_with(|| {
+                        format!(
+                            "photo routing for {mid} kept changing; could not clear the \
+                             blacklisted photo from that display"
+                        )
+                    });
                 }
             }
         }
     }
 
     state.emit_status(&app);
-    Ok(())
+    match clear_error {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 
 /// 11. `photo_set_cache_limit`
@@ -3133,11 +3197,17 @@ pub async fn photo_clear_cache(
             continue;
         }
         let path = full_path.clone();
-        let removed = tokio::task::spawn_blocking(move || remove_cached_photo_files(&path)).await;
-        if removed.is_err() || full_path.exists() {
-            // Removal failed (locked file, permission, panic): restore the row like the
-            // camera-settings drop does, instead of orphaning the bytes on disk with the
-            // row permanently claiming the file is gone. The next clear retries it.
+        let removed =
+            tokio::task::spawn_blocking(move || remove_cached_photo_files_retry(&path)).await;
+        // `Ok(false)` means a preview/kept sibling survived even though the
+        // final is gone — the final-only `exists()` check cannot see it, so
+        // gate on the removal result too. Without this the sibling is
+        // orphaned outside every budget while this clear reports success.
+        if !matches!(removed, Ok(true)) || full_path.exists() {
+            // Removal failed (locked file, permission, panic, surviving
+            // sibling): restore the row like the camera-settings drop does,
+            // instead of orphaning the bytes on disk with the row
+            // permanently claiming the file is gone. The next clear retries it.
             let conn = state.db.lock();
             // Guarded on still-evicted: a refill/download that landed meanwhile has
             // already restored `file_present = 1` for the new bytes; an unguarded

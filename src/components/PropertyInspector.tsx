@@ -139,6 +139,14 @@ function conditionEquals(a: ConditionValue, b: ConditionValue): boolean {
     const arr = (Array.isArray(a) ? a : b) as string[];
     const other = Array.isArray(a) ? b : a;
     const prim = arr.join(',');
+    // Bool operands compare through the same bool-encoding normalization as
+    // the RELATIONAL path (which joins first, then asBool-normalizes both
+    // sides): a split ['true'] is >= true and > false there, so == true
+    // here too — Number('true') === 1 made equality say false while the
+    // relational operators said true. Same for a 0/1 number operand.
+    const primBool = asBool(prim);
+    if (typeof other === 'boolean' && primBool !== null) return primBool === other;
+    if (typeof other === 'number' && primBool !== null) return (primBool ? 1 : 0) === other;
     if (typeof other === 'boolean') return Number(prim) === (other ? 1 : 0);
     if (typeof other === 'number') return Number(prim) === other;
     return prim === String(other);
@@ -1062,7 +1070,10 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
         // drops to missing (undefined), mirroring `currentVal`'s `??` below.
         let substitute: string | number | boolean | undefined;
         let hasSubstitute = false;
-        if (prop.value !== undefined) {
+        // An explicit `"value": null` (raw project.json) is NO default, not a
+        // real substitute: it must fall through to the implicit defaults
+        // below (bool false / slider min / text '') instead of bypassing them.
+        if (prop.value !== undefined && (prop.value as unknown) !== null) {
           substitute = prop.value;
           hasSubstitute = true;
         } else if (prop.type === 'bool') {
@@ -1073,7 +1084,8 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
           substitute = Number.isFinite(min) ? min : 0;
           hasSubstitute = true;
         } else if (prop.type === 'text' || prop.type === 'textinput' || prop.type === 'file'
-          || prop.type === 'scenetexture' || prop.type === 'directory' || prop.type === 'combo') {
+          || prop.type === 'scenetexture' || prop.type === 'directory' || prop.type === 'combo'
+          || prop.type === 'usershortcut') {
           substitute = '';
           hasSubstitute = true;
         }
@@ -1184,7 +1196,7 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
 
   return (
     <div className="property-inspector">
-      {project.type === 'scene' && (
+      {typeof project.type === 'string' && project.type.trim().toLowerCase() === 'scene' && (
         <section>
           <h4>Framing</h4>
           <Dropdown
@@ -1285,7 +1297,12 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
           }
           if (propType === 'image') {
             const imageAlt = resolveLocalizedText(prop.text, project);
-            const src = typeof currentVal === 'string' && /^(?:https?:|data:)/i.test(currentVal) ? currentVal : null;
+            // WE image entries carry their image in the `image` field (the
+            // `value` is typically ''), so read prop.image — currentVal's
+            // empty value always produced the placeholder.
+            const imageRaw = (prop as unknown as { image?: unknown }).image;
+            const imageValue = typeof imageRaw === 'string' && imageRaw !== '' ? imageRaw : currentVal;
+            const src = typeof imageValue === 'string' && /^(?:https?:|data:)/i.test(imageValue) ? imageValue : null;
             // WE image entries carry an optional URL that opens on click:
             // wrap the image (or its placeholder) in a link when a safe one
             // is present, and render it plain otherwise.
@@ -1394,20 +1411,21 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
                   onClick={async () => {
                     try {
                       // WE fileType restricts the picker: "image"/"video"
-                      // map to WE's extension lists; anything else is read
-                      // as a bare extension list. Directories take no filter.
+                      // map to WE's extension lists; a MISSING fileType takes
+                      // WE's default (image) filter, and an UNKNOWN one (e.g.
+                      // "audio") also falls back to the image list — never a
+                      // bogus bare extension like ".audio". Directories take
+                      // no filter.
                       const rawFileType = (prop as unknown as { fileType?: unknown }).fileType;
                       const fileType = typeof rawFileType === 'string' ? rawFileType.trim().toLowerCase() : '';
-                      const extensions = fileType === 'image'
-                        ? ['jpg', 'jpeg', 'jfif', 'png', 'bmp', 'gif', 'svg', 'webp']
-                        : fileType === 'video'
-                          ? ['webm', 'ogg', 'ogv']
-                          : fileType.split(/[^a-z0-9]+/).filter(Boolean);
+                      const extensions = fileType === 'video'
+                        ? ['webm', 'ogg', 'ogv']
+                        : ['jpg', 'jpeg', 'jfif', 'png', 'bmp', 'gif', 'svg', 'webp'];
                       const selected = await open({
                         directory: prop.type === 'directory',
                         multiple: false,
                         ...(prop.type !== 'directory' && extensions.length > 0
-                          ? { filters: [{ name: fileType === 'image' ? 'Image' : fileType === 'video' ? 'Video' : 'Files', extensions }] }
+                          ? { filters: [{ name: fileType === 'video' ? 'Video' : 'Image', extensions }] }
                           : {}),
                       });
                       if (typeof selected === 'string') {

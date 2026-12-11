@@ -86,6 +86,9 @@ jobs:
 
       - name: Rust format and lint
         # Both OSes: most Windows code is behind cfg(windows) and is only linted here.
+        # shell: bash so a failing `cargo fmt --check` fails the step under
+        # `set -e` semantics; under pwsh a later passing clippy would mask it.
+        shell: bash
         working-directory: src-tauri
         # Pinned so a new stable release cannot add lints that fail unrelated changes.
         # Raise it on purpose after running clippy with the new version locally.
@@ -118,10 +121,16 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
           BUNDLES: ${{ matrix.bundles }}
         run: |
-          # Signed updater archives need the private key (absent on fork pushes).
-          if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then updater=true; else updater=false; fi
+          # Signed updater archives need the private key. On a non-PR run
+          # (push to main / workflow_dispatch) its absence must fail the job:
+          # silently building unsigned produces unpublishable artifacts that
+          # look like a successful release build.
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "::error::TAURI_SIGNING_PRIVATE_KEY secret is not set on a non-pull-request run; refusing to build unsigned updater artifacts."
+            exit 1
+          fi
           npx tauri build --bundles "$BUNDLES" \
-            --config "{\"version\":\"$VERSION\",\"bundle\":{\"createUpdaterArtifacts\":$updater}}"
+            --config "{\"version\":\"$VERSION\",\"bundle\":{\"createUpdaterArtifacts\":true}}"
 
       - name: Build installers (unsigned, pull request)
         if: github.event_name == 'pull_request'
@@ -187,8 +196,18 @@ jobs:
         run: |
           prev=$(git describe --tags --abbrev=0 --match 'v*' HEAD 2>/dev/null || true)
           range="${prev:+$prev..}HEAD"
-          git log "$range" --no-merges --pretty='- %s' -n 60 \
-            | grep -viE '^- (merge|wip|bump version)\b' > release-notes.txt || true
+          # Capture git output first so a genuine git failure fails the job;
+          # grep exit 1 (no kept lines) is the only tolerated non-zero there.
+          if ! git log "$range" --no-merges --pretty='- %s' -n 60 > release-notes.raw.txt; then
+            echo "::error::git log failed for range $range"
+            exit 1
+          fi
+          grep_status=0
+          grep -viE '^- (merge|wip|bump version)\b' release-notes.raw.txt > release-notes.txt || grep_status=$?
+          if [ "$grep_status" -gt 1 ]; then
+            echo "::error::filtering release notes failed (grep exit $grep_status)"
+            exit 1
+          fi
           [ -s release-notes.txt ] || echo "- Maintenance release" > release-notes.txt
           {
             echo "## What's new"

@@ -173,42 +173,56 @@ const safeToastWithId = (entry: unknown): { toast: Toast; id: number } | null =>
 };
 const safeToast = (entry: unknown): Toast | null => safeToastWithId(entry)?.toast ?? null;
 
-/** A visible confirm with a usable shape, id/title/message read ONCE: a foreign
- *  entry seeded with a finite id but a non-string title/message (or throwing
- *  getters) is not a real prompt — `publishAskConfirm` skips/evicts it as an
- *  invalid visible and promotes the next question instead of queueing behind
- *  a prompt that can never render or be answered meaningfully. */
-const safeConfirmShape = (entry: unknown): { entry: ConfirmRequest; id: number } | null => {
+/** A confirm entry snapshotted in ONE pass: id/title/message/confirmLabel are
+ *  each read exactly once here, so the returned id and `shapeValid` always
+ *  describe the same read (a per-read-varying getter can never pair one
+ *  entry's id with another read's fields). `shapeValid` covers every field
+ *  the UI dereferences when rendering (`title`, `confirmLabel`, `message` —
+ *  mirroring `snapshotConfirm` in Feedback.tsx): a foreign entry seeded with
+ *  a finite id but a missing/non-string confirmLabel (or title/message) is
+ *  NOT a real prompt — `publishAskConfirm`/promotion skip/evict it instead
+ *  of queueing behind a prompt that can never render meaningfully. */
+const safeConfirmSnapshot = (entry: unknown): { entry: ConfirmRequest; id: number; shapeValid: boolean } | null => {
   try {
     if (!entry || typeof entry !== 'object') return null;
     const candidate = entry as ConfirmRequest;
     const id = candidate.id;
     if (typeof id !== 'number' || !Number.isFinite(id)) return null;
+    let shapeValid = true;
     const title = candidate.title;
-    if (typeof title !== 'string') return null;
+    if (typeof title !== 'string') shapeValid = false;
+    const confirmLabel = candidate.confirmLabel;
+    if (typeof confirmLabel !== 'string') shapeValid = false;
     const message = candidate.message;
-    if (message !== undefined && typeof message !== 'string') return null;
-    return { entry: candidate, id };
+    if (message !== undefined && typeof message !== 'string') shapeValid = false;
+    return { entry: candidate, id, shapeValid };
   } catch { return null; }
 };
 
-/** Snapshots of a queue's entries: each entry's id read once, paired with its
- *  settlement token. The list itself is copied by guarded index (see
- *  `safeArraySnapshot`) so a throwing iterator cannot abort the caller. */
-const queueSnapshotsOf = (queue: unknown): Array<{ entry: ConfirmRequest; id: number; token: object | undefined }> => {
-  const out: Array<{ entry: ConfirmRequest; id: number; token: object | undefined }> = [];
+/** Snapshots of a queue's entries: each entry's id read once (via the
+ *  single-pass confirm snapshot, which also reports shape validity), paired
+ *  with its settlement token. The list itself is copied by guarded index (see
+ *  `safeArraySnapshot`) so a throwing iterator cannot abort the caller.
+ *  Entries whose field getters throw still snapshot by id alone (shapeValid
+ *  false) so presence/orphan settling keeps working for them. */
+const queueSnapshotsOf = (queue: unknown): Array<{ entry: ConfirmRequest; id: number; token: object | undefined; shapeValid: boolean }> => {
+  const out: Array<{ entry: ConfirmRequest; id: number; token: object | undefined; shapeValid: boolean }> = [];
   for (const candidate of safeArraySnapshot(queue)) {
-    const snap = safeEntryWithId<ConfirmRequest>(candidate);
+    const snap = safeConfirmSnapshot(candidate)
+      ?? (() => { const byId = safeEntryWithId<ConfirmRequest>(candidate); return byId ? { entry: byId.entry, id: byId.id, shapeValid: false } : null; })();
     if (!snap) continue;
-    out.push({ entry: snap.entry, id: snap.id, token: tokenForConfirmEntry(snap.entry, snap.id) });
+    out.push({ entry: snap.entry, id: snap.id, token: tokenForConfirmEntry(snap.entry, snap.id), shapeValid: snap.shapeValid });
   }
   return out;
 };
 
-/** Live (non-null, unsettled, readable-id) queue entries; everything else is dropped. */
+/** Live (non-null, unsettled, readable-id, shape-valid) queue entries;
+ *  everything else — settled, id-less, or malformed (missing/non-string
+ *  confirmLabel/title/message) — is dropped, so a malformed queued confirm
+ *  can never be promoted into a phantom prompt that blocks the queue. */
 const liveQueueOf = (queue: unknown): ConfirmRequest[] =>
   queueSnapshotsOf(queue)
-    .filter((snap) => !isConfirmTokenSettled(snap.token))
+    .filter((snap) => snap.shapeValid && !isConfirmTokenSettled(snap.token))
     .map((snap) => snap.entry);
 
 const safeQueueOf = (state: FeedbackState): unknown => {
@@ -231,16 +245,27 @@ export const useFeedback = create<FeedbackState>((set, get) => {
    *  BEFORE the publish, so a throwing subscriber cannot hang the caller. */
   const settlePublishedConfirm = (token: object | undefined, id: number, ok: boolean): void => {
     try {
+      // Strictly identity/token-based matching: when the caller carries a
+      // token (every real ask's resolver does), an entry matches ONLY when
+      // its snapshotted token is that very token — a replayed/superseded
+      // resolve must never remove/promote a foreign entry that merely
+      // squats on the same numeric id (its snapToken is undefined or a
+      // different ask's token). The token-less branch exists solely for
+      // answering foreign seeded entries (the UI eviction path), where the
+      // id is the only identity available and no promise is registered.
       const matches = (snapId: number, snapToken: object | undefined): boolean =>
-        snapId === id && (token === undefined || snapToken === undefined || snapToken === token);
+        token === undefined ? snapId === id : (snapId === id && snapToken === token);
       for (let attempt = 0; attempt < 10; attempt += 1) {
         const versionAtCompute = confirmStateVersion;
         const state = get();
         const visibleSnap = (() => { try { return safeEntryWithId<ConfirmRequest>(state.confirm); } catch { return null; } })();
         void queueSnapshotsOf(safeQueueOf(state));
         if (confirmStateVersion !== versionAtCompute) continue;
+        // Derive a token only from the visible entry THIS call targets
+        // (same snapshotted id): a token borrowed from a different visible
+        // entry would settle the wrong ask out of order.
         const effectiveToken = token
-          ?? (visibleSnap ? tokenForConfirmEntry(visibleSnap.entry, visibleSnap.id) : undefined);
+          ?? (visibleSnap && visibleSnap.id === id ? tokenForConfirmEntry(visibleSnap.entry, visibleSnap.id) : undefined);
         if (!settleConfirmByToken(effectiveToken, ok) && effectiveToken === undefined) settleConfirmById(id, ok);
         safeSet(() => set((latest) => {
           const latestVisible = (() => { try { return safeEntryWithId<ConfirmRequest>(latest.confirm); } catch { return null; } })();
@@ -295,27 +320,49 @@ export const useFeedback = create<FeedbackState>((set, get) => {
       if (confirmStateVersion !== versionAtCompute) continue;
       if (isConfirmTokenSettled(token)) return;
       safeSet(() => set((latest) => {
-        const visibleSnap = (() => { try { return safeEntryWithId<ConfirmRequest>(latest.confirm); } catch { return null; } })();
+        // ONE snapshot of the visible entry: its id, fields and shape are
+        // decided by the single read captured here (the previous
+        // safeEntryWithId + safeConfirmShape pair read the id twice and
+        // could pair one entry with another read's id/token).
+        const visibleSnap = (() => { try { return safeConfirmSnapshot(latest.confirm); } catch { return null; } })();
         // Shape-validate the visible foreign confirm: an entry without a
-        // finite id + string title/message is invalid as a visible prompt —
-        // skip/evict it (the branches below replace it, promoting the next
-        // queued question or this entry) instead of queueing behind it.
-        const validVisibleSnap = (() => { try { return safeConfirmShape(latest.confirm); } catch { return null; } })();
-        const visibleToken = validVisibleSnap ? tokenForConfirmEntry(validVisibleSnap.entry, validVisibleSnap.id) : undefined;
-        const visible = validVisibleSnap && !isConfirmTokenSettled(visibleToken) ? validVisibleSnap.entry : null;
+        // finite id + string title/confirmLabel/message is invalid as a
+        // visible prompt — skip/evict it (the branches below replace it,
+        // promoting the next queued question or this entry) instead of
+        // queueing behind it.
+        const visibleToken = visibleSnap ? tokenForConfirmEntry(visibleSnap.entry, visibleSnap.id) : undefined;
+        const visible = visibleSnap?.shapeValid && !isConfirmTokenSettled(visibleToken) ? visibleSnap.entry : null;
         const rawLiveSnaps = queueSnapshotsOf(safeQueueOf(latest));
         if ((visibleSnap && isOwnEntry(visibleSnap.entry))
           || rawLiveSnaps.some((snap) => isOwnEntry(snap.entry))) return {};
+        // Settled-check AFTER the snapshot reads and BEFORE publishing: a
+        // reentrant getter/subscriber during those reads may have answered
+        // this ask, and a settled ask must never be (re)published as a
+        // phantom prompt.
+        if (isConfirmTokenSettled(token)) return {};
         // Drop foreign queued entries squatting on this ask's id (they must
-        // not block or impersonate it); settled entries drop as before.
-        const liveSnaps = rawLiveSnaps.filter((snap) => !isConfirmTokenSettled(snap.token)
+        // not block or impersonate it), malformed queued confirms (they
+        // must not block the queue either); settled entries drop as before.
+        const liveSnaps = rawLiveSnaps.filter((snap) => snap.shapeValid && !isConfirmTokenSettled(snap.token)
           && !(snap.id === entryId && !isOwnEntry(snap.entry)));
         const live = liveSnaps.map((snap) => snap.entry);
         if (visible) return { confirmQueue: [...live, entry] };
         if (live.length > 0) return { confirm: live[0], confirmQueue: [...live.slice(1), entry] };
         return { confirm: entry, confirmQueue: live };
       }));
-      if (isConfirmTokenSettled(token)) return;
+      if (isConfirmTokenSettled(token)) {
+        // Settled while publishing (e.g. a subscriber answered during the
+        // set notification): if this entry nevertheless landed (its settle
+        // ran before the publish applied), remove it now instead of
+        // leaving a settled phantom visible/queued.
+        const afterSettled = get();
+        const settledVisible = (() => { try { return safeEntryWithId<ConfirmRequest>(afterSettled.confirm); } catch { return null; } })();
+        if ((settledVisible && isOwnEntry(settledVisible.entry))
+          || queueSnapshotsOf(safeQueueOf(afterSettled)).some((snap) => isOwnEntry(snap.entry))) {
+          settlePublishedConfirm(token, entryId, false);
+        }
+        return;
+      }
       const after = get();
       const afterVisible = (() => { try { return safeEntryWithId<ConfirmRequest>(after.confirm); } catch { return null; } })();
       if (afterVisible && isOwnEntry(afterVisible.entry)) return;
@@ -443,6 +490,17 @@ export const useFeedback = create<FeedbackState>((set, get) => {
         id: entryId,
         resolve: (ok) => { settlePublishedConfirm(askToken, entryId, ok); },
       };
+      // Shape-validate the snapshotted entry itself (plain data props from
+      // the spread above, read once): a request whose title/confirmLabel is
+      // missing or non-string, or whose message is present-but-non-string,
+      // can never render — resolve false instead of publishing a malformed
+      // prompt that would block the queue. Nothing is registered yet, so
+      // there is nothing to clean up beyond the id allocation.
+      if (typeof entry.title !== 'string' || typeof entry.confirmLabel !== 'string'
+        || (entry.message !== undefined && typeof entry.message !== 'string')) {
+        rawResolve(false);
+        return;
+      }
       try { tokenByConfirmEntry.set(entry, askToken); } catch { /* identity lookup falls back to the id map */ }
       tokenByConfirmId.set(entryId, askToken);
       rawResolversByToken.set(askToken, rawResolve);
@@ -540,7 +598,12 @@ useFeedback.subscribe((state, prev) => {
     ];
     for (const snap of prevSnapshots) {
       try {
-        if (!isConfirmTokenSettled(snap.token) && !present.has(snap.id)) {
+        // Presence is token-based, not bare-id-based: a foreign entry now
+        // squatting on this snap's id must not keep the dropped ask's
+        // promise pending forever (its token is what is absent). Only a
+        // token-less (foreign) snap falls back to id presence.
+        const stillPresent = snap.token ? presentTokens.has(snap.token) : present.has(snap.id);
+        if (!isConfirmTokenSettled(snap.token) && !stillPresent) {
           if (snap.token) settleConfirmByToken(snap.token, false);
           else settleConfirmById(snap.id, false);
         }

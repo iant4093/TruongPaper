@@ -16,17 +16,48 @@ const tileEls = () => Array.from(document.querySelectorAll<HTMLElement>('[data-g
 
 const initial = useAppStore.getState();
 
-beforeAll(() => {
+const NEON_REF = 'workshop:2841928371';
+
+/** Baseline of the SHARED mock backend, captured before any test in this
+ *  file runs. The mock is installed once for the whole file, so writes that
+ *  land in it (debounced slider adjustments, shortcut settings, span mode,
+ *  per-display volumes) survive across tests even though `afterEach` below
+ *  resets only the Zustand store — without this restore those leaks made
+ *  later tests order-dependent. */
+let mockBaseline: {
+  settings: unknown;
+  neonAdjustments: unknown;
+  monitorVolumes: Array<[string, number]>;
+} | null = null;
+
+beforeAll(async () => {
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(
     () => new Proxy({}, { get: (_t, prop) => (prop === 'createRadialGradient' ? () => ({ addColorStop() {} }) : () => {}) }) as never
   );
   installBrowserPreviewMocksIfNeeded();
+  const { invoke } = await import('@tauri-apps/api/core');
+  const wallpapers = await invoke<Array<{ wallpaperId: string; adjustments: unknown }>>('library_list_wallpapers');
+  const monitors = await invoke<Array<{ monitorId: string; volume: number }>>('monitors_list');
+  mockBaseline = {
+    settings: structuredClone(await invoke('settings_get')),
+    neonAdjustments: structuredClone(wallpapers.find((w) => w.wallpaperId === NEON_REF)!.adjustments),
+    monitorVolumes: monitors.map((m) => [m.monitorId, m.volume] as [string, number]),
+  };
 });
 
-afterEach(() => {
+afterEach(async () => {
   cleanup();
   localStorage.clear();
   useAppStore.setState(initial, true);
+  // Restore the shared mock backend, not just Zustand state (see above).
+  if (mockBaseline) {
+    const { invoke } = await import('@tauri-apps/api/core');
+    await invoke('settings_update', { settings: structuredClone(mockBaseline.settings) });
+    await invoke('monitor_update_adjustments', { wallpaperId: NEON_REF, adjustments: structuredClone(mockBaseline.neonAdjustments) });
+    for (const [monitorId, volume] of mockBaseline.monitorVolumes) {
+      await invoke('monitor_set_volume', { monitorId, volume });
+    }
+  }
 });
 
 const NEON = 'workshop:2841928371';
@@ -77,12 +108,23 @@ describe('wallpaper load errors', () => {
       await emit('wallpaper://changed', { monitorId: 'DISPLAY-1', source: { kind: 'photo_api' }, currentItem: null, transitionUsed: 'crossfade' });
     });
     expect(screen.getByText(/couldn.t be set as wallpaper/)).toBeTruthy();
+    // DISPLAY-2 is seeded already showing NEON, so asserting NEON after the
+    // click would pass even if Try again did nothing. Move the display off
+    // NEON first (keeping its workshop source, which is what the retry
+    // re-applies) so the post-click NEON can only come from the retry's
+    // re-apply actually landing.
+    await act(async () => {
+      useAppStore.setState((state) => ({
+        monitors: state.monitors.map((m) => m.monitorId === 'DISPLAY-2' ? { ...m, activeWallpaperId: null } : m),
+      }));
+    });
+    expect(useAppStore.getState().monitors.find((m) => m.monitorId === 'DISPLAY-2')?.activeWallpaperId).toBeNull();
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Try again:/ })); });
     expect(screen.queryByText(/couldn.t be set as wallpaper/)).toBeNull();
     expect(useAppStore.getState().monitors.find((m) => m.monitorId === 'DISPLAY-2')?.activeWallpaperId).toBe(NEON);
   });
 
-  it('shows the same line in the tray popover', async () => {
+  it('shows the same line in the tray popover and its Try again retries the display source', async () => {
     await act(async () => { render(<TrayApp />); });
     await screen.findByRole('button', { name: 'Next photo' });
     await act(async () => { useAppStore.getState().selectMonitor('DISPLAY-2'); });
@@ -90,7 +132,47 @@ describe('wallpaper load errors', () => {
     expect(screen.getByText(/Neon Rain City couldn.t be set as wallpaper/)).toBeTruthy();
     expect(screen.getByText('GPU lost')).toBeTruthy();
     expect(screen.getByRole('button', { name: /^Try again:/ })).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: /^Dismiss:/ }));
+
+    // Non-vacuous retry: DISPLAY-2 is seeded already on NEON, so move it off
+    // (source stays the NEON workshop source the tray retry re-applies) and
+    // require the click to land it back on NEON and clear the card.
+    await act(async () => {
+      useAppStore.setState((state) => ({
+        monitors: state.monitors.map((m) => m.monitorId === 'DISPLAY-2' ? { ...m, activeWallpaperId: null } : m),
+      }));
+    });
+    expect(useAppStore.getState().monitors.find((m) => m.monitorId === 'DISPLAY-2')?.activeWallpaperId).toBeNull();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Try again:/ })); });
+    await vi.waitFor(() => expect(screen.queryByText(/couldn.t be set as wallpaper/)).toBeNull());
+    expect(useAppStore.getState().monitors.find((m) => m.monitorId === 'DISPLAY-2')?.activeWallpaperId).toBe(NEON);
+
+    // Landed-check leg: the retry apply REJECTS but the failure it captured
+    // is already gone (the apply landed and only a follow-up threw). TrayApp
+    // must re-read live state and NOT surface the rejection as an error.
+    await act(async () => { await emit('wallpaper://error', { monitorId: 'DISPLAY-2', wallpaperId: NEON, message: 'GPU lost again' }); });
+    expect(screen.getByText(/Neon Rain City couldn.t be set as wallpaper/)).toBeTruthy();
+    const landedApply = vi.fn(async () => {
+      useAppStore.getState().dismissWallpaperError('DISPLAY-2');
+      throw new Error('follow-up refresh failed after landing');
+    });
+    await act(async () => { useAppStore.setState({ applyMonitorSource: landedApply }); });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Try again:/ })); });
+    await vi.waitFor(() => expect(landedApply).toHaveBeenCalledWith('DISPLAY-2', { kind: 'workshop', wallpaperId: NEON }));
+    await vi.waitFor(() => expect(screen.queryByText(/couldn.t be set as wallpaper/)).toBeNull());
+    expect(document.querySelector('.tray-wallpaper-error')?.textContent ?? '').not.toContain('follow-up refresh failed');
+    expect(screen.queryByText(/follow-up refresh failed/)).toBeNull();
+
+    // Contrast leg: a retry that rejects WITHOUT the captured failure
+    // clearing must surface its error and keep the card. (Restore the real
+    // apply first so this leg's no-clear is the fake's doing, not residue.)
+    await act(async () => { await emit('wallpaper://error', { monitorId: 'DISPLAY-2', wallpaperId: NEON, message: 'GPU lost twice' }); });
+    const failingApply = vi.fn(async () => { throw new Error('retry backend down'); });
+    await act(async () => { useAppStore.setState({ applyMonitorSource: failingApply }); });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Try again:/ })); });
+    await vi.waitFor(() => expect(document.querySelector('.tray-wallpaper-error')?.textContent).toContain('retry backend down'));
+    expect(screen.getByText(/Neon Rain City couldn.t be set as wallpaper/)).toBeTruthy();
+    await act(async () => { useAppStore.setState({ applyMonitorSource: initial.applyMonitorSource }); });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Dismiss:/ })); });
     expect(screen.queryByText(/couldn.t be set as wallpaper/)).toBeNull();
   });
 });
@@ -247,6 +329,16 @@ describe('playbackSpeed above 2', () => {
       fireEvent.click(await screen.findByRole('button', { name: 'Details for Neon Rain City' }));
     });
     expect(screen.getByText('3.00x')).toBeTruthy();
+    // The slider's own cap must follow the stored value, not clamp it to 2:
+    // max is Math.max(2, playbackSpeed), so at 3.00x the range input itself
+    // must report max=3 (and value=3) — the label alone would pass even if
+    // the slider silently capped at 2.
+    const speedLabel = [...document.querySelectorAll('label')].find((l) => l.textContent?.includes('Playback Speed'))!;
+    const speedSlider = speedLabel.querySelector<HTMLInputElement>('input[type="range"]')!;
+    expect(speedSlider).toBeTruthy();
+    expect(speedSlider.max).toBe('3');
+    expect(speedSlider.value).toBe('3');
+    expect(Number(speedSlider.max)).toBeGreaterThan(2);
   });
 });
 

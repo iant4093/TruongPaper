@@ -27,6 +27,7 @@ import { IPC_COMMANDS } from '../src/types/ipc';
 
 const status = { filterMode: 'all', featuredOnly: false, unusedQueue: [], favoritePhotos: [], currentPhotoByMonitor: {}, cachedBytes: 0, maxCacheBytes: 1, historyCount: 0, blacklistCount: 0, isRefilling: false, rateLimitRemaining: 100 };
 const initial = useAppStore.getState();
+const initialFeedback = useFeedback.getState();
 
 const responses: Record<string, unknown> = {
   photo_get_status: status,
@@ -41,6 +42,9 @@ const responses: Record<string, unknown> = {
   wallpaper_save_preset: { presetId: 'p1', wallpaperId: 'workshop:1', name: 'Night', properties: { a: 1 }, adjustments: {} },
   playlist_save: { playlistId: 'pl1', name: 'P', mode: 'mixed', intervalSeconds: 60, items: [] },
 };
+/** Deep snapshot of the shared `responses` table as defined above, so a test
+ *  that mutates/adds a canned response cannot leak it into the next test. */
+const initialResponses = structuredClone(responses);
 
 beforeEach(() => {
   invokeMock.mockReset();
@@ -48,7 +52,24 @@ beforeEach(() => {
   listeners.clear();
   unlistenSpies.length = 0;
   localStorage.clear();
+  // Restore the canned-response table to its module-level definition:
+  // delete keys a prior test added, and undo mutations to shared values.
+  for (const key of Object.keys(responses)) {
+    if (!(key in initialResponses)) delete responses[key];
+  }
+  Object.assign(responses, structuredClone(initialResponses));
   useAppStore.setState(initial, true);
+  useFeedback.setState(initialFeedback, true);
+  // Acknowledged residue that CANNOT be reset from the test side: the store
+  // module keeps private closure state with no exported reset seam —
+  // `deletedWallpaperTombstones`, per-monitor apply/landed seqs
+  // (`applySeqByMonitor`, `monitorsLandedSeqByMonitor`), the landed-epoch
+  // counters, `queuedUntrustedApplications`, the in-flight confirm-trust
+  // map, and the debounced `wallpaperWrites` WriteQueue (whose pending
+  // timers, if a prior test left any, are not reachable from here).
+  // Tests that depend on those must use FRESH wallpaper/monitor ids (so a
+  // prior test's tombstone/seq can never match) rather than assuming a
+  // clean closure — the tombstone-only pins below already do this.
 });
 
 const calls = () => invokeMock.mock.calls.map(([cmd, args]) => [cmd, args]);
@@ -138,6 +159,63 @@ describe('store → invoke() contract', () => {
     await fn(...args);
     expect(IPC_COMMANDS).toContain(cmd);
     expect(invokeMock.mock.calls[0]).toEqual([cmd, expectedArgs]);
+  });
+
+  it('playbackNext on a photo_api display routes to rotateNextPhoto (photo_rotate_next + status refresh), not playback_next', async () => {
+    useAppStore.setState({ monitors: [{ monitorId: 'M1', userPaused: false, activeSource: { kind: 'photo_api' } } as never] });
+    await useAppStore.getState().playbackNext('M1');
+    expect(calls()).toEqual([
+      ['photo_rotate_next', { monitorId: 'M1' }],
+      ['photo_get_status', undefined],
+    ]);
+  });
+
+  it('playbackNext on a non-photo display routes to playback_next, never photo_rotate_next', async () => {
+    useAppStore.setState({ monitors: [{ monitorId: 'M1', userPaused: false, activeSource: { kind: 'workshop', wallpaperId: 'workshop:1' } } as never] });
+    await useAppStore.getState().playbackNext('M1');
+    expect(calls()).toEqual([['playback_next', { monitorId: 'M1' }]]);
+    // An unknown monitor has no photo_api source either: same playback_next route.
+    invokeMock.mockClear();
+    await useAppStore.getState().playbackNext('M-unknown');
+    expect(calls()).toEqual([['playback_next', { monitorId: 'M-unknown' }]]);
+  });
+
+  it('applyMonitorSource parks an untrusted Application by fingerprint, and confirmApplicationTrust replays the apply', async () => {
+    const appId = 'workshop:1100550912';
+    useAppStore.setState({
+      monitors: [{ monitorId: 'M1', userPaused: false, activeSource: { kind: 'photo_api' } } as never],
+      wallpapers: [{ wallpaperId: appId, title: 'Desktop Aquarium (EXE)', type: 'application', userProperties: {}, adjustments: {} } as never],
+    });
+    let trusted = false;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'application_is_trusted') return trusted;
+      if (cmd === 'application_fingerprint') return 'fp-reviewed-bytes';
+      if (cmd === 'application_set_trusted') { trusted = true; return null; }
+      if (cmd === 'monitors_list') return [{ monitorId: 'M1', userPaused: false, activeSource: { kind: 'workshop', wallpaperId: appId }, activeWallpaperId: appId }];
+      return responses[cmd] ?? null;
+    });
+    // Untrusted: the apply parks (CancelledError, no backend apply issued).
+    await expect(useAppStore.getState().applyMonitorSource('M1', { kind: 'workshop', wallpaperId: appId }))
+      .rejects.toMatchObject({ name: 'CancelledError' });
+    expect(calls()).toEqual([
+      ['application_is_trusted', { wallpaperId: appId }],
+      ['application_fingerprint', { wallpaperId: appId }],
+    ]);
+    expect(useAppStore.getState().pendingUntrustedApplication).toMatchObject({
+      wallpaperId: appId,
+      monitorId: 'M1',
+      source: { kind: 'workshop', wallpaperId: appId },
+      fingerprint: 'fp-reviewed-bytes',
+      expectedFingerprint: 'fp-reviewed-bytes',
+    });
+    // Confirm: trust is recorded bound to the parked fingerprint, then the
+    // exact parked apply replays (re-checking trust, now granted).
+    invokeMock.mockClear();
+    await useAppStore.getState().confirmApplicationTrust(appId);
+    expect(calls()).toContainEqual(['application_set_trusted', { wallpaperId: appId, expectedFingerprint: 'fp-reviewed-bytes' }]);
+    expect(calls()).toContainEqual(['monitor_apply_wallpaper', { monitorId: 'M1', source: { kind: 'workshop', wallpaperId: appId } }]);
+    expect(useAppStore.getState().pendingUntrustedApplication).toBeNull();
+    expect(useAppStore.getState().monitors[0].activeSource).toEqual({ kind: 'workshop', wallpaperId: appId });
   });
 
   it.each([
@@ -929,6 +1007,28 @@ describe('store → listen() event wiring', () => {
     expect(useAppStore.getState().downloadsById['1'].state).toBe('completed');
     expect(invokeMock).toHaveBeenCalledWith('library_list_wallpapers', undefined);
 
+    // monitors://changed must drive a refreshLive (monitors + photo status
+    // re-read), not just be subscribed to.
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'monitors_list') return [{ monitorId: 'M1', userPaused: false, name: 'live-updated' }];
+      if (cmd === 'photo_get_status') return { ...status, cachedBytes: 999 };
+      return responses[cmd] ?? null;
+    });
+    invokeMock.mockClear();
+    listeners.get('monitors://changed')!({ payload: undefined });
+    await vi.waitFor(() => expect(useAppStore.getState().monitors[0]).toMatchObject({ name: 'live-updated' }));
+    expect(calls()).toContainEqual(['monitors_list', undefined]);
+    expect(calls()).toContainEqual(['photo_get_status', undefined]);
+    expect(useAppStore.getState().photoStatus?.cachedBytes).toBe(999);
+
+    // photo-queue://updated must land its payload as photoStatus directly —
+    // no refetch (the payload IS the new status).
+    const queuedStatus = { ...status, cachedBytes: 555, currentPhotoByMonitor: { M1: { id: 'fresh-photo' } } };
+    invokeMock.mockClear();
+    listeners.get('photo-queue://updated')!({ payload: queuedStatus });
+    await vi.waitFor(() => expect(useAppStore.getState().photoStatus).toEqual(queuedStatus));
+    expect(invokeMock).not.toHaveBeenCalled();
+
     unlisten();
     expect(unlistenSpies.every((s) => s.mock.calls.length === 1)).toBe(true);
   });
@@ -1018,17 +1118,24 @@ describe('store → listen() event wiring', () => {
     // Deleted mid-fetch (the tombstone lands after fetch start).
     await useAppStore.getState().deleteWallpaper('workshop:9');
     expect(useAppStore.getState().wallpapers.map((w) => w.wallpaperId)).toEqual(['workshop:1']);
+    // Landing sentinel: a SECOND completed download (fresh id, never
+    // deleted) whose fetch queues on the same gate AFTER the first
+    // handler's. Its `then` therefore runs only after the first landing
+    // has fully processed, and only its landing adds the sentinel item —
+    // waiting for it (not fixed microtask ticks, and not
+    // downloadsById['9'], already 'completed' before the fetch resolved)
+    // proves the stale landing actually ran; a resurrection one tick
+    // later can no longer pass vacuously.
+    listeners.get('steam-download://progress')!({ payload: { workshopId: '777001', title: 'Sentinel', progressPercent: 100, state: 'completed' } });
     releaseList([
       { wallpaperId: 'workshop:1', workshopId: '1', isFavorite: false, userProperties: {}, adjustments: {} },
       { wallpaperId: 'workshop:9', workshopId: '9', isFavorite: false, userProperties: {}, adjustments: {} },
+      { wallpaperId: 'workshop:777001', workshopId: '777001', isFavorite: false, userProperties: {}, adjustments: {} },
     ]);
-    // Let the stale landing process (a microtask turn after the fetch resolves).
-    await Promise.resolve();
-    await vi.waitFor(() => expect(useAppStore.getState().downloadsById['9'].state).toBe('completed'));
-    await Promise.resolve();
-    await Promise.resolve();
-    // No resurrection of the deleted download; the untouched item stays.
-    expect(useAppStore.getState().wallpapers.map((w) => w.wallpaperId)).toEqual(['workshop:1']);
+    await vi.waitFor(() => expect(useAppStore.getState().wallpapers.map((w) => w.wallpaperId)).toContain('workshop:777001'));
+    // No resurrection of the deleted download; the untouched item and the
+    // sentinel stay (the sentinel proves the landing pass completed).
+    expect(useAppStore.getState().wallpapers.map((w) => w.wallpaperId)).toEqual(['workshop:1', 'workshop:777001']);
   });
 
   it('download-complete landing does not resurrect a wallpaper ABSENT at fetch start but deleted mid-flight (tombstone only)', async () => {
@@ -1055,14 +1162,18 @@ describe('store → listen() event wiring', () => {
     listeners.get('steam-download://progress')!({ payload: { workshopId: '424242', title: 'New', progressPercent: 100, state: 'completed' } });
     await useAppStore.getState().deleteWallpaper('workshop:424242');
     expect(useAppStore.getState().wallpapers.map((w) => w.wallpaperId)).toEqual(['workshop:1']);
+    // Landing sentinel (fresh id): a second completed download queued on
+    // the same gate behind the first handler — waiting for ITS item (only
+    // the second landing adds it) proves the first landing finished, so
+    // the resurrection check below cannot pass on fixed ticks alone.
+    listeners.get('steam-download://progress')!({ payload: { workshopId: '777002', title: 'Sentinel', progressPercent: 100, state: 'completed' } });
     releaseList([
       { wallpaperId: 'workshop:1', workshopId: '1', isFavorite: false, userProperties: {}, adjustments: {} },
       { wallpaperId: 'workshop:424242', workshopId: '424242', isFavorite: false, userProperties: {}, adjustments: {} },
+      { wallpaperId: 'workshop:777002', workshopId: '777002', isFavorite: false, userProperties: {}, adjustments: {} },
     ]);
-    await vi.waitFor(() => expect(useAppStore.getState().downloadsById['424242'].state).toBe('completed'));
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(useAppStore.getState().wallpapers.map((w) => w.wallpaperId)).toEqual(['workshop:1']);
+    await vi.waitFor(() => expect(useAppStore.getState().wallpapers.map((w) => w.wallpaperId)).toContain('workshop:777002'));
+    expect(useAppStore.getState().wallpapers.map((w) => w.wallpaperId)).toEqual(['workshop:1', 'workshop:777002']);
   });
 
   it('download-complete landing is stale when a loadAll landed during its fetch (favorite from the load survives)', async () => {

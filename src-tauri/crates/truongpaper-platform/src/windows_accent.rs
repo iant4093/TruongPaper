@@ -143,11 +143,17 @@ impl AccentEntry {
     fn rollback(&self, prev: &PrevValue) {
         let result = match prev {
             PrevValue::Bytes { reg_type, bytes } => match &self.value {
-                NewValue::Dword(_) if *reg_type == REG_DWORD.0 && bytes.len() == 4 => set_dword(
-                    self.key,
-                    self.name,
-                    u32::from_le_bytes(bytes.clone().try_into().unwrap()),
-                ),
+                // OS-returned bytes: only a REG_DWORD of exactly 4 bytes is
+                // restored as a DWORD (pattern-matched, no fallible
+                // conversion on the registry value's length).
+                NewValue::Dword(_) if *reg_type == REG_DWORD.0 => match bytes.as_slice() {
+                    [b0, b1, b2, b3] => set_dword(
+                        self.key,
+                        self.name,
+                        u32::from_le_bytes([*b0, *b1, *b2, *b3]),
+                    ),
+                    _ => set_binary_typed(self.key, self.name, bytes, *reg_type),
+                },
                 _ => set_binary_typed(self.key, self.name, bytes, *reg_type),
             },
             PrevValue::Missing => {

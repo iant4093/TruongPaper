@@ -242,6 +242,86 @@ describe('GpuPicker', () => {
     expect(onChange).toHaveBeenCalledWith('auto');
   });
 
+  it('filters non-offerable adapters, unshifts auto when the recommended one is filtered out, and matches saved names by trim + ASCII-fold only', async () => {
+    const longName = 'L'.repeat(201);
+    const exactName = 'E'.repeat(200);
+    invokeMock.mockResolvedValue([
+      { name: longName, kind: 'dedicated', inUse: false, recommended: true },
+      { name: '   ', kind: 'integrated', inUse: false },
+      { name: 'AMD Radeon(TM) Graphics', kind: 'integrated', inUse: false },
+      { name: exactName, kind: 'other', inUse: false },
+      { name: 'ÄBC GPU', kind: 'other', inUse: false },
+    ]);
+    // Trim + ASCII-fold match: padded, differently-cased saved name lands on AMD.
+    await act(async () => { render(<GpuPicker value="adapter:  amd radeon(tm) graphics  " onChange={vi.fn()} />); });
+    const combo = screen.getByRole('combobox', { name: 'Graphics card' });
+    expect(combo.textContent).toContain('AMD Radeon(TM) Graphics (integrated)');
+    await act(async () => { fireEvent.click(combo); });
+    // The 201-char whitespace-padded… (201 chars) and whitespace-only adapters
+    // are NOT offerable; the recommended adapter is the filtered 201-char
+    // one, so no mapped option carries 'auto' and it is unshifted first.
+    // The exactly-200-char name IS offerable (boundary).
+    expect(screen.getAllByRole('option').map((o) => o.textContent)).toEqual([
+      'Automatic (recommended)',
+      'AMD Radeon(TM) Graphics (integrated)',
+      `${exactName} (other)`,
+      'ÄBC GPU (other)',
+    ]);
+    await act(async () => { fireEvent.click(combo); });
+    cleanup();
+
+    // A saved name matching only a FILTERED adapter does not match (matching
+    // runs over the offerable list only): honestly "(not found)".
+    await act(async () => { render(<GpuPicker value={`adapter:${longName}`} onChange={vi.fn()} />); });
+    expect(screen.getByRole('combobox', { name: 'Graphics card' }).textContent).toContain(`${longName} (not found)`);
+    cleanup();
+
+    // ASCII-fold only: 'ä' does NOT fold-match 'Ä' (no Unicode lowercase).
+    await act(async () => { render(<GpuPicker value="adapter:äbc gpu" onChange={vi.fn()} />); });
+    expect(screen.getByRole('combobox', { name: 'Graphics card' }).textContent).toContain('äbc gpu (not found)');
+    cleanup();
+
+    // …but the exact-case saved name matches.
+    await act(async () => { render(<GpuPicker value="adapter:ÄBC GPU" onChange={vi.fn()} />); });
+    expect(screen.getByRole('combobox', { name: 'Graphics card' }).textContent).toContain('ÄBC GPU (other)');
+  });
+
+  it('legacy kind values fall back dedicated → first non-other → first other adapter', async () => {
+    // Direct: a dedicated adapter exists.
+    invokeMock.mockResolvedValue([
+      { name: 'AMD Radeon(TM) Graphics', kind: 'integrated', inUse: false },
+      { name: 'NVIDIA GeForce RTX 4080', kind: 'dedicated', inUse: true, recommended: true },
+    ]);
+    await act(async () => { render(<GpuPicker value="dedicated" onChange={vi.fn()} />); });
+    expect(screen.getByRole('combobox', { name: 'Graphics card' }).textContent).toContain('NVIDIA GeForce RTX 4080 (dedicated, recommended)');
+    cleanup();
+
+    // No dedicated: the first NON-OTHER adapter wins even when an 'other'
+    // adapter precedes it in the list.
+    invokeMock.mockResolvedValue([
+      { name: 'Mystery Other', kind: 'other', inUse: false },
+      { name: 'AMD Radeon(TM) Graphics', kind: 'integrated', inUse: false },
+    ]);
+    await act(async () => { render(<GpuPicker value="dedicated" onChange={vi.fn()} />); });
+    const fellBack = screen.getByRole('combobox', { name: 'Graphics card' }).textContent;
+    expect(fellBack).toContain('AMD Radeon(TM) Graphics (integrated, recommended)');
+    expect(fellBack).not.toContain('Mystery Other');
+    cleanup();
+
+    // Only other-kind adapters: the legacy value lands on the FIRST other
+    // adapter (which is also the recommended fallback here), not on a
+    // generic Automatic label.
+    invokeMock.mockResolvedValue([
+      { name: 'Other One', kind: 'other', inUse: false },
+      { name: 'Other Two', kind: 'other', inUse: true },
+    ]);
+    await act(async () => { render(<GpuPicker value="integrated" onChange={vi.fn()} />); });
+    const firstOther = screen.getByRole('combobox', { name: 'Graphics card' }).textContent;
+    expect(firstOther).toContain('Other One (other, recommended)');
+    expect(firstOther).not.toContain('Other Two');
+    expect(firstOther).not.toContain('Automatic (recommended)');
+  });
+
   it('selects a GPU with the keyboard: arrows open and move, Enter chooses, Escape cancels', async () => {
     invokeMock.mockResolvedValue(twoGpus);
     const onChange = vi.fn();
@@ -281,6 +361,45 @@ describe('GpuPicker', () => {
     await act(async () => { fireEvent.keyDown(combo, { key: 'Escape' }); });
     expect(screen.queryByRole('listbox')).toBeNull();
     expect(onChange).toHaveBeenCalledTimes(1);
+
+    // Held-Escape guards: repeats of the Escape that just closed must be
+    // swallowed at the trigger (preventDefault + stopPropagation) instead
+    // of falling through to listeners/underlayers below. A bubble-phase
+    // document spy is the fall-through witness.
+    const bubbleSpy = vi.fn();
+    document.addEventListener('keydown', bubbleSpy);
+    try {
+      const heldRepeat = new KeyboardEvent('keydown', { key: 'Escape', repeat: true, bubbles: true, cancelable: true });
+      await act(async () => { combo.dispatchEvent(heldRepeat); });
+      expect(heldRepeat.defaultPrevented).toBe(true);
+      expect(bubbleSpy).not.toHaveBeenCalled();
+
+      // While OPEN, a held repeat is swallowed too (menu stays open; only
+      // the first, non-repeat Escape closes).
+      await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
+      expect(screen.getByRole('listbox')).toBeTruthy();
+      bubbleSpy.mockClear(); // the ArrowDown reopen itself legitimately bubbles
+      const heldWhileOpen = new KeyboardEvent('keydown', { key: 'Escape', repeat: true, bubbles: true, cancelable: true });
+      await act(async () => { combo.dispatchEvent(heldWhileOpen); });
+      expect(heldWhileOpen.defaultPrevented).toBe(true);
+      expect(screen.getByRole('listbox')).toBeTruthy();
+      expect(bubbleSpy).not.toHaveBeenCalled();
+      await act(async () => { fireEvent.keyDown(combo, { key: 'Escape' }); });
+      expect(screen.queryByRole('listbox')).toBeNull();
+
+      // Keyup clears the held flag: the next held repeat is STILL swallowed
+      // at the trigger while held… (exercised above), and after keyup a
+      // fresh Escape falls through normally again.
+      const heldAgain = new KeyboardEvent('keydown', { key: 'Escape', repeat: true, bubbles: true, cancelable: true });
+      await act(async () => { combo.dispatchEvent(heldAgain); });
+      expect(heldAgain.defaultPrevented).toBe(true);
+      expect(bubbleSpy).not.toHaveBeenCalled();
+      await act(async () => { fireEvent.keyUp(combo, { key: 'Escape' }); });
+      await act(async () => { fireEvent.keyDown(combo, { key: 'Escape' }); });
+      expect(bubbleSpy).toHaveBeenCalled();
+    } finally {
+      document.removeEventListener('keydown', bubbleSpy);
+    }
   });
 
   it('chooses with Space, and clamps ArrowDown at the last / ArrowUp at the first option (no wrap)', async () => {
@@ -316,6 +435,32 @@ describe('GpuPicker', () => {
     expect(onChange).toHaveBeenCalledWith('auto');
     expect(screen.queryByRole('listbox')).toBeNull();
     expect(document.activeElement).toBe(combo);
+
+    // Held Space: auto-repeat keydowns of the choosing press must neither
+    // re-choose nor reopen…
+    await act(async () => { fireEvent.keyDown(combo, { key: ' ', repeat: true }); });
+    await act(async () => { fireEvent.keyDown(combo, { key: ' ', repeat: true }); });
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('listbox')).toBeNull();
+    expect(combo.getAttribute('aria-expanded')).toBe('false');
+    // …and its keyup must be default-prevented while held, so the button's
+    // native keyup activation (a synthetic click in a real browser) cannot
+    // reopen the menu behind the guard. The keyup event's defaultPrevented
+    // is the observable: jsdom never synthesizes that click itself.
+    const heldKeyUp = new KeyboardEvent('keyup', { key: ' ', bubbles: true, cancelable: true });
+    await act(async () => { combo.dispatchEvent(heldKeyUp); });
+    expect(heldKeyUp.defaultPrevented).toBe(true);
+    expect(screen.queryByRole('listbox')).toBeNull();
+    expect(onChange).toHaveBeenCalledTimes(1);
+    // That keyup clears the held flag (a second keyup is not prevented)…
+    const plainKeyUp = new KeyboardEvent('keyup', { key: ' ', bubbles: true, cancelable: true });
+    await act(async () => { combo.dispatchEvent(plainKeyUp); });
+    expect(plainKeyUp.defaultPrevented).toBe(false);
+    // …and a genuine click still opens the menu afterwards.
+    await act(async () => { fireEvent.click(combo); });
+    expect(screen.getByRole('listbox')).toBeTruthy();
+    await act(async () => { fireEvent.keyDown(combo, { key: 'Escape' }); });
+    expect(screen.queryByRole('listbox')).toBeNull();
   });
 
   it('repeat-letter type-ahead cycles through same-initial options', async () => {
@@ -829,6 +974,90 @@ describe('GpuPicker', () => {
     expect(onChange).not.toHaveBeenCalled();
   });
 
+  it('closes when the trigger becomes hidden or inert (self or ancestor), and on zero-size only after a real measurement', async () => {
+    const onChange = vi.fn();
+    const options: Array<readonly [string, string]> = [['a', 'Alpha'], ['b', 'Beta'], ['c', 'Gamma']];
+    await act(async () => {
+      render(<div data-testid="dd-wrap"><Dropdown label="Test" value="a" options={options} onChange={onChange} /></div>);
+    });
+    const combo = screen.getByRole('combobox', { name: 'Test' }) as HTMLButtonElement;
+    const wrap = screen.getByTestId('dd-wrap') as HTMLElement;
+    const rect = (top: number) => ({
+      x: 0, y: top, left: 0, right: 120, top, bottom: top + 32, width: 120, height: 32,
+      toJSON() { return {}; },
+    }) as DOMRect;
+    const zeroRect = () => ({ x: 0, y: 0, left: 0, right: 0, top: 0, bottom: 0, width: 0, height: 0, toJSON() { return {}; } }) as DOMRect;
+    const scrollPass = async () => {
+      await act(async () => { window.dispatchEvent(new Event('scroll')); });
+      await act(async () => { await new Promise<void>((resolve) => { requestAnimationFrame(() => resolve()); }); });
+    };
+    const openMenu = async () => {
+      combo.focus();
+      await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
+      expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
+      expect(combo.getAttribute('aria-expanded')).toBe('true');
+    };
+    const expectClosed = async () => {
+      await vi.waitFor(() => expect(screen.queryByRole('listbox')).toBeNull());
+      expect(combo.getAttribute('aria-expanded')).toBe('false');
+      expect(onChange).not.toHaveBeenCalled();
+    };
+
+    // Measure a real (non-zero) rect first so later zero-size legs are
+    // "after measured", not "never laid out".
+    combo.getBoundingClientRect = () => rect(10);
+    await openMenu();
+    await scrollPass();
+    expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
+
+    // visibility:hidden on the trigger itself closes (placement pass).
+    combo.style.visibility = 'hidden';
+    await scrollPass();
+    await expectClosed();
+    combo.style.visibility = '';
+    await openMenu();
+
+    // display:none on the trigger itself closes.
+    combo.style.display = 'none';
+    await scrollPass();
+    await expectClosed();
+    combo.style.display = '';
+    await openMenu();
+
+    // display:none on an ANCESTOR closes (the menu is anchored to a
+    // trigger inside a hidden subtree).
+    wrap.style.display = 'none';
+    await scrollPass();
+    await expectClosed();
+    wrap.style.display = '';
+    await openMenu();
+
+    // An inert ancestor closes.
+    wrap.setAttribute('inert', '');
+    await scrollPass();
+    await expectClosed();
+    wrap.removeAttribute('inert');
+    await openMenu();
+
+    // Zero-size AFTER a real measurement closes (the trigger collapsed
+    // without a display change).
+    combo.getBoundingClientRect = () => zeroRect();
+    await scrollPass();
+    await expectClosed();
+
+    // Zero-size BEFORE any measurement does not: a fresh dropdown in a
+    // no-layout environment (jsdom's own 0x0 rect) stays open.
+    cleanup();
+    await act(async () => { render(<Dropdown label="Test" value="a" options={options} onChange={onChange} />); });
+    const freshCombo = screen.getByRole('combobox', { name: 'Test' }) as HTMLButtonElement;
+    freshCombo.focus();
+    await act(async () => { fireEvent.keyDown(freshCombo, { key: 'ArrowDown' }); });
+    expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
+    await act(async () => { await new Promise<void>((resolve) => { requestAnimationFrame(() => resolve()); }); });
+    expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
+    expect(freshCombo.getAttribute('aria-expanded')).toBe('true');
+  });
+
   it('passes disabled through while saving: trigger inert and no change emitted', async () => {
     invokeMock.mockResolvedValue(twoGpus);
     const onChange = vi.fn();
@@ -837,6 +1066,10 @@ describe('GpuPicker', () => {
     expect(combo.disabled).toBe(true);
     await act(async () => { fireEvent.click(combo); });
     expect(onChange).not.toHaveBeenCalled();
+    // Not merely "no change": the listbox must never appear and the trigger
+    // must report collapsed to assistive tech.
+    expect(screen.queryByRole('listbox')).toBeNull();
+    expect(combo.getAttribute('aria-expanded')).toBe('false');
   });
 
   it('Escape closes the dropdown at window capture before a document-capture competitor sees it', async () => {

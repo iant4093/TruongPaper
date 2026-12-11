@@ -1035,6 +1035,9 @@ pub fn write_test_clip_h264(path: &Path, width: u32, height: u32, frames: u32) -
             let buffer = MFCreateMemoryBuffer(len)?;
             let mut ptr: *mut u8 = std::ptr::null_mut();
             buffer.Lock(&mut ptr, None, None)?;
+            if ptr.is_null() {
+                bail!("MFCreateMemoryBuffer lock returned a null pointer");
+            }
             let pixels = std::slice::from_raw_parts_mut(ptr, len as usize);
             let bar = (frame as usize * 8) % w;
             for y in 0..h {

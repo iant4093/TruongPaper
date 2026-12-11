@@ -438,15 +438,26 @@ impl WebCursorEventKind {
 }
 
 /// Dispatches a synthetic bubbling `MouseEvent` at `(x_px, y_px)` (CSS pixels, top-left origin)
-/// on `document.elementFromPoint(x, y) || document`. Rejects non-finite coordinates.
+/// on `document.elementFromPoint(x, y) || document`, piercing open shadow
+/// roots so the deepest element under the point receives it: `elementFromPoint`
+/// returns the shadow *host* for content inside a shadow tree, and an event
+/// dispatched on the host never descends into the tree, so shadow-hosted
+/// wallpaper content would miss every cursor event. Closed shadow roots are
+/// unreachable from here (`shadowRoot` is null) and keep the host dispatch.
+/// Rejects non-finite coordinates.
+///
+/// (Web playback frame pumping itself does not live in this crate: it is the
+/// injected preload `web-wallpaper-playback.js` in the app crate, which
+/// already walks shadow roots for subframe/media sync.)
 pub fn cursor_event_js(kind: WebCursorEventKind, x_px: f64, y_px: f64) -> Result<String, String> {
     if !x_px.is_finite() || !y_px.is_finite() {
         return Err(format!("non-finite cursor position ({x_px}, {y_px})"));
     }
     Ok(format!(
         "(function(){{var x={x:.2},y={y:.2};var t=document.elementFromPoint(x,y)||document;\
+try{{while(t&&t.shadowRoot){{var inner=t.shadowRoot.elementFromPoint(x,y);if(!inner)break;t=inner;}}}}catch(e){{}}\
 t.dispatchEvent(new MouseEvent('{ty}',{{clientX:x,clientY:y,screenX:x,screenY:y,\
-button:0,buttons:{buttons},bubbles:true,cancelable:true,view:window}}));}})();",
+button:0,buttons:{buttons},bubbles:true,composed:true,cancelable:true,view:window}}));}})();",
         x = x_px,
         y = y_px,
         ty = kind.dom_event_type(),

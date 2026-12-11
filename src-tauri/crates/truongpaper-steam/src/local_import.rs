@@ -3,10 +3,12 @@
 //! The source is always copied (never moved or linked). Symlinks anywhere in the source are
 //! rejected, and the copy is limited to [`MAX_IMPORT_BYTES`].
 
-use crate::local_sync::{read_item_dir, read_text_file_capped, DiscoveredWorkshopWallpaper};
+use crate::local_sync::{
+    open_regular_file, read_item_dir, read_text_file_capped, DiscoveredWorkshopWallpaper,
+};
 use anyhow::{bail, ensure, Context, Result};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Largest source (sum of file sizes) that will be copied.
 pub const MAX_IMPORT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
@@ -148,6 +150,17 @@ fn is_video(path: &Path) -> bool {
 /// Walks `dir`, rejecting symlinks and enforcing the size/entry limits. Returns total bytes.
 fn measure(dir: &Path, depth: usize, entries: &mut usize) -> Result<u64> {
     ensure!(depth <= MAX_DEPTH, "That folder is nested too deeply.");
+    // Re-validate the directory itself (not just the parent's DirEntry
+    // snapshot): a dir swapped to a symlink between the parent walk and
+    // this recursion must fail here instead of being walked outside.
+    let dir_meta = fs::symlink_metadata(dir)?;
+    if dir_meta.file_type().is_symlink() {
+        bail!("The folder contains a symbolic link, which cannot be imported.");
+    }
+    ensure!(
+        dir_meta.is_dir(),
+        "The folder changed while it was being measured."
+    );
     let mut total = 0u64;
     for entry in fs::read_dir(dir).with_context(|| format!("Cannot read {}", dir.display()))? {
         let entry = entry?;
@@ -160,7 +173,20 @@ fn measure(dir: &Path, depth: usize, entries: &mut usize) -> Result<u64> {
         if kind.is_dir() {
             total += measure(&entry.path(), depth + 1, entries)?;
         } else if kind.is_file() {
-            total += entry.metadata()?.len();
+            // Re-validate via the path itself (not the DirEntry snapshot)
+            // and measure that object: a swapped-in symlink/non-regular
+            // file fails closed instead of sizing its outside target.
+            let meta = fs::symlink_metadata(entry.path())?;
+            if meta.file_type().is_symlink() {
+                bail!("The folder contains a symbolic link, which cannot be imported.");
+            }
+            ensure!(
+                meta.is_file(),
+                "The folder changed while it was being measured."
+            );
+            total += meta.len();
+        } else {
+            bail!("The folder contains a file type that cannot be imported.");
         }
         ensure!(
             total <= MAX_IMPORT_BYTES,
@@ -173,10 +199,36 @@ fn measure(dir: &Path, depth: usize, entries: &mut usize) -> Result<u64> {
 /// Copies one file counting bytes as they are written and aborting the moment the
 /// running total passes [`MAX_IMPORT_BYTES`] — the cap is enforced during the copy,
 /// not after a whole (possibly grown-since-measure) file has already landed.
-fn copy_file_counted(from: &Path, to: &Path, total: &mut u64) -> Result<()> {
+///
+/// The source is opened through [`open_regular_file`] (no-follow `O_NOFOLLOW`
+/// where the platform supports it, handle- and identity-verified regular
+/// file), so a symlink swapped in after the walk's `file_type` check cannot
+/// redirect the copy outside the source tree; when `expected_parent` is
+/// given (the canonical directory the walk is inside), the opened file's
+/// canonical parent must still be exactly that directory. Reads then come
+/// from the opened handle, so a later path swap cannot change the bytes.
+/// The destination is `create_new`: it fails instead of truncating through
+/// a planted symlink at the target path.
+fn copy_file_counted(
+    from: &Path,
+    to: &Path,
+    total: &mut u64,
+    expected_parent: Option<&Path>,
+) -> Result<()> {
     use std::io::{Read, Write};
-    let mut src = fs::File::open(from)?;
-    let mut dst = fs::File::create(to)?;
+    let mut src = open_regular_file(from)
+        .ok_or_else(|| anyhow::anyhow!("The folder changed while it was being imported."))?;
+    if let Some(parent) = expected_parent {
+        let canon = from.canonicalize()?;
+        ensure!(
+            canon.parent() == Some(parent),
+            "The folder changed while it was being imported."
+        );
+    }
+    let mut dst = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(to)?;
     let mut buf = [0u8; 64 * 1024];
     loop {
         let read = src.read(&mut buf)?;
@@ -200,35 +252,114 @@ fn copy_tree(
     total: &mut u64,
     entries: &mut usize,
     depth: usize,
+    expected_parent: Option<&Path>,
 ) -> Result<()> {
     // Mirror `measure`'s depth bound: the copy must not wander deeper than the
     // measured tree was allowed to be (a source swapped between measure and
     // copy could otherwise recurse unboundedly).
     ensure!(depth <= MAX_DEPTH, "That folder is nested too deeply.");
+    // Re-validate this directory on entry (its `DirEntry` snapshot in the
+    // parent walk is stale by now): it must still be a non-symlink dir, and
+    // its canonical parent must still be exactly the canonical directory
+    // the parent walk was in — a swapped-in symlink (or a parent component
+    // swapped mid-copy) fails closed before anything is read through it.
+    let from_meta = fs::symlink_metadata(from)?;
+    if from_meta.file_type().is_symlink() {
+        bail!("The folder contains a symbolic link, which cannot be imported.");
+    }
+    ensure!(
+        from_meta.is_dir(),
+        "The folder changed while it was being imported."
+    );
+    let canon_from = from.canonicalize()?;
+    if let Some(parent) = expected_parent {
+        ensure!(
+            canon_from.parent() == Some(parent),
+            "The folder changed while it was being imported."
+        );
+    }
     fs::create_dir_all(to)?;
     for entry in fs::read_dir(from)? {
         let entry = entry?;
         *entries += 1;
         ensure!(*entries <= MAX_ENTRIES, "That folder has too many files.");
+        // DirEntry::file_type is the type at walk time; each branch below
+        // re-validates via the path/handle before following anything, so a
+        // mid-copy swap (entry replaced by a symlink, dir or file) fails
+        // closed instead of copying outside contents.
         let kind = entry.file_type()?;
         let target = to.join(entry.file_name());
         if kind.is_symlink() {
             bail!("The folder contains a symbolic link, which cannot be imported.");
         } else if kind.is_dir() {
-            copy_tree(&entry.path(), &target, total, entries, depth + 1)?;
+            copy_tree(
+                &entry.path(),
+                &target,
+                total,
+                entries,
+                depth + 1,
+                Some(&canon_from),
+            )?;
         } else if kind.is_file() {
             // Bytes are counted during the copy (not the earlier measure): a file
             // swapped or grown between measure and copy aborts mid-copy over the cap.
-            copy_file_counted(&entry.path(), &target, total)?;
+            copy_file_counted(&entry.path(), &target, total, Some(&canon_from))?;
+        } else {
+            bail!("The folder contains a file type that cannot be imported.");
         }
     }
     Ok(())
 }
 
-/// Replaces `<local_root>/<folder>` with the staged copy. An earlier import is moved aside
-/// first and deleted only after the new copy is in place: deleting it in place could stop half
-/// way (a file still in use on screen on Windows) and leave a broken wallpaper.
-fn install(staging: &Path, local_root: &Path, folder: &str) -> Result<PathBuf> {
+/// Serializes the install swap (`install`) with crash recovery in
+/// `scan_local_root`: without one shared lock, a scan landing mid-swap (the
+/// destination moved aside, the marker written, the staged copy not yet
+/// renamed in) would "restore" the aside copy over the in-flight install
+/// and remove the marker out from under it. `install` holds it from the
+/// marker write through the finish/restore decision (released only before
+/// deleting the superseded copy, which a scan may then also retry);
+/// `scan_local_root` holds it for its whole recovery pass.
+fn install_lock() -> &'static parking_lot::Mutex<()> {
+    static LOCK: std::sync::OnceLock<parking_lot::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| parking_lot::Mutex::new(()))
+}
+
+/// Writes the crash marker without ever truncating through a symlink: any
+/// existing entry is first unlinked (`remove_file` on a symlink removes the
+/// link itself, never its target; on a directory it fails, failing the
+/// install closed before anything is moved), then the marker is created
+/// with `create_new` — a symlink planted in the unlink/create gap makes
+/// the create fail instead of truncating its target.
+fn write_marker_no_follow(marker: &Path) -> Result<()> {
+    use std::io::Write as _;
+    match fs::remove_file(marker) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(marker)?;
+    file.write_all(b"installing")?;
+    file.flush()?;
+    Ok(())
+}
+
+/// Replaces `<local_root>/<folder>` with the staged copy and returns the
+/// validated item. An earlier import is moved aside first and deleted only
+/// after the new copy is in place AND `finish` has revalidated it: deleting
+/// it in place could stop half way (a file still in use on screen on
+/// Windows) and leave a broken wallpaper, and deleting the aside copy
+/// before `finish` would lose the previous good copy on a post-swap
+/// read/parse failure while reporting failure. On a `finish` failure the
+/// broken new copy is removed and the previous copy restored (the marker
+/// is cleared only after a successful restore). The whole swap — marker,
+/// renames, finish/restore — runs under [`install_lock`] so a concurrent
+/// `scan_local_root` recovery cannot race it; the lock is released before
+/// the superseded copy is deleted.
+fn install(staging: &Path, local_root: &Path, folder: &str) -> Result<DiscoveredWorkshopWallpaper> {
+    let mut guard = Some(install_lock().lock());
     let dest = local_root.join(folder);
     // Crash marker written BEFORE the destination is moved aside: `scan_local_root`
     // may only restore a stranded `.previous` when the marker proves the delete was
@@ -241,7 +372,7 @@ fn install(staging: &Path, local_root: &Path, folder: &str) -> Result<PathBuf> {
     // user deletion, and the aside copy must never be stranded unmarked.
     let mut marker_written = false;
     let previous = if dest.exists() {
-        fs::write(&marker, b"installing").context(
+        write_marker_no_follow(&marker).context(
             "Could not mark the import in progress; the previous copy was left untouched",
         )?;
         marker_written = true;
@@ -280,21 +411,75 @@ fn install(staging: &Path, local_root: &Path, folder: &str) -> Result<PathBuf> {
         }
         return Err(err).context("Could not finish the import");
     }
-    // New copy in place: the install is no longer "in progress".
-    if marker_written {
-        let _ = fs::remove_file(&marker);
-    }
-    if let Some(aside) = previous {
-        // The new copy is in place; a failed cleanup leaves a hidden `.previous` folder
-        // that the next scan retries (and restores from if the destination ever vanishes).
-        if let Err(err) = fs::remove_dir_all(&aside) {
-            tracing::warn!(
-                "import installed but removing the previous copy {} failed: {err}",
-                aside.display()
-            );
+    // New copy in place, but the previous copy and the crash marker stay
+    // until `finish` revalidates the destination: a post-swap read/parse
+    // failure restores the previous good copy instead of losing it.
+    match finish(&dest, folder) {
+        Ok(found) => {
+            // Validated: the install is no longer "in progress".
+            if marker_written {
+                let _ = fs::remove_file(&marker);
+            }
+            // Release the lock before deleting the superseded copy: the
+            // destination is in place and validated, so a scan may now
+            // safely retry the aside cleanup concurrently.
+            drop(guard.take());
+            if let Some(aside) = previous {
+                // A failed cleanup leaves a hidden `.previous` folder
+                // that the next scan retries (discarding it, since the
+                // validated destination is present).
+                if let Err(err) = fs::remove_dir_all(&aside) {
+                    tracing::warn!(
+                        "import installed but removing the previous copy {} failed: {err}",
+                        aside.display()
+                    );
+                }
+            }
+            Ok(found)
+        }
+        Err(finish_err) => {
+            // Remove the broken new copy and put the previous good copy
+            // back; only clear the marker after the restore succeeds (with
+            // no previous copy, after the broken copy is removed). On
+            // restore failure the marker + `.previous` stay so the next
+            // `scan_local_root` retries the restore.
+            let restored = match &previous {
+                Some(aside) => match fs::remove_dir_all(&dest) {
+                    Ok(()) => match fs::rename(aside, &dest) {
+                        Ok(()) => true,
+                        Err(restore_err) => {
+                            tracing::warn!(
+                                "import failed validation and restoring the previous copy {} also failed: {restore_err}",
+                                aside.display()
+                            );
+                            false
+                        }
+                    },
+                    Err(remove_err) => {
+                        tracing::warn!(
+                            "import failed validation and removing the broken new copy {} also failed: {remove_err}",
+                            dest.display()
+                        );
+                        false
+                    }
+                },
+                None => match fs::remove_dir_all(&dest) {
+                    Ok(()) => true,
+                    Err(remove_err) => {
+                        tracing::warn!(
+                            "import failed validation and removing the broken new copy {} also failed: {remove_err}",
+                            dest.display()
+                        );
+                        false
+                    }
+                },
+            };
+            if restored && marker_written {
+                let _ = fs::remove_file(&marker);
+            }
+            Err(finish_err)
         }
     }
-    Ok(dest)
 }
 
 /// Container-header sniff for a video payload: ISO-BMFF box type at bytes 4..8
@@ -437,7 +622,7 @@ pub fn import_local(source: &Path, local_root: &Path) -> Result<DiscoveredWorksh
         // document would otherwise replace the previous copy and only then be rejected.
         ensure!(parsed.is_object(), "project.json must be a JSON object.");
         measure(&canonical, 0, &mut 0)?;
-        copy_tree(&canonical, &staged, &mut 0, &mut 0, 0)?;
+        copy_tree(&canonical, &staged, &mut 0, &mut 0, 0, None)?;
     } else if meta.is_file() {
         ensure!(
             is_video(&canonical),
@@ -457,7 +642,7 @@ pub fn import_local(source: &Path, local_root: &Path) -> Result<DiscoveredWorksh
         fs::create_dir_all(&staged)?;
         // Counted during the copy too: the pre-check measured the old size, a video
         // growing mid-copy must abort over the cap rather than land whole.
-        copy_file_counted(&canonical, &staged.join(&file_name), &mut 0)?;
+        copy_file_counted(&canonical, &staged.join(&file_name), &mut 0, None)?;
         let project = serde_json::json!({ "type": "video", "file": file_name, "title": name });
         fs::write(
             staged.join("project.json"),
@@ -490,8 +675,9 @@ pub fn import_local(source: &Path, local_root: &Path) -> Result<DiscoveredWorksh
         );
         validate_staged_payload(&staged, &parsed)?;
     }
-    let dest = install(&staged, &root, &folder)?;
-    finish(&dest, &folder)
+    // `install` revalidates the destination (`finish`) BEFORE deleting the
+    // previous copy and restores that copy if validation fails.
+    install(&staged, &root, &folder)
 }
 
 /// Newest mtime anywhere inside `dir`, or `None` when the walk cannot prove
@@ -627,56 +813,65 @@ pub fn scan_local_root(local_root: &Path) -> Vec<DiscoveredWorkshopWallpaper> {
     // crashed mid-swap gets the old copy back. With no marker, a missing destination
     // means the user deleted it on purpose and the aside folder is discarded — never
     // resurrected. A present destination always wins: finish removing the aside folder.
-    if let Ok(entries) = fs::read_dir(local_root) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let Some(folder) = name
-                .strip_prefix('.')
-                .and_then(|n| n.strip_suffix(".previous"))
-            else {
-                continue;
-            };
-            let aside = entry.path();
-            let dest = local_root.join(folder);
-            let marker = local_root.join(format!(".{folder}.installing"));
-            let mut keep_marker = false;
-            if dest.exists() {
-                if let Err(err) = fs::remove_dir_all(&aside) {
+    //
+    // The whole recovery pass runs under the same lock `install` holds
+    // across its swap: without it, this pass could restore the aside copy
+    // and remove the marker while an install is mid-swap (destination
+    // aside, staged copy not yet renamed in), corrupting the install's
+    // restore bookkeeping. The lock is released before listing below.
+    {
+        let _guard = install_lock().lock();
+        if let Ok(entries) = fs::read_dir(local_root) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let Some(folder) = name
+                    .strip_prefix('.')
+                    .and_then(|n| n.strip_suffix(".previous"))
+                else {
+                    continue;
+                };
+                let aside = entry.path();
+                let dest = local_root.join(folder);
+                let marker = local_root.join(format!(".{folder}.installing"));
+                let mut keep_marker = false;
+                if dest.exists() {
+                    if let Err(err) = fs::remove_dir_all(&aside) {
+                        tracing::warn!(
+                            "could not remove stranded previous import {}: {err}",
+                            aside.display()
+                        );
+                    }
+                } else if marker.exists() {
+                    if let Err(err) = fs::rename(&aside, &dest) {
+                        // Restore failed: keep the `.installing` marker (and the aside copy)
+                        // so the next scan retries the restore instead of discarding the
+                        // only surviving copy as an unmarked stranded folder.
+                        tracing::warn!(
+                            "could not restore stranded previous import {}: {err}",
+                            aside.display()
+                        );
+                        keep_marker = true;
+                    }
+                } else if let Err(err) = fs::remove_dir_all(&aside) {
                     tracing::warn!(
-                        "could not remove stranded previous import {}: {err}",
+                        "could not discard unmarked previous import {}: {err}",
                         aside.display()
                     );
                 }
-            } else if marker.exists() {
-                if let Err(err) = fs::rename(&aside, &dest) {
-                    // Restore failed: keep the `.installing` marker (and the aside copy)
-                    // so the next scan retries the restore instead of discarding the
-                    // only surviving copy as an unmarked stranded folder.
-                    tracing::warn!(
-                        "could not restore stranded previous import {}: {err}",
-                        aside.display()
-                    );
-                    keep_marker = true;
+                if !keep_marker {
+                    let _ = fs::remove_file(&marker);
                 }
-            } else if let Err(err) = fs::remove_dir_all(&aside) {
-                tracing::warn!(
-                    "could not discard unmarked previous import {}: {err}",
-                    aside.display()
-                );
             }
-            if !keep_marker {
-                let _ = fs::remove_file(&marker);
-            }
-        }
-        // Clear orphaned markers whose install finished without leaving a `.previous`.
-        for entry in fs::read_dir(local_root).into_iter().flatten().flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if let Some(folder) = name
-                .strip_prefix('.')
-                .and_then(|n| n.strip_suffix(".installing"))
-            {
-                if local_root.join(folder).exists() {
-                    let _ = fs::remove_file(entry.path());
+            // Clear orphaned markers whose install finished without leaving a `.previous`.
+            for entry in fs::read_dir(local_root).into_iter().flatten().flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if let Some(folder) = name
+                    .strip_prefix('.')
+                    .and_then(|n| n.strip_suffix(".installing"))
+                {
+                    if local_root.join(folder).exists() {
+                        let _ = fs::remove_file(entry.path());
+                    }
                 }
             }
         }
@@ -700,6 +895,7 @@ pub fn scan_local_root(local_root: &Path) -> Vec<DiscoveredWorkshopWallpaper> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn tmp(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -876,6 +1072,131 @@ mod tests {
         // Importing the library folder itself (or something inside it) is refused.
         fs::create_dir_all(&root).unwrap();
         assert!(import_local(&root, &root).is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn planted_marker_symlink_does_not_truncate_its_target() {
+        let base = tmp("markerlink");
+        let src = base.join("Scene");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(
+            src.join("project.json"),
+            r#"{"title":"One","type":"scene"}"#,
+        )
+        .unwrap();
+        let root = base.join("local");
+        let first = import_local(&src, &root).unwrap();
+        let folder = Path::new(&first.install_dir)
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        // Plant a symlink where the crash marker will be written on the
+        // next (replacing) import, pointing at a victim file.
+        let victim = base.join("victim.txt");
+        fs::write(&victim, b"do not truncate").unwrap();
+        let marker = root.join(format!(".{folder}.installing"));
+        std::os::unix::fs::symlink(&victim, &marker).unwrap();
+        let second = import_local(&src, &root).unwrap();
+        assert_eq!(first.wallpaper_id, second.wallpaper_id);
+        assert_eq!(
+            fs::read(&victim).unwrap(),
+            b"do not truncate",
+            "marker write must never truncate through a planted symlink"
+        );
+        assert!(
+            fs::symlink_metadata(&marker).is_err(),
+            "marker is cleared after a successful install"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn install_restores_previous_copy_when_finish_revalidation_fails() {
+        let base = tmp("finishfail");
+        let root = base.join("local");
+        let folder = "item-x";
+        let dest = root.join(folder);
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(
+            dest.join("project.json"),
+            r#"{"title":"Old","type":"scene"}"#,
+        )
+        .unwrap();
+        // A staged copy whose project.json does not parse: `finish` (run by
+        // `install` before the previous copy is deleted) must fail and the
+        // previous good copy must be put back, not lost.
+        let staging_item = base.join("staging").join("item");
+        fs::create_dir_all(&staging_item).unwrap();
+        fs::write(staging_item.join("project.json"), "not json").unwrap();
+        assert!(install(&staging_item, &root, folder).is_err());
+        let restored: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(dest.join("project.json")).unwrap()).unwrap();
+        assert_eq!(restored["title"], "Old", "previous good copy restored");
+        assert!(
+            !root.join(".item-x.previous").exists(),
+            "restored aside copy must not be left behind"
+        );
+        assert!(
+            !root.join(".item-x.installing").exists(),
+            "marker cleared after a successful restore"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scan_recovery_waits_for_the_install_lock() {
+        let base = tmp("scanlock");
+        let root = base.join("local");
+        // A marked stranded `.previous` with no destination: recovery would
+        // restore it — but only once no install is mid-swap.
+        let aside = root.join(".item-y.previous");
+        fs::create_dir_all(&aside).unwrap();
+        fs::write(
+            aside.join("project.json"),
+            r#"{"title":"Old","type":"scene"}"#,
+        )
+        .unwrap();
+        fs::write(root.join(".item-y.installing"), b"installing").unwrap();
+        let guard = install_lock().lock();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let scan_root = root.clone();
+        let handle = std::thread::spawn(move || {
+            let found = scan_local_root(&scan_root);
+            let _ = tx.send(found.len());
+        });
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        assert!(
+            aside.exists() && !root.join("item-y").exists(),
+            "recovery must not restore while an install holds the lock"
+        );
+        drop(guard);
+        let len = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("scan completes after the lock is released");
+        handle.join().unwrap();
+        assert_eq!(len, 1);
+        assert!(root.join("item-y").join("project.json").is_file());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_a_fifo_in_the_source_folder() {
+        let base = tmp("fifo");
+        let root = base.join("local");
+        let src = base.join("FifoScene");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("project.json"), r#"{"title":"F","type":"scene"}"#).unwrap();
+        let status = std::process::Command::new("mkfifo")
+            .arg(src.join("pipe"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(import_local(&src, &root).is_err());
+        assert!(scan_local_root(&root).is_empty());
         let _ = fs::remove_dir_all(&base);
     }
 

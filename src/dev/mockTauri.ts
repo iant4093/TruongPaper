@@ -63,6 +63,32 @@ function jsonObjectSnapshot(value: Record<string, unknown>): Record<string, unkn
   );
 }
 
+/** An `Option<T>` argument field under JSON wire semantics: a function or
+ *  symbol value is DROPPED by serialization, so the backend sees the field
+ *  as absent (None) — never a wrong-typed present value to reject. */
+function optionArgValue(value: unknown): unknown {
+  return typeof value === 'function' || typeof value === 'symbol' ? undefined : value;
+}
+
+/** Serde externally-tagged UNIT enum (`FilterMode`, `PlaylistMode`,
+ *  `IpcFitMode`, `WorkshopSort`, `WorkshopDownloadSource`): the wire forms
+ *  are the bare variant string (`"all"`) and the single-key map form with
+ *  unit content (`{"all": null}`) — verified against serde_json, which
+ *  rejects any other content (`[]`, `{}`, numbers, strings), multi-key or
+ *  empty maps, seq forms like `["all"]`, and unknown variants. Entries are
+ *  own-enumerable only, with JSON-drop semantics for the content (a
+ *  function/symbol/undefined content drops the entry, leaving an empty map
+ *  that rejects). Returns the variant spelling, or null to reject. */
+function unitEnumVariant(value: unknown, variants: readonly string[]): string | null {
+  if (typeof value === 'string') return variants.includes(value) ? value : null;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined && typeof v !== 'function' && typeof v !== 'symbol');
+  if (entries.length !== 1) return null;
+  const [[variant, content]] = entries;
+  return variants.includes(variant) && content === null ? variant : null;
+}
+
 /** Inline SVG gradient thumbnails so the preview works fully offline. */
 function svgThumb(a: string, b: string, label: string, w = 640, h = 400): string {
   const svg =
@@ -417,7 +443,14 @@ export function createMockBackend(
   ];
 
   let wallpapers = initialWallpapers();
-  const trustedApplications = new Set<string>();
+  /** Backend trust storage: the FULL fingerprint recorded by
+   *  `application_set_trusted`, keyed by the raw wallpaper id. Trust is
+   *  never a bare boolean: `application_is_trusted`, playlist playability
+   *  and the spawn path in `monitor_apply_wallpaper` all RE-VERIFY by
+   *  recomputing the current fingerprint and comparing — an executable
+   *  (or companion set) that changed since consent reads as untrusted at
+   *  every gate, exactly like the Rust spawn re-hash. */
+  const trustedApplications = new Map<string, string>();
   /** Deterministic 64-char hex stand-in for the backend sha256 fingerprint, stable
    *  per wallpaper id (the mock has no executable bytes to hash). */
   const mockFingerprint = (wallpaperId: string): string => {
@@ -432,6 +465,26 @@ export function createMockBackend(
     }
     return out.slice(0, 64);
   };
+  /** The mock's full application fingerprint for a wallpaper object:
+   *  canonical exe path + companion segment + exe sha256 segment — never
+   *  the bare exe hex alone, so consent binds to the path and companions
+   *  the user reviewed. The mock has no files to enumerate, so the
+   *  companion segment is empty (any forged `lib:` entry — magic-named,
+   *  ADS-styled (`name.dll:stream`) or otherwise — fails the exact
+   *  full-fingerprint comparison at trust/spawn time, mirroring the Rust
+   *  re-hash rejecting a fingerprint whose companion segment does not
+   *  match the folder's current listing). */
+  const fullMockFingerprint = (wallpaper: WallpaperItem): string => {
+    const exePath = wallpaper.projectJson.file
+      ? `${wallpaper.installDir}/${wallpaper.projectJson.file}`
+      : wallpaper.installDir;
+    return `${exePath}|lib:|sha256:${mockFingerprint(wallpaper.wallpaperId)}`;
+  };
+  /** Spawn-time trust re-verification: the stored fingerprint must equal
+   *  the fingerprint recomputed from the wallpaper's CURRENT exe path. */
+  const isApplicationTrustedNow = (wallpaper: WallpaperItem): boolean =>
+    trustedApplications.get(wallpaper.wallpaperId) === fullMockFingerprint(wallpaper);
+
   /** In-flight Workshop downloads by workshop id; cancelling stops their scheduled steps. */
   const activeDownloads = new Map<string, { cancelled: boolean }>();
   let steamAccount: string | null = null;
@@ -915,7 +968,7 @@ export function createMockBackend(
     const w = wallpapers.find((x) => x.wallpaperId === item.wallpaperId);
     // The mock platform is mac-shaped: Windows-only items are never playable here
     // (backend `workshop_playable` OS-support check), so playlists skip them.
-    return !!w && !w.windowsOnly && (w.type !== 'application' || trustedApplications.has(item.wallpaperId));
+    return !!w && !w.windowsOnly && (w.type !== 'application' || isApplicationTrustedNow(w));
   };
 
   const firstPlayablePlaylistIndex = (playlist: Playlist): number =>
@@ -1224,10 +1277,13 @@ export function createMockBackend(
       throw new Error('Invalid adjustments: muted must be a boolean');
     }
     const fitModes = ['fill', 'fit_blur', 'fit_black', 'stretch'];
-    if (raw.fitMode !== undefined && !fitModes.includes(raw.fitMode as string)) {
+    // `fit_mode: IpcFitMode` is an externally-tagged unit enum: string form
+    // or the single-key map form `{"fill": null}`; other contents reject.
+    const fitModeValue = raw.fitMode === undefined ? 'fill' : unitEnumVariant(raw.fitMode, fitModes);
+    if (!fitModeValue) {
       throw new Error('Invalid adjustments: unknown fitMode');
     }
-    const fitMode = (raw.fitMode !== undefined ? raw.fitMode : 'fill') as UniversalAdjustments['fitMode'];
+    const fitMode = fitModeValue as UniversalAdjustments['fitMode'];
     return {
       volume: clampOr(numericField('volume', 1), 0, 1),
       muted: raw.muted === true,
@@ -1250,24 +1306,33 @@ export function createMockBackend(
     photo_fetch_public_catalog: () => catalog,
     photo_rotate_next: (args) => {
       ensureNotUpdaterShutdown();
-      // No monitorId: rotate every live Photos-API monitor (backend
-      // `select_rotation_targets`); with none live it is an error, not monitors[0].
-      if (args.monitorId === undefined || args.monitorId === null) {
+      // `monitor_id: Option<String>`: a function/symbol value JSON-drops to
+      // absent (None = rotate every live Photos-API monitor), never a
+      // wrong-typed rejection. A present string then goes through the
+      // backend `validate_monitor_id` (Rust-trim blank-check / ≤256 bytes)
+      // before the raw-id lookup in `rotate`.
+      const monitorId = optionArgValue(args.monitorId);
+      if (monitorId === undefined || monitorId === null) {
         const targets = monitors.filter((m) => m.activeSource.kind === 'photo_api');
         if (targets.length === 0) throw new Error('No monitor is showing the Photos API source');
         let shown: PhotoItem | undefined;
         for (const target of targets) shown = rotate(target.monitorId);
         return shown;
       }
-      if (typeof args.monitorId !== 'string') throw new Error('photo_rotate_next: monitorId must be a string');
-      return rotate(args.monitorId);
+      if (typeof monitorId !== 'string') throw new Error('photo_rotate_next: monitorId must be a string');
+      if (!rustTrim(monitorId) || new TextEncoder().encode(monitorId).length > 256) {
+        throw new Error('Invalid monitor id');
+      }
+      return rotate(monitorId);
     },
     photo_trigger_refill: () => scheduleActiveFilterRefill(),
     photo_add_album: (args) => {
       if (typeof args.urlOrSlug !== 'string') throw new Error('photo_add_album: urlOrSlug must be a string');
       // Serde parity (`display_name: Option<String>`): missing/null is None, but a
       // present non-string fails deserialization — never String()-coerce it.
-      if (args.displayName !== undefined && args.displayName !== null && typeof args.displayName !== 'string') {
+      // A function/symbol value JSON-drops to absent (None), like missing.
+      const displayName = optionArgValue(args.displayName);
+      if (displayName !== undefined && displayName !== null && typeof displayName !== 'string') {
         throw new Error('photo_add_album: displayName must be a string');
       }
       // Backend `parse_album_slug` (see helper): Rust trim set, trailing slashes
@@ -1277,7 +1342,7 @@ export function createMockBackend(
       const known = catalog.find((c) => c.slug === slug);
       // The backend proves the album exists (a sample photo for the slug) before saving.
       if (!known) throw new Error(`Album '${slug}' not found or has no public photos`);
-      const wantedName = typeof args.displayName === 'string' ? rustTrim(args.displayName) : '';
+      const wantedName = typeof displayName === 'string' ? rustTrim(displayName) : '';
       const created: SavedAlbum = {
         albumSlug: slug,
         displayName: wantedName || known?.title || slug.replace(/-/g, ' '),
@@ -1319,16 +1384,18 @@ export function createMockBackend(
       return null;
     },
     photo_set_filter: (args) => {
-      // Serde parity: `mode: FilterMode` (exact enum spellings) and
+      // Serde parity: `mode: FilterMode` (exact enum spellings, including the
+      // externally-tagged unit map form `{"all": null}`) and
       // `featured_only: bool` are required — a bogus/missing mode or a
       // non-boolean featuredOnly rejects BEFORE any state change or refill.
-      if (!['all', 'featured', 'albums'].includes(args.mode as string)) {
+      const mode = unitEnumVariant(args.mode, ['all', 'featured', 'albums']);
+      if (!mode) {
         throw new Error(`photo_set_filter: unknown mode '${String(args.mode)}'`);
       }
       if (typeof args.featuredOnly !== 'boolean') {
         throw new Error('photo_set_filter: featuredOnly must be a boolean');
       }
-      filterMode = args.mode as FilterMode;
+      filterMode = mode as FilterMode;
       featuredOnly = args.featuredOnly;
       runAwaitedActiveFilterRefill();
       return null;
@@ -1514,7 +1581,10 @@ export function createMockBackend(
       // matches nothing — it must never widen to a reset-all. On-screen photos keep
       // their history either way (backend `reset_exhausted_filter_history`).
       const onScreen = onScreenCountByAlbum();
-      if (args.albumSlug === undefined || args.albumSlug === null) {
+      // `album_slug: Option<String>`: a function/symbol value JSON-drops to
+      // absent (None = reset every album), never a wrong-typed rejection.
+      const albumSlugOpt = optionArgValue(args.albumSlug);
+      if (albumSlugOpt === undefined || albumSlugOpt === null) {
         historyByAlbum.clear();
         for (const [slug, count] of onScreen) historyByAlbum.set(slug, count);
         // Only the distinct on-screen photos keep a history row (per-photo_id).
@@ -1526,8 +1596,8 @@ export function createMockBackend(
         // photos are unused again and return to the queue (all albums).
         returnShownPoolToQueue(null);
       } else {
-        if (typeof args.albumSlug !== 'string') throw new Error('photo_reset_history: albumSlug must be a string');
-        const slug = parseAlbumSlug(args.albumSlug);
+        if (typeof albumSlugOpt !== 'string') throw new Error('photo_reset_history: albumSlug must be a string');
+        const slug = parseAlbumSlug(albumSlugOpt);
         if (!slug) {
           runAwaitedActiveFilterRefill();
           return null;
@@ -1581,9 +1651,14 @@ export function createMockBackend(
       if (typeof page !== 'number' || !Number.isInteger(page) || page < 1 || page > 1000) {
         throw new Error('Workshop page must be between 1 and 1000');
       }
-      const sort = query.sort === undefined ? 'trending' : query.sort;
-      if (!['trending', 'most_subscribed', 'newest', 'top_rated'].includes(sort as string)) {
-        throw new Error(`Unknown Workshop sort: ${String(sort)}`);
+      // `sort: WorkshopSort` is an externally-tagged unit enum: the bare
+      // string and the single-key map form `{"trending": null}` both
+      // deserialize; anything else (incl. a seq-form element, which
+      // serializes as null) rejects.
+      const sort = unitEnumVariant(query.sort === undefined ? 'trending' : query.sort,
+        ['trending', 'most_subscribed', 'newest', 'top_rated']);
+      if (!sort) {
+        throw new Error(`Unknown Workshop sort: ${String(query.sort)}`);
       }
       const days = query.days === undefined ? 7 : query.days;
       if (![7, 30, 90, 365, -1].includes(days as number)) {
@@ -1651,10 +1726,14 @@ export function createMockBackend(
     steam_download_workshop_item: (args) => {
       const workshopId = parseWorkshopId(args.urlOrId);
       // Serde parity: `source: Option<WorkshopDownloadSource>` — a present value
-      // must be exactly 'steam' or 'ggnetwork'; anything else (incl. non-strings
-      // and one-element arrays) fails deserialization before the download tracks.
-      if (args.source !== undefined && args.source !== null
-        && args.source !== 'steam' && args.source !== 'ggnetwork') {
+      // must be the unit enum in string form ('steam'/'ggnetwork') or the
+      // externally-tagged map form (`{"steam": null}`); anything else (incl.
+      // non-strings, seq forms and non-null map contents) fails
+      // deserialization before the download tracks. A function/symbol value
+      // JSON-drops to absent (None), like a missing field.
+      const downloadSource = optionArgValue(args.source);
+      if (downloadSource !== undefined && downloadSource !== null
+        && !unitEnumVariant(downloadSource, ['steam', 'ggnetwork'])) {
         throw new Error(`Unknown download source: expected 'steam' or 'ggnetwork'`);
       }
       // Updater gate: no new download may register inside the install window.
@@ -1976,10 +2055,20 @@ export function createMockBackend(
         if (target.windowsOnly) {
           throw new Error(`'${target.title}' is a Windows-only Application wallpaper`);
         }
-        // Mirror the backend choke point: an Application wallpaper's program refuses to run
-        // until the user trusted it via application_set_trusted.
-        if (target.type === 'application' && !trustedApplications.has(target.wallpaperId)) {
-          throw new Error(`Application wallpaper '${target.title}' has not been trusted to run its program yet`);
+        // Mirror the backend choke point + spawn re-hash: an Application
+        // wallpaper's program refuses to run until the user trusted it via
+        // application_set_trusted, and the trust is re-verified against the
+        // CURRENT full fingerprint immediately before spawn — a changed
+        // executable (different path/file than the reviewed fingerprint)
+        // refuses instead of launching under the stale consent.
+        if (target.type === 'application') {
+          const trustedFingerprint = trustedApplications.get(target.wallpaperId);
+          if (trustedFingerprint === undefined) {
+            throw new Error(`Application wallpaper '${target.title}' has not been trusted to run its program yet`);
+          }
+          if (trustedFingerprint !== fullMockFingerprint(target)) {
+            throw new Error('Application wallpaper executable changed since it was trusted');
+          }
         }
         // A direct Workshop apply replaces the photo runtime on this display.
         retireDisplayPhoto(monitorId);
@@ -2117,8 +2206,11 @@ export function createMockBackend(
       // Serde parity: `paused: bool` — a missing/wrong-typed value rejects the
       // whole command before any validation or mutation (no Boolean() coercion).
       if (typeof args.paused !== 'boolean') throw new Error('playback_set_paused: paused must be a boolean');
-      if (args.monitorId != null && typeof args.monitorId !== 'string') throw new Error('playback_set_paused: monitorId must be a string');
-      const monitorId = args.monitorId ?? null;
+      // `monitor_id: Option<String>`: a function/symbol value JSON-drops to
+      // absent (None = every display), never a wrong-typed rejection.
+      const monitorIdOption = optionArgValue(args.monitorId);
+      if (monitorIdOption != null && typeof monitorIdOption !== 'string') throw new Error('playback_set_paused: monitorId must be a string');
+      const monitorId = (monitorIdOption ?? null) as string | null;
       // Backend `apply_user_pause`: validate_monitor_id (non-blank, ≤256 bytes) and
       // the display must be live, before anything is persisted or emitted.
       if (monitorId !== null) {
@@ -2216,7 +2308,14 @@ export function createMockBackend(
       const input = (Array.isArray(playlistArg)
         ? Object.fromEntries(
           (['playlistId', 'name', 'mode', 'intervalSeconds', 'items', 'transition'] as const)
-            .map((key, index) => [key, index < playlistArg.length ? (playlistArg[index] ?? null) : undefined] as const)
+            // JSON seq semantics: an explicit undefined/hole AND a
+            // function/symbol element inside the array length serialize as
+            // null (the Option `transition` then reads as None instead of
+            // rejecting as a non-object).
+            .map((key, index) => [key, index < playlistArg.length
+              ? (typeof playlistArg[index] === 'function' || typeof playlistArg[index] === 'symbol'
+                ? null : (playlistArg[index] ?? null))
+              : undefined] as const)
             .filter(([, value]) => value !== undefined),
         )
         // Map form: JSON-drop snapshot (own keys only; a function/symbol
@@ -2294,10 +2393,14 @@ export function createMockBackend(
         throw new Error(`Unknown playlist item kind: ${String(item.kind)}`);
       }
       if (items.length === 0) throw new Error('Playlist must contain at least one item');
-      if (input.mode !== undefined && !['photos_only', 'workshop_only', 'mixed'].includes(input.mode)) {
+      // `mode: PlaylistMode` is an externally-tagged unit enum (string or
+      // the `{"mixed": null}` map form); explicit null (incl. a JSON-dropped
+      // seq element) rejects like the serde type error.
+      const modeValue = input.mode === undefined ? undefined : unitEnumVariant(input.mode, ['photos_only', 'workshop_only', 'mixed']);
+      if (input.mode !== undefined && !modeValue) {
         throw new Error(`Unknown playlist mode: ${String(input.mode)}`);
       }
-      const mode = input.mode ?? 'mixed';
+      const mode = (modeValue ?? 'mixed') as Playlist['mode'];
       const allowed = items.some((item) =>
         !(mode === 'photos_only' && item.kind === 'workshop') && !(mode === 'workshop_only' && item.kind === 'photo_api_draw'));
       if (!allowed) throw new Error('Playlist has no items its mode allows');
@@ -2522,7 +2625,13 @@ export function createMockBackend(
       // check, so a padded id misses the library (false, not an error here).
       const rawId = args.wallpaperId;
       if (!rustTrim(rawId)) throw new Error('Invalid wallpaper id');
-      return trustedApplications.has(rawId);
+      // Backend `application_trust_current_for_db`: recompute the current
+      // fingerprint and compare with the stored one — an unknown, non-
+      // Application, or since-changed executable reads false, never an
+      // error and never a stale bare-boolean trust.
+      const wallpaper = wallpapers.find((x) => x.wallpaperId === rawId);
+      if (!wallpaper || wallpaper.type !== 'application') return false;
+      return isApplicationTrustedNow(wallpaper);
     },
     application_fingerprint: (args) => {
       if (typeof args.wallpaperId !== 'string') throw new Error('Invalid wallpaper id');
@@ -2537,10 +2646,7 @@ export function createMockBackend(
       // FULL fingerprint, mirroring the backend: canonical exe path + companion
       // segment + exe sha256 segment — never the bare exe hex alone, so consent
       // binds to the path and companions the user reviewed.
-      const exePath = wallpaper.projectJson.file
-        ? `${wallpaper.installDir}/${wallpaper.projectJson.file}`
-        : wallpaper.installDir;
-      return `${exePath}|lib:|sha256:${mockFingerprint(rawId)}`;
+      return fullMockFingerprint(wallpaper);
     },
     application_set_trusted: (args) => {
       // Serde parity: `wallpaper_id: String` — a missing/non-string id rejects
@@ -2559,18 +2665,15 @@ export function createMockBackend(
       if (!expected) throw new Error('Missing expected executable fingerprint');
       // Same exe lookup as the fingerprint command, after the blank checks.
       const wallpaper = applicationWallpaperFor(rawId);
-      const hex = mockFingerprint(rawId);
-      const exePath = wallpaper.projectJson.file
-        ? `${wallpaper.installDir}/${wallpaper.projectJson.file}`
-        : wallpaper.installDir;
       // Backend parity (aligned commands): only the FULL current fingerprint
       // (path + companions segment + exe sha256) is accepted — a bare exe hex or
-      // a path-less/`lib:`-less form is a changed-since-reviewed rejection.
-      const fullForm = `${exePath}|lib:|sha256:${hex}`;
+      // a path-less/`lib:`-less form is a changed-since-reviewed rejection,
+      // as is any forged companion segment entry.
+      const fullForm = fullMockFingerprint(wallpaper);
       if (expected !== fullForm) {
         throw new Error('The Application executable changed since it was reviewed; refusing to trust it');
       }
-      trustedApplications.add(rawId);
+      trustedApplications.set(rawId, fullForm);
       return null;
     },
   };

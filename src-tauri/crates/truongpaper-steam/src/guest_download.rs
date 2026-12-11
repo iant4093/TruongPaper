@@ -1704,6 +1704,18 @@ fn validate_archive(archive_path: &Path, cancelled: &std::sync::atomic::AtomicBo
                 break;
             }
             bytes_read += read as u64;
+            // Fail closed the moment the decompressed bytes pass the
+            // entry's declared size instead of reading to EOF first: a
+            // lying size field (e.g. a small declared size on a large
+            // decompression bomb, or a `0xFFFFFFFF` ZIP64 sentinel the
+            // entry data does not match) must not turn the CRC sample
+            // into an unbounded decompression read. The overshoot past
+            // the declared size is at most one buffer; the total-work
+            // bound was already enforced on the declared sizes above.
+            ensure!(
+                bytes_read <= declared_size,
+                "The wallpaper archive is corrupt."
+            );
         }
         ensure!(
             bytes_read == declared_size,
@@ -2114,6 +2126,35 @@ mod tests {
                 .is_none_or(|(c, _)| c > MAX_ENTRIES as u64)
         );
         assert!(validate_archive(&huge, &std::sync::atomic::AtomicBool::new(false)).is_err());
+    }
+
+    #[test]
+    fn validate_rejects_an_entry_whose_data_exceeds_its_declared_size() {
+        // The central directory declares 4 bytes but the entry data holds
+        // far more (a lying/sentinel size): validation must fail closed
+        // instead of trusting the declared size — and the CRC read loop
+        // aborts as soon as the decompressed bytes pass the declared size
+        // rather than reading to EOF first.
+        let stage = tempfile::tempdir().unwrap();
+        let archive = stage.path().join("oversize.zip");
+        let mut writer = ZipWriter::new(File::create(&archive).unwrap());
+        writer
+            .start_file("wrapper/project.json", SimpleFileOptions::default())
+            .unwrap();
+        writer
+            .write_all(br#"{"type":"video","file":"w","pad":"aaaaaaaaaaaaaaaaaaaa"}"#)
+            .unwrap();
+        writer.finish().unwrap();
+        let mut bytes = fs::read(&archive).unwrap();
+        // Patch the CDFH uncompressed-size field (+24) down to 4.
+        let cd = bytes
+            .windows(4)
+            .position(|w| w == b"PK\x01\x02")
+            .expect("central directory present");
+        bytes[cd + 24..cd + 28].copy_from_slice(&4u32.to_le_bytes());
+        fs::write(&archive, &bytes).unwrap();
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        assert!(validate_archive(&archive, &cancelled).is_err());
     }
 
     #[test]

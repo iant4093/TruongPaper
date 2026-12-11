@@ -741,7 +741,7 @@ fn glyph_expansion_exceeds_cap_in_face(data: &[u8], base: usize, glyph_id: u32) 
             None => false,
         };
     };
-    let Some((loca_off, _loca_end)) = sfnt_table_range_at(data, base, b"loca") else {
+    let Some((loca_off, loca_end)) = sfnt_table_range_at(data, base, b"loca") else {
         return false;
     };
     let Some((head_off, _)) = sfnt_table_range_at(data, base, b"head") else {
@@ -758,15 +758,37 @@ fn glyph_expansion_exceeds_cap_in_face(data: &[u8], base: usize, glyph_id: u32) 
     }
     let loc_format = sfnt_be_u16(data, head_off + 50).map(|v| v as i16);
     let glyph_range = |gid: u32| -> Option<(usize, usize)> {
+        // Mirror the parser's loca table: entries must lie inside the
+        // declared `loca` table and the glyph id inside `numGlyphs`.
+        // Reading past either (into whatever table follows) invented
+        // glyph ranges the parser never sees — charging expansion for
+        // bytes that are not glyph data at all.
+        if gid >= num_glyphs as u32 {
+            return None;
+        }
         let (a, b) = match loc_format {
-            Some(0) => (
-                sfnt_be_u16(data, loca_off + 2 * gid as usize)? as usize * 2,
-                sfnt_be_u16(data, loca_off + 2 * (gid as usize + 1))? as usize * 2,
-            ),
-            Some(1) => (
-                sfnt_be_u32(data, loca_off + 4 * gid as usize)? as usize,
-                sfnt_be_u32(data, loca_off + 4 * (gid as usize + 1))? as usize,
-            ),
+            Some(0) => {
+                let at0 = loca_off.checked_add(2usize.checked_mul(gid as usize)?)?;
+                let at1 = at0.checked_add(2)?;
+                if at1.checked_add(2)? > loca_end {
+                    return None;
+                }
+                (
+                    sfnt_be_u16(data, at0)? as usize * 2,
+                    sfnt_be_u16(data, at1)? as usize * 2,
+                )
+            }
+            Some(1) => {
+                let at0 = loca_off.checked_add(4usize.checked_mul(gid as usize)?)?;
+                let at1 = at0.checked_add(4)?;
+                if at1.checked_add(4)? > loca_end {
+                    return None;
+                }
+                (
+                    sfnt_be_u32(data, at0)? as usize,
+                    sfnt_be_u32(data, at1)? as usize,
+                )
+            }
             _ => return None,
         };
         let start = glyf_off.checked_add(a)?;
@@ -777,6 +799,12 @@ fn glyph_expansion_exceeds_cap_in_face(data: &[u8], base: usize, glyph_id: u32) 
         Some((start, end))
     };
     let mut visited = 0usize;
+    // Component references *pushed* so far (root included): bounding
+    // pushes, not just pops, caps the stack itself — one glyph record
+    // can carry length/4 components, so counting only on pop let the
+    // stack grow by that many entries per visited glyph (unbounded
+    // allocation in the pre-check itself) before the pop cap fired.
+    let mut pushed = 1usize;
     let mut expanded_points = 0usize;
     let mut stack = vec![glyph_id];
     while let Some(gid) = stack.pop() {
@@ -795,8 +823,24 @@ fn glyph_expansion_exceeds_cap_in_face(data: &[u8], base: usize, glyph_id: u32) 
             // Simple glyph: charge its point count (last endPt + 1) per
             // reference, so a 65535-point glyph referenced repeatedly
             // expands past the bound in the pre-check, not after parse.
+            // The charge mirrors ttf-parser's `points_total = last + 1`:
+            // its endpoints iterator saturates on non-monotonic endPts
+            // and the point iterator stops after `points_total`
+            // points, so a non-monotonic array cannot make the parser
+            // emit more points than the last endpoint charges here.
+            // The endpoints array must lie inside this glyph's own
+            // range: the parser rejects a truncated array outright, so
+            // refuse rather than charge a value read from whatever
+            // glyph/table bytes follow.
             Some(c) if c > 0 => {
                 let n = c as usize;
+                let array_len = n
+                    .checked_mul(2)
+                    .and_then(|b| b.checked_add(10))
+                    .unwrap_or(usize::MAX);
+                if array_len > end.saturating_sub(start) {
+                    return true;
+                }
                 if let Some(last) = sfnt_be_u16(data, start + 10 + 2 * (n - 1)) {
                     expanded_points = expanded_points.saturating_add(last as usize + 1);
                     if expanded_points > MAX_EXPANDED_GLYPH_POINTS {
@@ -809,27 +853,41 @@ fn glyph_expansion_exceeds_cap_in_face(data: &[u8], base: usize, glyph_id: u32) 
         }
         // Composite glyph: walk component records (flags, glyph id, args,
         // optional scale), pushing each referenced glyph for expansion.
-        // Argument consumption follows the TrueType spec: word args
-        // (0x0001) take 4 bytes, byte args 2. Scale-flag precedence
-        // mirrors ttf-parser's composite iterator: two-by-two (0x0080,
-        // 8 bytes) wins over x-and-y scale (0x0040, 4) over uniform
-        // scale (0x0008, 2) when several bits are set — a crafted
-        // multi-bit record otherwise desyncs the walk from the parser.
+        // Consumption mirrors ttf-parser's composite iterator exactly
+        // (the parser `ab_glyph` actually expands through), not the
+        // spec text: argument bytes are read only when
+        // ARGS_ARE_XY_VALUES (0x0002) is set — word args (0x0001) 4
+        // bytes, byte args 2 — and point-number arguments (0x0002
+        // clear) consume nothing, so the next record starts right
+        // after the glyph id. Always consuming 2/4 argument bytes
+        // desynced this walk from the parser on XY-clear records: the
+        // parser's next component (a nested composite bomb) sat at
+        // the offset this walk skipped as "arguments". Scale-flag
+        // precedence likewise mirrors the iterator: two-by-two
+        // (0x0080, 8 bytes) wins over x-and-y scale (0x0040, 4) over
+        // uniform scale (0x0008, 2) when several bits are set. A
+        // record extending past the glyph end is dropped by the
+        // parser (its stream read fails and the component is never
+        // yielded), so it is not pushed here either.
         if !matches!(contours, Some(c) if c < 0) {
             continue;
         }
         let mut p = start + 10;
         loop {
-            if p + 4 > end {
+            let Some(record_end) = p.checked_add(4).filter(|e| *e <= end) else {
                 break;
-            }
+            };
             let (Some(flags), Some(comp)) = (sfnt_be_u16(data, p), sfnt_be_u16(data, p + 2)) else {
                 break;
             };
-            stack.push(comp as u32);
-            p += 4;
-            p += if flags & 0x0001 != 0 { 4 } else { 2 };
-            p += if flags & 0x0080 != 0 {
+            let args_len = if flags & 0x0002 == 0 {
+                0
+            } else if flags & 0x0001 != 0 {
+                4
+            } else {
+                2
+            };
+            let scale_len = if flags & 0x0080 != 0 {
                 8
             } else if flags & 0x0040 != 0 {
                 4
@@ -838,6 +896,16 @@ fn glyph_expansion_exceeds_cap_in_face(data: &[u8], base: usize, glyph_id: u32) 
             } else {
                 0
             };
+            let total = 4 + args_len + scale_len;
+            if record_end.checked_add(total - 4).is_none_or(|e| e > end) {
+                break;
+            }
+            pushed += 1;
+            if pushed > MAX_EXPANDED_GLYPH_COMPONENTS {
+                return true;
+            }
+            stack.push(comp as u32);
+            p += total;
             if flags & 0x0020 == 0 {
                 break;
             }
@@ -1955,13 +2023,14 @@ mod tests {
 
     #[test]
     fn round16_composite_walk_args_and_scale_precedence() {
-        // Component 0: MORE|WORDS|SCALE(0x08)|TWO_BY_TWO(0x80) -> word
-        // args (4 bytes) + two-by-two scale (8 bytes, ttf-parser
-        // precedence) land exactly on component 1 (gid 2, the bomb).
+        // Component 0: MORE|XY|WORDS|SCALE(0x08)|TWO_BY_TWO(0x80) ->
+        // word args (4 bytes, only read because XY is set) + two-by-two
+        // scale (8 bytes, ttf-parser precedence) land exactly on
+        // component 1 (gid 2, the bomb).
         let mut glyf = Vec::new();
         glyf.extend((-1i16).to_be_bytes());
         glyf.extend([0u8; 8]);
-        glyf.extend(0x00a9u16.to_be_bytes()); // flags
+        glyf.extend(0x00abu16.to_be_bytes()); // flags
         glyf.extend(1u16.to_be_bytes()); // gid 1 (tiny simple glyph)
         glyf.extend([0u8; 4]); // word args
         glyf.extend([0u8; 8]); // two-by-two scale
@@ -1986,6 +2055,129 @@ mod tests {
         );
         assert!(glyph_expansion_exceeds_cap(&font, 0));
         assert!(!glyph_expansion_exceeds_cap(&font, 1));
+    }
+
+    #[test]
+    fn round17_composite_walk_mirrors_parser_arg_consumption() {
+        // XY-clear component 0 (MORE only): ttf-parser consumes NO
+        // argument bytes, so component 1 (gid 2, the points bomb)
+        // starts immediately after component 0's glyph id. The old
+        // always-consume-args walk skipped 2 bytes ("byte args") into
+        // component 1's header and never pushed the bomb.
+        let mut glyf = Vec::new();
+        glyf.extend((-1i16).to_be_bytes());
+        glyf.extend([0u8; 8]);
+        glyf.extend(0x0020u16.to_be_bytes()); // MORE, XY clear, no scale
+        glyf.extend(1u16.to_be_bytes()); // gid 1 (tiny)
+        glyf.extend(0x0000u16.to_be_bytes()); // last, XY clear
+        glyf.extend(2u16.to_be_bytes()); // gid 2 (points bomb)
+        let g0_len = glyf.len();
+        let g1 = simple_glyph(0);
+        let g1_len = g1.len();
+        glyf.extend(g1);
+        let g2 = simple_glyph(20_000);
+        let g2_len = g2.len();
+        glyf.extend(g2);
+        let font = sfnt_with_glyf(
+            glyf,
+            &[
+                0,
+                (g0_len / 2) as u16,
+                ((g0_len + g1_len) / 2) as u16,
+                ((g0_len + g1_len + g2_len) / 2) as u16,
+            ],
+        );
+        assert!(glyph_expansion_exceeds_cap(&font, 0));
+        assert!(!glyph_expansion_exceeds_cap(&font, 1));
+
+        // XY-set components still consume their argument bytes (word
+        // args on component 0, byte args on component 1) before the
+        // bomb component is reached.
+        let mut glyf = Vec::new();
+        glyf.extend((-1i16).to_be_bytes());
+        glyf.extend([0u8; 8]);
+        glyf.extend(0x0023u16.to_be_bytes()); // MORE|XY|WORDS
+        glyf.extend(1u16.to_be_bytes()); // gid 1 (tiny)
+        glyf.extend([0u8; 4]); // word args
+        glyf.extend(0x0002u16.to_be_bytes()); // XY, last
+        glyf.extend(2u16.to_be_bytes()); // gid 2 (points bomb)
+        glyf.extend([0u8; 2]); // byte args
+        let g0_len = glyf.len();
+        let g1 = simple_glyph(0);
+        let g1_len = g1.len();
+        glyf.extend(g1);
+        let g2 = simple_glyph(20_000);
+        let g2_len = g2.len();
+        glyf.extend(g2);
+        let font = sfnt_with_glyf(
+            glyf,
+            &[
+                0,
+                (g0_len / 2) as u16,
+                ((g0_len + g1_len) / 2) as u16,
+                ((g0_len + g1_len + g2_len) / 2) as u16,
+            ],
+        );
+        assert!(glyph_expansion_exceeds_cap(&font, 0));
+
+        // A component id outside numGlyphs is skipped by the parser's
+        // loca lookup; the pre-check must not invent a range for it by
+        // reading past the loca table.
+        let mut glyf = Vec::new();
+        glyf.extend((-1i16).to_be_bytes());
+        glyf.extend([0u8; 8]);
+        glyf.extend(0x0020u16.to_be_bytes()); // MORE
+        glyf.extend(99u16.to_be_bytes()); // gid 99: out of range
+        glyf.extend(0x0000u16.to_be_bytes());
+        glyf.extend(1u16.to_be_bytes()); // gid 1 (tiny)
+        let g0_len = glyf.len();
+        let g1 = simple_glyph(0);
+        let g1_len = g1.len();
+        glyf.extend(g1);
+        let font = sfnt_with_glyf(
+            glyf,
+            &[0, (g0_len / 2) as u16, ((g0_len + g1_len) / 2) as u16],
+        );
+        assert!(!glyph_expansion_exceeds_cap(&font, 0));
+
+        // Truncated endpoints array (2 contours declared, 1 endpoint
+        // inside the glyph range): the parser rejects the glyph, and
+        // the pre-check must refuse instead of charging the last
+        // endpoint read from the following glyph's bytes.
+        let mut g0 = Vec::new();
+        g0.extend(2i16.to_be_bytes()); // numberOfContours
+        g0.extend([0u8; 8]);
+        g0.extend(0u16.to_be_bytes()); // only endpoint 0 fits in range
+        let g0_len = g0.len();
+        let g1 = simple_glyph(0);
+        let g1_len = g1.len();
+        let mut glyf = g0;
+        glyf.extend(g1);
+        let font = sfnt_with_glyf(
+            glyf,
+            &[0, (g0_len / 2) as u16, ((g0_len + g1_len) / 2) as u16],
+        );
+        assert!(glyph_expansion_exceeds_cap(&font, 0));
+
+        // One glyph record carrying thousands of components: the
+        // push-count cap refuses during the walk instead of stacking
+        // every component reference first.
+        let mut glyf = Vec::new();
+        glyf.extend((-1i16).to_be_bytes());
+        glyf.extend([0u8; 8]);
+        for _ in 0..3000 {
+            glyf.extend(0x0020u16.to_be_bytes());
+            glyf.extend(1u16.to_be_bytes());
+        }
+        let g0_len = glyf.len();
+        let g1 = simple_glyph(0);
+        let g1_len = g1.len();
+        glyf.extend(g1);
+        let font = sfnt_with_glyf(
+            glyf,
+            &[0, (g0_len / 2) as u16, ((g0_len + g1_len) / 2) as u16],
+        );
+        assert!(glyph_expansion_exceeds_cap(&font, 0));
     }
 
     #[test]

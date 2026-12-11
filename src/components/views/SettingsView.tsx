@@ -1,6 +1,6 @@
 // src/components/views/SettingsView.tsx
 // Settings: performance, power policy, startup, Steam account & signed auto-updates.
-import React, { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Download, LogIn, LogOut, RefreshCw, Upload } from 'lucide-react';
 import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
 import { errorMessage, isCancelMessage, useAppStore } from '../../store/useAppStore';
@@ -19,6 +19,7 @@ import type { AppSettings, BackupImportSummary, GpuAdapterInfo } from '../../typ
 import { Dropdown } from '../Dropdown';
 import { SectionTitle, SegmentedControl, ToggleRow, ViewHeader } from '../ui';
 import { isAnyPlaylistsBusy, setPlaylistsBusy, usePlaylistsBusy } from '../playlistsBusy';
+import { bumpSavingCount, getSettingsBusyState, isBackupImporting, setSettingsBusy, updateBackupSummary, useSettingsBusy } from '../settingsBusy';
 
 const FPS_OPTIONS = [
   ['30', 'Battery saver (30)'],
@@ -59,72 +60,6 @@ export const rustTrim = (s: string): string =>
 /** Rust `eq_ignore_ascii_case`: fold A–Z only, never Unicode-lowercase. */
 const asciiFold = (s: string): string => s.replace(/[A-Z]/g, (c) => c.toLowerCase());
 
-/** Busy flags (and the last backup summary) that survive this view unmounting on a
- *  tab switch (module state): an export/import/download/install started here keeps
- *  its busy mark when the user leaves and comes back, instead of the controls
- *  re-enabling mid-flight. Held as an external store (immutable snapshots swapped
- *  on every write, subscribers notified) so a remounted view reflects changes
- *  that landed while it was gone — e.g. a busy flag cleared by the still-running
- *  async work — instead of only ever reading the registry once on mount. */
-interface SettingsBusyState {
-  backupAction: 'export' | 'import' | null;
-  downloadingMissing: boolean;
-  installing: boolean;
-  backupSummary: BackupImportSummary | null;
-  /** Ordinary settings saves in flight (module-level, like the busy flags:
-   *  a tab switch mid-save must not re-enable controls on return). */
-  savingCount: number;
-  /** Hotkey field draft + save status, lifted so unmounting mid-edit/mid-save
-   *  does not lose the typed values or surface/failure state. `hotkeyDraft`
-   *  null means "follow the saved props". */
-  hotkeyDraft: { next: string; pause: string } | null;
-  hotkeySaving: boolean;
-  hotkeyStatus: { error: boolean; text: string } | null;
-  /** Which in-flight/failed hotkey write the next prop echo belongs to, so
-   *  the draft adoption can tell our own echo (settle) and a rejected save's
-   *  revert (keep the attempted draft) from a genuine external replacement. */
-  hotkeyProtection: { kind: 'self' | 'failed'; nextHotkey: string; pauseHotkey: string } | null;
-  /** Last props the hotkey form reconciled against, registry-stored like the
-   *  draft: a per-instance ref re-initializes on remount and would miss an
-   *  external replacement that landed while the form was unmounted. */
-  hotkeyPrevProps: { nextHotkey: string; pauseHotkey: string } | null;
-  /** Update check/install progress, lifted for the same remount reason. */
-  updateMsg: string | null;
-  checking: boolean;
-  progress: { downloaded: number; total: number | null } | null;
-}
-let settingsBusyState: SettingsBusyState = {
-  backupAction: null,
-  downloadingMissing: false,
-  installing: false,
-  backupSummary: null,
-  savingCount: 0,
-  hotkeyDraft: null,
-  hotkeySaving: false,
-  hotkeyStatus: null,
-  hotkeyProtection: null,
-  hotkeyPrevProps: null,
-  updateMsg: null,
-  checking: false,
-  progress: null,
-};
-const settingsBusyListeners = new Set<() => void>();
-const subscribeSettingsBusy = (listener: () => void): (() => void) => {
-  settingsBusyListeners.add(listener);
-  return () => { settingsBusyListeners.delete(listener); };
-};
-const getSettingsBusySnapshot = (): SettingsBusyState => settingsBusyState;
-const setSettingsBusy = (patch: Partial<SettingsBusyState>): void => {
-  settingsBusyState = { ...settingsBusyState, ...patch };
-  settingsBusyListeners.forEach((listener) => listener());
-};
-const updateBackupSummary = (updater: (summary: BackupImportSummary | null) => BackupImportSummary | null): void =>
-  setSettingsBusy({ backupSummary: updater(settingsBusyState.backupSummary) });
-const useSettingsBusy = (): SettingsBusyState =>
-  useSyncExternalStore(subscribeSettingsBusy, getSettingsBusySnapshot, getSettingsBusySnapshot);
-const bumpSavingCount = (delta: number): void =>
-  setSettingsBusy({ savingCount: Math.max(0, settingsBusyState.savingCount + delta) });
-
 /** Two accelerator fields saved together. */
 const GlobalShortcuts: React.FC<{ nextHotkey: string; pauseHotkey: string; disabled?: boolean; onSavingChange?: (delta: number) => void; onSave?: (partial: Partial<AppSettings>) => Promise<void> }> = ({ nextHotkey, pauseHotkey, disabled = false, onSavingChange, onSave }) => {
   const updateSettings = useAppStore((s) => s.updateSettings);
@@ -146,10 +81,10 @@ const GlobalShortcuts: React.FC<{ nextHotkey: string; pauseHotkey: string; disab
     // remount re-initializing the ref from current props would call an
     // external replacement that landed while unmounted "no change" and
     // keep the stale draft over the new saved values.
-    const prev = settingsBusyState.hotkeyPrevProps ?? { nextHotkey, pauseHotkey };
+    const prev = getSettingsBusyState().hotkeyPrevProps ?? { nextHotkey, pauseHotkey };
     const external = prev.nextHotkey !== nextHotkey || prev.pauseHotkey !== pauseHotkey;
     if (!external) {
-      if (!settingsBusyState.hotkeyPrevProps) setSettingsBusy({ hotkeyPrevProps: { nextHotkey, pauseHotkey } });
+      if (!getSettingsBusyState().hotkeyPrevProps) setSettingsBusy({ hotkeyPrevProps: { nextHotkey, pauseHotkey } });
       return; // a null draft follows the props; a typed draft is preserved
     }
     const reconciled = { nextHotkey, pauseHotkey };
@@ -157,7 +92,7 @@ const GlobalShortcuts: React.FC<{ nextHotkey: string; pauseHotkey: string; disab
     // revert to the pre-edit values, are not external replacements (the
     // protection record lives in the registry with the draft, so this
     // survives a remount mid-save too).
-    const protection = settingsBusyState.hotkeyProtection;
+    const protection = getSettingsBusyState().hotkeyProtection;
     if (protection && protection.nextHotkey === nextHotkey && protection.pauseHotkey === pauseHotkey) {
       if (protection.kind === 'self'
         && rustTrim(draftNextRef.current) === rustTrim(nextHotkey) && rustTrim(draftPauseRef.current) === rustTrim(pauseHotkey)) {
@@ -165,7 +100,7 @@ const GlobalShortcuts: React.FC<{ nextHotkey: string; pauseHotkey: string; disab
         // unless the save is still in flight, in which case keep the draft
         // until success is confirmed (a later failure must still have the
         // attempted values; the save's own success path nulls the draft).
-        if (settingsBusyState.hotkeySaving) {
+        if (getSettingsBusyState().hotkeySaving) {
           setSettingsBusy({ hotkeyProtection: null, hotkeyPrevProps: reconciled });
         } else {
           setSettingsBusy({ hotkeyProtection: null, hotkeyDraft: null, hotkeyPrevProps: reconciled });
@@ -515,7 +450,7 @@ export const SettingsView: React.FC = () => {
   const updateSettings = (partial: Partial<AppSettings>) => {
     // A backup restore replaces settings wholesale: block save handlers here
     // too (not just via disabled controls) so no write can race the restore.
-    if (settingsBusyState.backupAction === 'import') {
+    if (isBackupImporting()) {
       toast.error(new Error('A backup is being restored — wait for it to finish before changing settings'), 'Could not save');
       return Promise.resolve();
     }
@@ -528,7 +463,7 @@ export const SettingsView: React.FC = () => {
    *  status/toast, so it cannot reuse the toasting wrapper above): reject
    *  while a backup restore is replacing settings wholesale. */
   const saveHotkeysGated = (partial: Partial<AppSettings>): Promise<void> => {
-    if (settingsBusyState.backupAction === 'import') {
+    if (isBackupImporting()) {
       return Promise.reject(new Error('A backup is being restored — wait for it to finish before changing settings'));
     }
     return store(partial);

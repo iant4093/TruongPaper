@@ -869,13 +869,29 @@ impl Default for AppSettings {
 impl AppSettings {
     /// Applies the core-owned bounds that deserialization also enforces, for values built
     /// as struct literals (which bypass serde): rotation-interval cap, cache-budget clamp,
-    /// and the per-monitor caption caps.
+    /// per-monitor caption caps, and the canonical settings enums the app layer relies on —
+    /// legacy spellings map to their canonical names (battery `"continue"` →
+    /// `"continue_playing"`, never `"pause_animations"`; transition `"smooth_crossfade"` →
+    /// `"crossfade"`, `"liquid_glass_morph"` → `"liquid_glass"`) and unknown values fall
+    /// back to the documented defaults (`"pause_animations"` / `"liquid_glass"`, matching
+    /// [`AppSettings::default`]) rather than to a behavior-changing value.
     pub fn sanitize(&mut self) {
         self.rotation_interval_seconds =
             clamp_rotation_interval_seconds(self.rotation_interval_seconds);
         self.max_photo_cache_bytes = clamp_max_cache_bytes(self.max_photo_cache_bytes);
         self.photo_caption_by_monitor =
             sanitize_photo_caption_by_monitor(std::mem::take(&mut self.photo_caption_by_monitor));
+        match self.battery_policy.as_str() {
+            "continue" => self.battery_policy = "continue_playing".into(),
+            "continue_playing" | "pause_animations" | "switch_to_photo" => {}
+            _ => self.battery_policy = "pause_animations".into(),
+        }
+        match self.transition_type.as_str() {
+            "smooth_crossfade" => self.transition_type = "crossfade".into(),
+            "liquid_glass_morph" => self.transition_type = "liquid_glass".into(),
+            "crossfade" | "blur_dissolve" | "liquid_glass" => {}
+            _ => self.transition_type = "liquid_glass".into(),
+        }
     }
 }
 
@@ -1083,6 +1099,55 @@ mod tests {
         }
         assert!(!path.with_file_name("truongpaper.db.bak-v0").exists());
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn sanitize_canonicalizes_legacy_battery_and_transition() {
+        // Legacy battery spelling maps to its canonical name, never to the
+        // behavior-changing default.
+        let mut s = AppSettings {
+            battery_policy: "continue".into(),
+            transition_type: "smooth_crossfade".into(),
+            ..AppSettings::default()
+        };
+        s.sanitize();
+        assert_eq!(s.battery_policy, "continue_playing");
+        assert_eq!(s.transition_type, "crossfade");
+
+        let mut s = AppSettings {
+            battery_policy: "continue_playing".into(),
+            transition_type: "liquid_glass_morph".into(),
+            ..AppSettings::default()
+        };
+        s.sanitize();
+        assert_eq!(s.battery_policy, "continue_playing");
+        assert_eq!(s.transition_type, "liquid_glass");
+
+        // Unknown values fall back to the documented defaults.
+        let mut s = AppSettings {
+            battery_policy: "bogus".into(),
+            transition_type: "wipe".into(),
+            ..AppSettings::default()
+        };
+        s.sanitize();
+        assert_eq!(s.battery_policy, "pause_animations");
+        assert_eq!(s.transition_type, "liquid_glass");
+
+        // Canonical values are preserved.
+        for (battery, transition) in [
+            ("pause_animations", "blur_dissolve"),
+            ("switch_to_photo", "crossfade"),
+            ("continue_playing", "liquid_glass"),
+        ] {
+            let mut s = AppSettings {
+                battery_policy: battery.into(),
+                transition_type: transition.into(),
+                ..AppSettings::default()
+            };
+            s.sanitize();
+            assert_eq!(s.battery_policy, battery, "{battery}");
+            assert_eq!(s.transition_type, transition, "{transition}");
+        }
     }
 
     #[test]

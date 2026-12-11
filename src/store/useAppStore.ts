@@ -456,6 +456,18 @@ export const useAppStore = create<AppState>((set, get) => {
   /** Wallpaper ids deleted through `deleteWallpaper`: a download-completion landing
    *  must not resurrect one that was deleted while its list fetch was in flight. */
   const deletedWallpaperTombstones = new Set<string>();
+  /** Per-id delete GENERATION: bumped on every `deleteWallpaper` call (even
+   *  a re-delete of an already-tombstoned id, whose set-add is a no-op and
+   *  therefore invisible to a tombstone-set snapshot). A fetch captures
+   *  these generations at flight start; a changed generation at landing
+   *  means a delete landed DURING the flight even when the id was already
+   *  tombstoned before it. */
+  const wallpaperDeleteGenerationById = new Map<string, number>();
+  const deleteGenerationsAtStart = (): Map<string, number> => new Map(wallpaperDeleteGenerationById);
+  /** `wallpaper://changed` re-adds deferred while a delete invoke is in
+   *  flight (declared here so the tombstone-spend helper below can drop a
+   *  deferral a fresher landing has superseded). */
+  const pendingWallpaperChangedReAdds = new Map<string, WallpaperItem>();
   /** Counts of `library_delete_wallpaper` invokes not yet settled, per id.
    *  A snapshot landing spends tombstones only for ids whose delete invoke has
    *  already settled: a snapshot read while that delete was still in flight
@@ -478,6 +490,11 @@ export const useAppStore = create<AppState>((set, get) => {
       // on the strength of such a snapshot (fetch-start in-flight set).
       if (deleteInFlightAtStart?.has(id)) continue;
       deletedWallpaperTombstones.delete(id);
+      // The landmark that just spent the tombstone is fresher than any
+      // `wallpaper://changed` re-add deferred during the delete flight:
+      // drop the deferral so a later flush cannot resurrect its stale item
+      // over the version this landing carries.
+      pendingWallpaperChangedReAdds.delete(id);
     }
   };
   /** Ids whose delete invoke was in flight at a fetch's start (captured
@@ -486,22 +503,21 @@ export const useAppStore = create<AppState>((set, get) => {
     [...wallpaperDeleteInvokeInFlight].filter(([, count]) => count > 0).map(([id]) => id),
   );
   /** Whether `id` was deleted during a fetch flight: tombstoned now, and
-   *  either not tombstoned at capture or tombstoned-but-still-in-flight at
-   *  capture (a delete settling mid-flight must not resurrect from a
-   *  snapshot read before it landed). A delete that FAILED and was proven
-   *  pre-row drops its tombstone (`deleteWallpaper` catch), so it reads as
-   *  not-deleted here; a kept tombstone stays deleted. */
+   *  either its delete generation moved since capture (a delete — including
+   *  a RE-delete of an id already tombstoned before the flight, invisible
+   *  to a tombstone-set snapshot — landed during the flight) or its delete
+   *  was still in flight at capture (settling mid-flight must not resurrect
+   *  from a snapshot read before it landed). A delete that FAILED and was
+   *  proven pre-row drops its tombstone (`deleteWallpaper` catch), so it
+   *  reads as not-deleted here and a fresh post-delete list can legitimately
+   *  bring the entry back; a kept tombstone stays deleted. */
   const wasDeletedDuringFlight = (
     id: string,
-    tombstonesAtStart: ReadonlySet<string>,
+    deleteGenerationsAtCapture: ReadonlyMap<string, number>,
     deleteInFlightAtStart: ReadonlySet<string>,
   ): boolean => deletedWallpaperTombstones.has(id)
-    && (!tombstonesAtStart.has(id) || deleteInFlightAtStart.has(id));
-  /** `wallpaper://changed` re-adds that arrived while the id's delete invoke
-   *  was still in flight: the spend (and upsert) is deferred until the
-   *  delete settles — discarded if the delete removed the row, flushed if
-   *  the delete failed with the row intact (see `deleteWallpaper`). */
-  const pendingWallpaperChangedReAdds = new Map<string, WallpaperItem>();
+    && ((wallpaperDeleteGenerationById.get(id) ?? 0) !== (deleteGenerationsAtCapture.get(id) ?? 0)
+      || deleteInFlightAtStart.has(id));
   /** Latest `setWallpaperFavorite` call per wallpaper, so a slow older success cannot
    *  overwrite a newer toggle's value (and a still-latest success can restore its own). */
   const favoriteSeqByWallpaper = new Map<string, number>();
@@ -559,6 +575,11 @@ export const useAppStore = create<AppState>((set, get) => {
    *  + arrival seq) instead of dropped, so the write can re-read after it settles. */
   let settingsChangedSeq = 0;
   let queuedSettingsChangedSeq = 0;
+  /** `settingsSeq` at the queued event's ARRIVAL: a consumption fallback that
+   *  would publish the queued payload may only do so when no write started
+   *  after that arrival (such a write's own re-read is fresher than the
+   *  payload and already published). */
+  let queuedSettingsWriteSeq = 0;
   let queuedSettingsPayload: AppSettings | null = null;
   /** Last backend-CONFIRMED settings (seeded from the local value when a write starts
    *  with nothing in flight, updated on every backend read/publish): a double-failure
@@ -1113,7 +1134,12 @@ export const useAppStore = create<AppState>((set, get) => {
                 : monitors[0]?.monitorId ?? null,
           };
         });
-        if (!settingsStale) noteConfirmedSettings(settingsSeq, settings);
+        // Seq-ordered by the READ's start seq, never the landing-time
+        // settingsSeq: a write that started during this read is already
+        // captured by settingsStale above, but a write started by a
+        // subscriber during the publish set must not let this pre-write
+        // snapshot overwrite confirmed values under its own seq.
+        if (!settingsStale) noteConfirmedSettings(startSettingsSeq, settings);
         // This authoritative snapshot actually landed for wallpapers: ids it carries
         // spend any earlier delete tombstone (a discarded/stale snapshot spends none).
         if (!wallpapersStale) spendDeletedWallpaperTombstones(wallpapers.map((w) => w.wallpaperId), deleteInFlightAtLoadStart);
@@ -1234,7 +1260,7 @@ export const useAppStore = create<AppState>((set, get) => {
       if (photoStatusSeq === startPhotoSeq) photoStatusSeq += 1;
       if (refreshLiveSeq === startLiveSeq) refreshLiveSeq += 1;
       relaunchInvalidatedRefreshLive();
-      if (!settingsStale) noteConfirmedSettings(settingsSeq, settings);
+      if (!settingsStale) noteConfirmedSettings(startSettingsSeq, settings);
       if (!wallpapersStale) spendDeletedWallpaperTombstones(wallpapers.map((w) => w.wallpaperId), deleteInFlightAtLoadStart);
       emitSelectedMonitorRepairIfChanged(selectedBeforeLanding, selectedWasKnownBeforeLanding);
       if (savedAlbums) void migrateLegacyLists(savedAlbums);
@@ -1308,7 +1334,7 @@ export const useAppStore = create<AppState>((set, get) => {
       const pendingWrites = capturePendingWrites(get().wallpapers);
       const startWallpapersLandedSeq = liveWallpapersLandedSeq;
       const presentAtStart = new Set(get().wallpapers.map((w) => w.wallpaperId));
-      const tombstonesAtStart = new Set(deletedWallpaperTombstones);
+      const deleteGenerationsAtCapture = deleteGenerationsAtStart();
       const deleteInFlightAtStart = deleteInFlightIdsAtStart();
       // Diagnostics during-flight arrival guard, same logic as loadAll: arrivals
       // after this fetch started are fresher than the re-list and survive its prune.
@@ -1332,7 +1358,7 @@ export const useAppStore = create<AppState>((set, get) => {
             // fetch start and gone now) must not come back from this snapshot.
             // A still-shown failed item keeps its targeted recovery above all.
             const resurrectsDeleted = (item: WallpaperItem) =>
-              wasDeletedDuringFlight(item.wallpaperId, tombstonesAtStart, deleteInFlightAtStart)
+              wasDeletedDuringFlight(item.wallpaperId, deleteGenerationsAtCapture, deleteInFlightAtStart)
               || (presentAtStart.has(item.wallpaperId)
                 && !state.wallpapers.some((w) => w.wallpaperId === item.wallpaperId));
             const fresh = wallpaperId ? listed.find((w) => w.wallpaperId === wallpaperId) : undefined;
@@ -1830,17 +1856,39 @@ export const useAppStore = create<AppState>((set, get) => {
         }),
         listen<AppSettings>('settings://changed', ({ payload }) => {
           const arrivalSeq = ++settingsChangedSeq;
+          // Seq-ordered confirmed settings: attribute this payload to the
+          // write seq at ARRIVAL, never to whatever seq is current when a
+          // deferred landing eventually runs.
+          const seqAtArrival = settingsSeq;
           if (settingsInFlight > 0) {
             // Don't flicker the optimistic value mid-write, but don't drop the change
             // either: queue the latest one so the settling write re-reads after publish.
             queuedSettingsChangedSeq = arrivalSeq;
+            queuedSettingsWriteSeq = seqAtArrival;
             queuedSettingsPayload = payload;
             return;
           }
           updateDisplay(() => {
+            // Deferred while the initial load was in flight: a write may
+            // have started (or started+confirmed) since this arrival. A
+            // write now in flight owns the settings — re-queue for its
+            // settle consumption instead of publishing over its optimistic
+            // value; a write that already confirmed past this arrival makes
+            // the payload stale — drop it (marked published so consumption
+            // cannot resurrect it).
+            if (settingsInFlight > 0) {
+              queuedSettingsChangedSeq = arrivalSeq;
+              queuedSettingsWriteSeq = seqAtArrival;
+              queuedSettingsPayload = payload;
+              return;
+            }
+            if (settingsSeq !== seqAtArrival || confirmedSettingsSeq > seqAtArrival) {
+              publishedSettingsSeq = Math.max(publishedSettingsSeq, arrivalSeq);
+              return;
+            }
             settingsLandedSeq += 1;
             publishedSettingsSeq = Math.max(publishedSettingsSeq, arrivalSeq);
-            noteConfirmedSettings(settingsSeq, payload);
+            noteConfirmedSettings(seqAtArrival, payload);
             set({ settings: payload });
           });
         }),
@@ -1882,7 +1930,7 @@ export const useAppStore = create<AppState>((set, get) => {
             const pendingWrites = capturePendingWrites(get().wallpapers);
             const startWallpapersLandedSeq = liveWallpapersLandedSeq;
             const presentAtStart = new Set(get().wallpapers.map((w) => w.wallpaperId));
-            const tombstonesAtStart = new Set(deletedWallpaperTombstones);
+            const deleteGenerationsAtCapture = deleteGenerationsAtStart();
             const deleteInFlightAtStart = deleteInFlightIdsAtStart();
             void invoke<WallpaperItem[]>('library_list_wallpapers').then((listed) => {
               // Landed-epoch guard like the other landings: wallpaper data that landed
@@ -1906,7 +1954,7 @@ export const useAppStore = create<AppState>((set, get) => {
                   // `deleteWallpaper`, or present at fetch start and gone now) must
                   // not be resurrected; only a never-present download is added.
                   const deletedDuringFlight = wasDeletedDuringFlight(
-                    downloaded.wallpaperId, tombstonesAtStart, deleteInFlightAtStart,
+                    downloaded.wallpaperId, deleteGenerationsAtCapture, deleteInFlightAtStart,
                   );
                   if (deletedDuringFlight || presentAtStart.has(downloaded.wallpaperId)) return state;
                   // This stale upsert actually re-adds the id: spend its tombstone.
@@ -2132,7 +2180,7 @@ export const useAppStore = create<AppState>((set, get) => {
     syncLocalSteamFolders: async () => {
       const startWallpapersLandedSeq = liveWallpapersLandedSeq;
       const presentAtStart = new Set(get().wallpapers.map((w) => w.wallpaperId));
-      const tombstonesAtStart = new Set(deletedWallpaperTombstones);
+      const deleteGenerationsAtCapture = deleteGenerationsAtStart();
       const deleteInFlightAtStart = deleteInFlightIdsAtStart();
       const listed = await invoke<WallpaperItem[]>('steam_sync_local_folders');
       // Wallpaper data that landed during the scan (a delete scrub, a favorite
@@ -2148,7 +2196,7 @@ export const useAppStore = create<AppState>((set, get) => {
       set((state) => {
         const candidates = stale
           ? listed.filter((item) =>
-              !(wasDeletedDuringFlight(item.wallpaperId, tombstonesAtStart, deleteInFlightAtStart)
+              !(wasDeletedDuringFlight(item.wallpaperId, deleteGenerationsAtCapture, deleteInFlightAtStart)
                 || (presentAtStart.has(item.wallpaperId)
                   && !state.wallpapers.some((w) => w.wallpaperId === item.wallpaperId))))
           : listed;
@@ -2173,9 +2221,21 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     importLocalWallpaper: async (path) => {
+      // Capture tombstone state at flight START (like every list landing):
+      // an import invoke that started before a delete of the same id must
+      // not resurrect (or spend the tombstone of) the deleted row when its
+      // pre-delete snapshot lands after the delete settled.
+      const deleteGenerationsAtCapture = deleteGenerationsAtStart();
+      const deleteInFlightAtStart = deleteInFlightIdsAtStart();
       const item = await invoke<WallpaperItem>('library_import_local', { path });
+      if (wasDeletedDuringFlight(item.wallpaperId, deleteGenerationsAtCapture, deleteInFlightAtStart)) {
+        // Tombstone-suppressed is NOT a success: the row was deleted while
+        // this import flew, so reporting the import as landed would be
+        // false (same discipline as savePreset).
+        throw new CancelledError();
+      }
       // A successful import authoritatively re-adds the id: spend its tombstone.
-      spendDeletedWallpaperTombstones([item.wallpaperId]);
+      spendDeletedWallpaperTombstones([item.wallpaperId], deleteInFlightAtStart);
       liveWallpapersLandedSeq += 1;
       set((state) => ({
         wallpapers: upsertWallpaper(state.wallpapers, item),
@@ -2188,6 +2248,10 @@ export const useAppStore = create<AppState>((set, get) => {
 
     deleteWallpaper: async (wallpaperId) => {
       deletedWallpaperTombstones.add(wallpaperId);
+      // Bump the delete generation even when the tombstone set already held
+      // this id (a re-delete): fetch-start generation captures must see this
+      // delete as landing during their flights.
+      wallpaperDeleteGenerationById.set(wallpaperId, (wallpaperDeleteGenerationById.get(wallpaperId) ?? 0) + 1);
       // Track this delete invoke as unsettled until it settles (either path):
       // snapshot landings must not spend tombstones for ids whose delete invoke
       // is still in flight (see `spendDeletedWallpaperTombstones`).
@@ -2212,6 +2276,7 @@ export const useAppStore = create<AppState>((set, get) => {
         // recovery flight must not spend this tombstone or resurrect from a
         // snapshot read before the recovery decision.
         let recoveryRowGone = false;
+        let recoveryProvedRowIntact = false;
         try {
         // The library entry can be gone even when its files could not be deleted (locked on
         // Windows), and the backend has already scrubbed playlists/monitors by then —
@@ -2222,7 +2287,7 @@ export const useAppStore = create<AppState>((set, get) => {
         const pendingWrites = capturePendingWrites(get().wallpapers);
         const startWallpapersLandedSeq = liveWallpapersLandedSeq;
         const presentAtStart = new Set(get().wallpapers.map((w) => w.wallpaperId));
-        const tombstonesAtStart = new Set(deletedWallpaperTombstones);
+        const deleteGenerationsAtCapture = deleteGenerationsAtStart();
         const deleteInFlightAtStart = deleteInFlightIdsAtStart();
         const listed = await invoke<WallpaperItem[]>('library_list_wallpapers').catch(() => null);
         // Backend `library_delete_wallpaper` ordering: pre-row aborts (row not in
@@ -2249,7 +2314,16 @@ export const useAppStore = create<AppState>((set, get) => {
           // tombstone stays. A generic/uncertain error with a failed re-list
           // proves neither: keep the tombstone.
           const provesPreRow = errorMessage(error).startsWith('Could not record the pending deletion');
-          if (listed !== null || provesPreRow) deletedWallpaperTombstones.delete(wallpaperId);
+          recoveryProvedRowIntact = listed !== null || provesPreRow;
+          // Drop the tombstone only when no OTHER delete invoke for this id
+          // is still in flight (this attempt is still counted until the
+          // finally below settles it): a concurrent re-delete's tombstone
+          // must survive this attempt's recovery — dropping it here would
+          // unblock resurrection of the row the re-delete is removing.
+          if (recoveryProvedRowIntact
+            && (wallpaperDeleteInvokeInFlight.get(wallpaperId) ?? 0) <= 1) {
+            deletedWallpaperTombstones.delete(wallpaperId);
+          }
           throw error;
         }
         // Wallpaper/monitor data that landed while this re-list was in flight is
@@ -2284,7 +2358,7 @@ export const useAppStore = create<AppState>((set, get) => {
           const base = state.wallpapers.filter((w) => w.wallpaperId !== wallpaperId);
           const candidates = listed.filter((item) =>
             item.wallpaperId !== wallpaperId
-            && !(wasDeletedDuringFlight(item.wallpaperId, tombstonesAtStart, deleteInFlightAtStart)
+            && !(wasDeletedDuringFlight(item.wallpaperId, deleteGenerationsAtCapture, deleteInFlightAtStart)
               || (presentAtStart.has(item.wallpaperId)
                 && !state.wallpapers.some((w) => w.wallpaperId === item.wallpaperId))));
           spendDeletedWallpaperTombstones(candidates.map((item) => item.wallpaperId), deleteInFlightAtStart);
@@ -2299,7 +2373,13 @@ export const useAppStore = create<AppState>((set, get) => {
           // flush it (spend + upsert) now that the marker no longer blocks.
           markDeleteInvokeSettled();
           if (recoveryRowGone) pendingWallpaperChangedReAdds.delete(wallpaperId);
-          else flushPendingWallpaperChangedReAdd(wallpaperId);
+          // Flush ONLY on proven row intactness: with an uncertain outcome
+          // (re-list failed, generic error wording) the row may already be
+          // gone backend-side, and flushing the deferred re-add would
+          // resurrect it. The deferral stays recorded; a fresh post-delete
+          // list that legitimately carries the row re-adds it (and spends
+          // the deferral) instead.
+          else if (recoveryProvedRowIntact) flushPendingWallpaperChangedReAdd(wallpaperId);
         }
       }
       // The backend scrubs the wallpaper out of every playlist (deleting playlists it
@@ -2605,7 +2685,7 @@ export const useAppStore = create<AppState>((set, get) => {
           // falling through to a generic backend refusal with no trust prompt.
           const pendingWrites = capturePendingWrites(get().wallpapers);
           const startWallpapersLandedSeq = liveWallpapersLandedSeq;
-          const tombstonesAtStart = new Set(deletedWallpaperTombstones);
+          const deleteGenerationsAtCapture = deleteGenerationsAtStart();
           const deleteInFlightAtStart = deleteInFlightIdsAtStart();
           try {
             const listed = await invoke<WallpaperItem[]>('library_list_wallpapers');
@@ -2620,12 +2700,13 @@ export const useAppStore = create<AppState>((set, get) => {
               // the fetch (a delete landed while the list was in flight) wins:
               // skip the upsert entirely.
               const tombstonedDuringFetch = wasDeletedDuringFlight(
-                fetched.wallpaperId, tombstonesAtStart, deleteInFlightAtStart,
+                fetched.wallpaperId, deleteGenerationsAtCapture, deleteInFlightAtStart,
               );
               if (!tombstonedDuringFetch) {
-                if (tombstonesAtStart.has(fetched.wallpaperId)) {
-                  spendDeletedWallpaperTombstones([fetched.wallpaperId], deleteInFlightAtStart);
-                }
+                // Spend is a no-op when no tombstone is present, and its
+                // in-flight guards refuse to spend for a delete still (or
+                // formerly, at capture) in flight — safe to call plainly.
+                spendDeletedWallpaperTombstones([fetched.wallpaperId], deleteInFlightAtStart);
                 // Landed-seq discipline: data that landed during the fetch is
                 // fresher than this snapshot. Only upsert when the id is still
                 // ABSENT locally; when it landed during the flight, skip the
@@ -2867,7 +2948,7 @@ export const useAppStore = create<AppState>((set, get) => {
       const presetKey = `${wallpaperId}\u0000${presetName.trim()}`;
       const seq = (presetSaveSeqByWallpaper.get(presetKey) ?? 0) + 1;
       presetSaveSeqByWallpaper.set(presetKey, seq);
-      const tombstonesAtStart = new Set(deletedWallpaperTombstones);
+      const deleteGenerationsAtCapture = deleteGenerationsAtStart();
       const deleteInFlightAtStart = deleteInFlightIdsAtStart();
       // The backend snapshots its stored values, so land every pending debounced write
       // for this wallpaper first or the preset would capture stale slider values.
@@ -2885,7 +2966,7 @@ export const useAppStore = create<AppState>((set, get) => {
       const supersededByLanded = (presetLandedSeqByWallpaper.get(presetKey) ?? 0) > seq;
       // Tombstone added DURING the flight (the scrub-during-invoke case): a delete
       // that predates this save already failed backend-side at the invoke.
-      const tombstonedDuringFlight = wasDeletedDuringFlight(wallpaperId, tombstonesAtStart, deleteInFlightAtStart);
+      const tombstonedDuringFlight = wasDeletedDuringFlight(wallpaperId, deleteGenerationsAtCapture, deleteInFlightAtStart);
       // Tombstone-suppressed is NOT a success: the delete removed the
       // wallpaper (and its presets) while this save flew, so returning the
       // preset would falsely report a saved preset. CancelledError (silent,
@@ -2946,7 +3027,7 @@ export const useAppStore = create<AppState>((set, get) => {
         // drain keep their local values over the listed snapshot.
         const startWallpapersLandedSeq = liveWallpapersLandedSeq;
         const presentAtStart = new Set(get().wallpapers.map((w) => w.wallpaperId));
-        const tombstonesAtStart = new Set(deletedWallpaperTombstones);
+        const deleteGenerationsAtCapture = deleteGenerationsAtStart();
         const deleteInFlightAtStart = deleteInFlightIdsAtStart();
         const listed = await invoke<WallpaperItem[]>('library_list_wallpapers');
         set((state) => {
@@ -2955,7 +3036,7 @@ export const useAppStore = create<AppState>((set, get) => {
           // fetch start and gone now) must not be brought back by the preset
           // landing — skip the replace in both cases (the epoch bump above
           // already landed this preset).
-          const deletedDuringFlight = wasDeletedDuringFlight(wallpaperId, tombstonesAtStart, deleteInFlightAtStart);
+          const deletedDuringFlight = wasDeletedDuringFlight(wallpaperId, deleteGenerationsAtCapture, deleteInFlightAtStart);
           const goneNow = presentAtStart.has(wallpaperId)
             && !state.wallpapers.some((w) => w.wallpaperId === wallpaperId);
           if (liveWallpapersLandedSeq !== startWallpapersLandedSeq || deletedDuringFlight || goneNow) {
@@ -3093,11 +3174,13 @@ export const useAppStore = create<AppState>((set, get) => {
           && (queuedSettingsChangedSeq > startChangedSeq || queuedSettingsChangedSeq > publishedSettingsSeq)) {
           const consumedSeq = queuedSettingsChangedSeq;
           const consumedPayload = queuedSettingsPayload;
+          const consumedWriteSeq = queuedSettingsWriteSeq;
           const settingsSeqAtConsume = settingsSeq;
           const stillCurrent = () => settingsSeq === settingsSeqAtConsume && settingsChangedSeq === consumedSeq;
           const clearIfOurs = () => {
             if (queuedSettingsChangedSeq === consumedSeq) {
               queuedSettingsChangedSeq = 0;
+              queuedSettingsWriteSeq = 0;
               queuedSettingsPayload = null;
             }
           };
@@ -3116,12 +3199,22 @@ export const useAppStore = create<AppState>((set, get) => {
             // Otherwise leave it queued: the write that started during the re-read
             // reconsumes it from its own finally when it settles.
           } catch {
-            if (stillCurrent() && consumedPayload) {
+            if (stillCurrent() && consumedPayload && settingsSeqAtConsume === consumedWriteSeq) {
+              // No write started after the queued arrival: the payload is
+              // the freshest known value, so it is the fallback publish.
+              // (A write that started after the arrival already published
+              // its own re-read — fresher than this payload — and noting
+              // the payload under its seq would corrupt confirmedSettings.)
               clearIfOurs();
               settingsLandedSeq += 1;
               publishedSettingsSeq = Math.max(publishedSettingsSeq, consumedSeq);
               noteConfirmedSettings(settingsSeqAtConsume, consumedPayload);
               set({ settings: consumedPayload });
+            } else if (stillCurrent() && consumedPayload) {
+              // Superseded fallback: clear without publishing the stale
+              // payload over the intervening write's confirmed value.
+              clearIfOurs();
+              publishedSettingsSeq = Math.max(publishedSettingsSeq, consumedSeq);
             } else if (publishedSettingsSeq >= consumedSeq) {
               clearIfOurs();
             }

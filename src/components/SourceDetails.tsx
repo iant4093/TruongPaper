@@ -5,13 +5,33 @@ import { SkipForward, Trash2 } from 'lucide-react';
 import { FIT_MODE_HINT, FIT_MODE_LABEL, PHOTO_POOL_OPTIONS, PHOTO_ROTATION_INTERVALS, TRANSITION_LABEL, plural } from '../lib/format';
 import { useAppStore } from '../store/useAppStore';
 import { confirmAction, toast } from '../store/feedback';
-import type { FilterMode, FitMode, Playlist, TransitionType } from '../types/ipc';
+import type { AppSettings, FilterMode, FitMode, Playlist, TransitionType } from '../types/ipc';
+import { bumpSavingCount, isBackupImporting } from './settingsBusy';
 import { Dropdown } from './Dropdown';
 import { PlaylistEditor, TRANSITION_LENGTHS, playlistIsValid } from './PlaylistEditor';
 import { isAnyPlaylistsBusy, setPlaylistsBusy, usePlaylistsBusy } from './playlistsBusy';
 import { ToggleRow } from './ui';
 
 const saved = (action: Promise<unknown>) => action.then(() => toast.success('Saved'), (err) => toast.error(err));
+
+/** Settings write through the backup-import gate (see settingsBusy): a
+ *  backup restore replaces settings wholesale, so a write landing
+ *  mid-restore must reject instead of reporting success and being
+ *  overwritten. Bumps the shared saving counter around the write. */
+const gatedSettingsSave = async (
+  save: (patch: Partial<AppSettings>) => Promise<void>,
+  patch: Partial<AppSettings>,
+): Promise<void> => {
+  if (isBackupImporting()) {
+    throw new Error('A backup is being restored — wait for it to finish before changing settings');
+  }
+  bumpSavingCount(1);
+  try {
+    await save(patch);
+  } finally {
+    bumpSavingCount(-1);
+  }
+};
 
 /**
  * The persisted albums-mode "featured only" preference, independent of the
@@ -58,11 +78,16 @@ export const storedAlbumsFeaturedOnly = (): boolean | null => {
 
 /** The Photography transition (playlists can pick their own). */
 export const PhotoTransitionControls: React.FC = () => {
-  const rawType = useAppStore((s) => s.settings?.transitionType ?? 'liquid_glass');
+  const settings = useAppStore((s) => s.settings);
+  // Settings not loaded yet: show loading placeholders (values absent from
+  // the options) and disable, instead of posing as the defaults.
+  const loading = settings === null;
+  const rawType = settings?.transitionType ?? 'liquid_glass';
   const type = (Object.keys(TRANSITION_LABEL) as TransitionType[]).includes(rawType) ? rawType : 'liquid_glass';
   const typeOptions = (Object.keys(TRANSITION_LABEL) as Array<keyof typeof TRANSITION_LABEL>).map((k) => [k, TRANSITION_LABEL[k]] as const);
-  const seconds = useAppStore((s) => s.settings?.transitionDurationSeconds ?? 1.2);
+  const seconds = settings?.transitionDurationSeconds ?? 1.2;
   const updateSettings = useAppStore((s) => s.updateSettings);
+  const saveSettings = (patch: Partial<AppSettings>): Promise<void> => gatedSettingsSave(updateSettings, patch);
   // Show the exact current value (as a custom option) instead of snapping the picker
   // to the nearest preset while the stored duration is something else (e.g. 1.2s).
   const lengthOptions: ReadonlyArray<readonly [number, string]> = TRANSITION_LENGTHS.some(([s]) => s === seconds)
@@ -72,14 +97,16 @@ export const PhotoTransitionControls: React.FC = () => {
     <div className="playlist-editor-row">
       <div className="settings-field">
         <span>Transition</span>
-        <Dropdown<TransitionType> label="Photo transition" value={type}
+        <Dropdown<TransitionType> label="Photo transition" value={loading ? '__loading_settings__' as TransitionType : type}
+          placeholder={loading ? 'Loading settings…' : undefined} disabled={loading}
           options={typeOptions}
-          onChange={(transitionType) => void saved(updateSettings({ transitionType }))} />
+          onChange={(transitionType) => { if (!loading) void saved(saveSettings({ transitionType })); }} />
       </div>
       <div className="settings-field">
         <span>Effect length</span>
-        <Dropdown<number> label="Photo effect length" value={seconds} options={lengthOptions}
-          onChange={(transitionDurationSeconds) => void saved(updateSettings({ transitionDurationSeconds }))} />
+        <Dropdown<number> label="Photo effect length" value={loading ? -1 : seconds} options={lengthOptions}
+          placeholder={loading ? 'Loading settings…' : undefined} disabled={loading}
+          onChange={(transitionDurationSeconds) => { if (!loading) void saved(saveSettings({ transitionDurationSeconds })); }} />
       </div>
     </div>
   );
@@ -127,6 +154,7 @@ export const PhotoSourceSettings: React.FC<{ onMore: () => void }> = ({ onMore }
     }
     prevModeRef.current = mode;
   }, [mode, featuredOnly, persistedFeaturedOnly]);
+  const saveSettings = (patch: Partial<AppSettings>): Promise<void> => gatedSettingsSave(updateSettings, patch);
   const fit = settings?.defaultFitMode && FIT_MODE_LABEL[settings.defaultFitMode] ? settings.defaultFitMode : 'fill';
   const rotationSeconds = settings?.rotationIntervalSeconds ?? 1800;
   const rotationOptions = PHOTO_ROTATION_INTERVALS.some((r) => r.seconds === rotationSeconds)
@@ -147,19 +175,19 @@ export const PhotoSourceSettings: React.FC<{ onMore: () => void }> = ({ onMore }
         <span>Change photo every</span>
         <Dropdown<number> label="Change photo every" value={rotationSeconds}
           options={rotationOptions.map((r) => [r.seconds, r.label] as const)}
-          onChange={(rotationIntervalSeconds) => void saved(updateSettings({ rotationIntervalSeconds }))} />
+          onChange={(rotationIntervalSeconds) => void saved(saveSettings({ rotationIntervalSeconds }))} />
       </div>
       <div className="settings-field">
         <span>Photo fit</span>
         <Dropdown<FitMode> label="Photo fit" value={fit}
           options={(Object.keys(FIT_MODE_LABEL) as FitMode[]).map((k) => [k, FIT_MODE_LABEL[k]] as const)}
-          onChange={(defaultFitMode) => void saved(updateSettings({ defaultFitMode }))} />
+          onChange={(defaultFitMode) => void saved(saveSettings({ defaultFitMode }))} />
         <span className="view-subtitle">{FIT_MODE_HINT[fit]}</span>
       </div>
       <PhotoTransitionControls />
       <ToggleRow label="Match photo orientation to display"
         checked={settings?.skipMismatchedOrientation ?? true}
-        onChange={(skipMismatchedOrientation) => void saved(updateSettings({ skipMismatchedOrientation }))} />
+        onChange={(skipMismatchedOrientation) => void saved(saveSettings({ skipMismatchedOrientation }))} />
       <button type="button" className="button" onClick={onMore}>Albums, storage and history…</button>
     </div>
   );

@@ -2,7 +2,14 @@
 // tests/uiFeatures.test.tsx — toasts and confirms, favorites, keyboard grid navigation, windowing,
 // the per-display "Shows" picker, playlists, backup & restore, offline retry and Workshop changes.
 import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+/** theme.css read relative to THIS test file (never process.cwd()), so the
+ *  stylesheet pins below pass regardless of the directory vitest runs from.
+ *  (`import.meta.dirname` is the vite-node filesystem directory of this
+ *  module; `import.meta.url` under jsdom is an http URL and unusable.) */
+const readThemeCss = () => readFileSync(join(dirname(fileURLToPath(import.meta.url)), '../src/styles/theme.css'), 'utf8');
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { invoke } from '@tauri-apps/api/core';
@@ -468,6 +475,116 @@ describe('Displays: Shows picker', () => {
   });
 });
 
+describe('Displays: clone to all displays and lock screen', () => {
+  const APP = 'workshop:1100550912';
+
+  it('clones the selected display source to every display, reports partial failure, and gates an untrusted Application behind the trust prompt', async () => {
+    await openApp();
+    await goto('Displays', /^Displays$/);
+    const before1 = useAppStore.getState().monitors.find((m) => m.monitorId === 'DISPLAY-1')!.activeSource;
+    const before2 = useAppStore.getState().monitors.find((m) => m.monitorId === 'DISPLAY-2')!.activeSource;
+    const realApply = useAppStore.getState().applyMonitorSource;
+    try {
+      // --- Routing/success: origin DISPLAY-1 on LOFI clones onto DISPLAY-2.
+      await act(async () => { await realApply('DISPLAY-1', { kind: 'workshop', wallpaperId: LOFI }); });
+      await act(async () => { useAppStore.getState().selectMonitor('DISPLAY-1'); });
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Show the same on all displays/ })); });
+      await waitFor(() => expect(useAppStore.getState().monitors.find((m) => m.monitorId === 'DISPLAY-2')!.activeSource)
+        .toEqual({ kind: 'workshop', wallpaperId: LOFI }));
+      expect(await screen.findByText(/Showing Lo-fi Train Window on all displays/)).toBeTruthy();
+
+      // --- Partial failure: the DISPLAY-2 apply rejects, the clone reports
+      // the failure instead of claiming all displays changed. First move
+      // DISPLAY-2 OFF the origin source: cloned onto LOFI, it would match
+      // the expected source at verification even though its apply threw.
+      await act(async () => { await realApply('DISPLAY-2', { kind: 'workshop', wallpaperId: NEON }); });
+      const failingApply = vi.fn(async (monitorId: string, source: Parameters<typeof realApply>[1]) => {
+        if (monitorId === 'DISPLAY-2') throw new Error('boom-display-2');
+        return realApply(monitorId, source);
+      });
+      await act(async () => { useAppStore.setState({ applyMonitorSource: failingApply }); });
+      try {
+        await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Show the same on all displays/ })); });
+        await waitFor(() => expect(failingApply.mock.calls.some(([id]) => id === 'DISPLAY-2')).toBe(true));
+        expect(await screen.findByText((content) => content.includes('Could not show it on every display') && content.includes('boom-display-2'))).toBeTruthy();
+        expect(useAppStore.getState().monitors.find((m) => m.monitorId === 'DISPLAY-2')!.activeSource).toEqual({ kind: 'workshop', wallpaperId: NEON });
+      } finally {
+        await act(async () => { useAppStore.setState({ applyMonitorSource: realApply }); });
+      }
+
+      // --- Trust prompt: origin on an untrusted Application (local source
+      // seeded; the backend has not trusted it). Clone must prompt first:
+      // Cancel leaves every display untouched and toasts why; confirming
+      // records trust bound to the fingerprint and completes the clone.
+      await act(async () => {
+        useAppStore.setState((state) => ({
+          monitors: state.monitors.map((m) => m.monitorId === 'DISPLAY-1'
+            ? { ...m, activeSource: { kind: 'workshop', wallpaperId: APP }, activeWallpaperId: APP }
+            : m),
+        }));
+      });
+      const display2BeforeTrust = useAppStore.getState().monitors.find((m) => m.monitorId === 'DISPLAY-2')!.activeSource;
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Show the same on all displays/ })); });
+      const prompt = await screen.findByRole('alertdialog', { name: /Run “Desktop Aquarium \(EXE\)”\?/ });
+      await act(async () => { fireEvent.click(within(prompt).getByRole('button', { name: 'Cancel' })); });
+      expect(await screen.findByText(/was not run — it needs your trust first/)).toBeTruthy();
+      expect(useAppStore.getState().monitors.find((m) => m.monitorId === 'DISPLAY-2')!.activeSource).toEqual(display2BeforeTrust);
+
+      // The mock backend seeds Desktop Aquarium as Windows-only, so its
+      // monitor_apply_wallpaper refuses it on this (mac-shaped) mock even
+      // once trusted. The trust prompt + fingerprint binding above are the
+      // real MonitorsView/store path; only the final DISPLAY-2 landing is
+      // simulated at the store seam (exactly what a landed apply writes).
+      const landingApply = vi.fn(async (monitorId: string, source: Parameters<typeof realApply>[1]) => {
+        if (monitorId === 'DISPLAY-2' && source.kind === 'workshop' && source.wallpaperId === APP) {
+          useAppStore.setState((state) => ({
+            monitors: state.monitors.map((m) => m.monitorId === monitorId ? { ...m, activeSource: source, activeWallpaperId: APP } : m),
+          }));
+          return;
+        }
+        return realApply(monitorId, source);
+      });
+      await act(async () => { useAppStore.setState({ applyMonitorSource: landingApply }); });
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Show the same on all displays/ })); });
+      const prompt2 = await screen.findByRole('alertdialog', { name: /Run “Desktop Aquarium \(EXE\)”\?/ });
+      await act(async () => { fireEvent.click(within(prompt2).getByRole('button', { name: 'Trust and run' })); });
+      await waitFor(() => expect(useAppStore.getState().monitors.find((m) => m.monitorId === 'DISPLAY-2')!.activeSource)
+        .toEqual({ kind: 'workshop', wallpaperId: APP }));
+      expect(await screen.findByText(/Showing Desktop Aquarium \(EXE\) on all displays/)).toBeTruthy();
+    } finally {
+      await act(async () => { useAppStore.setState({ applyMonitorSource: realApply }); });
+      await act(async () => { await realApply('DISPLAY-1', before1); });
+      await act(async () => { await realApply('DISPLAY-2', before2); });
+    }
+  });
+
+  it('sets the lock screen still for the selected display and disables it with no still available', async () => {
+    await openApp();
+    await goto('Displays', /^Displays$/);
+    const before1 = useAppStore.getState().monitors.find((m) => m.monitorId === 'DISPLAY-1')!.activeSource;
+    try {
+      await act(async () => { useAppStore.getState().selectMonitor('DISPLAY-1'); });
+      const lockBtn = screen.getByRole('button', { name: /Lock Screen Still/ });
+      expect((lockBtn as HTMLButtonElement).disabled).toBe(false);
+      await act(async () => { fireEvent.click(lockBtn); });
+      expect(await screen.findByText(/Lock screen image set\.|still is selected in Finder/)).toBeTruthy();
+
+      // No picture on the selected display (system wallpaper): no still to
+      // publish, so the control must be disabled.
+      await act(async () => {
+        useAppStore.setState((state) => ({
+          monitors: state.monitors.map((m) => m.monitorId === 'DISPLAY-1'
+            ? { ...m, activeSource: { kind: 'none' }, activeWallpaperId: null }
+            : m),
+        }));
+      });
+      await waitFor(() => expect((screen.getByRole('button', { name: /Lock Screen Still/ }) as HTMLButtonElement).disabled).toBe(true));
+    } finally {
+      await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-1', before1); });
+    }
+  });
+});
+
 describe('No wallpaper', () => {
   it('hands the selected display back to the system wallpaper from the playback bar', async () => {
     await openApp();
@@ -821,6 +938,43 @@ describe('Workshop page', () => {
     expect(screen.getByRole('button', { name: /Refresh library/ })).toBeTruthy();
     expect(screen.getByRole('button', { name: 'From Steam app' })).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Reacts to sound' })).toBeTruthy();
+
+    // Exercise the handlers, not just existence. Unfiltered Installed grid:
+    const detailsFor = (title: string) => screen.queryByRole('button', { name: `Details for ${title}` });
+    await screen.findByRole('button', { name: 'Details for Neon Rain City' });
+    expect(detailsFor('Lo-fi Train Window')).toBeTruthy();
+    expect(detailsFor('Audio Orb Visualizer')).toBeTruthy();
+
+    // "From Steam app" filter branch (local_steam): only the item whose
+    // installDir is under steamapps/workshop/content/431960 (Neon seeded so).
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'From Steam app' })); });
+    await waitFor(() => expect(detailsFor('Neon Rain City')).toBeTruthy());
+    expect(detailsFor('Lo-fi Train Window')).toBeNull();
+    expect(detailsFor('Audio Orb Visualizer')).toBeNull();
+    expect(detailsFor('Desktop Aquarium (EXE)')).toBeNull();
+
+    // "Reacts to sound" filter branch (audio): audioReactive items only —
+    // Neon and Audio Orb are seeded audio-reactive; Lo-fi is not.
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Reacts to sound' })); });
+    await waitFor(() => expect(detailsFor('Audio Orb Visualizer')).toBeTruthy());
+    expect(detailsFor('Neon Rain City')).toBeTruthy();
+    expect(detailsFor('Lo-fi Train Window')).toBeNull();
+    expect(detailsFor('Desktop Aquarium (EXE)')).toBeNull();
+
+    // Back to All, then Refresh library must actually invoke the sync
+    // handler (spied through the store action the button calls) and toast.
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'All' })); });
+    await waitFor(() => expect(detailsFor('Lo-fi Train Window')).toBeTruthy());
+    const syncSpy = vi.fn(async (): Promise<void> => {});
+    const originalSync = useAppStore.getState().syncLocalSteamFolders;
+    await act(async () => { useAppStore.setState({ syncLocalSteamFolders: syncSpy }); });
+    try {
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Refresh library/ })); });
+      await waitFor(() => expect(syncSpy).toHaveBeenCalledTimes(1));
+      expect(await screen.findByText('Library refreshed from the Steam app')).toBeTruthy();
+    } finally {
+      await act(async () => { useAppStore.setState({ syncLocalSteamFolders: originalSync }); });
+    }
   });
 
   it('never pops the Steam sign-in on its own; it offers a Sign in button instead', async () => {
@@ -982,7 +1136,7 @@ describe('shell', () => {
     // or .workspace-body.with-inspector redefines grid-template-columns
     // to carve out a drawer column. As shipped the slot is absolute and
     // with-inspector changes no columns, so the width stands.
-    const themeCssForStub = readFileSync(join(process.cwd(), 'src/styles/theme.css'), 'utf8');
+    const themeCssForStub = readThemeCss();
     // FULL-cascade derivation (not first-regex-match): parse every rule in
     // theme.css with its @media (max-width) context, keep the rules that
     // apply at the CURRENT jsdom viewport width, and let the LAST
@@ -1048,7 +1202,15 @@ describe('shell', () => {
     const withInspectorChangesColumns = cssRules.some((r) => appliesAtViewport(r)
       && subjectOf(r.selector).includes('.with-inspector')
       && /(?:^|;)\s*grid-template-columns\s*:/.test(r.body));
-    expect(themeCssForStub).toMatch(/\.workspace-body \{ --drawer-width: 296px; position: relative; display: grid; grid-template-columns: minmax\(0, 1fr\);/);
+    // Behavior-level replacement for the old exact one-line pin: derived
+    // through the same cascade parse the stub uses (whitespace/reordering
+    // in the file cannot break it), the workspace body is a single-column
+    // grid and the drawer has a positive width at THIS viewport.
+    const workspaceBodyCols = lastDecl(
+      (r) => subjectOf(r.selector).includes('.workspace-body') && !subjectOf(r.selector).includes('.with-inspector'),
+      'grid-template-columns',
+    ) ?? '';
+    expect(workspaceBodyCols.replace(/\s+/g, ' ')).toBe('minmax(0, 1fr)');
     // Workspace padding in the derivation: the grid lives inside
     // main.content-viewport; its EFFECTIVE horizontal padding at this
     // viewport width (media bands applied, shorthand expanded — a
@@ -1099,8 +1261,11 @@ describe('shell', () => {
       // its stylesheet rule really is position:absolute (out of flow).
       expect(scrim.parentElement?.classList.contains('workspace-body')).toBe(true);
       expect(scrim.closest('main')).toBeNull();
-      const themeCss = readFileSync(join(process.cwd(), 'src/styles/theme.css'), 'utf8');
-      expect(themeCss).toMatch(/\.inspector-scrim \{ position: absolute;/);
+      const themeCss = readThemeCss();
+      // Cascade-derived (not one-line text): the effective scrim position
+      // at this viewport is absolute, i.e. out of flow.
+      const scrimPosition = lastDecl((r) => subjectOf(r.selector).includes('.inspector-scrim'), 'position');
+      expect(scrimPosition).toBe('absolute');
       // The slot legs the rect stub keys on, pinned structurally + from
       // the stylesheet: .inspector-slot is the absolute overlay sibling
       // (direct child of .workspace-body, outside <main>), the body
@@ -1113,7 +1278,8 @@ describe('shell', () => {
       expect(slot.parentElement?.classList.contains('workspace-body')).toBe(true);
       expect(slot.closest('main')).toBeNull();
       expect(slot.parentElement?.classList.contains('with-inspector')).toBe(true);
-      expect(themeCss).toMatch(/\.inspector-slot \{ position: absolute;/);
+      // (The slot's effective position is asserted from the cascade just
+      // below — slotPositionOpen — not from source text.)
       // Full-cascade computed legs (the derivation the rect stub actually
       // keyed on): with the inspector OPEN the effective slot position is
       // still absolute — the .with-inspector .inspector-slot override sets
@@ -1123,9 +1289,15 @@ describe('shell', () => {
       expect(slotPositionOpen).toBe('absolute');
       expect(slotIsAbsolute).toBe(true);
       expect(withInspectorChangesColumns).toBe(false);
-      expect(viewportPadding).toBe(24);
-      expect(parsedDrawerWidth).toBe(270);
-      expect(baseWidth).toBe(window.innerWidth - 2 * 24);
+      // Viewport-relative relationships instead of the old fixed 24px/270px
+      // pins (which only held at jsdom's default 1024px width): padding and
+      // drawer width parse positive from the cascade at whatever viewport
+      // is current, and the stub's base width is the viewport minus the
+      // parsed padding on both sides.
+      expect(viewportPadding).toBeGreaterThan(0);
+      expect(parsedDrawerWidth).toBeGreaterThan(0);
+      expect(baseWidth).toBe(window.innerWidth - 2 * viewportPadding);
+      void themeCss;
       const gridAfter = document.querySelector<HTMLElement>('.wallpaper-grid')!;
       // Same element, rect UNCHANGED from the initial measured value: the
       // drawer overlays the grid rather than reflowing it.
@@ -1174,10 +1346,15 @@ describe('Tray popover', () => {
     expect(previewSlot).toBeTruthy();
     expect(previewSlot.querySelector('img')).toBeTruthy();
     expect((previewSlot.querySelector('.thumbnail') as HTMLElement).style.height).toBe('160px');
-    const themeCss = readFileSync(join(process.cwd(), 'src/styles/theme.css'), 'utf8');
-    expect(themeCss).toMatch(/\.tray-wallpaper-preview \{ flex: 1; min-height: 0;/);
-    expect(themeCss).toMatch(/\.tray-wallpaper-preview \.thumbnail \{ height: 100% !important; \}/);
-    expect(themeCss).toMatch(/\.tray-wallpaper-error \{[^}]*-webkit-line-clamp: 3;[^}]*overflow-wrap: anywhere;/);
+    const themeCss = readThemeCss();
+    // Declaration-level (whitespace-tolerant) pins, not exact one-line text:
+    // reformatting or reordering declarations in a rule cannot break them.
+    const ruleBody = (selector: string) => new RegExp(`${selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*\\{([^}]*)\\}`).exec(themeCss)?.[1] ?? '';
+    expect(ruleBody('.tray-wallpaper-preview')).toMatch(/flex:\s*1/);
+    expect(ruleBody('.tray-wallpaper-preview')).toMatch(/min-height:\s*0/);
+    expect(ruleBody('.tray-wallpaper-preview .thumbnail')).toMatch(/height:\s*100%\s*!important/);
+    expect(ruleBody('.tray-wallpaper-error')).toMatch(/-webkit-line-clamp:\s*3/);
+    expect(ruleBody('.tray-wallpaper-error')).toMatch(/overflow-wrap:\s*anywhere/);
     const retry = vi.fn(async () => {});
     await act(async () => { useAppStore.setState({ retryPhotoNow: retry, photoStatus: { ...useAppStore.getState().photoStatus!, offline: true } }); });
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Retry now' })); });

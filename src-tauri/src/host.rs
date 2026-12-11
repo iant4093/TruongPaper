@@ -735,12 +735,21 @@ impl WallpaperHost {
             return monitor_id.to_string();
         }
         // Span-drawn only when the source entry exists and is span-eligible
-        // (the renderer's `display_is_spanned` gate). A missing or
-        // `None`-active source serves nothing to span, so the display draws
-        // its own runtime.
-        let source_draws = monitors
-            .get(&source)
-            .is_some_and(|rt| rt.active.span_eligible());
+        // (the renderer's `display_is_spanned` gate) *and* the source is
+        // still connected: after the source monitor is removed (its entry
+        // pruned by `retain_monitors`) but before the renderer republishes
+        // the span source, attribution must not resurrect the gone display
+        // — the display draws its own runtime. An empty connected set
+        // means retain has never run (unit tests, pre-priming): fall back
+        // to the entry test alone.
+        let source_connected = {
+            let connected = self.connected_monitors.lock();
+            connected.is_empty() || connected.contains(&source)
+        };
+        let source_draws = source_connected
+            && monitors
+                .get(&source)
+                .is_some_and(|rt| rt.active.span_eligible());
         if source_draws {
             source
         } else {
@@ -778,12 +787,25 @@ impl WallpaperHost {
         // lands per-display, `replace_runtime` restores the stash. (The
         // renderer/`routed_entry_id` pin checks are about installed
         // attribution and are unchanged.)
-        let source_eligible = monitors.get(source).is_none_or(|rt| {
-            !matches!(
+        // A missing source entry is eligible only while the source is
+        // (still) connected: once `retain_monitors` has pruned a removed
+        // display, routing an apply onto it would resurrect a phantom
+        // entry for a monitor that no longer exists (the renderer draws
+        // from the *geoms* span source, so the apply would land nowhere
+        // visible). The connected set is primed at renderer setup (see
+        // `desktop_host::run_renderer`); an empty set means retain has
+        // never run, in which case connected-entry-less eligibility is
+        // kept (unit tests, pre-priming applies).
+        let source_eligible = match monitors.get(source) {
+            Some(rt) => !matches!(
                 rt.active,
                 ActiveRuntime::Webview { .. } | ActiveRuntime::Application { .. }
-            )
-        });
+            ),
+            None => {
+                let connected = self.connected_monitors.lock();
+                connected.is_empty() || connected.iter().any(|id| id == source)
+            }
+        };
         if source_eligible {
             source.to_string()
         } else {
@@ -2906,6 +2928,50 @@ mod tests {
             false,
         );
         assert_eq!(host.routed_entry_id("B"), "B");
+    }
+
+    #[test]
+    fn removed_span_source_is_not_resurrected_by_routing() {
+        let host = WallpaperHost::new();
+        // Connected set primed (as the renderer does at setup) with A + B,
+        // A the span source serving an eligible scene B draws through.
+        host.retain_monitors(&["A".to_string(), "B".to_string()]);
+        host.set_span_source(Some("A".into()));
+        host.set_runtime("A", scene(), UniversalAdjustments::default(), false);
+        assert_eq!(host.routed_entry_id("B"), "A");
+        assert_eq!(host.route_apply("B", true), "A");
+        // A is unplugged: its entry is pruned, but the renderer has not
+        // republished the span source yet. Routing/attribution must fall
+        // back to B itself instead of resurrecting A (a missing entry for
+        // a *removed* source is not entry-less eligibility).
+        host.retain_monitors(&["B".to_string()]);
+        assert!(host.monitor("A").is_none());
+        assert_eq!(
+            host.routed_entry_id("B"),
+            "B",
+            "removed span source must not be attributed"
+        );
+        assert_eq!(
+            host.route_apply("B", true),
+            "B",
+            "an apply must not land on the removed span source"
+        );
+        host.set_source(
+            "B",
+            WallpaperSource::Workshop {
+                wallpaper_id: "w".into(),
+            },
+            Some("w".into()),
+            CompositorUniforms::default(),
+        );
+        assert!(
+            host.monitor("A").is_none(),
+            "routing a write must not recreate the removed monitor"
+        );
+        assert_eq!(
+            host.monitor("B").and_then(|rt| rt.wallpaper_id),
+            Some("w".to_string())
+        );
     }
 
     #[test]

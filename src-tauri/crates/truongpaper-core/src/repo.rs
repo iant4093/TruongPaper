@@ -827,7 +827,10 @@ pub fn classify_candidate(
             ..PhotoFilter::default()
         }
         .orientation()
-        .expect("a Some orientation maps to Some(Orientation)")
+        // `orientation()` maps every `Some(_)` to `Some(..)` (non-"portrait"
+        // is landscape); the fallback matches that semantics instead of
+        // panicking on a garbage stored orientation string.
+        .unwrap_or(Orientation::Landscape)
     });
     if let Some(required) = required_orientation {
         let cached_dims: Option<(i64, i64)> = conn

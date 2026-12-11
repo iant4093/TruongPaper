@@ -370,7 +370,9 @@ mod imp {
                 return BOOL(1);
             }
             let mut class = [0u16; 64];
-            let len = GetClassNameW(hwnd, &mut class).max(0) as usize;
+            // Clamp both ends: a negative return is an error (not a huge
+            // length), and a return above the buffer must never slice past it.
+            let len = (GetClassNameW(hwnd, &mut class).max(0) as usize).min(class.len());
             if String::from_utf16_lossy(&class[..len]) == "ConsoleWindowClass" {
                 return BOOL(1);
             }
@@ -1500,7 +1502,7 @@ mod tests {
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
             let parent = GetParent(hwnd).unwrap_or_default();
             let mut class = [0u16; 64];
-            let len = GetClassNameW(parent, &mut class).max(0) as usize;
+            let len = (GetClassNameW(parent, &mut class).max(0) as usize).min(class.len());
             let parent_class = String::from_utf16_lossy(&class[..len]);
             let mut pid = 0u32;
             GetWindowThreadProcessId(hwnd, Some(&mut pid));

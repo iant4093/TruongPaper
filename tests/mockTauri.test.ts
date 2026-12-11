@@ -78,6 +78,97 @@ describe('createMockBackend (browser preview)', () => {
     expect(() => backend.handle(cmd, SAMPLE_ARGS[cmd] ?? {})).not.toThrow();
   });
 
+  it('playback_next returns null and actually advances: photo rotation, playlist advance and wrap', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    const monitor = (id: string) => (backend.handle('monitors_list') as Array<Record<string, unknown>>).find((m) => m.monitorId === id)!;
+    const photoId = (id: string) => (backend.handle('photo_get_status') as { currentPhotoByMonitor: Record<string, { id: string } | null> }).currentPhotoByMonitor[id]?.id ?? null;
+
+    // Photo display: advance returns unit (null), not the item, and the
+    // current photo actually changes.
+    const photoBefore = photoId('DISPLAY-1');
+    expect(backend.handle('playback_next', { monitorId: 'DISPLAY-1' })).toBeNull();
+    expect(photoId('DISPLAY-1')).not.toBe(photoBefore);
+    expect(monitor('DISPLAY-1').activeSource).toEqual({ kind: 'photo_api' });
+
+    // A workshop (single-wallpaper) display has nothing to advance.
+    expect(() => backend.handle('playback_next', { monitorId: 'DISPLAY-2' })).toThrow(/single wallpaper/);
+
+    // Playlist display: each advance returns null and moves to the next
+    // item; stepping past the last item wraps to the first (photo) item.
+    backend.handle('monitor_apply_wallpaper', { monitorId: 'DISPLAY-1', source: { kind: 'playlist', playlistId: 'demo-playlist-1' } });
+    expect(monitor('DISPLAY-1').activeSource).toEqual({ kind: 'playlist', playlistId: 'demo-playlist-1' });
+    const tuple = () => [monitor('DISPLAY-1').activeWallpaperId ?? null, photoId('DISPLAY-1')] as const;
+    const atFirst = tuple();
+    expect(backend.handle('playback_next', { monitorId: 'DISPLAY-1' })).toBeNull();
+    const atSecond = tuple(); // the workshop item in Evening Mix
+    expect(atSecond[0]).toBe('workshop:2841928371');
+    expect(atSecond).not.toEqual(atFirst);
+    expect(backend.handle('playback_next', { monitorId: 'DISPLAY-1' })).toBeNull();
+    const atThird = tuple(); // a photo draw item again
+    expect(atThird[0]).toBeNull();
+    expect(atThird[1]).not.toBeNull();
+    expect(atThird).not.toEqual(atSecond);
+    expect(backend.handle('playback_next', { monitorId: 'DISPLAY-1' })).toBeNull();
+    const wrapped = tuple(); // wrapped to the first (photo) item: a fresh photo draw
+    expect(wrapped[0]).toBeNull();
+    expect(wrapped[1]).not.toBeNull();
+    expect(wrapped).not.toEqual(atThird);
+  });
+
+  it('monitor_set_volume stores the f32-rounded value on that display only', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    const volume = (id: string) => (backend.handle('monitors_list') as Array<{ monitorId: string; volume?: number }>).find((m) => m.monitorId === id)!.volume;
+    const before1 = volume('DISPLAY-1');
+    const before2 = volume('DISPLAY-2');
+    expect(backend.handle('monitor_set_volume', { monitorId: 'DISPLAY-1', volume: 0.123456789 })).toBeNull();
+    // The backend stores an f32, so the double 0.123456789 lands as its fround.
+    expect(volume('DISPLAY-1')).toBe(Math.fround(0.123456789));
+    expect(volume('DISPLAY-1')).not.toBe(0.123456789);
+    expect(volume('DISPLAY-2')).toBe(before2);
+    expect(volume('DISPLAY-1')).not.toBe(before1);
+  });
+
+  it('browse, public catalog, GPU adapters and memory usage return their pinned shapes/values', () => {
+    const backend = createMockBackend(() => {}, () => {});
+
+    const browse = backend.handle('steam_browse_workshop', { query: { search: '', sort: 'trending', page: 1, days: 7, tags: [] } }) as {
+      items: Array<{ workshopId: string; title: string }>; page: number; totalPages: number; totalItems: number;
+      tagGroups: Array<{ name: string; tags: Array<{ tag: string; label: string }> }>;
+    };
+    expect(browse.page).toBe(1);
+    expect(browse.totalPages).toBe(3);
+    expect(browse.totalItems).toBe(9);
+    expect(browse.items.map((i) => [i.workshopId, i.title])).toEqual([
+      ['3800000001', 'Quiet mountain lake'],
+      ['3800000002', 'City after dark'],
+      ['3800000003', 'Minimal orbit'],
+    ]);
+    expect(browse.tagGroups.map((g) => g.name)).toEqual(['Type', 'Genre', 'Resolution', 'Miscellaneous', 'Age Rating']);
+    const page2 = backend.handle('steam_browse_workshop', { query: { search: '', sort: 'trending', page: 2, days: 7, tags: [] } }) as typeof browse;
+    expect(page2.page).toBe(2);
+    expect(page2.items.map((i) => i.workshopId)).toEqual(['3800000003', '3800000002', '3800000001']);
+    const searched = backend.handle('steam_browse_workshop', { query: { search: 'mountain', sort: 'trending', page: 1, days: 7, tags: [] } }) as typeof browse;
+    expect(searched.items.map((i) => i.title)).toEqual(['Quiet mountain lake']);
+
+    const catalog = backend.handle('photo_fetch_public_catalog') as Array<Record<string, unknown>>;
+    expect(catalog).toHaveLength(5);
+    expect(catalog[0]).toMatchObject({
+      albumId: 'demo-album-1', type: 'photo', slug: 'bald-mountain-11-1',
+      title: 'Bald Mountain 11/1', category: 'Landscape', imageCount: 41,
+    });
+    expect(typeof catalog[0].coverImageUrl).toBe('string');
+    expect(catalog.map((a) => a.slug)).toEqual([
+      'bald-mountain-11-1', 'cape-horn-11-7', 'seattle-street-night', 'husky-stadium-sports', 'mt-rainier-astro',
+    ]);
+
+    expect(backend.handle('gpu_list_adapters')).toEqual([
+      { name: 'AMD Radeon(TM) Graphics', kind: 'integrated', recommended: false, inUse: false },
+      { name: 'NVIDIA GeForce RTX 4080', kind: 'dedicated', recommended: true, inUse: true },
+    ]);
+
+    expect(backend.handle('runtime_get_memory_usage')).toEqual({ residentBytes: 164 * 1024 * 1024 });
+  });
+
   it('reusing one backend after runtime_shutdown_for_update: gated commands reject, reads still answer', () => {
     // The shutdown latch is per-backend and never cleared: every gated
     // command (the ensureNotUpdaterShutdown set) must refuse on the SAME
@@ -294,14 +385,14 @@ describe('createMockBackend (browser preview)', () => {
     // The >64-code-point length rejection is UNCONDITIONAL (it precedes the
     // shutdown registration skip): an overlong hotkey still rejects the
     // whole update in the window, for either field, storing nothing.
-    const beforeLong = (backend.handle('settings_get') as { nextHotkey: string; pauseHotkey: string });
+    const beforeLong = structuredClone(backend.handle('settings_get') as { nextHotkey: string; pauseHotkey: string });
     expect(() => backend.handle('settings_update', { settings: { nextHotkey: 'x'.repeat(65) } })).toThrow(/too long/);
     expect(backend.handle('settings_get')).toMatchObject({ nextHotkey: beforeLong.nextHotkey, pauseHotkey: beforeLong.pauseHotkey });
     expect(() => backend.handle('settings_update', { settings: { pauseHotkey: '\u{1F600}'.repeat(65) } })).toThrow(/too long/);
     expect(backend.handle('settings_get')).toMatchObject({ nextHotkey: beforeLong.nextHotkey, pauseHotkey: beforeLong.pauseHotkey });
     // The 64 cap counts the RAW string: a hotkey that trims to well under
     // 64 but is >64 raw (padding included) still rejects, storing nothing.
-    const beforeRawLong = (backend.handle('settings_get') as { nextHotkey: string; pauseHotkey: string });
+    const beforeRawLong = structuredClone(backend.handle('settings_get') as { nextHotkey: string; pauseHotkey: string });
     expect(' '.repeat(60) + 'CmdOrCtrl+Alt+P').toHaveLength(75); // trimmed: 15
     expect(() => backend.handle('settings_update', { settings: { nextHotkey: `${' '.repeat(60)}CmdOrCtrl+Alt+P` } })).toThrow(/too long/);
     expect(backend.handle('settings_get')).toMatchObject({ nextHotkey: beforeRawLong.nextHotkey, pauseHotkey: beforeRawLong.pauseHotkey });
@@ -385,7 +476,7 @@ describe('createMockBackend (browser preview)', () => {
     // numeric strings, null, objects, booleans in numeric fields, a non-bool
     // muted, an unknown fitMode) fails deserialization of the WHOLE command —
     // it rejects and stores nothing, instead of coercing to a default.
-    const beforeRejects = adjustments();
+    const beforeRejects = structuredClone(adjustments());
     for (const bad of [
       { volume: Number.NaN },
       { volume: '0.5' },
@@ -413,7 +504,7 @@ describe('createMockBackend (browser preview)', () => {
     // non-object blob, or a MISSING argument, fails deserialization of the
     // whole command — it rejects and the stored adjustments stay untouched
     // (it must NOT silently reset to all-defaults).
-    const beforeBlobRejects = adjustments();
+    const beforeBlobRejects = structuredClone(adjustments());
     for (const badBlob of [null, ['not', 'an', 'object'], 'nope', 42, true]) {
       expect(() => set(badBlob), JSON.stringify(badBlob)).toThrow(/Invalid adjustments/);
       expect(adjustments()).toEqual(beforeBlobRejects);

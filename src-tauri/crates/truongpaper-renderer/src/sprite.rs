@@ -26,11 +26,22 @@ pub struct SpriteSheet {
     total: f32,
 }
 
+/// Most frames one sheet may hold: mirrors the TEXS parser cap in
+/// `truongpaper-we-formats` (65,536), enforced here too so this
+/// constructor's collect (and `frame_index`'s linear scan per call)
+/// stays bounded no matter what a caller hands it.
+pub const MAX_SPRITE_FRAMES: usize = 65_536;
+
 impl SpriteSheet {
     /// Builds a sheet from a parsed frame table. Returns `None` when there is nothing to animate
-    /// (fewer than two frames) or the texture size is degenerate.
+    /// (fewer than two frames), the frame count exceeds
+    /// [`MAX_SPRITE_FRAMES`], or the texture size is degenerate.
     pub fn new(frames: &[TexFrameInfo], texture_width: u32, texture_height: u32) -> Option<Self> {
-        if frames.len() < 2 || texture_width == 0 || texture_height == 0 {
+        if frames.len() < 2
+            || frames.len() > MAX_SPRITE_FRAMES
+            || texture_width == 0
+            || texture_height == 0
+        {
             return None;
         }
         let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
@@ -415,6 +426,14 @@ mod tests {
             height_x: 0.0,
             height: h,
         }
+    }
+
+    #[test]
+    fn round17_frame_count_above_cap_is_rejected() {
+        let frames = vec![frame(0.0, 0.0, 8.0, 8.0, 0.1); MAX_SPRITE_FRAMES + 1];
+        assert!(SpriteSheet::new(&frames, 16, 16).is_none());
+        let frames = vec![frame(0.0, 0.0, 8.0, 8.0, 0.1); MAX_SPRITE_FRAMES];
+        assert!(SpriteSheet::new(&frames, 16, 16).is_some());
     }
 
     #[test]

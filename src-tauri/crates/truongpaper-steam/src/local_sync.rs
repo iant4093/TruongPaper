@@ -370,30 +370,73 @@ pub fn library_key(path: &Path) -> String {
     }
 }
 
-/// Reads a text file only if its actual contents fit `cap_bytes` (reads at most cap+1
-/// bytes, so a file growing between stat and read cannot exceed the cap).
-pub(crate) fn read_text_file_capped(path: &Path, cap_bytes: u64) -> Option<String> {
-    use std::io::Read as _;
-    let file = std::fs::File::open(path).ok()?;
-    let mut buf = String::new();
-    file.take(cap_bytes.saturating_add(1))
-        .read_to_string(&mut buf)
-        .ok()?;
-    (buf.len() as u64 <= cap_bytes).then_some(buf)
+/// Unix identity of a file/dir for swap detection (device, inode); the
+/// Windows counterpart is (volume serial, creation time), mirroring
+/// [`dir_identity`] below. `None` on platforms without either.
+#[cfg(any(unix, windows))]
+fn metadata_identity(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        Some((meta.volume_serial_number()?, meta.creation_time()?))
+    }
 }
 
-/// Like [`read_text_file_capped`], but the path must be a regular file and not a
-/// symlink — proved on the OPEN side, not just by a pre-open stat a swap could
-/// race past: on Unix the file is opened with `O_NOFOLLOW` (raw flag values;
-/// this crate has no `libc` dependency), then fstat-verified regular before any
-/// byte is read. Generic fallback: `symlink_metadata` regular-and-not-a-link,
-/// then open, then the same fstat check.
-pub(crate) fn read_regular_file_capped(path: &Path, cap_bytes: u64) -> Option<String> {
-    use std::io::Read as _;
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
+/// Whether two metadata values prove the same filesystem object. Platforms
+/// without a stable identity fall back to the canonical-containment checks
+/// in the callers (a `None` identity never *proves* a swap).
+#[cfg(any(unix, windows))]
+fn same_identity(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    match (metadata_identity(a), metadata_identity(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => true,
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn same_identity(_a: &std::fs::Metadata, _b: &std::fs::Metadata) -> bool {
+    true
+}
+
+/// Opens `path` only if it is a regular file and not a symlink — proved on
+/// the OPEN side, not just by a pre-open stat a swap could race past:
+///
+/// - the pre-open `symlink_metadata` is a fast fail-closed gate (a FIFO or
+///   symlink planted in `libraryfolders.vdf`/`project.json` is rejected
+///   WITHOUT opening it, so it can never block in a FIFO `open`);
+/// - on Unix the file is opened with `O_NOFOLLOW|O_NONBLOCK` (raw flag
+///   values; this crate has no `libc` dependency): `O_NOFOLLOW` makes a
+///   swapped-in final symlink fail the open, and `O_NONBLOCK` means a
+///   FIFO swapped in after the gate opens without blocking and is then
+///   rejected by the handle check (it is a no-op for regular files);
+/// - the OPEN HANDLE is then verified before any byte is read: handle
+///   metadata must be a regular file, a post-open `symlink_metadata` must
+///   still be a non-symlink regular file, and (where the platform exposes
+///   one) pre-open, handle, and post-open identities must all match — a
+///   swap between any two of those points fails closed;
+/// - canonical containment of the parent chain is verified across the
+///   open: the canonical parent captured before the open must be
+///   unchanged afterwards, and the opened path's canonical parent must
+///   be exactly that directory — a parent component swapped to a symlink
+///   mid-open changes the canonical parent and fails closed. (This is
+///   the strongest check std allows without `openat2`-style directory
+///   handles; on Windows it plus the post-open symlink/identity rechecks
+///   close the check-then-open race as far as `std` permits.)
+pub(crate) fn open_regular_file(path: &Path) -> Option<std::fs::File> {
+    let pre_meta = std::fs::symlink_metadata(path).ok()?;
+    if pre_meta.file_type().is_symlink() || !pre_meta.is_file() {
         return None;
     }
+    let parent_path: PathBuf = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let canon_parent_before = parent_path.canonicalize().ok()?;
     #[cfg(unix)]
     let file = {
         #[cfg(any(
@@ -407,15 +450,16 @@ pub(crate) fn read_regular_file_capped(path: &Path, cap_bytes: u64) -> Option<St
         ))]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            // Linux O_NOFOLLOW = 0o400000; macOS/BSD use 0x0100.
-            let flags = if cfg!(target_os = "linux") {
-                0o400_000
+            // Linux O_NOFOLLOW = 0o400000, O_NONBLOCK = 0o4000;
+            // macOS/BSD use 0x0100 / 0x0004.
+            let (nofollow, nonblock) = if cfg!(target_os = "linux") {
+                (0o400_000, 0o4000)
             } else {
-                0x0100
+                (0x0100, 0x0004)
             };
             std::fs::OpenOptions::new()
                 .read(true)
-                .custom_flags(flags)
+                .custom_flags(nofollow | nonblock)
                 .open(path)
                 .ok()?
         }
@@ -434,7 +478,81 @@ pub(crate) fn read_regular_file_capped(path: &Path, cap_bytes: u64) -> Option<St
     };
     #[cfg(not(unix))]
     let file = std::fs::File::open(path).ok()?;
-    if !file.metadata().ok()?.is_file() {
+    let handle_meta = file.metadata().ok()?;
+    if !handle_meta.is_file() {
+        return None;
+    }
+    let post_meta = std::fs::symlink_metadata(path).ok()?;
+    if post_meta.file_type().is_symlink() || !post_meta.is_file() {
+        return None;
+    }
+    if !same_identity(&pre_meta, &post_meta) || !same_identity(&handle_meta, &post_meta) {
+        return None;
+    }
+    let canon_path = path.canonicalize().ok()?;
+    let canon_parent_after = parent_path.canonicalize().ok()?;
+    if canon_parent_after != canon_parent_before
+        || canon_path.parent() != Some(canon_parent_before.as_path())
+    {
+        return None;
+    }
+    Some(file)
+}
+
+/// Reads a text file only if it is a regular non-symlink file (see
+/// [`open_regular_file`]) and its actual contents fit `cap_bytes` (reads at
+/// most cap+1 bytes, so a file growing between stat and read cannot exceed
+/// the cap). A symlink, FIFO, or other non-regular file fails closed
+/// instead of being followed or blocking.
+pub(crate) fn read_text_file_capped(path: &Path, cap_bytes: u64) -> Option<String> {
+    read_regular_file_capped(path, cap_bytes)
+}
+
+/// [`read_text_file_capped`] under its explicit name: the path must be a
+/// regular file and not a symlink, proved via the opened handle (see
+/// [`open_regular_file`]) before any byte is read.
+pub(crate) fn read_regular_file_capped(path: &Path, cap_bytes: u64) -> Option<String> {
+    use std::io::Read as _;
+    let file = open_regular_file(path)?;
+    let mut buf = String::new();
+    file.take(cap_bytes.saturating_add(1))
+        .read_to_string(&mut buf)
+        .ok()?;
+    (buf.len() as u64 <= cap_bytes).then_some(buf)
+}
+
+/// Like [`read_regular_file_capped`], but the file must live directly
+/// inside `dir` and `dir` itself must be a non-symlink directory: the
+/// directory's identity (where the platform exposes one), non-symlink
+/// type, and canonical form are captured before the open and re-verified
+/// afterwards, and the opened file's canonical parent must be exactly
+/// that canonical directory. A swapped `project.json` (final symlink,
+/// replaced file, or a parent/item-dir symlink swap mid-read) fails
+/// closed instead of reading outside the item folder.
+pub(crate) fn read_regular_file_capped_in(
+    path: &Path,
+    cap_bytes: u64,
+    dir: &Path,
+) -> Option<String> {
+    use std::io::Read as _;
+    let dir_pre = std::fs::symlink_metadata(dir).ok()?;
+    if dir_pre.file_type().is_symlink() || !dir_pre.is_dir() {
+        return None;
+    }
+    let canon_dir_before = dir.canonicalize().ok()?;
+    let file = open_regular_file(path)?;
+    let dir_post = std::fs::symlink_metadata(dir).ok()?;
+    if dir_post.file_type().is_symlink()
+        || !dir_post.is_dir()
+        || !same_identity(&dir_pre, &dir_post)
+    {
+        return None;
+    }
+    if dir.canonicalize().ok()? != canon_dir_before {
+        return None;
+    }
+    let canon_path = path.canonicalize().ok()?;
+    if canon_path.parent() != Some(canon_dir_before.as_path()) {
         return None;
     }
     let mut buf = String::new();
@@ -540,13 +658,44 @@ pub fn scan_workshop_roots(roots: &[PathBuf]) -> Vec<DiscoveredWorkshopWallpaper
     by_workshop_id.into_values().collect()
 }
 
+/// Resolves a preview candidate inside an item folder: the canonical target
+/// of an existing preview must be a regular file inside the canonical item
+/// dir, so a symlinked preview (itself, or a component) cannot point the
+/// display layer outside the folder. A *missing* preview keeps its lexical
+/// path (the display layer tolerates missing files). An existing-but-unsafe
+/// preview returns `None` so the caller can fall through to the default
+/// preview name instead of returning the escaping path.
+fn contained_preview_path(dir_path: &Path, real_dir: Option<&Path>, rel: &str) -> Option<PathBuf> {
+    let candidate = dir_path.join(rel);
+    if let (Some(real_dir), Ok(real)) = (real_dir, candidate.canonicalize()) {
+        if real.starts_with(real_dir) && real.is_file() {
+            return Some(real);
+        }
+        // Exists (canonicalizes) but escapes the item dir or is not a file.
+        return None;
+    }
+    match std::fs::symlink_metadata(&candidate) {
+        // Missing (or a dangling path under a missing dir): keep the lexical
+        // candidate, exactly as before.
+        Err(_) => Some(candidate),
+        // Exists but could not be canonicalized inside the item dir
+        // (dangling/looping symlink, or the dir itself cannot be
+        // canonicalized): only a plain regular file directly under the
+        // lexical dir is kept; anything else (symlink, non-regular) falls
+        // through instead of escaping.
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => Some(candidate),
+        Ok(_) => None,
+    }
+}
+
 /// Reads `<dir>/project.json` into a discovered wallpaper whose id is `workshop:<folder_name>`.
 pub fn read_item_dir(dir_path: &Path, folder_name: &str) -> Option<DiscoveredWorkshopWallpaper> {
     let project_path = dir_path.join("project.json");
-    // Regular non-symlink proof on the open side (O_NOFOLLOW + fstat on Unix),
-    // bounded by bytes actually read (cap+1), not a prior stat a growing or
-    // swapped file races past.
-    let raw_json = read_regular_file_capped(&project_path, 1024 * 1024)?;
+    // Regular non-symlink proof on the open side (O_NOFOLLOW + handle and
+    // canonical-parent verification), bounded by bytes actually read
+    // (cap+1) and contained in this item dir — not a prior stat a growing,
+    // swapped, or symlinked-parent file races past.
+    let raw_json = read_regular_file_capped_in(&project_path, 1024 * 1024, dir_path)?;
     // Workshop files may start with a UTF-8 BOM.
     let Ok(project_json) =
         serde_json::from_str::<serde_json::Value>(raw_json.trim_start_matches('\u{feff}'))
@@ -592,17 +741,33 @@ pub fn read_item_dir(dir_path: &Path, folder_name: &str) -> Option<DiscoveredWor
 
     let bytes = compute_dir_size(dir_path);
     let windows_only = raw_type == "application";
-    // Canonical containment for an existing preview file (a symlinked component must not be
-    // able to point the preview outside the item folder); a missing preview keeps the
-    // lexical path, which the display layer already tolerates.
-    let preview_candidate = dir_path.join(preview_rel);
-    let preview_path = match preview_candidate.canonicalize() {
-        Ok(real) => match dir_path.canonicalize() {
-            Ok(real_dir) if real.starts_with(&real_dir) => real.to_string_lossy().into_owned(),
-            _ => dir_path.join("preview.jpg").to_string_lossy().into_owned(),
-        },
-        Err(_) => preview_candidate.to_string_lossy().into_owned(),
-    };
+    // Canonical containment for the preview (a symlinked component must not
+    // point it outside the item folder): an existing preview whose canonical
+    // target escapes falls through to the default `preview.jpg`, and that
+    // fallback is itself containment-checked — a symlinked `preview.jpg`
+    // must not escape either, so when both exist-but-escape the result is a
+    // guaranteed-absent name inside the item dir (the display layer
+    // tolerates a missing file) rather than the escaping symlink path. A
+    // missing preview keeps its lexical path, as before.
+    let real_dir = dir_path.canonicalize().ok();
+    let preview_path = contained_preview_path(dir_path, real_dir.as_deref(), preview_rel)
+        .or_else(|| {
+            if preview_rel == "preview.jpg" {
+                None
+            } else {
+                contained_preview_path(dir_path, real_dir.as_deref(), "preview.jpg")
+            }
+        })
+        .unwrap_or_else(|| {
+            let sentinel = dir_path.join(".truongpaper-no-safe-preview");
+            if std::fs::symlink_metadata(&sentinel).is_err() {
+                sentinel
+            } else {
+                PathBuf::new()
+            }
+        })
+        .to_string_lossy()
+        .into_owned();
 
     Some(DiscoveredWorkshopWallpaper {
         wallpaper_id: format!("workshop:{folder_name}"),
@@ -711,20 +876,56 @@ impl PathDebouncer {
 const WATCH_RETRY_INTERVAL: Duration = Duration::from_secs(15);
 
 /// Keep-alive token for a workshop watcher thread. Dropping it (or calling
-/// [`WorkshopWatcherToken::close`]) signals the thread to exit and joins it, so a
-/// dropped token never leaks the watcher thread. The thread also exits when the
-/// `changed_tx` receiver is gone.
+/// [`WorkshopWatcherToken::close`]) signals the thread to exit and joins it
+/// (bounded — see [`join_watcher_bounded`]), so a dropped token does not leak
+/// the watcher thread in the normal case and never hangs shutdown even if
+/// the thread is wedged. The thread also exits when the `changed_tx`
+/// receiver is gone.
 pub struct WorkshopWatcherToken {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
+/// How long drop/close waits for the watcher thread to notice the stop flag
+/// before detaching it. The thread polls its stop flag between retry ticks
+/// (its `recv_timeout` slices are at most 1 s), so a healthy thread exits
+/// well within this bound — the same bound the platform crate's video
+/// decoder uses for its teardown joins.
+const WATCHER_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Joins `handle`, waiting at most [`WATCHER_JOIN_TIMEOUT`]: the watcher
+/// thread can be blocked indefinitely inside `roots_provider` on a stuck
+/// filesystem (library discovery reading a wedged VDF), where it never
+/// re-checks the stop flag — an unconditional `join` would hang drop/close
+/// (and therefore shutdown) forever. Past the bound the thread is detached
+/// (dropping the handle) with a warning, so drop never hangs.
+fn join_watcher_bounded(handle: std::thread::JoinHandle<()>) {
+    if std::thread::current().id() == handle.thread().id() {
+        return;
+    }
+    let deadline = Instant::now() + WATCHER_JOIN_TIMEOUT;
+    loop {
+        if handle.is_finished() {
+            let _ = handle.join();
+            return;
+        }
+        if Instant::now() >= deadline {
+            tracing::warn!(
+                "workshop watcher thread did not exit within {WATCHER_JOIN_TIMEOUT:?}; detaching it"
+            );
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 impl WorkshopWatcherToken {
-    /// Signals the watcher thread to exit and joins it.
+    /// Signals the watcher thread to exit and joins it (bounded: a thread
+    /// wedged in `roots_provider` is detached rather than blocking forever).
     pub fn close(mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
         if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+            join_watcher_bounded(handle);
         }
     }
 }
@@ -733,9 +934,7 @@ impl Drop for WorkshopWatcherToken {
     fn drop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
         if let Some(handle) = self.handle.take() {
-            if std::thread::current().id() != handle.thread().id() {
-                let _ = handle.join();
-            }
+            join_watcher_bounded(handle);
         }
     }
 }
@@ -1115,6 +1314,148 @@ mod tests {
             vec![PathBuf::from("/a/project.json")]
         );
         assert!(d.next_deadline().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_text_file_capped_rejects_symlinks_and_fifos() {
+        let root =
+            std::env::temp_dir().join(format!("truongpaper-steam-readcap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let real = root.join("real.vdf");
+        std::fs::write(&real, "real").unwrap();
+        assert_eq!(
+            read_text_file_capped(&real, 1024).as_deref(),
+            Some("real"),
+            "a plain regular file still reads"
+        );
+        // A symlink to a regular file must not be followed (a planted
+        // libraryfolders.vdf symlink cannot redirect discovery).
+        let link = root.join("link.vdf");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(read_text_file_capped(&link, 1024), None);
+        assert_eq!(read_regular_file_capped(&link, 1024), None);
+        // A FIFO must fail closed promptly instead of blocking in open.
+        let fifo = root.join("libraryfolders.vdf");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let started = Instant::now();
+        assert_eq!(read_text_file_capped(&fifo, 1024), None);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "FIFO open must not block: {:?}",
+            started.elapsed()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_item_dir_rejects_symlinked_project_and_item_dir() {
+        let root =
+            std::env::temp_dir().join(format!("truongpaper-steam-itemlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("project.json"), r#"{"title":"Outside"}"#).unwrap();
+        // project.json itself is a symlink out of the item folder.
+        let item = root.join("111");
+        std::fs::create_dir_all(&item).unwrap();
+        std::os::unix::fs::symlink(outside.join("project.json"), item.join("project.json"))
+            .unwrap();
+        assert!(read_item_dir(&item, "111").is_none());
+        assert!(scan_workshop_roots(std::slice::from_ref(&root))
+            .iter()
+            .all(|w| w.workshop_id != "111"));
+        // The item dir itself is a symlink to a real folder elsewhere.
+        let real_item = root.join("222");
+        std::fs::create_dir_all(&real_item).unwrap();
+        std::fs::write(real_item.join("project.json"), r#"{"title":"Inside"}"#).unwrap();
+        let item_link = root.join("link-item");
+        std::os::unix::fs::symlink(&real_item, &item_link).unwrap();
+        assert!(read_item_dir(&item_link, "link-item").is_none());
+        // Sanity: the real dirs still read (111 with a real project now).
+        std::fs::remove_file(item.join("project.json")).unwrap();
+        std::fs::write(item.join("project.json"), r#"{"title":"Ok"}"#).unwrap();
+        assert_eq!(read_item_dir(&item, "111").unwrap().title, "Ok");
+        assert_eq!(read_item_dir(&real_item, "222").unwrap().title, "Inside");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preview_symlink_escape_is_contained() {
+        let root =
+            std::env::temp_dir().join(format!("truongpaper-steam-preview-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let item = root.join("333");
+        std::fs::create_dir_all(&item).unwrap();
+        let outside_file = root.join("secret.jpg");
+        std::fs::write(&outside_file, b"secret").unwrap();
+        // project.json names the default preview, which is a symlink outside.
+        std::fs::write(
+            item.join("project.json"),
+            r#"{"title":"P","preview":"preview.jpg"}"#,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside_file, item.join("preview.jpg")).unwrap();
+        let found = read_item_dir(&item, "333").expect("item itself is readable");
+        let preview = Path::new(&found.preview_path);
+        assert_ne!(
+            preview,
+            outside_file.as_path(),
+            "escaping preview must not be returned: {preview:?}"
+        );
+        let real_item = item.canonicalize().unwrap();
+        assert!(
+            std::fs::symlink_metadata(preview).is_err()
+                || preview
+                    .canonicalize()
+                    .is_ok_and(|c| c.starts_with(&real_item)),
+            "returned preview must be absent-inside or canonical-inside, got {preview:?}"
+        );
+        // A preview that is a regular file inside still resolves inside.
+        std::fs::remove_file(item.join("preview.jpg")).unwrap();
+        std::fs::write(item.join("preview.jpg"), b"img").unwrap();
+        let found = read_item_dir(&item, "333").unwrap();
+        assert!(Path::new(&found.preview_path).ends_with("preview.jpg"));
+        assert!(Path::new(&found.preview_path)
+            .canonicalize()
+            .unwrap()
+            .starts_with(&real_item));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn watcher_drop_detaches_a_wedged_provider() {
+        // The provider parks forever, mimicking a thread stuck in
+        // roots_provider on a wedged filesystem: drop must return after
+        // the bounded join instead of hanging shutdown.
+        let (tx, _rx) = mpsc::unbounded_channel::<PathBuf>();
+        let token = spawn_workshop_watcher_with_provider(
+            move || loop {
+                std::thread::park();
+            },
+            tx,
+        )
+        .unwrap();
+        // Give the thread time to enter the provider and park.
+        std::thread::sleep(Duration::from_millis(200));
+        let started = Instant::now();
+        drop(token);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "drop hung on a wedged watcher thread: {elapsed:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_secs(1),
+            "bounded join should have waited for the wedged thread, took only {elapsed:?}"
+        );
     }
 
     #[test]

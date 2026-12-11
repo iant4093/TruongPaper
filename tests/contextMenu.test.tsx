@@ -4,6 +4,9 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ContextMenu, contextMenuItems } from '../src/components/ContextMenu';
 import { popEscapeLayer, pushEscapeLayer } from '../src/lib/escapeStack';
+import { useAppStore } from '../src/store/useAppStore';
+
+const initialStoreState = useAppStore.getState();
 
 const actions = (over: Partial<Parameters<typeof contextMenuItems>[1]> = {}) => ({
   next: vi.fn(),
@@ -15,7 +18,10 @@ const actions = (over: Partial<Parameters<typeof contextMenuItems>[1]> = {}) => 
 });
 
 describe('context menu', () => {
-  afterEach(cleanup);
+  afterEach(() => {
+    cleanup();
+    useAppStore.setState(initialStoreState, true);
+  });
 
   it('offers text editing on fields and wallpaper controls everywhere', () => {
     const input = document.createElement('input');
@@ -30,6 +36,110 @@ describe('context menu', () => {
   it('disables Next when the display cannot rotate', () => {
     const next = contextMenuItems(document.body, actions({ canNext: false })).find((i) => i.label === 'Next wallpaper');
     expect(next?.disabled).toBe(true);
+  });
+
+  it('runs the injected next/togglePause actions (not just labels them)', () => {
+    const a = actions();
+    const items = contextMenuItems(document.body, a);
+    items.find((i) => i.label === 'Next wallpaper')!.run();
+    expect(a.next).toHaveBeenCalledTimes(1);
+    items.find((i) => i.label === 'Pause all')!.run();
+    expect(a.togglePause).toHaveBeenCalledTimes(1);
+    // The paused label flips the toggle item; its run still calls through.
+    // (The disabled-item guard lives in ContextMenu.run() — pinned by the
+    // seeded-store leg below, where a disabled Next click must not fire.)
+    const disabled = actions({ canNext: false, paused: true });
+    contextMenuItems(document.body, disabled).find((i) => i.label === 'Resume all')!.run();
+    expect(disabled.togglePause).toHaveBeenCalledTimes(1);
+  });
+
+  it('seeds the store: canNext by selected-display kind, paused=all-monitors aggregation, playbackNext/setPlaybackPaused wiring', async () => {
+    const playbackNext = vi.fn(async () => {});
+    const setPlaybackPaused = vi.fn(async () => {});
+    const onOpenSettings = vi.fn();
+    const seed = (monitors: unknown[], selectedMonitorId: string | null = 'M1') => {
+      useAppStore.setState({
+        monitors: monitors as never,
+        selectedMonitorId,
+        playbackNext,
+        setPlaybackPaused,
+      });
+    };
+    const openMenu = async () => {
+      await act(async () => { fireEvent.contextMenu(document.body); });
+      return screen.getByRole('menu');
+    };
+    const clickItem = async (name: string) => {
+      await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name })); });
+    };
+    render(<ContextMenu onOpenSettings={onOpenSettings} />);
+    const photo1 = { monitorId: 'M1', userPaused: false, activeSource: { kind: 'photo_api' } };
+    const workshop2 = { monitorId: 'M2', userPaused: false, activeSource: { kind: 'workshop', wallpaperId: 'workshop:1' } };
+
+    // photo_api selected: Next enabled and wired to playbackNext(selected);
+    // not all paused -> "Pause all" wired to setPlaybackPaused(true) (all).
+    seed([photo1, workshop2]);
+    await openMenu();
+    const nextItem = screen.getByRole('menuitem', { name: 'Next wallpaper' });
+    expect(nextItem.className).not.toContain('is-disabled');
+    expect(nextItem.getAttribute('aria-disabled')).toBeNull();
+    await clickItem('Next wallpaper');
+    expect(playbackNext).toHaveBeenCalledTimes(1);
+    expect(playbackNext).toHaveBeenCalledWith('M1');
+    await openMenu();
+    expect(screen.getByRole('menuitem', { name: 'Pause all' })).toBeTruthy();
+    await clickItem('Pause all');
+    expect(setPlaybackPaused).toHaveBeenCalledTimes(1);
+    expect(setPlaybackPaused).toHaveBeenCalledWith(true);
+
+    // playlist selected: Next stays enabled (playlist advances rotate too).
+    playbackNext.mockClear();
+    seed([{ ...photo1, activeSource: { kind: 'playlist', playlistId: 'demo-playlist-1' } }, workshop2]);
+    await openMenu();
+    expect(screen.getByRole('menuitem', { name: 'Next wallpaper' }).className).not.toContain('is-disabled');
+    await clickItem('Next wallpaper');
+    expect(playbackNext).toHaveBeenCalledWith('M1');
+
+    // workshop selected: Next disabled (a single wallpaper cannot advance);
+    // clicking the disabled item must not call playbackNext.
+    playbackNext.mockClear();
+    seed([{ ...photo1, activeSource: { kind: 'workshop', wallpaperId: 'workshop:1' } }, { ...workshop2, monitorId: 'M2', activeSource: { kind: 'photo_api' } }]);
+    await openMenu();
+    const disabledNext = screen.getByRole('menuitem', { name: 'Next wallpaper' });
+    expect(disabledNext.className).toContain('is-disabled');
+    expect(disabledNext.getAttribute('aria-disabled')).toBe('true');
+    await clickItem('Next wallpaper');
+    expect(playbackNext).not.toHaveBeenCalled();
+    // A disabled click is a no-op: the menu stays open for a real choice.
+    expect(screen.getByRole('menu')).toBeTruthy();
+    await act(async () => { fireEvent.keyDown(screen.getByRole('menu'), { key: 'Escape' }); });
+
+    // 'none' selected: also cannot rotate.
+    seed([{ ...photo1, activeSource: { kind: 'none' } }]);
+    await openMenu();
+    expect(screen.getByRole('menuitem', { name: 'Next wallpaper' }).className).toContain('is-disabled');
+    await act(async () => { fireEvent.keyDown(screen.getByRole('menu'), { key: 'Escape' }); });
+
+    // paused aggregation: only SOME paused -> still "Pause all"; ALL paused
+    // -> "Resume all" wired to setPlaybackPaused(false).
+    setPlaybackPaused.mockClear();
+    seed([{ ...photo1, userPaused: true }, workshop2]);
+    await openMenu();
+    expect(screen.getByRole('menuitem', { name: 'Pause all' })).toBeTruthy();
+    await act(async () => { fireEvent.keyDown(screen.getByRole('menu'), { key: 'Escape' }); });
+    seed([{ ...photo1, userPaused: true }, { ...workshop2, userPaused: true }]);
+    await openMenu();
+    expect(screen.getByRole('menuitem', { name: 'Resume all' })).toBeTruthy();
+    await clickItem('Resume all');
+    expect(setPlaybackPaused).toHaveBeenCalledWith(false);
+
+    // No valid selection: falls back to the first monitor for kind + wiring.
+    playbackNext.mockClear();
+    seed([photo1, workshop2], 'M-missing');
+    await openMenu();
+    expect(screen.getByRole('menuitem', { name: 'Next wallpaper' }).className).not.toContain('is-disabled');
+    await clickItem('Next wallpaper');
+    expect(playbackNext).toHaveBeenCalledWith('M1');
   });
 
   it('enables Cut/Copy only with a selection and Select all really selects', () => {

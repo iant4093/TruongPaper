@@ -1309,6 +1309,21 @@ fn release_retained_on_main(
             let item = item.into_inner();
             let output = output.into_inner();
             let token = token.map(|t| t.into_inner());
+            // Detach before dropping: without `removeObserver:` the center
+            // retains the loop block (and its player), so dropping these last
+            // references first would leave a zombie observer keeping the item
+            // alive/playing (mirrors the parked-release path in
+            // `release_retained_on_main_reclaimable`). Removing an already
+            // removed token and pausing an already paused player are no-ops.
+            // SAFETY: plain messages to live objects, on the main queue.
+            unsafe {
+                if let Some(token) = &token {
+                    let center: Retained<AnyObject> =
+                        msg_send![class!(NSNotificationCenter), defaultCenter];
+                    let _: () = msg_send![&*center, removeObserver: &**token];
+                }
+                let _: () = msg_send![&*player, pause];
+            }
             // Dropping on the main queue (via these bindings going out of
             // scope at the end of the block) is the point of the dispatch.
             drop(player);

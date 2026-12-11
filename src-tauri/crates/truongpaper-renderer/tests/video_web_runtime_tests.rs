@@ -515,6 +515,11 @@ fn video_host_js_uses_exact_function_names() {
 fn cursor_events_dispatch_on_element_under_point() {
     let js = cursor_event_js(WebCursorEventKind::Move, 12.5, 40.0).unwrap();
     assert!(js.contains("document.elementFromPoint(x,y)||document"));
+    // Open shadow roots are pierced so shadow-hosted content receives the
+    // event at its deepest element, and the event is composed so it
+    // propagates across shadow boundaries.
+    assert!(js.contains("t.shadowRoot.elementFromPoint(x,y)"));
+    assert!(js.contains("composed:true"));
     assert!(js.contains("new MouseEvent('mousemove'"));
     assert!(js.contains("var x=12.50,y=40.00"));
     assert!(js.contains("bubbles:true"));

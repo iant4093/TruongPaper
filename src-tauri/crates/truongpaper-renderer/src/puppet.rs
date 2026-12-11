@@ -814,9 +814,22 @@ fn header_score_inner_fold(
                 && peer_raw2.is_some_and(|r| r <= cand_raw)
                 && no_absorb_bonus
                 && no_absorption_signature;
+            // Credible-id / nonzero-unk guard: a t-1 predecessor phantom of
+            // a true header with `unk == [0, 0, 0, printable]` and true id
+            // >= 40 reads `id = true_id << 8` (>= 10240, outside the
+            // credible range) with `unk == 0` and an absorbed printable
+            // first name byte, satisfying every successor-shift condition
+            // above and escaping the penalty (round 17). The documented
+            // id<=39 variant (phantom id <= 9984, still credible) is a
+            // byte-identical ambiguity and keeps its exemption, as do
+            // genuine large-id headers with a nonzero `unk` (their `unk`
+            // is a real field, not the phantom's shifted-in zero word);
+            // only the phantom signature (non-credible id *and* zero
+            // `unk`) loses the exemption.
             let successor_shift_exempt = dist == 1
                 && !first_empty
                 && id >= 256
+                && ((1..=10_000).contains(&id) || unk != 0)
                 && peer_id == Some(id >> 8)
                 && eff
                     .first()
@@ -2023,6 +2036,48 @@ mod resync_tests {
         let bytes = header_custom(256, [5, 0, 0, 0], b"wave");
         assert!(exact_header(&bytes, 0));
         assert_eq!(find_next_header(&bytes, 0), Some(0));
+    }
+
+    #[test]
+    fn round17_t1_phantom_loses_successor_exemption_beyond_documented_ids() {
+        // True id >= 40 with `unk == [0, 0, 0, 'x']`: the t-1 phantom reads
+        // id = true_id << 8 (>= 10240, non-credible) with zero `unk` and
+        // name "xwave", and used to satisfy every successor-shift
+        // exemption condition against the verbatim header (score 135/120,
+        // exact). It must now take the predecessor penalty. The t-2
+        // empty-first phantom of the same bytes remains the documented
+        // empty-first ambiguity class (byte-identical to a genuine
+        // empty-first header), so no find assertion is made for it here.
+        for id in [40, 100, 256, 1000] {
+            let mut bytes = vec![0u8; 2];
+            let at = bytes.len();
+            bytes.extend(header_custom(id, [0, 0, 0, b'x'], b"wave"));
+            assert!(
+                !exact_header(&bytes, at - 1),
+                "t-1 phantom must lose exactness for id {id}"
+            );
+            let phantom = header_score(&bytes, at - 1, true).expect("phantom plausible");
+            let verbatim = header_score(&bytes, at, true).expect("verbatim plausible");
+            assert!(
+                phantom < verbatim + 70,
+                "id {id}: phantom {phantom} must be penalised (verbatim {verbatim})"
+            );
+        }
+        // Documented id<=39 variant unchanged: the t-1 phantom id
+        // (768 for true id 3) is still credible, so its exemption and
+        // the documented resolution are preserved.
+        let mut bytes = vec![0u8; 2];
+        let at = bytes.len();
+        bytes.extend(header_custom(3, [0, 0, 0, b'x'], b"wave"));
+        assert_eq!(header_score(&bytes, at - 1, true), Some(135));
+        assert!(exact_header(&bytes, at - 1));
+        assert_eq!(find_next_header(&bytes, 0), Some(at - 1));
+        // Genuine large-id header with a nonzero `unk` keeps its
+        // successor-shift protection (round-14 pattern scaled up).
+        let mut bytes = vec![0u8; 2];
+        let at = bytes.len();
+        bytes.extend(header_custom(20_000, [0, 0, 0, 1], b"wave"));
+        assert_eq!(find_next_header(&bytes, 0), Some(at));
     }
 }
 

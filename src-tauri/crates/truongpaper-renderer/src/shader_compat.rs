@@ -4351,13 +4351,35 @@ fn comparison_arithmetic(line: &str) -> String {
                                     + (after_close.len() - after_close.trim_start().len());
                                 if bytes.get(j) == Some(&b'%') && bytes.get(j + 1) != Some(&b'=') {
                                     if let Some(rhs_end) = primary_end(line, j + 1) {
-                                        let rhs_text = line[j + 1..rhs_end].trim();
-                                        out.push_str(&format!(
-                                            "mod({group_operand}, {})",
-                                            float_wrap(rhs_text)
-                                        ));
-                                        i = rhs_end;
-                                        continue;
+                                        // `primary_end` must span the whole
+                                        // RHS primary: a cast operand
+                                        // (`% (int)x` — the parenthesised
+                                        // type stops the scan at `x`) or a
+                                        // postfix `++`/`--` continues the
+                                        // primary past `rhs_end`, and
+                                        // rewriting the truncated text
+                                        // corrupts both shapes
+                                        // (`float((int))x`, `mod(...)++`).
+                                        // Decline to the int-wrap fallback,
+                                        // which keeps them intact.
+                                        let after = line[rhs_end..].trim_start();
+                                        let rhs_continues = after.starts_with("++")
+                                            || after.starts_with("--")
+                                            || after.chars().next().is_some_and(|c| {
+                                                c.is_ascii_alphanumeric()
+                                                    || c == '_'
+                                                    || c == '.'
+                                                    || (c as u32) >= 0x80
+                                            });
+                                        if !rhs_continues {
+                                            let rhs_text = line[j + 1..rhs_end].trim();
+                                            out.push_str(&format!(
+                                                "mod({group_operand}, {})",
+                                                float_wrap(rhs_text)
+                                            ));
+                                            i = rhs_end;
+                                            continue;
+                                        }
                                     }
                                 }
                             }
@@ -5174,5 +5196,24 @@ mod tests {
         assert!(out.contains("float((a < b)) * 2.0"), "{out}");
         let out = fixup_hlsl_source("void f() { ((a < b)) * 2.0; }");
         assert!(out.contains("float((a < b)) * 2.0"), "{out}");
+    }
+
+    #[test]
+    fn round17_mod_rewrite_declines_cast_and_postfix_rhs() {
+        // Cast RHS: `primary_end` stops after `(int)`, so the operand
+        // scan must decline the mod() rewrite instead of emitting the
+        // truncated `float((int))x`; the int-wrap fallback keeps the
+        // cast intact.
+        let out = comparison_arithmetic("(a < b) % (int)x");
+        assert!(out.contains("int(a < b) % (int)x"), "{out}");
+        assert!(!out.contains("float((int))"), "{out}");
+        // Postfix RHS: rewriting `x` alone would strand `++` on the
+        // mod() call result.
+        let out = comparison_arithmetic("(a < b) % x++");
+        assert!(out.contains("int(a < b) % x++"), "{out}");
+        assert!(!out.contains("mod(float(a < b), float(x))++"), "{out}");
+        // Simple RHS primaries still rewrite (guarded shape unchanged).
+        let out = comparison_arithmetic("(a < b) % 2.0");
+        assert!(out.contains("mod(float(a < b), float(2.0))"), "{out}");
     }
 }

@@ -231,7 +231,7 @@ pub(crate) fn note_wallpaper_completed_delete(
     conn: Option<&rusqlite::Connection>,
     dir: &str,
 ) -> bool {
-    let key = {
+    let (key, inserted) = {
         let mut generations = DELETE_GENERATIONS.lock();
         let existing = generations
             .keys()
@@ -248,13 +248,17 @@ pub(crate) fn note_wallpaper_completed_delete(
         }
         let next = current + 1;
         generations.insert(key.clone(), next);
-        key
+        (key, next)
     };
+    // Re-read so a concurrent bump landing in between is the value persisted;
+    // fall back to the generation this call inserted rather than panicking if
+    // the entry is somehow gone (the map never removes entries today, but
+    // this path must not `expect` on any input-derived state).
     let generation = DELETE_GENERATIONS
         .lock()
         .get(&key)
         .copied()
-        .expect("generation inserted above");
+        .unwrap_or(inserted);
     let persisted = if let Some(conn) = conn {
         let mut persisted = false;
         let mut last_err = None;

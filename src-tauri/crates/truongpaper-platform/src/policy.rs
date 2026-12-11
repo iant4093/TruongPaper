@@ -394,7 +394,9 @@ unsafe fn is_ignored_desktop_window(
         return true;
     }
     let mut class = [0u16; 64];
-    let len = GetClassNameW(hwnd, &mut class).max(0) as usize;
+    // Clamp both ends: a negative return is an error (not a huge length),
+    // and a return above the buffer must never slice past it.
+    let len = (GetClassNameW(hwnd, &mut class).max(0) as usize).min(class.len());
     let class = String::from_utf16_lossy(&class[..len]);
     if class == "Progman" || class == "WorkerW" {
         return true;

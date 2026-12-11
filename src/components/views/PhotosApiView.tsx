@@ -27,6 +27,7 @@ import { Dropdown } from '../Dropdown';
 import { ColorPicker, normalizeHex } from '../ColorPicker';
 import { isWindowsPlatform } from '../WindowControls';
 import { PhotoTransitionControls, persistedAlbumsFeaturedOnly, rememberAlbumsFeaturedOnly, storedAlbumsFeaturedOnly } from '../SourceDetails';
+import { bumpSavingCount, isBackupImporting } from '../settingsBusy';
 
 const MIN_CACHE = 100 * MB;
 const MAX_CACHE = 10 * GB;
@@ -372,6 +373,24 @@ export const PhotosApiView: React.FC = () => {
     }
   };
 
+  // Settings writes go through the same backup-import gate as SettingsView:
+  // a backup restore replaces settings wholesale, so a change made mid-import
+  // must reject (runPhotoAction toasts the reason) instead of reporting
+  // "Saved" and then being overwritten by the restore. Also bumps the shared
+  // saving counter around the write, like SettingsView, so a tab switch
+  // mid-save keeps controls gated on return.
+  const saveSettings = async (patch: Partial<AppSettings>): Promise<void> => {
+    if (isBackupImporting()) {
+      throw new Error('A backup is being restored — wait for it to finish before changing settings');
+    }
+    bumpSavingCount(1);
+    try {
+      await updateSettings(patch);
+    } finally {
+      bumpSavingCount(-1);
+    }
+  };
+
   // Album-mutation success settle: only mark the load 'ready' when it was
   // neither discarded by this mutation's seq bump nor already failed — a
   // success over a discarded/failed load would present a possibly-incomplete
@@ -395,6 +414,14 @@ export const PhotosApiView: React.FC = () => {
     pendingCacheWrite.current = value;
     const t = window.setTimeout(() => {
       pendingCacheWrite.current = null;
+      // A refill (or another photo action) may have started during the
+      // debounce window: the budget for that refill was already captured, so
+      // a write landing now would be ignored by it — drop the draft instead
+      // of issuing a write that looks saved but misses the in-flight refill.
+      if (useAppStore.getState().photoStatus?.isRefilling || pendingActionsRef.current > 0) {
+        setCacheDraft((draft) => (draft === value ? null : draft));
+        return;
+      }
       setCacheLimit(value)
         .catch((error) => toast.error(error, 'Could not change the storage limit'))
         // A newer drag position may be waiting: only clear the draft this write sent.
@@ -408,7 +435,9 @@ export const PhotosApiView: React.FC = () => {
     catalogSeq.current += 1;
     const pending = pendingCacheWrite.current;
     pendingCacheWrite.current = null;
-    if (pending !== null) void setCacheLimit(pending).catch((error) => toast.error(error, 'Could not change the storage limit'));
+    if (pending !== null && !useAppStore.getState().photoStatus?.isRefilling && pendingActionsRef.current === 0) {
+      void setCacheLimit(pending).catch((error) => toast.error(error, 'Could not change the storage limit'));
+    }
   }, [setCacheLimit]);
 
   // 'ready' only when the latest catalog load succeeded, so an empty catalog is
@@ -491,7 +520,7 @@ export const PhotosApiView: React.FC = () => {
 
   const submitAlbum = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (albumSubmitting || photoActionPending) return;
+    if (albumSubmitting || photoActionPending || pendingActionsRef.current > 0 || photoStatus?.isRefilling || useAppStore.getState().photoStatus?.isRefilling) return;
     const submittedInput = albumInput;
     const parsed = parseImportLink(submittedInput);
     if (!parsed || parsed.kind !== 'photo_album') {
@@ -611,16 +640,17 @@ export const PhotosApiView: React.FC = () => {
           label="Photo source"
           value={mode}
           options={PHOTO_POOL_OPTIONS}
-          disabled={!photoStatus || photoStatus?.isRefilling}
-          onChange={(next) => { if (!photoStatus) return; void runPhotoAction(() => setPhotoFilter(next, storedAlbumsFeaturedOnly() ?? albumsFeaturedOnly)); }}
+          disabled={!photoStatus || photoStatus?.isRefilling || photoActionPending}
+          onChange={(next) => { if (!photoStatus || photoStatus.isRefilling || pendingActionsRef.current > 0) return; void runPhotoAction(() => setPhotoFilter(next, storedAlbumsFeaturedOnly() ?? albumsFeaturedOnly)); }}
         />
         {mode === 'albums' && (
           <div style={{ marginTop: 12 }}>
             <ToggleRow
               label="Featured only"
               checked={featuredOnly}
-              disabled={photoStatus?.isRefilling}
+              disabled={photoStatus?.isRefilling || photoActionPending}
               onChange={(next) => {
+                if (photoStatus?.isRefilling || pendingActionsRef.current > 0) return;
                 // Roll the remembered preference back when the save fails, so it never
                 // diverges from what the backend actually applied.
                 const previous = albumsFeaturedOnly;
@@ -655,7 +685,7 @@ export const PhotosApiView: React.FC = () => {
           <Dropdown<number> label="Change photo every" value={settings === null ? -1 : rotationSeconds}
             placeholder={settings === null ? 'Loading settings…' : undefined} disabled={settings === null}
             options={rotationOptions}
-            onChange={(rotationIntervalSeconds) => void runPhotoAction(() => updateSettings({ rotationIntervalSeconds }), 'Saved')} />
+            onChange={(rotationIntervalSeconds) => void runPhotoAction(() => saveSettings({ rotationIntervalSeconds }), 'Saved')} />
           <span className="view-subtitle">At least every 5 minutes. Playlists keep their own timer.</span>
         </div>
         <PhotoTransitionControls />
@@ -664,26 +694,26 @@ export const PhotosApiView: React.FC = () => {
           <Dropdown<FitMode> label="Photo fit" value={settings === null ? ('__loading_settings__' as FitMode) : fitMode}
             placeholder={settings === null ? 'Loading settings…' : undefined} disabled={settings === null}
             options={(Object.keys(FIT_MODE_LABEL) as FitMode[]).map((k) => [k, FIT_MODE_LABEL[k]] as const)}
-            onChange={(defaultFitMode) => void runPhotoAction(() => updateSettings({ defaultFitMode }), 'Saved')} />
-          <span className="view-subtitle">{FIT_MODE_HINT[fitMode]}</span>
+            onChange={(defaultFitMode) => void runPhotoAction(() => saveSettings({ defaultFitMode }), 'Saved')} />
+          <span className="view-subtitle">{settings === null ? 'Loading settings…' : FIT_MODE_HINT[fitMode]}</span>
         </div>
         <div style={{ marginTop: 12 }}>
           <ToggleRow
             label="Match display orientation"
             checked={settings?.skipMismatchedOrientation ?? true}
             disabled={settings === null}
-            onChange={(next) => void runPhotoAction(() => updateSettings({ skipMismatchedOrientation: next }))}
+            onChange={(next) => void runPhotoAction(() => saveSettings({ skipMismatchedOrientation: next }))}
           />
         </div>
         <CaptionControls
           settings={settings}
           monitors={monitors}
-          onChange={(patch) => void runPhotoAction(() => updateSettings(patch))}
+          onChange={(patch) => void runPhotoAction(() => saveSettings(patch))}
         />
         {isWindowsPlatform() && (
           <PhotoSchemeColorControls
             settings={settings}
-            onChange={(patch) => void runPhotoAction(() => updateSettings(patch))}
+            onChange={(patch) => void runPhotoAction(() => saveSettings(patch))}
           />
         )}
       </div>
@@ -719,8 +749,10 @@ export const PhotosApiView: React.FC = () => {
                     type="button"
                     className="button button-primary"
                     style={{ width: '100%', marginTop: 10, fontSize: 12 }}
-                    disabled={savedSlugs.has(album.slug) || photoActionPending}
-                    onClick={() => void runPhotoAction(async () => {
+                    disabled={savedSlugs.has(album.slug) || photoActionPending || photoStatus?.isRefilling}
+                    onClick={() => {
+                      if (photoStatus?.isRefilling || pendingActionsRef.current > 0) return;
+                      void runPhotoAction(async () => {
                       const loadDiscarded = albumsLoadInFlightRef.current;
                       albumsSeq.current += 1;
                       try {
@@ -731,7 +763,8 @@ export const PhotosApiView: React.FC = () => {
                         if (loadDiscarded) { albumsLoadInFlightRef.current = false; setAlbumsLoadState('failed'); }
                         throw err;
                       }
-                    }, 'Saved')}
+                      }, 'Saved');
+                    }}
                   >
                     {savedSlugs.has(album.slug) ? 'Saved' : 'Add album'}
                   </button>
@@ -752,12 +785,12 @@ export const PhotosApiView: React.FC = () => {
           type="text"
           aria-label="Ian Truong Photography album link or slug"
           value={albumInput}
-          disabled={albumSubmitting || photoActionPending}
+          disabled={albumSubmitting || photoActionPending || photoStatus?.isRefilling}
           onChange={(e) => setAlbumInput(e.target.value)}
           placeholder="Paste an album link or slug"
           className="button"
         />
-        <button type="submit" className="button" disabled={albumSubmitting || photoActionPending}>
+        <button type="submit" className="button" disabled={albumSubmitting || photoActionPending || photoStatus?.isRefilling}>
           <Plus size={14} /> {albumSubmitting ? 'Adding…' : 'Add'}
         </button>
       </form>
@@ -900,7 +933,11 @@ export const PhotosApiView: React.FC = () => {
             max={MAX_CACHE}
             step={50 * MB}
             value={displayedCache}
-            onChange={(e) => setCacheDraft(Number(e.target.value))}
+            disabled={photoActionPending || photoStatus?.isRefilling}
+            onChange={(e) => {
+              if (photoActionPending || photoStatus?.isRefilling || pendingActionsRef.current > 0) return;
+              setCacheDraft(Number(e.target.value));
+            }}
           />
           <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, color: 'var(--text-muted)' }} aria-hidden="true">
             <span>{formatBytes(MIN_CACHE)}</span>
@@ -913,11 +950,13 @@ export const PhotosApiView: React.FC = () => {
           <Dropdown<number> label="New photos" value={settings === null ? -1 : downloadsPerDay}
             placeholder={settings === null ? 'Loading settings…' : undefined} disabled={settings === null}
             options={downloadsOptions}
-            onChange={(photoDownloadsPerDay) => void runPhotoAction(() => updateSettings({ photoDownloadsPerDay }), 'Saved')} />
+            onChange={(photoDownloadsPerDay) => void runPhotoAction(() => saveSettings({ photoDownloadsPerDay }), 'Saved')} />
           <span className="view-subtitle">
-            {downloadsPerDay > 0
-              ? `New photos downloaded per day; after that, photos on disk keep rotating. ${photoStatus?.downloadsToday ?? 0} of ${downloadsPerDay} today.`
-              : 'Every rotation can download a new photo. Unlimited uses more of the photographer’s bandwidth.'}
+            {settings === null
+              ? 'Loading settings…'
+              : downloadsPerDay > 0
+                ? `New photos downloaded per day; after that, photos on disk keep rotating. ${photoStatus?.downloadsToday ?? 0} of ${downloadsPerDay} today.`
+                : 'Every rotation can download a new photo. Unlimited uses more of the photographer’s bandwidth.'}
           </span>
           <span className="view-subtitle">
             Photos are high-quality JPEGs sized for your displays (2560–5120 px wide). Full-resolution originals are on iantruongphotography.com.
@@ -930,7 +969,7 @@ export const PhotosApiView: React.FC = () => {
             description="New downloads can include photos you have seen."
             checked={settings?.exhaustionAutoReset ?? true}
             disabled={settings === null}
-            onChange={(next) => void runPhotoAction(() => updateSettings({ exhaustionAutoReset: next }))}
+            onChange={(next) => void runPhotoAction(() => saveSettings({ exhaustionAutoReset: next }))}
           />
         </div>
 

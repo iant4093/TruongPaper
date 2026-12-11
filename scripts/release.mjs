@@ -307,8 +307,15 @@ function parseTomlScalarOrComposite(text) {
     }
     return out;
   }
-  if (/^[+-]?0x[0-9a-fA-F_]+$/.test(value)) return Number.parseInt(value.replace('_', ''), 16);
-  if (/^[+-]?[\d_]+(?:\.[\d_]+)?(?:[eE][+-]?\d+)?$/.test(value)) return Number(value.replaceAll('_', ''));
+  // Prefixed integers (0x/0o/0b): strip ALL underscores in the digit part
+  // (stripping only the first truncated 0xff_ff_ff… at the second `_`).
+  const prefixedInt = /^([+-]?)(0x[0-9a-fA-F_]+|0o[0-7_]+|0b[01_]+)$/.exec(value);
+  if (prefixedInt) {
+    const radix = prefixedInt[2][1] === 'x' ? 16 : prefixedInt[2][1] === 'o' ? 8 : 2;
+    const magnitude = Number.parseInt(prefixedInt[2].slice(2).replaceAll('_', ''), radix);
+    return prefixedInt[1] === '-' ? -magnitude : magnitude;
+  }
+  if (/^[+-]?[\d_]+(?:\.[\d_]+)?(?:[eE][+-]?[\d_]+)?$/.test(value)) return Number(value.replaceAll('_', ''));
   // Bare tokens (datetimes and other TOML scalars a config may carry):
   // keep the literal text rather than guessing a conversion.
   return value;

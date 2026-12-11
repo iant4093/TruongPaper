@@ -827,6 +827,27 @@ function tabbableIn(root: HTMLElement, includeForOrder?: HTMLElement | null): HT
     if (isPopoverElement(owner)) return popoverTriggerFor(owner) ?? owner;
     return owner;
   };
+  // Effective parent scope of a scope: for a POPOVER scope, the trigger's
+  // member scope — the popover element's DOM parent is irrelevant, since a
+  // nested popover sits at top level while its actual invoker lives in the
+  // outer popover's scope, and its contents splice after that trigger
+  // THERE (resolving the DOM parent instead would strand the items at the
+  // popover element's flat position in the outer scope). A trigger inside
+  // its own popover (member scope === the popover scope) falls back to the
+  // DOM containing scope. Every other scope's parent is its owner
+  // element's containing scope.
+  const scopeParent = (scopeKey: object): object => {
+    const owner = scopeOwnerElement(scopeKey);
+    if (!owner) return scopeKey;
+    if (isPopoverElement(owner)) {
+      const trigger = popoverTriggerFor(owner);
+      if (trigger) {
+        const triggerScope = containingScopeOf(trigger);
+        if (triggerScope !== scopeKey) return triggerScope;
+      }
+    }
+    return containingScopeOf(owner);
+  };
   // The containing scope of a scope, resolved through EMPTY intermediate
   // scopes (scopes with no direct entries — e.g. a popover wrapping a
   // reading-flow container, whose items' nearest boundary is the
@@ -842,7 +863,7 @@ function tabbableIn(root: HTMLElement, includeForOrder?: HTMLElement | null): HT
       guard.add(curScope);
       const ownerEl = scopeOwnerElement(curScope);
       if (!ownerEl) return curScope;
-      const parent = containingScopeOf(ownerEl);
+      const parent = scopeParent(curScope);
       if (parent === curScope || scoped.has(parent) || !scopeOwnerElement(parent)) return parent;
       curScope = parent;
     }
@@ -857,7 +878,7 @@ function tabbableIn(root: HTMLElement, includeForOrder?: HTMLElement | null): HT
       guard.add(curScope);
       const ownerEl = scopeOwnerElement(curScope);
       if (!ownerEl) break;
-      const parent = containingScopeOf(ownerEl);
+      const parent = scopeParent(curScope);
       if (parent === curScope) break;
       curScope = parent;
     }
@@ -874,7 +895,7 @@ function tabbableIn(root: HTMLElement, includeForOrder?: HTMLElement | null): HT
       guard.add(curScope);
       const ownerEl = scopeOwnerElement(curScope);
       if (!ownerEl) return anchorForScope(scopeKey);
-      const parent = containingScopeOf(ownerEl);
+      const parent = scopeParent(curScope);
       if (parent === targetScope || scoped.has(parent) || !scopeOwnerElement(parent)) {
         return anchorForScope(curScope);
       }

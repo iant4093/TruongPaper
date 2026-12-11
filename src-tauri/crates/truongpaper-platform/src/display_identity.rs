@@ -729,6 +729,13 @@ mod windows_impl {
             if err != ERROR_SUCCESS {
                 return None;
             }
+            // The counts come from the OS/driver: an implausible value must
+            // fail the query (callers keep the previous cache) instead of
+            // sizing an allocation from it. Real topologies are far below
+            // this bound.
+            if n_paths > 1024 || n_modes > 1024 {
+                return None;
+            }
             let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); n_paths as usize];
             let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); n_modes as usize];
             // SAFETY: buffers sized by the counts passed alongside them.

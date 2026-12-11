@@ -82,14 +82,26 @@ describe('Library downloads', () => {
     useAppStore.setState({
       downloadWorkshopItem: async (id) => { attempts.push(id); return realDownload(id); },
     });
+    // A VALID Workshop id (the parser requires 6–12 digits): the old
+    // 3-digit '123' seed made the real backend reject the retry outright,
+    // so the "attempt" below never actually restarted anything.
+    const RETRY_ID = '123456';
     act(() => {
-      useAppStore.setState({ downloadsById: { '123': { workshopId: '123', title: 'Aurora Peaks', progressPercent: 30, state: 'error', error: 'No space left' } } });
+      useAppStore.setState({ downloadsById: { [RETRY_ID]: { workshopId: RETRY_ID, title: 'Aurora Peaks', progressPercent: 30, state: 'error', error: 'No space left' } } });
     });
     const card = (await screen.findByText('Aurora Peaks')).closest('article')!;
     expect(card.className).toContain('is-failed');
     expect(within(card).getByText('No space left')).toBeTruthy();
     await act(async () => { fireEvent.click(within(card).getByRole('button', { name: /^Retry download:/ })); });
-    expect(attempts).toEqual(['123']);
+    expect(attempts).toEqual([RETRY_ID]);
+    // Prove the retry actually RESTARTED the download in the mock backend:
+    // its first progress step flips the entry back to 'downloading'. (The
+    // old assertion stopped at the wrapper call, which a rejected parse
+    // also satisfied.)
+    await vi.waitFor(() => expect(useAppStore.getState().downloadsById[RETRY_ID]?.state).toBe('downloading'));
+    // Stop the mock's remaining progress steps so they cannot leak into
+    // the legs below (which re-seed downloadsById wholesale).
+    await act(async () => { await useAppStore.getState().cancelWorkshopDownload(RETRY_ID); });
     // The retry restarts the download in the mock backend, whose progress steps
     // arrive on timers; re-seed the failure so Dismiss is what removes it below.
     await act(async () => {
@@ -359,7 +371,13 @@ describe('Library downloads', () => {
       downloadsById: { '123': { workshopId: '123', title: 'Aurora Peaks', progressPercent: 5, state: 'downloading' } },
     });
     const card = (await screen.findByText('Aurora Peaks')).closest('article')!;
-    await act(async () => { fireEvent.click(within(card).getByRole('button', { name: 'Cancel download: Aurora Peaks' })); });
+    // Focus Cancel FIRST (as a real keyboard/mouse user would): the
+    // entry-removal recovery below may only reclaim focus that was
+    // actually in the card — without this pin it could pass vacuously.
+    const cancelBtn = within(card).getByRole('button', { name: 'Cancel download: Aurora Peaks' }) as HTMLButtonElement;
+    cancelBtn.focus();
+    expect(document.activeElement).toBe(cancelBtn);
+    await act(async () => { fireEvent.click(cancelBtn); });
     await act(async () => { releaseCancel(); });
     // Found-running (true) must NOT reset locally or claim "not running":
     // the Cancelling… mark stands until the backend's cancelled progress
@@ -369,8 +387,12 @@ describe('Library downloads', () => {
     expect(still.textContent).toBe('Cancelling…');
     expect(still.disabled).toBe(true);
     expect(useFeedback.getState().toasts.some((t) => t.message.includes('not running yet'))).toBe(false);
+    // The cancelled progress lands: the entry is removed, the focused
+    // Cancel button unmounts with it, and focus must be recovered to the
+    // Search box (not dropped on <body>).
     await act(async () => { useAppStore.setState({ downloadsById: {} }); });
     expect(screen.queryByText('Aurora Peaks')).toBeNull();
+    await vi.waitFor(() => expect(document.activeElement).toBe(screen.getByRole('textbox', { name: 'Search library' })));
   });
 
   it('resets the Cancelling… mark and toasts when the cancel call rejects', async () => {
@@ -521,6 +543,41 @@ describe('Library downloads', () => {
       expect(document.activeElement).not.toBe(searchBox);
     } finally {
       outside.remove();
+    }
+  });
+
+  it('keyboard scroll-away (Arrow/Page/Home/End/Space on <body>) mid-retry-flight cancels settle recovery for every key', async () => {
+    await openApp();
+    const searchBox = screen.getByRole('textbox', { name: 'Search library' });
+    // Each key gets a FRESH retry flight (focus Retry -> click -> Retrying…
+    // -> disable-drop to <body> -> keydown on body -> settle): the handler
+    // treats every scroll key alike, but each key is proven, not sampled.
+    for (const key of ['ArrowDown', 'ArrowUp', 'PageDown', 'PageUp', 'Home', 'End', ' ', 'Spacebar']) {
+      let releaseRetry!: () => void;
+      const retryGate = new Promise<void>((resolve) => { releaseRetry = resolve; });
+      useAppStore.setState({
+        downloadWorkshopItem: async () => { await retryGate; },
+        downloadsById: { '123': { workshopId: '123', title: 'Aurora Peaks', progressPercent: 30, state: 'error', error: 'No space left' } },
+      });
+      const card = (await screen.findByText('Aurora Peaks')).closest('article')!;
+      const retryBtn = within(card).getByRole('button', { name: /^Retry download:/ }) as HTMLButtonElement;
+      retryBtn.focus();
+      expect(document.activeElement, key).toBe(retryBtn);
+      await act(async () => { fireEvent.click(retryBtn); });
+      await vi.waitFor(() => expect(within(card).getByRole('button', { name: /^Retry download:/ }).textContent).toBe('Retrying…'));
+      // Disable-drop to <body> (recovery WOULD reclaim to Search if the
+      // scroll-away did not cancel it — the focused-retry control legs
+      // prove that), then the scroll key lands on <body> itself.
+      searchBox.focus();
+      searchBox.blur();
+      expect(document.activeElement, key).toBe(document.body);
+      await act(async () => { fireEvent.keyDown(document.body, { key }); });
+      expect(document.activeElement, key).toBe(document.body);
+      await act(async () => { releaseRetry(); });
+      await vi.waitFor(() => expect(within(card).getByRole('button', { name: /^Retry download:/ }).textContent).toBe('Retry'));
+      await act(async () => { await new Promise<void>((resolve) => { requestAnimationFrame(() => resolve()); }); });
+      expect(document.activeElement, key).toBe(document.body);
+      expect(document.activeElement, key).not.toBe(searchBox);
     }
   });
 

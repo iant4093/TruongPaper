@@ -14,4 +14,5 @@ serde_json.workspace = true
 rquickjs.workspace = true
 glam.workspace = true
 parking_lot.workspace = true
+rand.workspace = true
 tracing.workspace = true

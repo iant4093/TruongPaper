@@ -231,6 +231,9 @@ async fn render() -> anyhow::Result<()> {
         );
     }
     let warnings = renderer.load(&device, &queue, &vfs, runtime.graph());
+    for w in &warnings {
+        eprintln!("PROBE_WARN: {w}");
+    }
     runtime.set_texture_frames(renderer.sprite_frame_durations());
     if std::env::var("PROBE_RELOADTIME").is_ok() {
         // Property-change reload: `load` (old behaviour, drops and re-decodes every texture)

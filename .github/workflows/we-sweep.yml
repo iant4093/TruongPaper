@@ -1,0 +1,55 @@
+# Temporary compatibility sweep (temp branch only; removed when testing is done).
+name: WE sweep
+on:
+  push:
+    branches: [temp/we-sweep]
+permissions:
+  contents: read
+concurrency:
+  group: we-sweep
+  cancel-in-progress: true
+jobs:
+  sweep:
+    runs-on: macos-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: src-tauri -> target
+          shared-key: we-sweep
+      - run: npm ci
+      - run: node scripts/bundle-depotdownloader.mjs
+      - name: Build probes
+        working-directory: src-tauri
+        run: |
+          rustup toolchain install 1.94.0 --profile minimal
+          cargo +1.94.0 build --release --locked --example scene_probe
+          cargo +1.94.0 build --release --locked -p truongpaper-steam --example zz_sweep
+          cargo +1.94.0 build --release --locked -p truongpaper-platform --example mac_video_probe
+      - name: Download wallpapers (kept on the runner only)
+        run: |
+          B=src-tauri/target/release/examples/zz_sweep
+          C=$RUNNER_TEMP/corpus
+          mkdir -p $C
+          $B $C 60 8 subs Scene 200 || true
+          $B $C 30 4 trend Scene 200 7 || true
+          $B $C 20 4 top Scene 200 365 || true
+          $B $C 20 4 subs Video 200 || true
+          $B $C 20 4 subs Web 100 || true
+          du -sh $C; ls $C | wc -l
+      - name: Test
+        run: |
+          python3 -m pip install --quiet --break-system-packages pillow || python3 -m pip install --quiet pillow
+          python3 tools/we_sweep.py $RUNNER_TEMP/corpus $RUNNER_TEMP/results src-tauri/target/release/examples/scene_probe src-tauri/resources/core-assets src-tauri/target/release/examples/mac_video_probe
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: we-sweep-results
+          path: ${{ runner.temp }}/results
+          retention-days: 3

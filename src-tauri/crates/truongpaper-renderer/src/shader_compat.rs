@@ -736,7 +736,7 @@ fn splits_a_conditional(body: &str) -> bool {
 /// Gives every such function a last `return` of zero (unreachable when every path returns).
 pub fn lax_missing_returns(source: &str) -> String {
     let def = re!(
-        r"(?m)^[ \t]*(?:(?:highp|mediump|lowp)\s+)?(float|int|bool|vec[234]|mat[234])\s+(\w+)\s*\([^()]*\)\s*\{"
+        r"(?m)^[ \t]*(?:(?:highp|mediump|lowp)\s+)?(float[234]?|int|bool|vec[234]|mat[234])\s+(\w+)\s*\([^()]*\)\s*\{"
     );
     let mut inserts: Vec<(usize, String)> = Vec::new();
     for c in def.captures_iter(source) {
@@ -751,8 +751,9 @@ pub fn lax_missing_returns(source: &str) -> String {
         if ends_with_return(body) {
             continue;
         }
-        let zero = match &c[1] {
-            "float" => "0.0".to_string(),
+        let ty = c[1].replace("float", "vec");
+        let zero = match ty.as_str() {
+            "vec" => "0.0".to_string(),
             "int" => "0".to_string(),
             "bool" => "false".to_string(),
             ty => format!("{ty}(0.0)"),
@@ -801,7 +802,7 @@ fn matching_brace(source: &str, open: usize) -> Option<usize> {
 
 pub fn lax_user_function_overloads(source: &str) -> String {
     let def = re!(
-        r"(?m)^[ \t]*(?:(?:highp|mediump|lowp)\s+)?(void|float|int|bool|vec[234]|mat[234])\s+(\w+)\s*\(([^()]*)\)\s*\{"
+        r"(?m)^[ \t]*(?:(?:highp|mediump|lowp)\s+)?(void|float[234]?|int|bool|vec[234]|mat[234])\s+(\w+)\s*\(([^()]*)\)\s*\{"
     );
     struct Func {
         ret: String,
@@ -830,7 +831,14 @@ pub fn lax_user_function_overloads(source: &str) -> String {
                 usable = false;
                 break;
             }
-            types.push(words[0].to_string());
+            // `float3` is the HLSL spelling of `vec3` (a macro in the preamble).
+            let ty = match words[0] {
+                "float2" => "vec2",
+                "float3" => "vec3",
+                "float4" => "vec4",
+                other => other,
+            };
+            types.push(ty.to_string());
         }
         // The body ends at the brace that closes the one the match ended on. A header picked by
         // `#if`/`#else` gets no overloads: they would land in a branch that may be skipped.
@@ -1133,6 +1141,8 @@ mod tests {
         let src = "vec3 f(float a) {\n if (a > 0.0) { return vec3(1.0); }\n}\n";
         let out = lax_missing_returns(src);
         assert!(out.contains("return vec3(0.0);"), "{out}");
+        let hlsl = "float3 h(float a) {\n if (a > 0.0) { return float3(1.0, 1.0, 1.0); }\n}\n";
+        assert!(lax_missing_returns(hlsl).contains("return vec3(0.0);"));
         let full = "float g(float a) {\n return a; // done\n}\n";
         assert_eq!(lax_missing_returns(full), full);
     }

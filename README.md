@@ -28,7 +28,7 @@ Workshop includes a native **Discover** gallery with public guest browsing, sear
 
 ## Screenshots
 
-The Workshop gallery below is the native macOS app using the public Steam catalog. The other grid screenshots use the browser preview with sample data; the [native Library screenshot](docs/screenshots/native-library.jpg) uses real photo API data.
+The Workshop gallery below is the native macOS app using the public Steam catalog. The other grid screenshots use the browser preview, with Ian's own photos from his public albums as the wallpapers; the [native Library screenshot](docs/screenshots/native-library.jpg) uses real photo API data.
 
 <table>
   <tr>

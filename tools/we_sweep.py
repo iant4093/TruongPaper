@@ -7,7 +7,6 @@ from PIL import Image, ImageStat
 
 corpus, out, probe, core, vprobe = map(Path, sys.argv[1:6])
 out.mkdir(parents=True, exist_ok=True)
-(out / "thumbs").mkdir(exist_ok=True)
 
 def pkg_files(path):
     data = path.read_bytes()
@@ -94,32 +93,47 @@ for d in sorted(p for p in corpus.iterdir() if p.is_dir()):
             p = subprocess.run([str(probe), str(d), str(core), str(png), "60"], env=env, capture_output=True, text=True, timeout=300)
             err = p.stderr
             row["seconds"] = round(time.time() - t0, 1)
-            row["warnings"] = sorted(set(l.split("PROBE_WARN: ", 1)[1].strip() for l in err.splitlines() if "PROBE_WARN: " in l)
-                                     | set(re.sub(r"^.*?(WARN|ERROR) ", r"\1 ", l).strip() for l in err.splitlines() if re.search(r"\b(WARN|ERROR)\b", l) and "PROBE_WARN" not in l))[:40]
+            err = re.sub(r"\x1b\[[0-9;]*m", "", err)
+            joined, cur = [], None
+            for l in err.splitlines():
+                if re.search(r"\b(WARN|ERROR)\b", l) or "PROBE_WARN: " in l:
+                    cur = l.split("PROBE_WARN: ", 1)[1] if "PROBE_WARN: " in l else re.sub(r"^.*?(WARN|ERROR) ", r"\1 ", l)
+                    joined.append(cur.strip())
+                elif joined and l.strip() and not re.match(r"^\d{4}-\d\d-\d\dT", l) and len(joined[-1]) < 1500:
+                    joined[-1] += " | " + l.strip()
+            row["warnings"] = sorted(set(joined))[:60]
             if p.returncode != 0 or not png.exists():
                 row["status"] = "crash"; row["error"] = err[-1500:]
             else:
                 diff, std, thumb = similarity(png, preview)
                 row["diff"], row["stddev"] = diff, std
-                if thumb:
-                    thumb.save(out / "thumbs" / f"{d.name}.jpg", quality=70)
-                    import base64, io
-                    buf = io.BytesIO(); thumb.resize((480, 135)).save(buf, "JPEG", quality=60)
-                    print("THUMB", d.name, base64.b64encode(buf.getvalue()).decode())
                 row["status"] = "blank" if std is not None and std < 2 else "rendered"
                 if row["status"] == "blank":
-                    q = subprocess.run([str(probe), str(d), str(core), str(png) + ".nofx.png", "60"], env=dict(env, PROBE_LIST="1", PROBE_NOFX="1"), capture_output=True, text=True, timeout=300)
-                    print("BLANKDEBUG", d.name, q.stderr[-6000:])
-                    if Path(str(png) + ".nofx.png").exists():
-                        print("BLANKNOFX std", sum(ImageStat.Stat(Image.open(str(png) + ".nofx.png").convert("RGB")).stddev) / 3)
+                    q = subprocess.run([str(probe), str(d), str(core), str(png) + ".nofx.png", "60"], env=dict(env, PROBE_NOFX="1"), capture_output=True, text=True, timeout=300)
+                    nofx = Path(str(png) + ".nofx.png")
+                    if nofx.exists():
+                        print("BLANK", d.name, "without effects stddev", round(sum(ImageStat.Stat(Image.open(nofx).convert("RGB")).stddev) / 3, 1))
+                        nofx.unlink()
+                scene = None
                 for w in row["warnings"]:
-                    m = re.search(r"parse error in workshop/\d+/effects/([\w-]+)", w)
+                    print("WARNFULL", d.name, w[:1500])
+                    m = re.search(r"SceneScript '(.+?)/(\w+)' skipped", w)
                     if m:
-                        files = read_files(d)
-                        for name, data in files.items():
-                            if f"/{m.group(1)}" in name and name.endswith((".frag", ".vert", ".json")):
-                                print("EFFECTSRC", d.name, name, data[:8000].decode("utf-8", "replace"))
-                        print("ERRFULL", w)
+                        # Only the names a failing script calls (no script text): which API is missing.
+                        if scene is None:
+                            files = read_files(d)
+                            try: scene = json.loads((files.get(project.get("file", "scene.json")) or b"{}").decode("utf-8", "replace"))
+                            except Exception: scene = {}
+                        names = set()
+                        def walk(o):
+                            if isinstance(o, dict):
+                                if isinstance(o.get("script"), str): names.update(re.findall(r"([A-Za-z_$][\w$]*)\s*\(", o["script"]))
+                                for v in o.values(): walk(v)
+                            elif isinstance(o, list):
+                                for v in o: walk(v)
+                        for obj in scene.get("objects", []):
+                            if str(obj.get("name")) == m.group(1): walk(obj)
+                        print("SCRIPTCALLS", d.name, m.group(2), sorted(names - {"if", "for", "while", "switch", "return", "function", "catch"}))
                 png.unlink()
         except subprocess.TimeoutExpired:
             row["status"] = "timeout"

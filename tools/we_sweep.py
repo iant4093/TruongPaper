@@ -87,7 +87,7 @@ for d in sorted(p for p in corpus.iterdir() if p.is_dir()):
     if kind == "scene":
         row["features"] = scene_features(d, project)
         png = out / f"{d.name}.png"
-        env = dict(os.environ, PROBE_OUT="640x360", RUST_LOG="warn", PROBE_AUDIO="sine", TP_SHAPE_DUMP="1")
+        env = dict(os.environ, PROBE_OUT="640x360", RUST_LOG="warn", PROBE_AUDIO="sine")
         t0 = time.time()
         try:
             p = subprocess.run([str(probe), str(d), str(core), str(png), "60"], env=env, capture_output=True, text=True, timeout=300)
@@ -113,6 +113,14 @@ for d in sorted(p for p in corpus.iterdir() if p.is_dir()):
                 if row["status"] == "blank":
                     q = subprocess.run([str(probe), str(d), str(core), str(png) + ".nofx.png", "60"], env=dict(env, PROBE_NOFX="1", PROBE_LIST="1"), capture_output=True, text=True, timeout=300)
                     print("BLANKLAYERS", d.name, " | ".join(l.strip() for l in re.sub(r"\x1b\[[0-9;]*m", "", q.stderr).splitlines() if "TPSHAPE" not in l)[-4000:])
+                    try:
+                        allf = pkg_files(d / "scene.pkg") if (d / "scene.pkg").exists() else {}
+                        for f in d.rglob("*.tex"):
+                            allf.setdefault(f.relative_to(d).as_posix(), f.read_bytes())
+                        vids = [k for k, v in allf.items() if k.endswith(".tex") and 0 <= v.find(b"ftyp") < 4096]
+                        print("VIDEOTEX", d.name, len(vids))
+                    except Exception as e:
+                        print("VIDEOTEX", d.name, "error", e)
                     nofx = Path(str(png) + ".nofx.png")
                     if nofx.exists():
                         print("BLANK", d.name, "without effects stddev", round(sum(ImageStat.Stat(Image.open(nofx).convert("RGB")).stddev) / 3, 1))
@@ -120,6 +128,14 @@ for d in sorted(p for p in corpus.iterdir() if p.is_dir()):
                 scene = None
                 for w in row["warnings"]:
                     print("WARNFULL", d.name, w[:1500])
+                    sw = re.search(r"Invalid swizzle for vector .*? at `(\w+)\.", w)
+                    if sw:
+                        files = read_files(d)
+                        for k, v in files.items():
+                            if k.endswith((".frag", ".vert")):
+                                for line in v.decode("utf-8", "replace").splitlines():
+                                    if re.search(r"\b(vec\d|float\d?|varying|uniform|#define)\b.*\b" + sw.group(1) + r"\b", line) and "=" not in line.split(sw.group(1))[0]:
+                                        print("SWIZDECL", d.name, k, line.strip()[:160])
                     m = re.search(r"SceneScript '(.+?)/(\w+)' skipped", w)
                     if m:
                         # Only the names a failing script calls (no script text): which API is missing.

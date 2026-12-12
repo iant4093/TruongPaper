@@ -187,7 +187,7 @@ globalThis.input = {
 globalThis.thisScene = {
     getLayer(name) {
         const l = globalThis.__layers[name];
-        if (l === undefined) return null;
+        if (l === undefined) { __log('warn', 'GETLAYERMISS ' + JSON.stringify(String(name)) + ' known ' + Object.keys(globalThis.__layers).length); return null; }
         globalThis.__touched.add(String(name));
         return l;
     },

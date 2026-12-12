@@ -26,12 +26,18 @@ const snap = async (name) => {
   await page.screenshot({ path: `${out}/${name}.jpg`, type: 'jpeg', quality: 84 });
   console.log('SHOT', name);
 };
-const nav = (label) => page.locator(`button.nav-item[title="${label}"]`).click();
+const nav = async (label) => { try { await page.locator(`button.nav-item[title="${label}"]`).click({ timeout: 8000 }); } catch (e) { console.log('FAIL nav', label, e.message.split('\n')[0]); } };
 
 await snap('studio-library');
-await page.getByRole('button', { name: `Details for ${shots.walls.scene[1]}` }).click();
-await page.waitForTimeout(600);
-await snap('scene-inspector');
+try {
+  const titles = await page.locator('.wallpaper-title').allInnerTexts();
+  console.log('CARDS', JSON.stringify(titles));
+  const card = page.locator('article.wallpaper-card', { hasText: shots.walls.scene[1] }).first();
+  await card.scrollIntoViewIfNeeded({ timeout: 5000 });
+  await card.locator('.wallpaper-details-button').click({ timeout: 5000 });
+  await page.waitForTimeout(600);
+  await snap('scene-inspector');
+} catch (e) { console.log('FAIL scene-inspector', e.message.split('\n')[0]); }
 await page.keyboard.press('Escape');
 await page.waitForTimeout(400);
 await nav('Photography');

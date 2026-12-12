@@ -22,9 +22,10 @@ jobs:
         run: |
           npx vite --port 1420 --strictPort > vite.log 2>&1 &
           npx --yes wait-on@8 -t 60000 http://localhost:1420/ || (cat vite.log; exit 1)
-          node tools/readme-shots/capture.mjs
+          node tools/readme-shots/capture.mjs || echo CAPTURE_FAILED
           cat vite.log | tail -20
       - name: Push results to a temp branch
+        if: always()
         run: |
           cd shots-out
           git init -q -b out

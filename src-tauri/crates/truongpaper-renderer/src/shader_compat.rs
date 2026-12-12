@@ -71,6 +71,11 @@ pub fn fixup_hlsl_source(body: &str) -> String {
             }
         }
         let mut l = line.to_string();
+        // `#elif X == 32;`: Wallpaper Engine's preprocessor ignores a stray semicolon after the
+        // condition, but GLSL's rejects the whole shader.
+        if let Some(c) = re!(r"^(\s*#\s*(?:if|elif)\b.*?)\s*;\s*(//.*)?$").captures(&l.clone()) {
+            l = c[1].to_string();
+        }
         if let Some(c) = re!(r"^(\s*)float\s+(\w+)\s*\[\s*\]\s*=\s*(\w+)\s*;").captures(&l.clone())
         {
             l = format!("{}#define {} {}", &c[1], &c[2], &c[3]);
@@ -958,6 +963,15 @@ mod tests {
         );
         let untouched = "varying vec2 v_A;\nvoid main() { x = v_A; }\n";
         assert_eq!(localize_fragment_varyings("", untouched), untouched);
+    }
+
+    #[test]
+    fn stray_semicolon_after_preprocessor_condition_is_ignored() {
+        let out = fixup_hlsl_source(
+            "#if A == 16\nx\n#elif A == 32;\ny\n#elif A == 64; // big\nz\n#endif\n",
+        );
+        assert!(out.contains("#elif A == 32\n"), "{out}");
+        assert!(out.contains("#elif A == 64\n"), "{out}");
     }
 
     #[test]

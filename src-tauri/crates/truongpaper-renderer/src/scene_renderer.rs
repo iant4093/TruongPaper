@@ -4931,7 +4931,10 @@ impl SceneRenderer {
                     source,
                 } => {
                     if let Some(output) = layer.id.and_then(|id| self.layer_outputs.get(&id)) {
-                        if let Some(source) = fx.targets.get(source) {
+                        // A float effect buffer can't be copied into the 8-bit layer output.
+                        if let Some(source) =
+                            fx.targets.get(source).filter(|s| s.format == output.format)
+                        {
                             encoder.copy_texture_to_texture(
                                 source.texture.as_image_copy(),
                                 output.texture.as_image_copy(),
@@ -4997,15 +5000,18 @@ impl SceneRenderer {
     }
 }
 
-/// A bundled sprite that can stand in for a stock Wallpaper Engine particle texture this app does
-/// not ship (`materials/particle/misc/star_3.tex` -> the bundled star).
+/// A bundled texture that can stand in for a missing one: a flat normal for any missing normal
+/// map (an empty one would bend everything behind it), and for a stock Wallpaper Engine particle
+/// sprite this app does not ship, a similar bundled one (`misc/star_3.tex` -> the bundled star).
 fn particle_stand_in(path: &str) -> Option<&'static str> {
+    let file = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    if file.contains("normal") {
+        return Some("materials/util/flatnormal.tex");
+    }
     let rest = path.strip_prefix("materials/particle/")?;
     let name = rest.rsplit('/').next().unwrap_or(rest).to_ascii_lowercase();
     let has = |w: &str| name.contains(w);
-    Some(if has("normal") {
-        return None;
-    } else if has("star") {
+    Some(if has("star") {
         "materials/particle/star1.tex"
     } else if has("spark") || has("glint") || has("twinkle") {
         "materials/particle/sparkle1.tex"
@@ -5025,6 +5031,10 @@ fn particle_stand_in(path: &str) -> Option<&'static str> {
         "materials/particle/dust1.tex"
     } else if has("bubble") {
         "materials/particle/bubbles/bubble1.tex"
+    } else if has("halo") {
+        "materials/particle/halo.tex"
+    } else if has("ring") {
+        "materials/particle/ring.tex"
     } else {
         "materials/particle/glow1.tex"
     })
@@ -5046,7 +5056,11 @@ mod particle_stand_in_tests {
         );
         assert_eq!(
             particle_stand_in("materials/particle/water/drop_normal.tex"),
-            None
+            Some("materials/util/flatnormal.tex")
+        );
+        assert_eq!(
+            particle_stand_in("materials/particle/sharp_halo.tex"),
+            Some("materials/particle/halo.tex")
         );
         assert_eq!(particle_stand_in("materials/workshop/star.tex"), None);
         let core = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -5062,6 +5076,9 @@ mod particle_stand_in_tests {
             "ember",
             "dust",
             "bubble",
+            "sharp_halo",
+            "ring2",
+            "x_normal",
             "glyph",
         ] {
             let alt = particle_stand_in(&format!("materials/particle/{p}.tex")).expect("stand-in");

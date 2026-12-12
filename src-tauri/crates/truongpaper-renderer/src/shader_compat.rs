@@ -496,8 +496,9 @@ fn truncate_operands(expr: &str, width: usize, widths: &HashMap<String, usize>) 
 /// writable global of the declared type that `main` initialises from it.
 pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
     let decl = re!(r"(?m)^\s*(?:varying|in)\s+(?:(?:highp|mediump|lowp)\s+)?(\w+)\s+(\w+)\s*;");
-    let vert_decl =
-        re!(r"(?m)^\s*(?:varying|out)\s+(?:(?:highp|mediump|lowp)\s+)?(vec[234])\s+(\w+)\s*;");
+    let vert_decl = re!(
+        r"(?m)^\s*(?:varying|out)\s+(?:(?:highp|mediump|lowp)\s+)?(float|vec[234])\s+(\w+)\s*;"
+    );
     let vert_types: HashMap<&str, &str> = vert_decl
         .captures_iter(vert)
         .map(|c| {
@@ -507,26 +508,35 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
             )
         })
         .collect();
-    let width_of = |ty: &str| ty.strip_prefix("vec").and_then(|w| w.parse::<usize>().ok());
+    let width_of = |ty: &str| match ty {
+        "float" => Some(1),
+        _ => ty.strip_prefix("vec").and_then(|w| w.parse::<usize>().ok()),
+    };
     let mut init = String::new();
     let mut result = frag.to_string();
+    let mut seen = HashSet::new();
     for c in decl.captures_iter(frag) {
         let (ty, name) = (&c[1], &c[2]);
+        if !seen.insert(name.to_string()) {
+            continue;
+        }
         let written = Regex::new(&format!(
             r"\b{name}\b(?:\s*\.\s*\w+)?\s*(?:=[^=]|\+=|-=|\*=|/=)"
         ))
         .map(|r| r.is_match(frag))
         .unwrap_or(false);
-        let wider_in_vertex = vert_types
+        // The vertex stage writes it wider (`vec4` against `vec2`) or narrower (`vec2` against
+        // `vec3`: Wallpaper Engine reads the missing components as 0).
+        let other_width_in_vertex = vert_types
             .get(name)
             .copied()
-            .filter(|vt| width_of(vt) > width_of(ty) && width_of(ty).is_some());
-        if !written && wider_in_vertex.is_none() {
+            .filter(|vt| width_of(ty).is_some() && width_of(vt) != width_of(ty));
+        if !written && other_width_in_vertex.is_none() {
             continue;
         }
         let local = format!("tp_local_{name}");
         let word = Regex::new(&format!(r"\b{name}\b")).expect("valid regex");
-        let input_type = wider_in_vertex.unwrap_or(ty);
+        let input_type = other_width_in_vertex.unwrap_or(ty);
         result = result
             .lines()
             .map(|l| {
@@ -544,8 +554,14 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
             .collect::<Vec<_>>()
             .join("\n");
         result.push('\n');
-        match (wider_in_vertex, width_of(ty)) {
-            (Some(_), Some(w)) => init.push_str(&format!("{local} = {name}.{}; ", &"xyzw"[..w])),
+        match (other_width_in_vertex.and_then(width_of), width_of(ty)) {
+            (Some(vw), Some(w)) if vw > w && vw > 1 => {
+                init.push_str(&format!("{local} = {name}.{}; ", &"xyzw"[..w]))
+            }
+            (Some(vw), Some(w)) if vw < w => {
+                let zeros = ", 0.0".repeat(w - vw);
+                init.push_str(&format!("{local} = {ty}({name}{zeros}); "))
+            }
             _ => init.push_str(&format!("{local} = {name}; ")),
         }
     }
@@ -999,6 +1015,19 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("tex(tp_local_v_TexCoord)"), "{out}");
+    }
+
+    #[test]
+    fn fragment_varying_wider_than_the_vertex_one_reads_zeros() {
+        let vert = "varying vec2 v_TexCoord;\nvoid main() { v_TexCoord = a; }\n";
+        let frag = "varying vec3 v_TexCoord;\nvoid main() { x = v_TexCoord.z; }\n";
+        let out = localize_fragment_varyings(vert, frag);
+        assert!(out.contains("varying vec2 v_TexCoord;"), "{out}");
+        assert!(
+            out.contains("tp_local_v_TexCoord = vec3(v_TexCoord, 0.0);"),
+            "{out}"
+        );
+        assert!(out.contains("x = tp_local_v_TexCoord.z;"), "{out}");
     }
 
     #[test]

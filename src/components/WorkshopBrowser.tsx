@@ -70,7 +70,8 @@ export const WorkshopBrowser: React.FC = () => {
     setQuery((q) => (q.page === page ? q : { ...q, page }));
     scrollToTop(top.current);
   };
-  // Steam pages hold 30 results, so use a column count that divides 30 (no half-empty last row).
+  // Steam pages usually hold 30 results, so use a column count that divides 30. Steam leaves some
+  // out of a page (hidden or removed items); a Next page tile then fills the short last row.
   const gridRef = useRef<HTMLDivElement>(null);
   const [cols, setCols] = useState(3);
   useEffect(() => {
@@ -139,6 +140,9 @@ export const WorkshopBrowser: React.FC = () => {
           <div className="workshop-result-stats"><span>{count(item.subscribers)} subscribers</span>{item.rating > 0 ? <span aria-label={`${item.rating} out of 5 stars`}><Star size={11} fill="currentColor" />{item.rating}/5</span> : <span className="workshop-result-unrated">Not rated</span>}</div>
         </div>
       </button>)}
+      {!loading && !error && data && emptyCells(data.items.length, cols) > 0 && data.page < data.totalPages &&
+        <button type="button" className="workshop-next-tile card" style={{ gridColumn: `span ${emptyCells(data.items.length, cols)}` }}
+          onClick={() => changePage(data.page + 1)}>Next page<ChevronRight size={15} /></button>}
       {loading && Array.from({ length: cols * 2 }, (_, i) => <div className="workshop-skeleton card" key={i}><div /><span /></div>)}
     </div>
     {!loading && !error && data?.items.length === 0 && <div className="workshop-empty">No wallpapers match these filters. Try a different search or clear the filters.</div>}
@@ -177,6 +181,11 @@ export const PageJump: React.FC<{ page: number; totalPages: number; disabled?: b
 /** Largest column count dividing a 30-result page that keeps tiles at least 200 px wide. */
 export function columnsFor(width: number): number {
   return [6, 5, 3, 2].find((n) => width / n - 16 >= 200) ?? 1;
+}
+
+/** Cells left empty in the last row of `count` items laid out in `cols` columns. */
+export function emptyCells(count: number, cols: number): number {
+  return count > 0 && cols > 1 ? (cols - (count % cols)) % cols : 0;
 }
 
 /** Scrolls the nearest scrolling container so the top of `node` is visible. */

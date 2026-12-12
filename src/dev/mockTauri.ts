@@ -344,6 +344,7 @@ export function createMockBackend(
   ];
 
   let wallpapers = initialWallpapers();
+  const approvedApplications = new Set<string>();
   let steamAccount: string | null = null;
   let cancelSteamLogin: (() => void) | null = null;
   let finishSteamLogin: (() => void) | null = null;
@@ -749,6 +750,8 @@ export function createMockBackend(
       if (monitor.activeSource.kind === 'photo_api') return rotate(monitor.monitorId);
       return null;
     },
+    show_studio: () => null,
+    audio_capture_status: () => null,
 
     monitor_set_volume: (args) => {
       const monitorId = String(args.monitorId);
@@ -756,6 +759,18 @@ export function createMockBackend(
       if (!Number.isFinite(volume) || volume < 0 || volume > 1) throw new Error('Volume must be between 0 and 1');
       if (!monitors.some((m) => m.monitorId === monitorId)) throw new Error(`Monitor '${monitorId}' is not connected`);
       monitors = monitors.map((m) => (m.monitorId === monitorId ? { ...m, volume } : m));
+      return null;
+    },
+
+    wallpaper_application_approved: (args) => {
+      const wallpaper = wallpapers.find((w) => w.wallpaperId === String(args.wallpaperId));
+      if (!wallpaper) throw new Error(`Wallpaper '${String(args.wallpaperId)}' is not in the library`);
+      return wallpaper.type !== 'application' || approvedApplications.has(wallpaper.wallpaperId);
+    },
+    wallpaper_approve_application: (args) => {
+      const wallpaperId = String(args.wallpaperId);
+      if (!wallpapers.some((w) => w.wallpaperId === wallpaperId)) throw new Error(`Wallpaper '${wallpaperId}' is not in the library`);
+      approvedApplications.add(wallpaperId);
       return null;
     },
 

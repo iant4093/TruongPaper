@@ -272,15 +272,17 @@ globalThis.__WEColor = {
     // Wallpaper Engine. Each location holds at most STORAGE_LIMIT characters.
     const stores = { global: new Map(), screen: new Map() };
     const dirty = new Set();
+    // Captured before user code runs: a script replacing JSON.stringify must not dodge the limit.
+    const stringify = JSON.stringify, parse = JSON.parse;
     const where = (l) => (l === 'global' ? 'global' : 'screen');
     const used = (m) => { let n = 2; for (const [k, v] of m) n += k.length + v.length + 4; return n; };
     const ls = {
         LOCATION_GLOBAL: 'global',
         LOCATION_SCREEN: 'screen',
-        get(k, l) { const v = stores[where(l)].get(String(k)); return v === undefined ? undefined : JSON.parse(v); },
+        get(k, l) { const v = stores[where(l)].get(String(k)); return v === undefined ? undefined : parse(v); },
         set(k, v, l) {
-            const m = stores[where(l)], key = String(k), j = JSON.stringify(v), old = m.get(key);
-            if (j === undefined) { if (m.delete(key)) dirty.add(where(l)); return; }
+            const m = stores[where(l)], key = String(k), j = stringify(v), old = m.get(key);
+            if (typeof j !== 'string') { if (m.delete(key)) dirty.add(where(l)); return; }
             if (j === old) return;
             m.set(key, j);
             if (used(m) > globalThis.__storageLimit) {
@@ -302,14 +304,14 @@ globalThis.__WEColor = {
         const m = stores[where(l)];
         m.clear();
         let o = {};
-        try { o = JSON.parse(json); } catch (e) { o = {}; }
-        if (o && typeof o === 'object') for (const k of Object.keys(o)) m.set(k, JSON.stringify(o[k]));
+        try { o = parse(json); } catch (e) { o = {}; }
+        if (o && typeof o === 'object') for (const k of Object.keys(o)) m.set(k, stringify(o[k]));
     };
     globalThis.__storageTake = function () {
         const out = [];
         for (const l of dirty) {
             const parts = [];
-            for (const [k, v] of stores[l]) parts.push(JSON.stringify(k) + ':' + v);
+            for (const [k, v] of stores[l]) parts.push(stringify(k) + ':' + v);
             out.push(l, '{' + parts.join(',') + '}');
         }
         dirty.clear();
@@ -2969,6 +2971,12 @@ mod tests {
                  if (t === 2) {
                      try { localStorage.set('big', 'x'.repeat(100001)); r += '|stored'; }
                      catch (e) { r += '|refused:' + localStorage.get('big'); }
+                     // A replaced JSON.stringify does not change what is counted.
+                     const s = JSON.stringify;
+                     JSON.stringify = () => '1';
+                     try { localStorage.set('big', 'x'.repeat(100001)); r += '|stored'; }
+                     catch (e) { r += '|refused'; }
+                     JSON.stringify = s;
                  }
                  return r;
              }",
@@ -2986,7 +2994,10 @@ mod tests {
             )]
         );
         assert!(e.take_storage().unwrap().is_empty());
-        assert_eq!(step_at(&e, 2.0).0["s"], "4|2|undefined|refused:undefined");
+        assert_eq!(
+            step_at(&e, 2.0).0["s"],
+            "4|2|undefined|refused:undefined|refused"
+        );
         assert!(e.take_storage().unwrap().is_empty());
     }
 

@@ -76,7 +76,7 @@ export const PhotoSourceSettings: React.FC<{ onMore: () => void }> = ({ onMore }
   );
 };
 
-export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void; onMore: () => void }> = ({ playlist, onClose, onMore }) => {
+export const PlaylistDetails: React.FC<{ playlist: Playlist; open?: boolean; onClose: () => void; onMore: () => void }> = ({ playlist, open = true, onClose, onMore }) => {
   const savePlaylist = useAppStore((s) => s.savePlaylist);
   const deletePlaylist = useAppStore((s) => s.deletePlaylist);
   const playbackNext = useAppStore((s) => s.playbackNext);
@@ -113,7 +113,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
           Next in playlist<SkipForward size={14} />
         </button>
       )}
-      <PlaylistEditor value={draft} onChange={setDraft} compact />
+      {open && <PlaylistEditor value={draft} onChange={setDraft} compact />}
       <div className="inspector-buttons">
         <button type="button" className="button button-primary" disabled={!dirty || saving || !playlistIsValid(draft)} onClick={() => void save()}>
           {saving ? 'Saving…' : 'Save changes'}

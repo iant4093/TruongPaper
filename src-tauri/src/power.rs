@@ -125,6 +125,19 @@ mod platform {
                 "resume",
                 "display",
             );
+            // Fast user switching hides this desktop too (as a console disconnect on Windows).
+            observe(
+                center,
+                "NSWorkspaceSessionDidResignActiveNotification",
+                "pause",
+                "lock",
+            );
+            observe(
+                center,
+                "NSWorkspaceSessionDidBecomeActiveNotification",
+                "resume",
+                "lock",
+            );
 
             let distributed: *mut AnyObject =
                 msg_send![class!(NSDistributedNotificationCenter), defaultCenter];

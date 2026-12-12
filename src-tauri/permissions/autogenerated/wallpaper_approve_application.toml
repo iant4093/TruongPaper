@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-wallpaper-approve-application"
+description = "Enables the wallpaper_approve_application command without any pre-configured scope."
+commands.allow = ["wallpaper_approve_application"]
+
+[[permission]]
+identifier = "deny-wallpaper-approve-application"
+description = "Denies the wallpaper_approve_application command without any pre-configured scope."
+commands.deny = ["wallpaper_approve_application"]

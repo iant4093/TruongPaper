@@ -220,6 +220,11 @@ pub fn delete_wallpaper(conn: &Connection, wallpaper_id: &str) -> DbResult<Optio
     )
     .map_err(e)?;
     conn.execute(
+        "DELETE FROM application_approvals WHERE wallpaper_id = ?1",
+        params![wallpaper_id],
+    )
+    .map_err(e)?;
+    conn.execute(
         "DELETE FROM wallpaper_configs WHERE wallpaper_id = ?1",
         params![wallpaper_id],
     )
@@ -481,6 +486,63 @@ pub fn delete_playlist(conn: &Connection, playlist_id: &str) -> DbResult<Vec<Str
     )
     .map_err(e)?;
     Ok(affected)
+}
+
+// ---------------------------------------------------------------------------------------------
+// application_approvals (Application wallpapers the user agreed to run)
+// ---------------------------------------------------------------------------------------------
+
+/// Path, size and modified time of a program file: a replaced or updated program asks again.
+fn exe_fingerprint(exe: &Path) -> DbResult<(String, i64, i64)> {
+    let meta = std::fs::metadata(exe).map_err(e)?;
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+    let bytes = i64::try_from(meta.len()).unwrap_or(i64::MAX);
+    Ok((exe.to_string_lossy().into_owned(), bytes, modified))
+}
+
+/// Records that the user agreed to run `exe` for `wallpaper_id`, as the file is now.
+pub fn approve_application(conn: &Connection, wallpaper_id: &str, exe: &Path) -> DbResult<()> {
+    let (path, bytes, modified) = exe_fingerprint(exe)?;
+    conn.execute(
+        "INSERT INTO application_approvals
+            (wallpaper_id, exe_path, exe_bytes, exe_modified_ms, approved_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(wallpaper_id) DO UPDATE SET
+            exe_path = excluded.exe_path,
+            exe_bytes = excluded.exe_bytes,
+            exe_modified_ms = excluded.exe_modified_ms,
+            approved_at = excluded.approved_at",
+        params![wallpaper_id, path, bytes, modified, now_ms()],
+    )
+    .map_err(e)?;
+    Ok(())
+}
+
+/// `true` when the user approved `exe` for `wallpaper_id` and the file has not changed since.
+pub fn application_approved(conn: &Connection, wallpaper_id: &str, exe: &Path) -> DbResult<bool> {
+    let Ok(now) = exe_fingerprint(exe) else {
+        return Ok(false);
+    };
+    let stored = conn
+        .query_row(
+            "SELECT exe_path, exe_bytes, exe_modified_ms FROM application_approvals
+             WHERE wallpaper_id = ?1",
+            params![wallpaper_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(e)?;
+    Ok(stored == Some(now))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -875,6 +937,27 @@ mod tests {
             items,
             vec![PlaylistItem::PhotoApiDraw, workshop("workshop:2")]
         );
+    }
+
+    #[test]
+    fn application_approval_is_lost_when_the_program_changes() {
+        let conn = test_db();
+        add_row(&conn, "workshop:7");
+        let dir = std::env::temp_dir().join(format!("truongpaper-approve-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("app.exe");
+        std::fs::write(&exe, b"one").unwrap();
+        assert!(!application_approved(&conn, "workshop:7", &exe).unwrap());
+        approve_application(&conn, "workshop:7", &exe).unwrap();
+        assert!(application_approved(&conn, "workshop:7", &exe).unwrap());
+        assert!(!application_approved(&conn, "workshop:8", &exe).unwrap());
+        // A different size means a different program.
+        std::fs::write(&exe, b"changed").unwrap();
+        assert!(!application_approved(&conn, "workshop:7", &exe).unwrap());
+        approve_application(&conn, "workshop:7", &exe).unwrap();
+        delete_wallpaper(&conn, "workshop:7").unwrap();
+        assert!(!application_approved(&conn, "workshop:7", &exe).unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

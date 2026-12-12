@@ -151,6 +151,15 @@ CREATE TABLE IF NOT EXISTS playlist_positions (
     item_index          INTEGER NOT NULL DEFAULT 0,
     updated_at          INTEGER NOT NULL
 );
+
+-- Application wallpapers the user agreed to run, tied to the program file they saw.
+CREATE TABLE IF NOT EXISTS application_approvals (
+    wallpaper_id        TEXT PRIMARY KEY,
+    exe_path            TEXT NOT NULL,
+    exe_bytes           INTEGER NOT NULL,
+    exe_modified_ms     INTEGER NOT NULL,
+    approved_at         INTEGER NOT NULL
+);
 "#
     };
 }
@@ -186,7 +195,8 @@ const INDEXES_SQL: &str = indexes_sql!();
 /// [`migrate`] upgrades a v1 database by re-running the table batch.
 /// 3 adds `playlists.transition_json` (per-playlist transition).
 /// 4 adds `photo_deck`, `photo_deck_meta` and `photos_cache.shuffle_order`.
-pub const SCHEMA_VERSION: i64 = 4;
+/// 5 adds `application_approvals`.
+pub const SCHEMA_VERSION: i64 = 5;
 
 /// Every non-primary-key column of every table, with a definition valid for
 /// `ALTER TABLE ... ADD COLUMN` (NOT NULL columns carry a default). Used to upgrade databases

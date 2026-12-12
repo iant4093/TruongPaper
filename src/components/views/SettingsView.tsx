@@ -327,7 +327,7 @@ export const SettingsView: React.FC = () => {
           checked={settings.pauseOnMaximized}
           onChange={(next) => void updateSettings({ pauseOnMaximized: next })}
         />
-        <div style={{ fontSize: 13, marginBottom: 2 }}>When on battery or in Low Power Mode</div>
+        <div style={{ fontSize: 13, marginBottom: 2 }}>{/Win/.test(navigator.platform) ? 'When on battery or in Battery Saver' : 'When on battery or in Low Power Mode'}</div>
 
         <SegmentedControl
           value={settings.batteryPolicy}

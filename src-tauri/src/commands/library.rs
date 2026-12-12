@@ -13,7 +13,7 @@ use tauri::{AppHandle, Manager, State};
 
 /// Parsed `project.json` per wallpaper folder, validated by the file's mtime and size, so
 /// `library_list_wallpapers` stops re-reading and re-parsing every file on each call. Entries
-/// are dropped explicitly on import, delete, download and sync; the stat key also catches
+/// are dropped explicitly on import, delete and download; the stat key also catches
 /// edits made outside the app (Steam updates, the Workshop watcher).
 #[derive(Default)]
 pub struct LibraryCache {
@@ -54,11 +54,6 @@ impl LibraryCache {
     /// Forgets one wallpaper folder (import, delete, download).
     pub fn invalidate(&self, install_dir: &Path) {
         self.projects.lock().remove(install_dir);
-    }
-
-    /// Forgets everything (library sync, filesystem watcher events).
-    pub fn invalidate_all(&self) {
-        self.projects.lock().clear();
     }
 
     /// Drops entries of folders that are no longer in the library.
@@ -576,9 +571,7 @@ mod tests {
         // A changed size is noticed without any invalidation.
         std::fs::write(&path, r#"{"title":"longer"}"#).unwrap();
         assert_eq!(cache.project_json(&dir), Some(json!({"title": "longer"})));
-        // invalidate_all clears everything; a deleted file yields None.
-        cache.invalidate_all();
-        assert!(cache.projects.lock().is_empty());
+        // A deleted file yields None.
         std::fs::remove_file(&path).unwrap();
         assert_eq!(cache.project_json(&dir), None);
         std::fs::remove_dir_all(&dir).unwrap();

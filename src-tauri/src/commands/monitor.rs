@@ -278,7 +278,6 @@ pub fn web_properties_js(props: &Map<String, Value>) -> Result<String, String> {
 
 /// `<install_dir>/<project.json file>` for an Application wallpaper, which must resolve to an
 /// existing file strictly inside the install directory (no `..` / symlink escapes).
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) fn application_exe_path(
     install_dir: &Path,
     project_file: &str,
@@ -294,6 +293,54 @@ pub(crate) fn application_exe_path(
         ));
     }
     Ok(exe)
+}
+
+/// Part of the error for an Application wallpaper the user has not allowed to run (or whose
+/// program changed since); the rotation scheduler does not retry it.
+pub(crate) const APPLICATION_NOT_APPROVED: &str = "needs your OK before it runs";
+
+/// The program an Application wallpaper starts, or `None` for every other type.
+fn application_exe_of(state: &AppState, wallpaper_id: &str) -> Result<Option<PathBuf>, String> {
+    let row = db::get_wallpaper(&state.db.lock(), wallpaper_id)?
+        .ok_or_else(|| format!("Wallpaper '{wallpaper_id}' is not in the library"))?;
+    if crate::host::runtime_kind_for(&row.wallpaper_type) != Ok(WallpaperRuntimeKind::Application) {
+        return Ok(None);
+    }
+    let (default_fit, _) = settings_modes(state);
+    let item = state
+        .library
+        .item(&row, default_fit)
+        .ok_or_else(|| format!("Wallpaper '{wallpaper_id}' has no readable project.json"))?;
+    let file = item
+        .project_json
+        .get("file")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    application_exe_path(Path::new(&row.install_dir), file).map(Some)
+}
+
+/// `true` when the wallpaper may run: not a program, or a program the user allowed as it is now.
+#[tauri::command]
+pub async fn wallpaper_application_approved(
+    state: State<'_, AppState>,
+    wallpaper_id: String,
+) -> Result<bool, String> {
+    match application_exe_of(&state, &wallpaper_id)? {
+        Some(exe) => db::application_approved(&state.db.lock(), &wallpaper_id, &exe),
+        None => Ok(true),
+    }
+}
+
+/// The user agreed to run this Application wallpaper's program (as the file is now).
+#[tauri::command]
+pub async fn wallpaper_approve_application(
+    state: State<'_, AppState>,
+    wallpaper_id: String,
+) -> Result<(), String> {
+    if let Some(exe) = application_exe_of(&state, &wallpaper_id)? {
+        db::approve_application(&state.db.lock(), &wallpaper_id, &exe)?;
+    }
+    Ok(())
 }
 
 /// Starts the live runtime for a library wallpaper on `monitor_id` (scene descriptor for the
@@ -334,6 +381,26 @@ async fn start_wallpaper_runtime(
         host.set_transition_secs(monitor_id, secs);
         Ok(())
     };
+    // Checked before the display switches, so a refused program leaves it as it was.
+    #[cfg(target_os = "windows")]
+    if kind == Ok(WallpaperRuntimeKind::Application) {
+        let exe = application_exe_path(install_dir, &project_file)?;
+        if !db::application_approved(&state.db.lock(), wallpaper_id, &exe)? {
+            let message = format!(
+                "'{}' is a program wallpaper and {APPLICATION_NOT_APPROVED}. Choose it in TruongPaper to allow it.",
+                item.title
+            );
+            let _ = app.emit(
+                crate::desktop_host::EVENT_WALLPAPER_ERROR,
+                crate::desktop_host::WallpaperErrorPayload {
+                    monitor_id: monitor_id.to_string(),
+                    wallpaper_id: Some(wallpaper_id.to_string()),
+                    message: message.clone(),
+                },
+            );
+            return Err(message);
+        }
+    }
     if !matches!(
         kind,
         Ok(WallpaperRuntimeKind::Web | WallpaperRuntimeKind::Video)

@@ -331,7 +331,11 @@ export const IPC_COMMANDS = [
   'wallpaper_list_presets',
   'playback_set_paused',
   'playback_next',
+  'show_studio',
+  'audio_capture_status',
   'monitor_set_volume',
+  'wallpaper_application_approved',
+  'wallpaper_approve_application',
   // Playlists, Auto-Updater & Global Settings
   'playlist_list',
   'playlist_save',

@@ -688,7 +688,7 @@ impl BonePose {
 pub fn layered_bone_matrices(
     skeleton: &PuppetSkeleton,
     layers: &[PuppetLayer],
-    time: f32,
+    time: f64,
 ) -> Vec<Mat4> {
     let active: Vec<_> = layers
         .iter()
@@ -697,7 +697,7 @@ pub fn layered_bone_matrices(
                 return None;
             }
             let clip = skeleton.animation(layer.animation)?;
-            let t = f64::from(time) * f64::from(layer.rate);
+            let t = time * f64::from(layer.rate);
             let pair = animation_frame_pair(clip.mode, t, clip.fps, clip.length)?;
             Some((layer, clip, pair))
         })

@@ -26,7 +26,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 use truongpaper_platform::MonitorPlaybackPolicy;
 use truongpaper_renderer::{
     audio_dispatch_js, cursor_event_js, pack_web_audio_frame, video_set_paused_js,
@@ -47,8 +47,13 @@ const IDLE_TICK: Duration = GEOMETRY_REFRESH;
 /// the bridge immediately, this only covers state without a signal (display sleep).
 const WINDOW_TICK: Duration = Duration::from_secs(1);
 const GEOMETRY_REFRESH: Duration = Duration::from_secs(5);
-#[cfg(target_os = "macos")]
+/// How long the outgoing window stays up after the new one is shown.
 const REVEAL_DURATION: Duration = Duration::from_millis(210);
+/// Longest wait for a new wallpaper page before the previous one is kept.
+const READY_TIMEOUT: Duration = Duration::from_secs(12);
+/// Page signals (cancelled navigations): first frame is up / the video cannot play.
+const READY_PATH: &str = "/__truongpaper_ready__";
+const VIDEO_ERROR_PATH: &str = "/__truongpaper_video_error__";
 #[cfg(target_os = "macos")]
 const STAGE_SCRIPT: &str = include_str!("wallpaper-stage.js");
 
@@ -95,6 +100,26 @@ fn wallpaper_navigation_allowed(url: &tauri::Url, subframes_possible: bool) -> b
         "about" => url.as_str() == "about:blank",
         "data" | "blob" => subframes_possible,
         _ => false,
+    }
+}
+
+/// `true` for a navigation to `path` on our own origin (`wpe://localhost` or
+/// `http(s)://wpe.localhost`): a signal from the page, never a real navigation.
+fn is_page_signal(url: &tauri::Url, path: &str) -> bool {
+    url.path() == path
+        && match url.scheme() {
+            "wpe" => url.host_str() == Some("localhost"),
+            "http" | "https" => url.host_str() == Some("wpe.localhost"),
+            _ => false,
+        }
+}
+
+/// Shown when a Video wallpaper's file cannot be decoded.
+fn video_error_message() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "This video could not be played. If it is HEVC (H.265), install \"HEVC Video Extensions\" from the Microsoft Store."
+    } else {
+        "This video could not be played. Its format is not supported on this Mac."
     }
 }
 
@@ -227,8 +252,8 @@ fn window_matches_host(window: &WebWindow, rt: Option<&MonitorRuntime>) -> bool 
 
 fn keep_outgoing_window(rt: Option<&MonitorRuntime>, has_renderer: bool) -> bool {
     rt.is_some_and(|rt| match &rt.active {
-        // show() owns the handoff between desktop webviews on Mac.
-        ActiveRuntime::Webview { .. } => cfg!(target_os = "macos"),
+        // show() owns the handoff between desktop webviews.
+        ActiveRuntime::Webview { .. } => true,
         ActiveRuntime::Photo { path: Some(_) } | ActiveRuntime::Scene(_) => {
             has_renderer && rt.generation != rt.presented_generation
         }
@@ -473,6 +498,8 @@ fn eval(app: &AppHandle, label: &str, js: &str) {
 }
 
 fn destroy(app: &AppHandle, label: &str) {
+    // Labels are unique per window, so drop its suspend bookkeeping with it.
+    SUSPEND_GATE.lock().remove(label);
     if let Some(window) = app.get_webview_window(label) {
         if let Err(err) = window.destroy() {
             tracing::warn!("closing wallpaper window {label}: {err}");
@@ -533,28 +560,13 @@ pub async fn show(
         return Ok(());
     }
 
-    #[cfg(target_os = "macos")]
+    // A new label per window: the previous window stays up until this one is ready.
     let label = {
         static NEXT_WINDOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         format!(
             "{base_label}-{}",
             NEXT_WINDOW.fetch_add(1, Ordering::Relaxed)
         )
-    };
-    #[cfg(not(target_os = "macos"))]
-    let label = {
-        WINDOWS.lock().remove(&spec.monitor_id);
-        if app.get_webview_window(&base_label).is_some() {
-            destroy(app, &base_label);
-            // Destroy completes on the event loop before this label can be reused.
-            for _ in 0..40 {
-                if app.get_webview_window(&base_label).is_none() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        }
-        base_label
     };
 
     let (lx, ly, lw, lh) = monitor.logical_rect();
@@ -563,6 +575,11 @@ pub async fn show(
     let load_scripts = spec.on_load_scripts.clone();
     let loaded = Arc::new(AtomicBool::new(false));
     let page_loaded = loaded.clone();
+    // Resolved once the page is ready (Ok) or its video cannot play (Err).
+    let (ready_sender, ready) = tokio::sync::oneshot::channel::<Result<(), String>>();
+    let ready_sender = Arc::new(Mutex::new(Some(ready_sender)));
+    #[cfg(not(target_os = "macos"))]
+    let page_ready = Arc::clone(&ready_sender);
     #[cfg(target_os = "macos")]
     let kind = spec.kind;
     let mut builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::CustomProtocol(url))
@@ -598,33 +615,39 @@ pub async fn show(
             if kind == WebviewKind::Web {
                 let _ = window.eval("window.__truongpaper_signal_ready?.()");
             }
+            // WebView2 has no stage script: a loaded page is ready.
+            #[cfg(not(target_os = "macos"))]
+            if let Some(sender) = page_ready.lock().take() {
+                let _ = sender.send(Ok(()));
+            }
         });
     #[cfg(target_os = "macos")]
-    let (ready_sender, ready) = tokio::sync::oneshot::channel();
-    #[cfg(target_os = "macos")]
     {
-        let ready_sender = Mutex::new(Some(ready_sender));
         builder = builder
             .transparent(true)
-            .initialization_script(STAGE_SCRIPT)
-            .on_navigation(move |url| {
-                if url.scheme() == "wpe"
-                    && url.host_str() == Some("localhost")
-                    && url.path() == "/__truongpaper_ready__"
-                {
-                    if let Some(sender) = ready_sender.lock().take() {
-                        let _ = sender.send(());
-                    }
-                    return false;
-                }
-                wallpaper_navigation_allowed(url, true)
-            });
+            .initialization_script(STAGE_SCRIPT);
     }
-    // WebView2 reports top-level navigations only, so the strict form applies.
-    #[cfg(not(target_os = "macos"))]
-    {
-        builder = builder.on_navigation(|url| wallpaper_navigation_allowed(url, false));
-    }
+    let signal_label = label.clone();
+    let signal_monitor = spec.monitor_id.clone();
+    let signal_wallpaper = spec.wallpaper_id.clone();
+    builder = builder.on_navigation(move |url| {
+        if is_page_signal(url, READY_PATH) {
+            if let Some(sender) = ready_sender.lock().take() {
+                let _ = sender.send(Ok(()));
+            }
+            return false;
+        }
+        if is_page_signal(url, VIDEO_ERROR_PATH) {
+            if let Some(sender) = ready_sender.lock().take() {
+                let _ = sender.send(Err(video_error_message().to_string()));
+            } else {
+                report_video_error(&signal_label, &signal_monitor, &signal_wallpaper);
+            }
+            return false;
+        }
+        // WebView2 reports top-level navigations only, so the strict form applies there.
+        wallpaper_navigation_allowed(url, cfg!(target_os = "macos"))
+    });
     if spec.kind == WebviewKind::Web {
         builder = builder
             .initialization_script(WEB_PLAYBACK_PRELOAD_JS)
@@ -652,19 +675,19 @@ pub async fn show(
     };
 
     let physical = (monitor.x, monitor.y, monitor.width, monitor.height);
+    // Mac: on the desktop but transparent until revealed. Elsewhere the window stays hidden
+    // until the page is ready, so the previous wallpaper remains visible meanwhile.
     #[cfg(target_os = "macos")]
-    {
-        attach_to_desktop(app, window.clone(), physical);
-        if !matches!(
-            tokio::time::timeout(Duration::from_secs(12), ready).await,
-            Ok(Ok(()))
-        ) {
-            host.remove_webview_vfs(&label);
-            destroy(app, &label);
-            return Err(
-                "The new wallpaper could not load. The previous wallpaper is still active.".into(),
-            );
-        }
+    attach_to_desktop(app, window.clone(), physical);
+    let failure = match tokio::time::timeout(READY_TIMEOUT, ready).await {
+        Ok(Ok(Ok(()))) => None,
+        Ok(Ok(Err(reason))) => Some(reason),
+        _ => Some("The new wallpaper could not load.".to_string()),
+    };
+    if let Some(reason) = failure {
+        host.remove_webview_vfs(&label);
+        destroy(app, &label);
+        return Err(format!("{reason} The previous wallpaper is still active."));
     }
     if let Err(error) = activate(label.clone()) {
         host.remove_webview_vfs(&label);
@@ -676,7 +699,7 @@ pub async fn show(
     let preview_ready_at = Instant::now() + REVEAL_DURATION;
     #[cfg(not(target_os = "macos"))]
     let preview_ready_at = Instant::now();
-    let _previous = WINDOWS.lock().insert(
+    let previous = WINDOWS.lock().insert(
         spec.monitor_id.clone(),
         WebWindow {
             label: label.clone(),
@@ -694,28 +717,44 @@ pub async fn show(
             last_cursor: None,
         },
     );
-    #[cfg(target_os = "macos")]
-    {
-        attach_to_desktop(app, window, physical);
-        eval(app, &label, "window.__truongpaper_reveal?.()");
-        if let Some(previous) = _previous {
-            eval(
-                app,
-                &previous.label,
-                "window.__truongpaper_set_volume?.(0); document.querySelectorAll('audio,video').forEach(el => { el.muted = true; })",
-            );
-            let app = app.clone();
-            tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(REVEAL_DURATION).await;
-                destroy(&app, &previous.label);
-            });
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
     attach_to_desktop(app, window, physical);
+    #[cfg(target_os = "macos")]
+    eval(app, &label, "window.__truongpaper_reveal?.()");
+    if let Some(previous) = previous {
+        eval(
+            app,
+            &previous.label,
+            "window.__truongpaper_set_volume?.(0); document.querySelectorAll('audio,video').forEach(el => { el.muted = true; })",
+        );
+        // The new window is attached above the old one; close the old once it has drawn.
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(REVEAL_DURATION).await;
+            destroy(&app, &previous.label);
+        });
+    }
     emit_loaded(app, &spec.monitor_id, Some(spec.wallpaper_id));
     wake_bridge();
     Ok(())
+}
+
+/// The video failed after its window was shown: report it on the display's error card.
+fn report_video_error(label: &str, monitor_id: &str, wallpaper_id: &str) {
+    let current = WINDOWS
+        .lock()
+        .get(monitor_id)
+        .is_some_and(|w| w.label == label);
+    let Some(app) = APP.get().filter(|_| current) else {
+        return;
+    };
+    let payload = crate::desktop_host::WallpaperErrorPayload {
+        monitor_id: monitor_id.to_string(),
+        wallpaper_id: Some(wallpaper_id.to_string()),
+        message: video_error_message().to_string(),
+    };
+    if let Err(err) = app.emit(crate::desktop_host::EVENT_WALLPAPER_ERROR, payload) {
+        tracing::debug!("video error event: {err}");
+    }
 }
 
 pub fn can_show_preview(label: &str) -> bool {
@@ -1352,6 +1391,30 @@ mod tests {
         ] {
             assert!(!wallpaper_navigation_allowed(&url(bad), true), "{bad}");
         }
+    }
+
+    #[test]
+    fn page_signals_only_come_from_our_origin() {
+        let url = |s: &str| tauri::Url::parse(s).unwrap();
+        for ok in [
+            "wpe://localhost/__truongpaper_ready__",
+            "http://wpe.localhost/__truongpaper_ready__",
+            "https://wpe.localhost/__truongpaper_ready__",
+        ] {
+            assert!(is_page_signal(&url(ok), READY_PATH), "{ok}");
+        }
+        for bad in [
+            "https://example.com/__truongpaper_ready__",
+            "wpe://evil/__truongpaper_ready__",
+            "http://wpe.localhost/__truongpaper_ready__/x",
+            "http://wpe.localhost/__truongpaper_video_error__",
+        ] {
+            assert!(!is_page_signal(&url(bad), READY_PATH), "{bad}");
+        }
+        assert!(is_page_signal(
+            &url("http://wpe.localhost/__truongpaper_video_error__"),
+            VIDEO_ERROR_PATH
+        ));
     }
 
     #[test]

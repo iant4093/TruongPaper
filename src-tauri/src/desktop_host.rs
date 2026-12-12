@@ -28,7 +28,7 @@ use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -44,9 +44,13 @@ use truongpaper_renderer::{
 use truongpaper_scenescript::CursorEventKind;
 use truongpaper_we_formats::WeVirtualFileSystem;
 
-/// Frame interval used for `fps_cap = "display_native"` (Tauri reports no refresh rate) and
-/// for invalid values.
+/// Frame interval used for invalid `fps_cap` values and for `"display_native"` until the
+/// displays' refresh rate is known.
 pub const DEFAULT_FPS: u32 = 60;
+/// Highest frame rate `"display_native"` renders at.
+const MAX_NATIVE_FPS: u32 = 240;
+/// Highest refresh rate of the connected displays in Hz (0 = not known yet).
+static NATIVE_REFRESH_HZ: AtomicU32 = AtomicU32::new(0);
 /// Longest sleep while nothing animates. The render thread blocks on the host's change signal
 /// ([`WallpaperHost::wait_for_change`]); this timeout only covers state that has no signal
 /// (display sleep, platform window notifications).
@@ -80,7 +84,7 @@ const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 /// Longest delay between render thread restarts.
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// Scene run time after which the second diagnostics snapshot is taken.
-const DIAGNOSTICS_SETTLE_SECS: f32 = 2.0;
+const DIAGNOSTICS_SETTLE_SECS: f64 = 2.0;
 
 /// Payload of [`EVENT_WALLPAPER_ERROR`].
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -287,6 +291,11 @@ const FAULT_ERROR_LIMIT: usize = 5;
 const FAULT_WINDOW: Duration = Duration::from_secs(10);
 /// Render-thread panics while one scene was active that mark it `load_failed`.
 const FAULT_PANIC_LIMIT: u32 = 2;
+/// Lost GPU devices blamed on one scene within [`DEVICE_LOST_WINDOW`] that mark it `load_failed`.
+const DEVICE_LOST_LIMIT: usize = 2;
+/// Longer than [`FAULT_WINDOW`]: the renderer waits out its restart backoff and reloads the scene
+/// before a hanging shader can lose the device again.
+const DEVICE_LOST_WINDOW: Duration = Duration::from_secs(60);
 
 /// Crash-loop guard: remembers which scene was being loaded or drawn, counts the GPU errors and
 /// render-thread panics it caused, and blocks it once it keeps doing so. Without it a scene that
@@ -296,8 +305,13 @@ const FAULT_PANIC_LIMIT: u32 = 2;
 pub struct FaultLedger {
     /// Scene being loaded or drawn right now.
     current: Option<String>,
+    /// Scene loaded or drawn last; a device loss noticed between two scenes is blamed on it.
+    last: Option<String>,
+    /// Scene active when wgpu reported the lost device.
+    lost: Option<String>,
     errors: HashMap<String, Vec<Instant>>,
     panics: HashMap<String, u32>,
+    device_losses: HashMap<String, Vec<Instant>>,
     /// Blocked scenes and when they were blocked. A block expires after [`FAULT_BLOCK_FOR`], so a
     /// one-off driver hiccup does not hide a wallpaper until the app restarts.
     blocked: HashMap<String, Instant>,
@@ -312,6 +326,9 @@ impl FaultLedger {
     pub fn set_current(&mut self, key: Option<&str>) {
         if self.current.as_deref() != key {
             self.current = key.map(str::to_owned);
+        }
+        if key.is_some() && self.last.as_deref() != key {
+            self.last = key.map(str::to_owned);
         }
     }
 
@@ -333,6 +350,7 @@ impl FaultLedger {
         }
         self.errors.remove(key);
         self.panics.remove(key);
+        self.device_losses.remove(key);
     }
 
     /// An uncaptured GPU error happened. Returns the scene it was blamed on when this blocked it.
@@ -357,6 +375,28 @@ impl FaultLedger {
         let n = self.panics.entry(key.clone()).or_insert(0);
         *n += 1;
         if *n >= FAULT_PANIC_LIMIT && !self.is_blocked(&key) {
+            self.block(&key);
+            return Some(key);
+        }
+        None
+    }
+
+    /// wgpu reported the device lost (its callback): remembers the scene active right then.
+    pub fn note_device_lost_now(&mut self) {
+        self.lost = self.current.clone().or_else(|| self.last.clone());
+    }
+
+    /// The renderer ended because the device was lost. Returns the scene blamed when this
+    /// blocked it, so a shader that hangs the GPU is not restored into the same hang.
+    pub fn note_device_lost(&mut self, now: Instant) -> Option<String> {
+        let key = self.lost.take()?;
+        if self.blocked_at(&key, now) {
+            return None;
+        }
+        let log = self.device_losses.entry(key.clone()).or_default();
+        log.retain(|t| now.saturating_duration_since(*t) < DEVICE_LOST_WINDOW);
+        log.push(now);
+        if log.len() >= DEVICE_LOST_LIMIT {
             self.block(&key);
             return Some(key);
         }
@@ -521,9 +561,88 @@ pub fn is_span_mode(mode: &str) -> bool {
 pub fn fps_for_cap(fps_cap: &serde_json::Value) -> u32 {
     match fps_cap.as_u64() {
         Some(v @ (30 | 60 | 120)) => v as u32,
+        _ if fps_cap.as_str() == Some("display_native") => {
+            native_fps(NATIVE_REFRESH_HZ.load(Ordering::Relaxed))
+        }
         _ => DEFAULT_FPS,
     }
 }
+
+/// Frame rate for "Match display" at `refresh_hz` (0 or 1 = unknown / hardware default).
+pub fn native_fps(refresh_hz: u32) -> u32 {
+    match refresh_hz {
+        0 | 1 => DEFAULT_FPS,
+        hz => hz.min(MAX_NATIVE_FPS),
+    }
+}
+
+/// Reads the highest refresh rate of the connected displays into [`NATIVE_REFRESH_HZ`].
+#[cfg(target_os = "macos")]
+fn update_native_refresh_rate(app: &AppHandle) {
+    // NSScreen is main-thread only; `maximumFramesPerSecond` needs macOS 12.
+    let dispatched = app.run_on_main_thread(|| {
+        let Some(mtm) = objc2::MainThreadMarker::new() else {
+            return;
+        };
+        if !objc2::available!(macos = 12.0) {
+            return;
+        }
+        let best = objc2_app_kit::NSScreen::screens(mtm)
+            .iter()
+            .map(|screen| screen.maximumFramesPerSecond())
+            .max()
+            .unwrap_or(0);
+        NATIVE_REFRESH_HZ.store(u32::try_from(best).unwrap_or(0), Ordering::Relaxed);
+    });
+    if let Err(err) = dispatched {
+        tracing::debug!("display refresh rate: {err}");
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn update_native_refresh_rate(_app: &AppHandle) {
+    use windows::core::PCWSTR;
+    use windows::Win32::Graphics::Gdi::{
+        EnumDisplayDevicesW, EnumDisplaySettingsW, DEVMODEW, DISPLAY_DEVICEW,
+        DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, ENUM_CURRENT_SETTINGS,
+    };
+    let mut best = 0;
+    for index in 0..32 {
+        let mut device = DISPLAY_DEVICEW {
+            cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `device` is a properly sized out parameter.
+        if !unsafe { EnumDisplayDevicesW(PCWSTR::null(), index, &mut device, 0) }.as_bool() {
+            break;
+        }
+        if !device
+            .StateFlags
+            .contains(DISPLAY_DEVICE_ATTACHED_TO_DESKTOP)
+        {
+            continue;
+        }
+        let mut mode = DEVMODEW {
+            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        // SAFETY: `DeviceName` is NUL-terminated by the call above; `mode` is sized.
+        let read = unsafe {
+            EnumDisplaySettingsW(
+                PCWSTR(device.DeviceName.as_ptr()),
+                ENUM_CURRENT_SETTINGS,
+                &mut mode,
+            )
+        };
+        if read.as_bool() {
+            best = best.max(mode.dmDisplayFrequency);
+        }
+    }
+    NATIVE_REFRESH_HZ.store(best, Ordering::Relaxed);
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn update_native_refresh_rate(_app: &AppHandle) {}
 
 /// Frame interval for `AppSettings::fps_cap`.
 pub fn frame_interval(fps_cap: &serde_json::Value) -> Duration {
@@ -561,6 +680,7 @@ pub fn live_monitors_cached(app: &AppHandle) -> Vec<crate::commands::monitor::Li
     }
     let list = live_monitors(app);
     *LIVE_CACHE.lock() = Some((Instant::now(), list.clone()));
+    update_native_refresh_rate(app);
     list
 }
 
@@ -2202,11 +2322,11 @@ impl SceneState {
         }
         self.paused = paused;
         self.runtime.set_paused(paused);
-        // Paused sounds are stopped (closing the audio output); the next
-        // `apply_adjustments` after resuming starts them again.
+        // Pausing closes the audio output but keeps each sound's position; the next
+        // `apply_adjustments` after resuming continues them where they were.
         if paused {
             if let Some(sounds) = &mut self.sounds {
-                sounds.stop_all();
+                sounds.set_master_volume(0.0);
             }
         }
         self.sound_volume = None;
@@ -2246,14 +2366,13 @@ impl SceneState {
         if self.sound_volume != Some(volume) {
             self.sound_volume = Some(volume);
             if let Some(sounds) = &mut self.sounds {
-                if volume <= 0.0 {
-                    sounds.stop_all();
-                } else if sounds.active_sound_count() > 0 {
+                if sounds.has_started() {
+                    // `0` closes the output; a later volume continues the sounds where they were.
                     sounds.set_master_volume(volume);
-                } else {
+                } else if volume > 0.0 {
                     // Plans carry each layer's own volume; the master is applied on the handles.
                     let plans = self.runtime.sound_plans(&self.vfs, 1.0, &mut self.rng);
-                    sounds.play_plans_with_master(plans, volume);
+                    sounds.play_plans_with_master(&self.vfs, plans, volume);
                 }
             }
         }
@@ -2271,25 +2390,28 @@ impl SceneState {
 
 impl SceneState {
     /// Runs the sound-layer actions scripts asked for and hands the real playing state back to
-    /// their `isPlaying()`. Only the audible sound owner plays; elsewhere the actions are only
-    /// remembered by the runtime for the next (re)start of the scene's sounds.
+    /// their `isPlaying()`. Only the sound owner plays; elsewhere the actions are only
+    /// remembered by the runtime for the start of the scene's sounds. While muted or paused the
+    /// actions apply to the suspended sounds.
     fn sync_script_sounds(&mut self) {
         let cmds = self.runtime.take_sound_commands();
-        let volume = self.sound_volume.unwrap_or(0.0);
-        let Some(sounds) = self.sounds.as_mut().filter(|_| volume > 0.0) else {
+        let Some(volume) = self.sound_volume else {
+            return;
+        };
+        let Some(sounds) = self.sounds.as_mut().filter(|s| s.has_started()) else {
             return;
         };
         for cmd in cmds {
             match cmd {
                 SoundCommand::Play(key) => {
-                    // Already playing: keep it (no restart / re-decode each call).
+                    // Already playing: keep it (no restart each call).
                     if sounds.is_layer_playing(&key) || sounds.resume_layer(&key) {
                         continue;
                     }
                     sounds.stop_layer(&key);
                     if let Some(plan) = self.runtime.sound_plan(&self.vfs, &key, 1.0, &mut self.rng)
                     {
-                        sounds.play_plans_with_master(vec![plan], volume);
+                        sounds.play_plans_with_master(&self.vfs, vec![plan], volume);
                     }
                 }
                 SoundCommand::Stop(key) => {
@@ -2299,8 +2421,12 @@ impl SceneState {
                 SoundCommand::Volume(key, v) => sounds.set_layer_volume(&key, v),
             }
         }
-        self.runtime
-            .update_sound_states(|key| sounds.is_layer_playing(key));
+        // Finished one-shots release the audio output.
+        sounds.prune();
+        if volume > 0.0 {
+            self.runtime
+                .update_sound_states(|key| sounds.is_layer_playing(key));
+        }
     }
 }
 
@@ -3736,7 +3862,12 @@ fn render_main(app: AppHandle, host: Arc<WallpaperHost>, settings: Arc<Mutex<App
             Ok(RunEnd::SetupFailed | RunEnd::NoAdapter) => {
                 tracing::warn!("desktop renderer setup failed")
             }
-            Ok(RunEnd::DeviceLost) => tracing::warn!("wgpu device lost; recreating the renderer"),
+            Ok(RunEnd::DeviceLost) => {
+                tracing::warn!("wgpu device lost; recreating the renderer");
+                if let Some(key) = with_faults(|l| l.note_device_lost(Instant::now())) {
+                    tracing::error!("scene {key} lost the GPU device twice; disabling it");
+                }
+            }
             Ok(RunEnd::GpuChanged) => {
                 tracing::info!("GPU setting changed; recreating the renderer");
                 backoff = INITIAL_BACKOFF;
@@ -3797,6 +3928,7 @@ fn run_renderer(
                 wgpu::DeviceLostReason::Unknown | wgpu::DeviceLostReason::Destroyed
             ) {
                 tracing::error!("wgpu device lost ({reason:?}): {message}");
+                with_faults(FaultLedger::note_device_lost_now);
                 flag.store(true, Ordering::Release);
             }
         });
@@ -4440,6 +4572,10 @@ mod tests {
         assert_eq!(fps_for_cap(&json!("display_native")), DEFAULT_FPS);
         assert_eq!(fps_for_cap(&json!(75)), DEFAULT_FPS);
         assert_eq!(fps_for_cap(&json!(null)), DEFAULT_FPS);
+        assert_eq!(native_fps(0), DEFAULT_FPS);
+        assert_eq!(native_fps(1), DEFAULT_FPS);
+        assert_eq!(native_fps(144), 144);
+        assert_eq!(native_fps(360), MAX_NATIVE_FPS);
         let i60 = frame_interval(&json!(60));
         assert!((i60.as_secs_f64() - 1.0 / 60.0).abs() < 1e-9);
         assert!(frame_interval(&json!(120)) < frame_interval(&json!(30)));
@@ -4747,6 +4883,32 @@ mod tests {
         l.set_current(Some("other"));
         assert_eq!(l.note_panic(), None);
         assert!(!l.is_blocked("other"));
+    }
+
+    #[test]
+    fn a_scene_that_loses_the_device_twice_is_blocked() {
+        let mut l = FaultLedger::default();
+        let t0 = Instant::now();
+        // A loss with no scene drawn yet blames nobody.
+        l.note_device_lost_now();
+        assert_eq!(l.note_device_lost(t0), None);
+        // The loss is noticed after the frame, once the scene is no longer current.
+        l.set_current(Some("hang"));
+        l.set_current(None);
+        l.note_device_lost_now();
+        assert_eq!(l.note_device_lost(t0), None);
+        assert!(!l.is_blocked("hang"));
+        // Losses far apart do not add up.
+        l.note_device_lost_now();
+        assert_eq!(l.note_device_lost(t0 + DEVICE_LOST_WINDOW * 2), None);
+        l.set_current(Some("hang"));
+        l.note_device_lost_now();
+        assert_eq!(
+            l.note_device_lost(t0 + DEVICE_LOST_WINDOW * 2 + Duration::from_secs(8))
+                .as_deref(),
+            Some("hang")
+        );
+        assert_eq!(l.take_newly_blocked(), ["hang"]);
     }
 
     #[test]

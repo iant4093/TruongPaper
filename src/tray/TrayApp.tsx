@@ -1,7 +1,8 @@
 import { Dropdown } from '../components/Dropdown';
 // src/tray/TrayApp.tsx
 import React, { useEffect, useRef, useState } from 'react';
-import { WebviewWindow, getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
+import { invoke } from '@tauri-apps/api/core';
+import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 import { open } from '@tauri-apps/plugin-shell';
 import { Thumb } from '../components/ui';
 import { OFFLINE_NOTICE, formatBytes, photoAlbumTitle, photoPreviewSrc, safeAlbumUrl, WALLPAPER_TYPE_LABEL, wallpaperPreviewSrc } from '../lib/format';
@@ -141,14 +142,9 @@ export const TrayApp: React.FC = () => {
             className="button"
             style={{ padding: '5px 12px', fontSize: 12 }}
             onClick={async () => {
-              // Bring the main studio window forward, then dismiss this popover.
+              // Open Studio (built on first use after a login start), then dismiss this popover.
               try {
-                const studio = await WebviewWindow.getByLabel('main');
-                if (studio) {
-                  await studio.unminimize().catch(() => {});
-                  await studio.show();
-                  await studio.setFocus();
-                }
+                await invoke('show_studio');
                 await getCurrentWebviewWindow().hide();
               } catch (error) { setActionError(String(error)); }
             }}

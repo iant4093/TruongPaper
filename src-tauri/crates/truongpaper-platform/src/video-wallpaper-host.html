@@ -126,6 +126,10 @@
         }
         window.__truongpaper_signal_ready?.();
       });
+      // The app shows the message (and the codec hint for this OS); this navigation is cancelled.
+      video.addEventListener('error', () => {
+        window.location.href = '/__truongpaper_video_error__';
+      }, { once: true });
       video.addEventListener('pause', () => {
         if (video.paused) showHeldFrame();
       });

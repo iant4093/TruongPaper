@@ -261,6 +261,13 @@ pub async fn playback_next(app: AppHandle, monitor_id: String) -> Result<(), Str
     next_on_monitor(&app, &monitor_id).await
 }
 
+/// The tray popover's Studio button. Studio is built on first use, so the popover cannot
+/// just show an existing window.
+#[tauri::command]
+pub async fn show_studio(app: AppHandle) {
+    crate::tray::show_studio(&app);
+}
+
 /// Pause every display, or resume them all when every display is already paused. This is
 /// deliberately "all displays", whatever display Studio has selected.
 pub fn toggle_pause(app: &AppHandle) {

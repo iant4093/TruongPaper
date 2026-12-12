@@ -89,9 +89,10 @@ pub unsafe fn poll_desktop_cursor_win32(
     Some((norm_x, norm_y, is_desktop_visible_under_cursor))
 }
 
-/// macOS: returns `(norm_x, norm_y, left_pressed)` for `screen_frame` (Cocoa coordinates), where
-/// `left_pressed` is suppressed whenever a normal app window (`kCGWindowLayer == 0`) is under the
-/// cursor so clicks in other apps never reach the wallpaper.
+/// macOS: returns `(norm_x, norm_y, left_pressed)` for `screen_frame` (Cocoa coordinates), or
+/// `None` when the cursor is on another screen or over a normal app window
+/// (`kCGWindowLayer == 0`), so hover and clicks in other apps never reach the wallpaper (as on
+/// Windows, where only the desktop under the cursor counts).
 #[cfg(target_os = "macos")]
 pub fn poll_desktop_cursor_macos(
     screen_frame: objc2_foundation::NSRect,
@@ -111,13 +112,11 @@ pub fn poll_desktop_cursor_macos(
     let (quartz_x, quartz_y) =
         cocoa_point_to_quartz(mouse_cocoa.x, mouse_cocoa.y, primary_screen_height);
 
-    let pressed_buttons = NSEvent::pressedMouseButtons();
-    let mut left_pressed = (pressed_buttons & 1) != 0;
-
-    // Only report left_pressed = true if no normal application window (kCGWindowLayer == 0) covers (quartz_x, quartz_y)
-    if left_pressed && is_point_covered_by_normal_window_macos(quartz_x, quartz_y) {
-        left_pressed = false;
+    // The window list is cached for 200 ms, so asking on every poll stays cheap.
+    if is_point_covered_by_normal_window_macos(quartz_x, quartz_y) {
+        return None;
     }
+    let left_pressed = (NSEvent::pressedMouseButtons() & 1) != 0;
 
     Some((norm_x, norm_y, left_pressed))
 }
@@ -188,8 +187,8 @@ pub fn query_normal_window_bounds_macos() -> Vec<ScreenRect> {
 fn is_point_covered_by_normal_window_macos(quartz_x: f64, quartz_y: f64) -> bool {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
-    // Asked every frame (per display) while the button is held; the window list is costly, so
-    // a list up to this old is reused.
+    // Asked on every cursor poll; the window list is costly, so a list up to this old is
+    // reused.
     const MAX_AGE: Duration = Duration::from_millis(200);
     static CACHE: Mutex<Option<(Instant, Vec<ScreenRect>)>> = Mutex::new(None);
 

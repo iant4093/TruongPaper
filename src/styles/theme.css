@@ -433,8 +433,10 @@ input[type='number'].text-input { width: 90px; }
 .playlist-editor .settings-field { margin-bottom: 0; }
 .playlist-editor-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; }
 .playlist-editor-row .settings-field { margin-bottom: 0; }
-.playlist-picks { display: grid; grid-template-columns: repeat(auto-fill, minmax(132px, 1fr)); gap: 10px; max-height: 340px; overflow-y: auto; padding: 2px; }
-.playlist-editor.is-compact .playlist-picks { grid-template-columns: repeat(2, minmax(0, 1fr)); max-height: 300px; }
+.playlist-picks { max-height: 340px; overflow-y: auto; padding: 2px; }
+.playlist-picks .wallpaper-grid { grid-template-columns: repeat(auto-fill, minmax(132px, 1fr)); gap: 10px; }
+.playlist-editor.is-compact .playlist-picks { max-height: 300px; }
+.playlist-editor.is-compact .playlist-picks .wallpaper-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .playlist-pick { display: grid; gap: 3px; padding: 0; border: 0; background: transparent; color: inherit; text-align: left; cursor: pointer; min-width: 0; }
 .playlist-pick-thumb { position: relative; display: block; border-radius: 7px; overflow: hidden; border: 1px solid #3b3b3b; aspect-ratio: 16 / 10; }
 .playlist-pick-thumb .thumbnail { position: absolute; inset: 0; border: 0; border-radius: 0; }
@@ -442,8 +444,9 @@ input[type='number'].text-input { width: 90px; }
 .playlist-pick.is-on .playlist-pick-thumb { border-color: #c4c4c4; box-shadow: 0 0 0 1px #c4c4c4; }
 .playlist-pick-check { position: absolute; top: 6px; right: 6px; width: 20px; height: 20px; border-radius: 50%; display: grid; place-items: center; background: #000a; border: 1px solid #ffffff80; color: #111; }
 .playlist-pick.is-on .playlist-pick-check { background: #e6e6e6; border-color: #e6e6e6; }
-.playlist-pick-title { font-size: 12px; color: var(--text-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.playlist-pick-kind { font-size: 11px; color: var(--text-muted); }
+/* Two fixed lines (3 + 16 + 3 + 14 px): PICK_INFO_HEIGHT in PlaylistEditor.tsx. */
+.playlist-pick-title { font-size: 12px; line-height: 16px; color: var(--text-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.playlist-pick-kind { font-size: 11px; line-height: 14px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .playlist-pick:focus-visible { outline: 2px solid #bbb; outline-offset: 2px; border-radius: 7px; }
 
 /* Photo and playlist settings inside the details drawer. */

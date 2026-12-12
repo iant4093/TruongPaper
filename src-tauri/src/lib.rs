@@ -353,7 +353,11 @@ pub fn run() {
             commands::backup::wallpaper_list_presets,
             commands::monitor::playback_set_paused,
             controls::playback_next,
+            controls::show_studio,
+            audio_bridge::audio_capture_status,
             commands::monitor::monitor_set_volume,
+            commands::monitor::wallpaper_application_approved,
+            commands::monitor::wallpaper_approve_application,
             // --- Playlists, Auto-Updater & Global Settings ---
             commands::playlist::playlist_list,
             commands::playlist::playlist_save,
@@ -526,14 +530,23 @@ mod tests {
         let granted = granted_commands(include_str!("../capabilities/main.json"));
         let expected: BTreeSet<String> = registered_commands()
             .iter()
+            .filter(|c| !TRAY_ONLY_COMMANDS.contains(&c.as_str()))
             .map(|c| format!("allow-{}", c.replace('_', "-")))
             .collect();
         assert_eq!(granted, expected);
     }
 
+    /// Commands only the tray popover may call.
+    const TRAY_ONLY_COMMANDS: &[&str] = &["show_studio"];
+
     #[test]
     fn tray_capability_is_a_small_subset_of_studio() {
-        let studio = granted_commands(include_str!("../capabilities/main.json"));
+        let mut studio = granted_commands(include_str!("../capabilities/main.json"));
+        studio.extend(
+            TRAY_ONLY_COMMANDS
+                .iter()
+                .map(|c| format!("allow-{}", c.replace('_', "-"))),
+        );
         let tray_text = include_str!("../capabilities/tray.json");
         let tray = granted_commands(tray_text);
         assert!(tray.is_subset(&studio));
@@ -553,6 +566,7 @@ mod tests {
             "playlist_list",
             "settings_get",
             "settings_update",
+            "show_studio",
         ]
         .iter()
         .map(|c| format!("allow-{}", c.replace('_', "-")))
